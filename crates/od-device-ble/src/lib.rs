@@ -1410,6 +1410,16 @@ struct BleControlAdapter<'a, S, P> {
 impl<S: DisplaySink, P: ConfigPersistence> od_device::control::DeviceControl
     for BleControlAdapter<'_, S, P>
 {
+    type Crypto = P::Crypto;
+
+    fn board_crypto(&self) -> &Self::Crypto {
+        self.persistence.board_crypto()
+    }
+
+    fn board_crypto_mut(&mut self) -> &mut Self::Crypto {
+        self.persistence.board_crypto_mut()
+    }
+
     fn ident(&self) -> od_device::control::DeviceIdentConfig {
         od_device::control::DeviceIdentConfig {
             display: self.config.display,
@@ -1444,39 +1454,6 @@ impl<S: DisplaySink, P: ConfigPersistence> od_device::control::DeviceControl
     }
     fn msd_payload(&self) -> Option<[u8; 14]> {
         Some(build_msd_payload_from(self.persistence.msd_telemetry()))
-    }
-    fn fill_auth_random(&mut self, dest: &mut [u8]) -> bool {
-        self.persistence.fill_auth_random(dest)
-    }
-    fn aes_engine(&self) -> &dyn od_device::control::BlockCipher128 {
-        self.persistence.aes_engine()
-    }
-    fn sec2_uid(&self) -> [u8; 8] {
-        self.persistence.sec2_uid()
-    }
-    fn sec2_dflags(&self) -> u8 {
-        self.persistence.sec2_dflags()
-    }
-    fn sec2_claim_mode(&self) -> bool {
-        self.persistence.sec2_claim_mode()
-    }
-    fn sec2_claim_window_s(&self) -> u16 {
-        self.persistence.sec2_claim_window_s()
-    }
-    fn sec2_claim_generation(&self) -> Option<u32> {
-        self.persistence.sec2_claim_generation()
-    }
-    fn try_reserve_sec2_claim(&mut self, generation: u32) -> Option<u32> {
-        self.persistence.try_reserve_sec2_claim(generation)
-    }
-    fn release_sec2_claim_reservation(&mut self, token: u32) {
-        self.persistence.release_sec2_claim_reservation(token);
-    }
-    fn consume_sec2_claim_reservation(&mut self, token: u32) {
-        self.persistence.consume_sec2_claim_reservation(token);
-    }
-    fn consume_sec2_claim_mode(&mut self) {
-        self.persistence.consume_sec2_claim_mode();
     }
     fn power_off(&mut self) -> bool {
         self.persistence.power_off()
@@ -1556,14 +1533,15 @@ where
             od_device::security::DeviceSecurityConfig::from_blob(persistence.current_config());
         let existing_key = sec_cfg.is_locked().then_some(&sec_cfg.encryption_key);
         let timeout_s = (sec_cfg.session_timeout_ms() / 1000).min(u16::MAX as u64) as u16;
+        let crypto = persistence.board_crypto();
         let mut s = od_device::security::LiveSec2Session::new(
-            persistence.sec2_uid(),
-            persistence.sec2_dflags(),
+            od_device::control::BoardCrypto::sec2_uid(crypto),
+            od_device::control::BoardCrypto::sec2_dflags(crypto),
             timeout_s,
             existing_key,
             usize::from(connection.raw().att_mtu().saturating_sub(3)).min(98),
         );
-        s.set_claim_mode(persistence.sec2_claim_mode());
+        s.set_claim_mode(od_device::control::BoardCrypto::sec2_claim_mode(crypto));
         s
     };
     let mut timings = TransferTimings::default();
@@ -1790,8 +1768,13 @@ where
                         let mut sec2_opened = false;
                         #[cfg(feature = "sec2-ecdh")]
                         if sec2.is_active() {
-                            match sec2.open_record(persistence.aes_engine(), bytes, &mut enc_plain)
-                            {
+                            match sec2.open_record(
+                                od_device::control::BoardCrypto::aes_engine(
+                                    persistence.board_crypto(),
+                                ),
+                                bytes,
+                                &mut enc_plain,
+                            ) {
                                 od_device::security::Sec2UnwrapOutcome::Plaintext => {}
                                 od_device::security::Sec2UnwrapOutcome::Decrypted { plain_len } => {
                                     reply_protection = ReplyProtection::Sec2;
@@ -1805,7 +1788,9 @@ where
                                     let nack = [wire::RESP_NACK as u8, bytes[1], code];
                                     let mut sealed_nack = [0u8; 32];
                                     if let Some(sn) = sec2.seal_reply(
-                                        persistence.aes_engine(),
+                                        od_device::control::BoardCrypto::aes_engine(
+                                            persistence.board_crypto(),
+                                        ),
                                         &nack,
                                         &mut sealed_nack,
                                     ) {
@@ -1851,7 +1836,12 @@ where
                             if let Some(n) = auth.dispatch_auth_frame(
                                 bytes,
                                 now_ms,
-                                |dest| persistence.fill_auth_random(dest),
+                                |dest| {
+                                    od_device::control::BoardCrypto::fill_auth_random(
+                                        persistence.board_crypto_mut(),
+                                        dest,
+                                    )
+                                },
                                 &mut auth_buf,
                             ) {
                                 if !notify_or_teardown(
@@ -1874,7 +1864,9 @@ where
                             let mut enc_err = [0u8; 3];
                             match od_device::security::try_open_v1_command_session(
                                 &mut auth,
-                                persistence.aes_engine(),
+                                od_device::control::BoardCrypto::aes_engine(
+                                    persistence.board_crypto(),
+                                ),
                                 bytes,
                                 now_ms,
                                 &mut enc_plain,
@@ -2019,7 +2011,9 @@ where
                                                 &mut auth,
                                                 #[cfg(feature = "sec2-ecdh")]
                                                 &mut sec2,
-                                                persistence.aes_engine(),
+                                                od_device::control::BoardCrypto::aes_engine(
+                                                    persistence.board_crypto(),
+                                                ),
                                                 &ota_reply[..n],
                                                 Instant::now().as_millis(),
                                                 &mut sealed_ota,
@@ -3670,6 +3664,222 @@ mod tests {
         assert_eq!(
             poll_once(adapter.commit_config(&[0x01, 0x02])),
             Err(od_device::control::ControlCommitError::Failed)
+        );
+    }
+
+    #[test]
+    fn od162_item15_ble_and_ip_adapters_share_single_board_crypto_identity_and_claim_owner() {
+        use core::cell::RefCell;
+        use od_device::control::{ident_security_flags, BoardCrypto, DeviceControl};
+        use od_device::security::ClaimWindow;
+
+        struct SharedBoardCrypto<'a> {
+            uid: [u8; 8],
+            dflags: u8,
+            rng_counter: &'a RefCell<u8>,
+            claim_window: &'a RefCell<ClaimWindow>,
+            now_s: u32,
+        }
+        impl BoardCrypto for SharedBoardCrypto<'_> {
+            fn fill_auth_random(&mut self, dest: &mut [u8]) -> bool {
+                let mut c = self.rng_counter.borrow_mut();
+                for b in dest.iter_mut() {
+                    *b = *c;
+                    *c = c.wrapping_add(1);
+                }
+                true
+            }
+            fn sec2_uid(&self) -> [u8; 8] {
+                self.uid
+            }
+            fn sec2_dflags(&self) -> u8 {
+                self.dflags
+            }
+            fn sec2_claim_window_s(&self) -> u16 {
+                self.claim_window.borrow().remaining_seconds(self.now_s)
+            }
+            fn sec2_claim_generation(&self) -> Option<u32> {
+                self.claim_window.borrow().active_generation(self.now_s)
+            }
+            fn try_reserve_sec2_claim(&mut self, generation: u32) -> Option<u32> {
+                self.claim_window
+                    .borrow_mut()
+                    .try_reserve(self.now_s, generation)
+            }
+            fn release_sec2_claim_reservation(&mut self, token: u32) {
+                self.claim_window.borrow_mut().release_reservation(token);
+            }
+            fn consume_sec2_claim_reservation(&mut self, token: u32) {
+                self.claim_window.borrow_mut().consume_reservation(token);
+            }
+        }
+
+        struct BlePersistenceWithCrypto<'a> {
+            crypto: SharedBoardCrypto<'a>,
+        }
+        impl<'a> ConfigPersistence for BlePersistenceWithCrypto<'a> {
+            type Crypto = SharedBoardCrypto<'a>;
+            fn board_crypto(&self) -> &Self::Crypto {
+                &self.crypto
+            }
+            fn board_crypto_mut(&mut self) -> &mut Self::Crypto {
+                &mut self.crypto
+            }
+            fn current_config(&self) -> &[u8] {
+                &[]
+            }
+            async fn commit_config(&mut self, _blob: &[u8]) -> Result<(), ConfigCommitError> {
+                Ok(())
+            }
+            fn reboot(&mut self) -> ! {
+                unreachable!()
+            }
+            fn reboot_flag(&self) -> bool {
+                false
+            }
+            fn clear_reboot_flag(&mut self) {}
+            async fn mark_healthy(&mut self) {}
+        }
+
+        struct IpControlWithCrypto<'a> {
+            ident: od_device::control::DeviceIdentConfig,
+            crypto: SharedBoardCrypto<'a>,
+        }
+        impl<'a> DeviceControl for IpControlWithCrypto<'a> {
+            type Crypto = SharedBoardCrypto<'a>;
+            fn board_crypto(&self) -> &Self::Crypto {
+                &self.crypto
+            }
+            fn board_crypto_mut(&mut self) -> &mut Self::Crypto {
+                &mut self.crypto
+            }
+            fn ident(&self) -> od_device::control::DeviceIdentConfig {
+                self.ident
+            }
+            fn current_config(&self) -> &[u8] {
+                &[]
+            }
+            async fn commit_config(
+                &mut self,
+                _blob: &[u8],
+            ) -> Result<(), od_device::control::ControlCommitError> {
+                Ok(())
+            }
+            fn reboot(&mut self) -> ! {
+                unreachable!()
+            }
+        }
+
+        struct ParitySink;
+        impl DisplaySink for ParitySink {
+            type Error = ();
+            async fn begin_frame(
+                &mut self,
+                _display: DisplayConfiguration,
+                _partial: Option<od_proto::drive_modes::PartialRect>,
+            ) -> Result<(), ()> {
+                Ok(())
+            }
+            async fn write_chunk(&mut self, _offset: usize, _chunk: &[u8]) -> Result<(), ()> {
+                Ok(())
+            }
+            async fn refresh(&mut self, _mode: RefreshMode) -> Result<(), ()> {
+                Ok(())
+            }
+            async fn abort(&mut self) {}
+        }
+
+        let uid = [0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80];
+        let dflags = 0xA5;
+        let rng_counter = RefCell::new(1u8);
+        let claim_window = RefCell::new(ClaimWindow::new());
+        claim_window.borrow_mut().open(100, 60);
+
+        let cfg = ApplicationConfiguration {
+            name: "Parity-Test",
+            display: DisplayConfiguration {
+                width: 800,
+                height: 480,
+                color_scheme: 0,
+                supports_partial: true,
+            },
+            panel_ic_type: 0x0027,
+            target: FirmwareTarget::Nrf52840,
+            board: Some("xiao-nrf52"),
+            config_blob: &[],
+            random_address: None,
+        };
+        let mut sink = ParitySink;
+        let mut ble_persistence = BlePersistenceWithCrypto {
+            crypto: SharedBoardCrypto {
+                uid,
+                dflags,
+                rng_counter: &rng_counter,
+                claim_window: &claim_window,
+                now_s: 110,
+            },
+        };
+        let mut ble_ctrl = BleControlAdapter {
+            config: &cfg,
+            sink: &mut sink,
+            persistence: &mut ble_persistence,
+        };
+        let mut ip_ctrl = IpControlWithCrypto {
+            ident: ble_ctrl.ident(),
+            crypto: SharedBoardCrypto {
+                uid,
+                dflags,
+                rng_counter: &rng_counter,
+                claim_window: &claim_window,
+                now_s: 110,
+            },
+        };
+
+        // Identical identity, dflags, security flags, and claim window across BLE and IP.
+        assert_eq!(ble_ctrl.ident(), ip_ctrl.ident());
+        assert_eq!(
+            ble_ctrl.board_crypto().sec2_uid(),
+            ip_ctrl.board_crypto().sec2_uid()
+        );
+        assert_eq!(ble_ctrl.board_crypto().sec2_uid(), uid);
+        assert_eq!(
+            ble_ctrl.board_crypto().sec2_dflags(),
+            ip_ctrl.board_crypto().sec2_dflags()
+        );
+        assert_eq!(ble_ctrl.board_crypto().sec2_dflags(), dflags);
+        assert_eq!(
+            ident_security_flags(&ble_ctrl),
+            ident_security_flags(&ip_ctrl)
+        );
+        assert_eq!(
+            ble_ctrl.board_crypto().sec2_claim_window_s(),
+            ip_ctrl.board_crypto().sec2_claim_window_s()
+        );
+        assert_eq!(ble_ctrl.board_crypto().sec2_claim_window_s(), 50);
+
+        // Competing claim reservation across BLE and IP is arbitrated by the single physical owner.
+        let gen = ble_ctrl
+            .board_crypto()
+            .sec2_claim_generation()
+            .expect("claim window open");
+        assert_eq!(ip_ctrl.board_crypto().sec2_claim_generation(), Some(gen));
+        let token = ble_ctrl
+            .board_crypto_mut()
+            .try_reserve_sec2_claim(gen)
+            .expect("BLE reserves open window");
+        assert_eq!(
+            ip_ctrl.board_crypto_mut().try_reserve_sec2_claim(gen),
+            None,
+            "IP must not double-reserve while BLE holds reservation"
+        );
+        ble_ctrl
+            .board_crypto_mut()
+            .consume_sec2_claim_reservation(token);
+        assert!(!ble_ctrl.board_crypto().sec2_claim_mode());
+        assert!(!ip_ctrl.board_crypto().sec2_claim_mode());
+        assert_eq!(
+            ident_security_flags(&ble_ctrl),
+            ident_security_flags(&ip_ctrl)
         );
     }
 

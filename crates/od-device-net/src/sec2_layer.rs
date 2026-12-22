@@ -114,10 +114,11 @@ impl NetSec2Layer {
                 return Ok(Sec2Ingress::Consumed);
             }
             if self.inner.is_active() {
-                return match self
-                    .inner
-                    .open_record(control.aes_engine(), frame, plain_out)
-                {
+                return match self.inner.open_record(
+                    od_device::control::BoardCrypto::aes_engine(control.board_crypto()),
+                    frame,
+                    plain_out,
+                ) {
                     Sec2UnwrapOutcome::Plaintext => Ok(Sec2Ingress::Forward {
                         slice: frame,
                         sealed: false,
@@ -133,10 +134,11 @@ impl NetSec2Layer {
                             code,
                         ];
                         let mut sealed_nack = [0u8; 32];
-                        if let Some(sn) =
-                            self.inner
-                                .seal_reply(control.aes_engine(), &nack, &mut sealed_nack)
-                        {
+                        if let Some(sn) = self.inner.seal_reply(
+                            od_device::control::BoardCrypto::aes_engine(control.board_crypto()),
+                            &nack,
+                            &mut sealed_nack,
+                        ) {
                             send_reply(&sealed_nack[..sn]).await?;
                         }
                         if teardown {
@@ -193,7 +195,7 @@ impl NetSec2Layer {
                 return Ok(false);
             }
             let blob = control.current_config();
-            let aes = control.aes_engine();
+            let aes = od_device::control::BoardCrypto::aes_engine(control.board_crypto());
             let res = od_device::security::stream_sealed_config_read(
                 blob,
                 |_| true,

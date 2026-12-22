@@ -6,6 +6,8 @@ use od_proto::generated::wire_constants as wire;
 
 use super::sec2_dispatch::{seal_v1_reply_session, v1_sealed_fits};
 use super::v1::DeviceAuthSession;
+#[cfg(feature = "sec2-ecdh")]
+use crate::control::BoardCrypto;
 use crate::control::{
     config_read_chunk_count, encode_config_chunk, BlockCipher128, MAX_CONFIG_CHUNK_FRAME_LEN,
 };
@@ -90,7 +92,7 @@ pub async fn dispatch_sec2_transport_frame<C: crate::control::DeviceControl, E>(
     config_scratch: &mut [u8],
     mut send_reply: impl core::ops::AsyncFnMut(&[u8]) -> Result<(), E>,
 ) -> Result<super::sec2_live::LiveSec2Outcome, E> {
-    sec2.set_claim_mode(control.sec2_claim_mode());
+    sec2.set_claim_mode(control.board_crypto().sec2_claim_mode());
     if frame.len() >= 2 && frame[0] == 0x00 && u32::from(frame[1]) == wire::CMD_SEC_STATUS {
         if frame.len() == 2 {
             let mut status_buf = [0u8; wire::OD_SEC2_STATUS_LEN as usize];
@@ -296,7 +298,26 @@ mod tests {
             commit_calls: usize,
             cfg: [u8; 16],
         }
+        impl BoardCrypto for BusyOtaControl {
+            fn sec2_claim_window_s(&self) -> u16 {
+                if self.claim_open {
+                    60
+                } else {
+                    0
+                }
+            }
+            fn consume_sec2_claim_mode(&mut self) {
+                self.claim_open = false;
+            }
+        }
         impl DeviceControl for BusyOtaControl {
+            type Crypto = Self;
+            fn board_crypto(&self) -> &Self::Crypto {
+                self
+            }
+            fn board_crypto_mut(&mut self) -> &mut Self::Crypto {
+                self
+            }
             fn ident(&self) -> DeviceIdentConfig {
                 DeviceIdentConfig {
                     display: DisplayConfiguration {
@@ -316,16 +337,6 @@ mod tests {
             async fn commit_config(&mut self, _blob: &[u8]) -> Result<(), ControlCommitError> {
                 self.commit_calls += 1;
                 Ok(())
-            }
-            fn sec2_claim_window_s(&self) -> u16 {
-                if self.claim_open {
-                    60
-                } else {
-                    0
-                }
-            }
-            fn consume_sec2_claim_mode(&mut self) {
-                self.claim_open = false;
             }
             fn reboot(&mut self) -> ! {
                 unreachable!()

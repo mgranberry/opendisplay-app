@@ -36,7 +36,23 @@ struct FakePersistentControl {
     claim_mode: bool,
 }
 
+impl od_device::control::BoardCrypto for FakePersistentControl {
+    fn fill_auth_random(&mut self, dest: &mut [u8]) -> bool {
+        self.rng.fill_random(dest).is_ok()
+    }
+    fn sec2_claim_mode(&self) -> bool {
+        self.claim_mode
+    }
+}
+
 impl DeviceControl for FakePersistentControl {
+    type Crypto = Self;
+    fn board_crypto(&self) -> &Self::Crypto {
+        self
+    }
+    fn board_crypto_mut(&mut self) -> &mut Self::Crypto {
+        self
+    }
     fn ident(&self) -> DeviceIdentConfig {
         DeviceIdentConfig {
             display: self.display,
@@ -54,12 +70,6 @@ impl DeviceControl for FakePersistentControl {
         }
         self.stored = blob.to_vec();
         Ok(())
-    }
-    fn fill_auth_random(&mut self, dest: &mut [u8]) -> bool {
-        self.rng.fill_random(dest).is_ok()
-    }
-    fn sec2_claim_mode(&self) -> bool {
-        self.claim_mode
     }
     fn reboot(&mut self) -> ! {
         panic!("unexpected reboot")
@@ -520,7 +530,25 @@ fn serve_tcp_connection_completes_sec2_auth_and_sealed_application_command_via_b
         rng: DeterministicRng,
         aes: CountingAes,
     }
+    impl od_device::control::BoardCrypto for TcpSec2Control {
+        fn fill_auth_random(&mut self, dest: &mut [u8]) -> bool {
+            self.rng.fill_random(dest).is_ok()
+        }
+        fn aes_engine(&self) -> &dyn od_device::control::BlockCipher128 {
+            &self.aes
+        }
+        fn sec2_uid(&self) -> [u8; 8] {
+            self.uid
+        }
+    }
     impl DeviceControl for TcpSec2Control {
+        type Crypto = Self;
+        fn board_crypto(&self) -> &Self::Crypto {
+            self
+        }
+        fn board_crypto_mut(&mut self) -> &mut Self::Crypto {
+            self
+        }
         fn ident(&self) -> DeviceIdentConfig {
             DeviceIdentConfig {
                 display: self.display,
@@ -535,15 +563,6 @@ fn serve_tcp_connection_completes_sec2_auth_and_sealed_application_command_via_b
         async fn commit_config(&mut self, blob: &[u8]) -> Result<(), ControlCommitError> {
             self.stored = blob.to_vec();
             Ok(())
-        }
-        fn fill_auth_random(&mut self, dest: &mut [u8]) -> bool {
-            self.rng.fill_random(dest).is_ok()
-        }
-        fn aes_engine(&self) -> &dyn od_device::control::BlockCipher128 {
-            &self.aes
-        }
-        fn sec2_uid(&self) -> [u8; 8] {
-            self.uid
         }
         fn reboot(&mut self) -> ! {
             panic!("unexpected reboot")
@@ -823,7 +842,25 @@ fn udp_session_completes_sec2_auth_multi_chunk_config_read_and_upload_via_board_
         rng: DeterministicRng,
         aes: CountingAes,
     }
+    impl od_device::control::BoardCrypto for UdpSec2Control {
+        fn fill_auth_random(&mut self, dest: &mut [u8]) -> bool {
+            self.rng.fill_random(dest).is_ok()
+        }
+        fn aes_engine(&self) -> &dyn od_device::control::BlockCipher128 {
+            &self.aes
+        }
+        fn sec2_uid(&self) -> [u8; 8] {
+            self.uid
+        }
+    }
     impl DeviceControl for UdpSec2Control {
+        type Crypto = Self;
+        fn board_crypto(&self) -> &Self::Crypto {
+            self
+        }
+        fn board_crypto_mut(&mut self) -> &mut Self::Crypto {
+            self
+        }
         fn ident(&self) -> DeviceIdentConfig {
             DeviceIdentConfig {
                 display: self.display,
@@ -838,15 +875,6 @@ fn udp_session_completes_sec2_auth_multi_chunk_config_read_and_upload_via_board_
         async fn commit_config(&mut self, blob: &[u8]) -> Result<(), ControlCommitError> {
             self.stored = blob.to_vec();
             Ok(())
-        }
-        fn fill_auth_random(&mut self, dest: &mut [u8]) -> bool {
-            self.rng.fill_random(dest).is_ok()
-        }
-        fn aes_engine(&self) -> &dyn od_device::control::BlockCipher128 {
-            &self.aes
-        }
-        fn sec2_uid(&self) -> [u8; 8] {
-            self.uid
         }
         fn reboot(&mut self) -> ! {
             panic!("unexpected reboot")
@@ -972,7 +1000,10 @@ fn udp_session_completes_sec2_auth_multi_chunk_config_read_and_upload_via_board_
     assert_eq!(&st0[5..7], &0u16.to_le_bytes());
     assert_eq!(&st0[7..15], &uid);
     assert_eq!(&st0[15..17], &60u16.to_le_bytes());
-    assert_eq!(st0[17], control.sec2_dflags());
+    assert_eq!(
+        st0[17],
+        od_device::control::BoardCrypto::sec2_dflags(control.board_crypto())
+    );
     assert_eq!(st0[18], 0);
 
     let (_step, bad_status) = send_udp(
@@ -1309,25 +1340,7 @@ fn a14_a15_claim_window_lifecycle_and_non_zero_uid_agreement() {
         rng: DeterministicRng,
     }
 
-    impl DeviceControl for ClaimWindowControl {
-        fn ident(&self) -> DeviceIdentConfig {
-            DeviceIdentConfig {
-                display: self.display,
-                target: FirmwareTarget::Nrf52840,
-                panel_ic_type: 1,
-                board: Some("a14-test"),
-            }
-        }
-        fn current_config(&self) -> &[u8] {
-            &self.stored
-        }
-        async fn commit_config(&mut self, blob: &[u8]) -> Result<(), ControlCommitError> {
-            if self.fail_commit {
-                return Err(ControlCommitError::Failed);
-            }
-            self.stored = blob.to_vec();
-            Ok(())
-        }
+    impl od_device::control::BoardCrypto for ClaimWindowControl {
         fn fill_auth_random(&mut self, dest: &mut [u8]) -> bool {
             self.rng.fill_random(dest).is_ok()
         }
@@ -1348,6 +1361,34 @@ fn a14_a15_claim_window_lifecycle_and_non_zero_uid_agreement() {
         }
         fn consume_sec2_claim_reservation(&mut self, token: u32) {
             self.window.consume_reservation(token);
+        }
+    }
+
+    impl DeviceControl for ClaimWindowControl {
+        type Crypto = Self;
+        fn board_crypto(&self) -> &Self::Crypto {
+            self
+        }
+        fn board_crypto_mut(&mut self) -> &mut Self::Crypto {
+            self
+        }
+        fn ident(&self) -> DeviceIdentConfig {
+            DeviceIdentConfig {
+                display: self.display,
+                target: FirmwareTarget::Nrf52840,
+                panel_ic_type: 1,
+                board: Some("a14-test"),
+            }
+        }
+        fn current_config(&self) -> &[u8] {
+            &self.stored
+        }
+        async fn commit_config(&mut self, blob: &[u8]) -> Result<(), ControlCommitError> {
+            if self.fail_commit {
+                return Err(ControlCommitError::Failed);
+            }
+            self.stored = blob.to_vec();
+            Ok(())
         }
         fn reboot(&mut self) -> ! {
             unreachable!()

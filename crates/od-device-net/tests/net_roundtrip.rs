@@ -16,7 +16,19 @@ struct TestControl {
     display: DisplayConfiguration,
 }
 
+impl od_device::control::BoardCrypto for TestControl {}
+
 impl DeviceControl for TestControl {
+    type Crypto = Self;
+
+    fn board_crypto(&self) -> &Self::Crypto {
+        self
+    }
+
+    fn board_crypto_mut(&mut self) -> &mut Self::Crypto {
+        self
+    }
+
     fn ident(&self) -> DeviceIdentConfig {
         DeviceIdentConfig {
             display: self.display,
@@ -315,7 +327,15 @@ fn t12_low_battery_rejects_all_display_starts_over_tcp_and_udp_while_allowing_re
     struct LowBatteryControl {
         display: DisplayConfiguration,
     }
+    impl od_device::control::BoardCrypto for LowBatteryControl {}
     impl DeviceControl for LowBatteryControl {
+        type Crypto = Self;
+        fn board_crypto(&self) -> &Self::Crypto {
+            self
+        }
+        fn board_crypto_mut(&mut self) -> &mut Self::Crypto {
+            self
+        }
         fn allow_write(&self) -> bool {
             false
         }
@@ -540,7 +560,15 @@ fn t6_ip_config_commit_enforces_real_sink_validate_config_commit() {
         display: DisplayConfiguration,
         commits: usize,
     }
+    impl od_device::control::BoardCrypto for CommitCountingControl {}
     impl DeviceControl for CommitCountingControl {
+        type Crypto = Self;
+        fn board_crypto(&self) -> &Self::Crypto {
+            self
+        }
+        fn board_crypto_mut(&mut self) -> &mut Self::Crypto {
+            self
+        }
         fn ident(&self) -> DeviceIdentConfig {
             DeviceIdentConfig {
                 display: self.display,
@@ -702,7 +730,15 @@ fn t14_failed_final_ota_reply_still_returns_reboot_after_successful_finish() {
     struct AllowWriteControl {
         display: DisplayConfiguration,
     }
+    impl od_device::control::BoardCrypto for AllowWriteControl {}
     impl DeviceControl for AllowWriteControl {
+        type Crypto = Self;
+        fn board_crypto(&self) -> &Self::Crypto {
+            self
+        }
+        fn board_crypto_mut(&mut self) -> &mut Self::Crypto {
+            self
+        }
         fn ident(&self) -> DeviceIdentConfig {
             DeviceIdentConfig {
                 display: self.display,
@@ -994,7 +1030,23 @@ fn a1_locked_tcp_completes_v1_auth_and_isolates_reconnect() {
         config: &'a [u8],
         rng_seed: u8,
     }
+    impl od_device::control::BoardCrypto for LockedControl<'_> {
+        fn fill_auth_random(&mut self, dest: &mut [u8]) -> bool {
+            for b in dest.iter_mut() {
+                *b = self.rng_seed;
+                self.rng_seed = self.rng_seed.wrapping_add(1);
+            }
+            true
+        }
+    }
     impl DeviceControl for LockedControl<'_> {
+        type Crypto = Self;
+        fn board_crypto(&self) -> &Self::Crypto {
+            self
+        }
+        fn board_crypto_mut(&mut self) -> &mut Self::Crypto {
+            self
+        }
         fn ident(&self) -> DeviceIdentConfig {
             DeviceIdentConfig {
                 display: self.display,
@@ -1008,13 +1060,6 @@ fn a1_locked_tcp_completes_v1_auth_and_isolates_reconnect() {
         }
         async fn commit_config(&mut self, _blob: &[u8]) -> Result<(), ControlCommitError> {
             Ok(())
-        }
-        fn fill_auth_random(&mut self, dest: &mut [u8]) -> bool {
-            for b in dest.iter_mut() {
-                *b = self.rng_seed;
-                self.rng_seed = self.rng_seed.wrapping_add(1);
-            }
-            true
         }
         fn reboot(&mut self) -> ! {
             panic!("unexpected reboot")

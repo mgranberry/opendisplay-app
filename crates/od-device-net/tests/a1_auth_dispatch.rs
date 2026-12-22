@@ -76,7 +76,24 @@ struct LockedControl<'a> {
     rng_seed: u8,
 }
 
+impl od_device::control::BoardCrypto for LockedControl<'_> {
+    fn fill_auth_random(&mut self, dest: &mut [u8]) -> bool {
+        for b in dest.iter_mut() {
+            *b = self.rng_seed;
+            self.rng_seed = self.rng_seed.wrapping_add(1);
+        }
+        true
+    }
+}
+
 impl DeviceControl for LockedControl<'_> {
+    type Crypto = Self;
+    fn board_crypto(&self) -> &Self::Crypto {
+        self
+    }
+    fn board_crypto_mut(&mut self) -> &mut Self::Crypto {
+        self
+    }
     fn ident(&self) -> DeviceIdentConfig {
         DeviceIdentConfig {
             display: self.display,
@@ -90,13 +107,6 @@ impl DeviceControl for LockedControl<'_> {
     }
     async fn commit_config(&mut self, _blob: &[u8]) -> Result<(), ControlCommitError> {
         Ok(())
-    }
-    fn fill_auth_random(&mut self, dest: &mut [u8]) -> bool {
-        for b in dest.iter_mut() {
-            *b = self.rng_seed;
-            self.rng_seed = self.rng_seed.wrapping_add(1);
-        }
-        true
     }
     fn reboot(&mut self) -> ! {
         panic!("unexpected reboot")
@@ -222,7 +232,15 @@ fn tcp_auth_missing_rng_fails_closed_with_error_status() {
         display: DisplayConfiguration,
         config: &'a [u8],
     }
+    impl od_device::control::BoardCrypto for NoRngControl<'_> {}
     impl DeviceControl for NoRngControl<'_> {
+        type Crypto = Self;
+        fn board_crypto(&self) -> &Self::Crypto {
+            self
+        }
+        fn board_crypto_mut(&mut self) -> &mut Self::Crypto {
+            self
+        }
         fn ident(&self) -> DeviceIdentConfig {
             DeviceIdentConfig {
                 display: self.display,

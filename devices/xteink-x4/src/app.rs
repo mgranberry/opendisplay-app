@@ -336,36 +336,14 @@ impl<'d> X4ConfigPersistence<'d> {
 }
 
 impl ConfigPersistence for X4ConfigPersistence<'_> {
-    fn fill_auth_random(&mut self, dest: &mut [u8]) -> bool {
-        od_device::control::BoardCrypto::fill_auth_random(&mut self.crypto, dest)
+    type Crypto = X4BoardCrypto;
+
+    fn board_crypto(&self) -> &Self::Crypto {
+        &self.crypto
     }
 
-    fn aes_engine(&self) -> &dyn od_device::control::BlockCipher128 {
-        od_device::control::BoardCrypto::aes_engine(&self.crypto)
-    }
-
-    fn sec2_uid(&self) -> [u8; 8] {
-        od_device::control::BoardCrypto::sec2_uid(&self.crypto)
-    }
-
-    fn sec2_claim_window_s(&self) -> u16 {
-        od_device::control::BoardCrypto::sec2_claim_window_s(&self.crypto)
-    }
-
-    fn sec2_claim_generation(&self) -> Option<u32> {
-        od_device::control::BoardCrypto::sec2_claim_generation(&self.crypto)
-    }
-
-    fn try_reserve_sec2_claim(&mut self, generation: u32) -> Option<u32> {
-        od_device::control::BoardCrypto::try_reserve_sec2_claim(&mut self.crypto, generation)
-    }
-
-    fn release_sec2_claim_reservation(&mut self, token: u32) {
-        od_device::control::BoardCrypto::release_sec2_claim_reservation(&mut self.crypto, token);
-    }
-
-    fn consume_sec2_claim_reservation(&mut self, token: u32) {
-        od_device::control::BoardCrypto::consume_sec2_claim_reservation(&mut self.crypto, token);
+    fn board_crypto_mut(&mut self) -> &mut Self::Crypto {
+        &mut self.crypto
     }
 
     fn current_config(&self) -> &[u8] {
@@ -823,36 +801,14 @@ struct SharedBlePersistence {
 
 #[cfg(feature = "wifi")]
 impl ConfigPersistence for SharedBlePersistence {
-    fn fill_auth_random(&mut self, dest: &mut [u8]) -> bool {
-        od_device::control::BoardCrypto::fill_auth_random(&mut self.crypto, dest)
+    type Crypto = X4BoardCrypto;
+
+    fn board_crypto(&self) -> &Self::Crypto {
+        &self.crypto
     }
 
-    fn aes_engine(&self) -> &dyn od_device::control::BlockCipher128 {
-        od_device::control::BoardCrypto::aes_engine(&self.crypto)
-    }
-
-    fn sec2_uid(&self) -> [u8; 8] {
-        od_device::control::BoardCrypto::sec2_uid(&self.crypto)
-    }
-
-    fn sec2_claim_window_s(&self) -> u16 {
-        od_device::control::BoardCrypto::sec2_claim_window_s(&self.crypto)
-    }
-
-    fn sec2_claim_generation(&self) -> Option<u32> {
-        od_device::control::BoardCrypto::sec2_claim_generation(&self.crypto)
-    }
-
-    fn try_reserve_sec2_claim(&mut self, generation: u32) -> Option<u32> {
-        od_device::control::BoardCrypto::try_reserve_sec2_claim(&mut self.crypto, generation)
-    }
-
-    fn release_sec2_claim_reservation(&mut self, token: u32) {
-        od_device::control::BoardCrypto::release_sec2_claim_reservation(&mut self.crypto, token);
-    }
-
-    fn consume_sec2_claim_reservation(&mut self, token: u32) {
-        od_device::control::BoardCrypto::consume_sec2_claim_reservation(&mut self.crypto, token);
+    fn board_crypto_mut(&mut self) -> &mut Self::Crypto {
+        &mut self.crypto
     }
 
     fn current_config(&self) -> &[u8] {
@@ -960,6 +916,16 @@ struct SharedWifiControl {
 
 #[cfg(feature = "wifi")]
 impl od_device::control::DeviceControl for SharedWifiControl {
+    type Crypto = X4BoardCrypto;
+
+    fn board_crypto(&self) -> &Self::Crypto {
+        &self.crypto
+    }
+
+    fn board_crypto_mut(&mut self) -> &mut Self::Crypto {
+        &mut self.crypto
+    }
+
     fn ident(&self) -> od_device::control::DeviceIdentConfig {
         self.ident
     }
@@ -997,40 +963,8 @@ impl od_device::control::DeviceControl for SharedWifiControl {
         current_msd_bytes()
     }
 
-    fn fill_auth_random(&mut self, dest: &mut [u8]) -> bool {
-        od_device::control::BoardCrypto::fill_auth_random(&mut self.crypto, dest)
-    }
-
     fn temperature_c(&self) -> i8 {
         od_device::temp_c_from_half_c(TELEMETRY.snapshot().temperature_half_c)
-    }
-
-    fn aes_engine(&self) -> &dyn od_device::control::BlockCipher128 {
-        od_device::control::BoardCrypto::aes_engine(&self.crypto)
-    }
-
-    fn sec2_uid(&self) -> [u8; 8] {
-        od_device::control::BoardCrypto::sec2_uid(&self.crypto)
-    }
-
-    fn sec2_claim_window_s(&self) -> u16 {
-        od_device::control::BoardCrypto::sec2_claim_window_s(&self.crypto)
-    }
-
-    fn sec2_claim_generation(&self) -> Option<u32> {
-        od_device::control::BoardCrypto::sec2_claim_generation(&self.crypto)
-    }
-
-    fn try_reserve_sec2_claim(&mut self, generation: u32) -> Option<u32> {
-        od_device::control::BoardCrypto::try_reserve_sec2_claim(&mut self.crypto, generation)
-    }
-
-    fn release_sec2_claim_reservation(&mut self, token: u32) {
-        od_device::control::BoardCrypto::release_sec2_claim_reservation(&mut self.crypto, token);
-    }
-
-    fn consume_sec2_claim_reservation(&mut self, token: u32) {
-        od_device::control::BoardCrypto::consume_sec2_claim_reservation(&mut self.crypto, token);
     }
 
     fn power_off(&mut self) -> bool {

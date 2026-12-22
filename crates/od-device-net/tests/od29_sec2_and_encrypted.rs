@@ -75,7 +75,26 @@ struct TestLockedControl<'a> {
     rng_seed: u8,
     aes: CountingAes,
 }
+impl od_device::control::BoardCrypto for TestLockedControl<'_> {
+    fn fill_auth_random(&mut self, dest: &mut [u8]) -> bool {
+        for b in dest.iter_mut() {
+            *b = self.rng_seed;
+            self.rng_seed = self.rng_seed.wrapping_add(1);
+        }
+        true
+    }
+    fn aes_engine(&self) -> &dyn od_device::control::BlockCipher128 {
+        &self.aes
+    }
+}
 impl DeviceControl for TestLockedControl<'_> {
+    type Crypto = Self;
+    fn board_crypto(&self) -> &Self::Crypto {
+        self
+    }
+    fn board_crypto_mut(&mut self) -> &mut Self::Crypto {
+        self
+    }
     fn ident(&self) -> DeviceIdentConfig {
         DeviceIdentConfig {
             display: self.display,
@@ -89,16 +108,6 @@ impl DeviceControl for TestLockedControl<'_> {
     }
     async fn commit_config(&mut self, _blob: &[u8]) -> Result<(), ControlCommitError> {
         Ok(())
-    }
-    fn fill_auth_random(&mut self, dest: &mut [u8]) -> bool {
-        for b in dest.iter_mut() {
-            *b = self.rng_seed;
-            self.rng_seed = self.rng_seed.wrapping_add(1);
-        }
-        true
-    }
-    fn aes_engine(&self) -> &dyn od_device::control::BlockCipher128 {
-        &self.aes
     }
     fn reboot(&mut self) -> ! {
         panic!("unexpected reboot")
@@ -485,7 +494,15 @@ fn sec2_claim_commits_security_config_restarts_and_reopens_with_mutual_auth() {
         fail_commit: bool,
         commits: usize,
     }
+    impl od_device::control::BoardCrypto for PersistentFakeControl {}
     impl DeviceControl for PersistentFakeControl {
+        type Crypto = Self;
+        fn board_crypto(&self) -> &Self::Crypto {
+            self
+        }
+        fn board_crypto_mut(&mut self) -> &mut Self::Crypto {
+            self
+        }
         fn ident(&self) -> DeviceIdentConfig {
             DeviceIdentConfig {
                 display: self.display,

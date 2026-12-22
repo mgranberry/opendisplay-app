@@ -60,6 +60,59 @@ pub trait BoardCrypto {
     fn consume_sec2_claim_mode(&mut self) {}
 }
 
+/// Fail-closed default [`BoardCrypto`] for tests and bring-up stubs without
+/// hardware crypto or a physical claim window.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoopBoardCrypto;
+
+impl BoardCrypto for NoopBoardCrypto {}
+
+impl<B: BoardCrypto + ?Sized> BoardCrypto for &mut B {
+    fn fill_auth_random(&mut self, dest: &mut [u8]) -> bool {
+        (**self).fill_auth_random(dest)
+    }
+
+    fn aes_engine(&self) -> &dyn BlockCipher128 {
+        (**self).aes_engine()
+    }
+
+    fn sec2_uid(&self) -> [u8; 8] {
+        (**self).sec2_uid()
+    }
+
+    fn sec2_dflags(&self) -> u8 {
+        (**self).sec2_dflags()
+    }
+
+    fn sec2_claim_mode(&self) -> bool {
+        (**self).sec2_claim_mode()
+    }
+
+    fn sec2_claim_window_s(&self) -> u16 {
+        (**self).sec2_claim_window_s()
+    }
+
+    fn sec2_claim_generation(&self) -> Option<u32> {
+        (**self).sec2_claim_generation()
+    }
+
+    fn try_reserve_sec2_claim(&mut self, generation: u32) -> Option<u32> {
+        (**self).try_reserve_sec2_claim(generation)
+    }
+
+    fn release_sec2_claim_reservation(&mut self, token: u32) {
+        (**self).release_sec2_claim_reservation(token);
+    }
+
+    fn consume_sec2_claim_reservation(&mut self, token: u32) {
+        (**self).consume_sec2_claim_reservation(token);
+    }
+
+    fn consume_sec2_claim_mode(&mut self) {
+        (**self).consume_sec2_claim_mode();
+    }
+}
+
 use crate::storage::{ConfigWriteReassembler, ConfigWriteStep};
 use crate::DisplayConfiguration;
 
@@ -176,7 +229,7 @@ pub fn ident_security_flags<C: DeviceControl>(control: &C) -> u8 {
     if sec_cfg.is_locked() {
         flags |= wire::OD_IDENT_FLAG_CLAIMED as u8;
     }
-    if control.sec2_claim_mode() {
+    if control.board_crypto().sec2_claim_mode() {
         flags |= wire::OD_IDENT_FLAG_CLAIM_MODE as u8;
     }
     flags
@@ -340,6 +393,12 @@ pub enum ControlCommitError {
 /// Transport-neutral platform control hook shared by BLE, Thread, and Wi-Fi.
 #[allow(async_fn_in_trait)]
 pub trait DeviceControl {
+    /// Explicit board cryptography, SEC2 identity, and physical claim-window provider.
+    type Crypto: BoardCrypto + ?Sized;
+
+    fn board_crypto(&self) -> &Self::Crypto;
+    fn board_crypto_mut(&mut self) -> &mut Self::Crypto;
+
     fn ident(&self) -> DeviceIdentConfig;
     fn current_config(&self) -> &[u8];
     async fn commit_config(&mut self, blob: &[u8]) -> Result<(), ControlCommitError>;
@@ -350,50 +409,6 @@ pub trait DeviceControl {
     fn msd_payload(&self) -> Option<[u8; 14]> {
         None
     }
-    /// Fill `dest` with cryptographically strong random bytes for authentication
-    /// challenges (`CMD_AUTHENTICATE` / `0x0050`). Returns `false` when unavailable
-    /// so authentication fails closed (`A1`).
-    fn fill_auth_random(&mut self, _dest: &mut [u8]) -> bool {
-        false
-    }
-    /// Returns the board's AES-128 block cipher engine for encrypted record
-    /// operations (hardware peripheral on ESP32-C3, software AES-128 by default).
-    fn aes_engine(&self) -> &dyn od_crypto_rust::BlockCipher128 {
-        &od_crypto_rust::SoftwareAes128
-    }
-    /// 8-byte SEC2 device identifier (`UID`) used for `0x0055` claiming and `0x0056` auth.
-    fn sec2_uid(&self) -> [u8; 8] {
-        [0; 8]
-    }
-    /// SEC2 device flags advertised during `0x0055` / `0x0056` handshakes.
-    fn sec2_dflags(&self) -> u8 {
-        0
-    }
-    /// Returns `true` when physical/gesture claim mode (`0x0055`) is active.
-    fn sec2_claim_mode(&self) -> bool {
-        self.sec2_claim_window_s() > 0
-    }
-    /// Remaining seconds in the active physical claim window (`0` when closed).
-    fn sec2_claim_window_s(&self) -> u16 {
-        0
-    }
-    /// Active physical claim window generation (`None` when closed/expired, `A14`).
-    fn sec2_claim_generation(&self) -> Option<u32> {
-        self.sec2_claim_mode().then_some(1)
-    }
-    /// Reserves `generation` exclusively before starting durable claim persistence,
-    /// returning a unique nonzero attempt token on success.
-    fn try_reserve_sec2_claim(&mut self, generation: u32) -> Option<u32> {
-        (self.sec2_claim_generation() == Some(generation)).then_some(generation)
-    }
-    /// Releases `token` reservation on failed claim persistence.
-    fn release_sec2_claim_reservation(&mut self, _token: u32) {}
-    /// Consumes `token` reservation after durable claim commit succeeds.
-    fn consume_sec2_claim_reservation(&mut self, _token: u32) {
-        self.consume_sec2_claim_mode();
-    }
-    /// Consumes/closes the active physical claim window after durable claim commit.
-    fn consume_sec2_claim_mode(&mut self) {}
     fn temperature_c(&self) -> i8 {
         0x7f
     }

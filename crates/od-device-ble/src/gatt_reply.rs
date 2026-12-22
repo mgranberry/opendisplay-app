@@ -220,7 +220,7 @@ pub(crate) async fn seal_and_notify_or_teardown<
             auth,
             #[cfg(feature = "sec2-ecdh")]
             sec2,
-            persistence.aes_engine(),
+            od_device::control::BoardCrypto::aes_engine(persistence.board_crypto()),
             plain_reply,
             Instant::now().as_millis(),
             &mut sealed_buf,
@@ -273,7 +273,7 @@ pub(crate) async fn stream_protected_config_read<
     }
     let res = {
         let blob = persistence.current_config();
-        let aes = persistence.aes_engine();
+        let aes = od_device::control::BoardCrypto::aes_engine(persistence.board_crypto());
         od_device::security::stream_sealed_config_read(
             blob,
             |plain_len| protection.sealed_fits(plain_len, cap),

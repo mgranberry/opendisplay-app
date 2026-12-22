@@ -1,6 +1,6 @@
 //! Platform persistence and crypto hooks for OpenDisplay BLE devices.
 
-use od_device::control::{MsdTelemetry, TransferTimings};
+use od_device::control::{BoardCrypto, MsdTelemetry, NoopBoardCrypto, TransferTimings};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConfigCommitError {
@@ -17,6 +17,12 @@ pub enum ConfigCommitError {
 /// and only report success once durable.
 #[allow(async_fn_in_trait)]
 pub trait ConfigPersistence {
+    /// Explicit board cryptography, SEC2 identity, and physical claim-window provider.
+    type Crypto: BoardCrypto + ?Sized;
+
+    fn board_crypto(&self) -> &Self::Crypto;
+    fn board_crypto_mut(&mut self) -> &mut Self::Crypto;
+
     /// Optional read-only OD-139 snapshot. Return the encoded length on success.
     #[cfg(feature = "sleep-trace")]
     fn sleep_trace(&self, _request: &[u8], _out: &mut [u8]) -> Option<usize> {
@@ -58,50 +64,6 @@ pub trait ConfigPersistence {
     fn on_transfer_timings(&mut self, _timings: &TransferTimings) {}
     /// Called on BLE lifecycle / error diagnostics.
     fn on_ble_status(&mut self, _msg: core::fmt::Arguments<'_>) {}
-    /// Fill `dest` with cryptographically strong random bytes for BLE authentication
-    /// challenges (`CMD_AUTHENTICATE` / `0x0050`). Returns `false` when unavailable
-    /// so authentication fails closed (`A1`).
-    fn fill_auth_random(&mut self, _dest: &mut [u8]) -> bool {
-        false
-    }
-    /// Returns the board's AES-128 block cipher engine for encrypted record
-    /// operations (hardware peripheral on ESP32-C3, software AES-128 by default).
-    fn aes_engine(&self) -> &dyn od_device::control::BlockCipher128 {
-        &od_device::control::SoftwareAes128
-    }
-    /// 8-byte SEC2 device identifier (`UID`) used for `0x0055` claiming and `0x0056` auth.
-    fn sec2_uid(&self) -> [u8; 8] {
-        [0; 8]
-    }
-    /// SEC2 device flags advertised during `0x0055` / `0x0056` handshakes.
-    fn sec2_dflags(&self) -> u8 {
-        0
-    }
-    /// Returns `true` when physical/gesture claim mode (`0x0055`) is active.
-    fn sec2_claim_mode(&self) -> bool {
-        self.sec2_claim_window_s() > 0
-    }
-    /// Remaining seconds in the active physical claim window (`0` when closed).
-    fn sec2_claim_window_s(&self) -> u16 {
-        0
-    }
-    /// Active physical claim window generation (`None` when closed/expired, `A14`).
-    fn sec2_claim_generation(&self) -> Option<u32> {
-        self.sec2_claim_mode().then_some(1)
-    }
-    /// Reserves `generation` exclusively before starting durable claim persistence,
-    /// returning a unique nonzero attempt token on success.
-    fn try_reserve_sec2_claim(&mut self, generation: u32) -> Option<u32> {
-        (self.sec2_claim_generation() == Some(generation)).then_some(generation)
-    }
-    /// Releases `token` reservation on failed claim persistence.
-    fn release_sec2_claim_reservation(&mut self, _token: u32) {}
-    /// Consumes `token` reservation after durable claim commit succeeds.
-    fn consume_sec2_claim_reservation(&mut self, _token: u32) {
-        self.consume_sec2_claim_mode();
-    }
-    /// Consumes/closes the active physical claim window after durable claim commit.
-    fn consume_sec2_claim_mode(&mut self) {}
     #[cfg(feature = "bonding")]
     fn load_bond(&mut self) -> Option<trouble_host::BondInformation> {
         None
@@ -116,6 +78,16 @@ pub trait ConfigPersistence {
 }
 
 impl<P: ConfigPersistence + ?Sized> ConfigPersistence for &mut P {
+    type Crypto = P::Crypto;
+
+    fn board_crypto(&self) -> &Self::Crypto {
+        (**self).board_crypto()
+    }
+
+    fn board_crypto_mut(&mut self) -> &mut Self::Crypto {
+        (**self).board_crypto_mut()
+    }
+
     #[cfg(feature = "sleep-trace")]
     fn sleep_trace(&self, request: &[u8], out: &mut [u8]) -> Option<usize> {
         (**self).sleep_trace(request, out)
@@ -185,50 +157,6 @@ impl<P: ConfigPersistence + ?Sized> ConfigPersistence for &mut P {
         (**self).on_ble_status(msg)
     }
 
-    fn fill_auth_random(&mut self, dest: &mut [u8]) -> bool {
-        (**self).fill_auth_random(dest)
-    }
-
-    fn aes_engine(&self) -> &dyn od_device::control::BlockCipher128 {
-        (**self).aes_engine()
-    }
-
-    fn sec2_uid(&self) -> [u8; 8] {
-        (**self).sec2_uid()
-    }
-
-    fn sec2_dflags(&self) -> u8 {
-        (**self).sec2_dflags()
-    }
-
-    fn sec2_claim_mode(&self) -> bool {
-        (**self).sec2_claim_mode()
-    }
-
-    fn sec2_claim_window_s(&self) -> u16 {
-        (**self).sec2_claim_window_s()
-    }
-
-    fn sec2_claim_generation(&self) -> Option<u32> {
-        (**self).sec2_claim_generation()
-    }
-
-    fn try_reserve_sec2_claim(&mut self, generation: u32) -> Option<u32> {
-        (**self).try_reserve_sec2_claim(generation)
-    }
-
-    fn release_sec2_claim_reservation(&mut self, token: u32) {
-        (**self).release_sec2_claim_reservation(token);
-    }
-
-    fn consume_sec2_claim_reservation(&mut self, token: u32) {
-        (**self).consume_sec2_claim_reservation(token);
-    }
-
-    fn consume_sec2_claim_mode(&mut self) {
-        (**self).consume_sec2_claim_mode();
-    }
-
     #[cfg(feature = "bonding")]
     fn load_bond(&mut self) -> Option<trouble_host::BondInformation> {
         (**self).load_bond()
@@ -246,15 +174,29 @@ impl<P: ConfigPersistence + ?Sized> ConfigPersistence for &mut P {
 /// Read-only in-memory persistence stub for bring-up boards without flash storage.
 pub struct NoopConfigPersistence<'a> {
     config_blob: &'a [u8],
+    crypto: NoopBoardCrypto,
 }
 
 impl<'a> NoopConfigPersistence<'a> {
     pub const fn new(config_blob: &'a [u8]) -> Self {
-        Self { config_blob }
+        Self {
+            config_blob,
+            crypto: NoopBoardCrypto,
+        }
     }
 }
 
 impl ConfigPersistence for NoopConfigPersistence<'_> {
+    type Crypto = NoopBoardCrypto;
+
+    fn board_crypto(&self) -> &Self::Crypto {
+        &self.crypto
+    }
+
+    fn board_crypto_mut(&mut self) -> &mut Self::Crypto {
+        &mut self.crypto
+    }
+
     fn current_config(&self) -> &[u8] {
         self.config_blob
     }

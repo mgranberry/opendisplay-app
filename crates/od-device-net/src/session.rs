@@ -233,7 +233,7 @@ where
     if let Some(n) = auth.dispatch_auth_frame(
         frame,
         t_rx,
-        |dest| control.fill_auth_random(dest),
+        |dest| od_device::control::BoardCrypto::fill_auth_random(control.board_crypto_mut(), dest),
         &mut auth_buf,
     ) {
         send_reply(&auth_buf[..n])
@@ -246,7 +246,7 @@ where
     let mut encrypted_opcode: Option<u16> = None;
     let frame: &[u8] = match try_open_v1_command_session(
         auth,
-        control.aes_engine(),
+        od_device::control::BoardCrypto::aes_engine(control.board_crypto()),
         frame,
         t_rx,
         &mut enc_plain,
@@ -288,7 +288,7 @@ where
         if let (Some(op), Some(len)) = (encrypted_opcode, deferred_len.take()) {
             let Some(n) = seal_v1_reply_session(
                 auth,
-                control.aes_engine(),
+                od_device::control::BoardCrypto::aes_engine(control.board_crypto()),
                 op,
                 &deferred_plain[..len],
                 t_rx,
@@ -326,7 +326,7 @@ where
         if frame.len() == 2 && frame[0] == 0 && u32::from(frame[1]) == wire::CMD_CONFIG_READ {
             stream_encrypted_config_read(
                 auth,
-                control.aes_engine(),
+                od_device::control::BoardCrypto::aes_engine(control.board_crypto()),
                 op,
                 control.current_config(),
                 usize::MAX,
@@ -410,6 +410,16 @@ where
         sink: &'a mut D,
     }
     impl<C: DeviceControl, D: DisplaySink> DeviceControl for SinkValidatedControl<'_, C, D> {
+        type Crypto = C::Crypto;
+
+        fn board_crypto(&self) -> &Self::Crypto {
+            self.control.board_crypto()
+        }
+
+        fn board_crypto_mut(&mut self) -> &mut Self::Crypto {
+            self.control.board_crypto_mut()
+        }
+
         fn ident(&self) -> od_device::control::DeviceIdentConfig {
             self.control.ident()
         }
@@ -436,39 +446,6 @@ where
         }
         fn temperature_c(&self) -> i8 {
             self.control.temperature_c()
-        }
-        fn fill_auth_random(&mut self, dest: &mut [u8]) -> bool {
-            self.control.fill_auth_random(dest)
-        }
-        fn aes_engine(&self) -> &dyn od_device::control::BlockCipher128 {
-            self.control.aes_engine()
-        }
-        fn sec2_uid(&self) -> [u8; 8] {
-            self.control.sec2_uid()
-        }
-        fn sec2_dflags(&self) -> u8 {
-            self.control.sec2_dflags()
-        }
-        fn sec2_claim_mode(&self) -> bool {
-            self.control.sec2_claim_mode()
-        }
-        fn sec2_claim_window_s(&self) -> u16 {
-            self.control.sec2_claim_window_s()
-        }
-        fn sec2_claim_generation(&self) -> Option<u32> {
-            self.control.sec2_claim_generation()
-        }
-        fn try_reserve_sec2_claim(&mut self, generation: u32) -> Option<u32> {
-            self.control.try_reserve_sec2_claim(generation)
-        }
-        fn release_sec2_claim_reservation(&mut self, token: u32) {
-            self.control.release_sec2_claim_reservation(token);
-        }
-        fn consume_sec2_claim_reservation(&mut self, token: u32) {
-            self.control.consume_sec2_claim_reservation(token);
-        }
-        fn consume_sec2_claim_mode(&mut self) {
-            self.control.consume_sec2_claim_mode();
         }
         fn power_off(&mut self) -> bool {
             self.control.power_off()
@@ -759,9 +736,11 @@ where
                 .await?;
                 if sec2_sealed_mode {
                     sec2_replies
-                        .flush_sealed(&mut sec2, control.aes_engine(), async |reply| {
-                            write_frame(stream, reply).await
-                        })
+                        .flush_sealed(
+                            &mut sec2,
+                            od_device::control::BoardCrypto::aes_engine(control.board_crypto()),
+                            async |reply| write_frame(stream, reply).await,
+                        )
                         .await
                         .map_err(TcpSessionError::Frame)?;
                 }
@@ -1055,7 +1034,11 @@ impl<P: Copy + Eq> UdpSession<P> {
         if sec2_sealed_mode
             && step.is_ok()
             && udp_sec2_replies
-                .flush_sealed(sec2, control.aes_engine(), async |r| send_reply(r).await)
+                .flush_sealed(
+                    sec2,
+                    od_device::control::BoardCrypto::aes_engine(control.board_crypto()),
+                    async |r| send_reply(r).await,
+                )
                 .await
                 .is_err()
         {

@@ -79,7 +79,34 @@ struct TestControl {
     rng_state: u64,
 }
 
+impl od_device::control::BoardCrypto for TestControl {
+    fn fill_auth_random(&mut self, dest: &mut [u8]) -> bool {
+        for b in dest.iter_mut() {
+            self.rng_state = self
+                .rng_state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *b = (self.rng_state >> 32) as u8;
+        }
+        true
+    }
+
+    fn sec2_uid(&self) -> [u8; 8] {
+        self.uid
+    }
+}
+
 impl DeviceControl for TestControl {
+    type Crypto = Self;
+
+    fn board_crypto(&self) -> &Self::Crypto {
+        self
+    }
+
+    fn board_crypto_mut(&mut self) -> &mut Self::Crypto {
+        self
+    }
+
     fn ident(&self) -> DeviceIdentConfig {
         DeviceIdentConfig {
             display: self.display,
@@ -96,21 +123,6 @@ impl DeviceControl for TestControl {
     async fn commit_config(&mut self, blob: &[u8]) -> Result<(), ControlCommitError> {
         self.config = blob.to_vec();
         Ok(())
-    }
-
-    fn fill_auth_random(&mut self, dest: &mut [u8]) -> bool {
-        for b in dest.iter_mut() {
-            self.rng_state = self
-                .rng_state
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            *b = (self.rng_state >> 32) as u8;
-        }
-        true
-    }
-
-    fn sec2_uid(&self) -> [u8; 8] {
-        self.uid
     }
 
     fn reboot(&mut self) -> ! {

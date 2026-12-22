@@ -282,32 +282,14 @@ impl od_device::control::BoardCrypto for NrfBoardCrypto {
 }
 
 impl ConfigPersistence for NrfConfigPersistence<'_> {
-    fn fill_auth_random(&mut self, dest: &mut [u8]) -> bool {
-        od_device::control::BoardCrypto::fill_auth_random(&mut self.crypto, dest)
+    type Crypto = NrfBoardCrypto;
+
+    fn board_crypto(&self) -> &Self::Crypto {
+        &self.crypto
     }
 
-    fn sec2_uid(&self) -> [u8; 8] {
-        od_device::control::BoardCrypto::sec2_uid(&self.crypto)
-    }
-
-    fn sec2_claim_window_s(&self) -> u16 {
-        od_device::control::BoardCrypto::sec2_claim_window_s(&self.crypto)
-    }
-
-    fn sec2_claim_generation(&self) -> Option<u32> {
-        od_device::control::BoardCrypto::sec2_claim_generation(&self.crypto)
-    }
-
-    fn try_reserve_sec2_claim(&mut self, generation: u32) -> Option<u32> {
-        od_device::control::BoardCrypto::try_reserve_sec2_claim(&mut self.crypto, generation)
-    }
-
-    fn release_sec2_claim_reservation(&mut self, token: u32) {
-        od_device::control::BoardCrypto::release_sec2_claim_reservation(&mut self.crypto, token);
-    }
-
-    fn consume_sec2_claim_reservation(&mut self, token: u32) {
-        od_device::control::BoardCrypto::consume_sec2_claim_reservation(&mut self.crypto, token);
+    fn board_crypto_mut(&mut self) -> &mut Self::Crypto {
+        &mut self.crypto
     }
 
     fn current_config(&self) -> &[u8] {
@@ -453,32 +435,14 @@ struct SharedBlePersistence<'a, 'd> {
 
 #[cfg(all(feature = "ble", feature = "thread"))]
 impl ConfigPersistence for SharedBlePersistence<'_, '_> {
-    fn fill_auth_random(&mut self, dest: &mut [u8]) -> bool {
-        od_device::control::BoardCrypto::fill_auth_random(&mut self.crypto, dest)
+    type Crypto = NrfBoardCrypto;
+
+    fn board_crypto(&self) -> &Self::Crypto {
+        &self.crypto
     }
 
-    fn sec2_uid(&self) -> [u8; 8] {
-        od_device::control::BoardCrypto::sec2_uid(&self.crypto)
-    }
-
-    fn sec2_claim_window_s(&self) -> u16 {
-        od_device::control::BoardCrypto::sec2_claim_window_s(&self.crypto)
-    }
-
-    fn sec2_claim_generation(&self) -> Option<u32> {
-        od_device::control::BoardCrypto::sec2_claim_generation(&self.crypto)
-    }
-
-    fn try_reserve_sec2_claim(&mut self, generation: u32) -> Option<u32> {
-        od_device::control::BoardCrypto::try_reserve_sec2_claim(&mut self.crypto, generation)
-    }
-
-    fn release_sec2_claim_reservation(&mut self, token: u32) {
-        od_device::control::BoardCrypto::release_sec2_claim_reservation(&mut self.crypto, token);
-    }
-
-    fn consume_sec2_claim_reservation(&mut self, token: u32) {
-        od_device::control::BoardCrypto::consume_sec2_claim_reservation(&mut self.crypto, token);
+    fn board_crypto_mut(&mut self) -> &mut Self::Crypto {
+        &mut self.crypto
     }
 
     fn current_config(&self) -> &[u8] {
@@ -558,6 +522,16 @@ struct NrfThreadControl<'a, 'd> {
 
 #[cfg(feature = "thread")]
 impl od_device::control::DeviceControl for NrfThreadControl<'_, '_> {
+    type Crypto = NrfBoardCrypto;
+
+    fn board_crypto(&self) -> &Self::Crypto {
+        &self.crypto
+    }
+
+    fn board_crypto_mut(&mut self) -> &mut Self::Crypto {
+        &mut self.crypto
+    }
+
     fn ident(&self) -> od_device::control::DeviceIdentConfig {
         self.ident
     }
@@ -593,34 +567,6 @@ impl od_device::control::DeviceControl for NrfThreadControl<'_, '_> {
 
     fn msd_payload(&self) -> Option<[u8; MSD_PAYLOAD_LEN]> {
         current_msd_bytes()
-    }
-
-    fn fill_auth_random(&mut self, dest: &mut [u8]) -> bool {
-        od_device::control::BoardCrypto::fill_auth_random(&mut self.crypto, dest)
-    }
-
-    fn sec2_uid(&self) -> [u8; 8] {
-        od_device::control::BoardCrypto::sec2_uid(&self.crypto)
-    }
-
-    fn sec2_claim_window_s(&self) -> u16 {
-        od_device::control::BoardCrypto::sec2_claim_window_s(&self.crypto)
-    }
-
-    fn sec2_claim_generation(&self) -> Option<u32> {
-        od_device::control::BoardCrypto::sec2_claim_generation(&self.crypto)
-    }
-
-    fn try_reserve_sec2_claim(&mut self, generation: u32) -> Option<u32> {
-        od_device::control::BoardCrypto::try_reserve_sec2_claim(&mut self.crypto, generation)
-    }
-
-    fn release_sec2_claim_reservation(&mut self, token: u32) {
-        od_device::control::BoardCrypto::release_sec2_claim_reservation(&mut self.crypto, token);
-    }
-
-    fn consume_sec2_claim_reservation(&mut self, token: u32) {
-        od_device::control::BoardCrypto::consume_sec2_claim_reservation(&mut self.crypto, token);
     }
 
     fn temperature_c(&self) -> i8 {

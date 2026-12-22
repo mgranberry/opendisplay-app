@@ -18,6 +18,7 @@ use super::sec2_dispatch::{
     commit_claimed_security_config, Sec2CommitError, Sec2DispatchOutcome, Sec2SessionDispatcher,
 };
 use super::v1::{is_always_plaintext_opcode, DeviceSecurityConfig};
+use crate::control::BoardCrypto;
 use crate::control::{BlockCipher128, DeviceControl};
 
 const SINGLE_REPLY_CAP: usize = SEC2_FRAG_HDR_LEN + SEC2_MAX_BODY_LEN;
@@ -57,8 +58,9 @@ pub fn encode_sec_status_reply<C: DeviceControl>(
     } else {
         wire::OD_SEC2_STATE_UNCLAIMED as u8
     };
+    let crypto = control.board_crypto();
     let mut flags = 0u8;
-    if control.sec2_claim_mode() {
+    if crypto.sec2_claim_mode() {
         flags |= wire::OD_SEC2_SFLAG_CLAIM_MODE as u8;
     }
     if session_active {
@@ -67,8 +69,8 @@ pub fn encode_sec_status_reply<C: DeviceControl>(
     if sec_cfg.is_locked() && !sec_cfg.rewrite_allowed() {
         flags |= wire::OD_SEC2_SFLAG_CONFIG_LOCKED as u8;
     }
-    let window_s = if control.sec2_claim_mode() {
-        control.sec2_claim_window_s()
+    let window_s = if crypto.sec2_claim_mode() {
+        crypto.sec2_claim_window_s()
     } else {
         0
     };
@@ -79,9 +81,9 @@ pub fn encode_sec_status_reply<C: DeviceControl>(
     out[3] = state;
     out[4] = flags;
     out[5..7].copy_from_slice(&window_s.to_le_bytes());
-    out[7..15].copy_from_slice(&control.sec2_uid());
+    out[7..15].copy_from_slice(&crypto.sec2_uid());
     out[15..17].copy_from_slice(&timeout_s.to_le_bytes());
-    out[17] = control.sec2_dflags();
+    out[17] = crypto.sec2_dflags();
     out[18] = 0;
     wire::OD_SEC2_STATUS_LEN as usize
 }
@@ -256,14 +258,15 @@ impl LiveSec2Session {
         let sec_cfg = DeviceSecurityConfig::from_blob(control.current_config());
         let existing_key = sec_cfg.is_locked().then_some(&sec_cfg.encryption_key);
         let timeout_s = (sec_cfg.session_timeout_ms() / 1000).min(u16::MAX as u64) as u16;
+        let crypto = control.board_crypto();
         let mut sess = Self::new(
-            control.sec2_uid(),
-            control.sec2_dflags(),
+            crypto.sec2_uid(),
+            crypto.sec2_dflags(),
             timeout_s,
             existing_key,
             frag_max,
         );
-        sess.set_claim_mode(control.sec2_claim_mode());
+        sess.set_claim_mode(crypto.sec2_claim_mode());
         sess
     }
 
@@ -405,7 +408,7 @@ impl LiveSec2Session {
                     self.pending_claim_gen = None;
                 }
                 Some(wire::OD_SEC2_CLAIM_BEGIN) => {
-                    let Some(live_gen) = control.sec2_claim_generation() else {
+                    let Some(live_gen) = control.board_crypto().sec2_claim_generation() else {
                         self.pending_claim_gen = None;
                         self.dispatcher.abort_pending_claim();
                         return (
@@ -416,7 +419,7 @@ impl LiveSec2Session {
                     self.pending_claim_gen = Some(live_gen);
                 }
                 Some(wire::OD_SEC2_CLAIM_NONCE | wire::OD_SEC2_CLAIM_CONFIRM) => {
-                    let live_gen = control.sec2_claim_generation();
+                    let live_gen = control.board_crypto().sec2_claim_generation();
                     if live_gen.is_none() || self.pending_claim_gen != live_gen {
                         self.pending_claim_gen = None;
                         self.dispatcher.abort_pending_claim();
@@ -429,7 +432,8 @@ impl LiveSec2Session {
                 _ => {}
             }
         }
-        let mut rng = FnRandomSource(|dest: &mut [u8]| control.fill_auth_random(dest));
+        let mut rng =
+            FnRandomSource(|dest: &mut [u8]| control.board_crypto_mut().fill_auth_random(dest));
         let Ok(keypair) = EphemeralKeyPair::generate(&mut rng) else {
             return (LiveSec2Outcome::RngUnavailable, None);
         };
@@ -491,12 +495,15 @@ impl LiveSec2Session {
                         None,
                     );
                 };
-                let Some(claim_token) = control.try_reserve_sec2_claim(claim_gen) else {
-                    let err_code = if control.sec2_claim_generation() == Some(claim_gen) {
-                        wire::OD_SEC_ERR_BUSY as u8
-                    } else {
-                        wire::OD_SEC_ERR_NOT_IN_CLAIM_MODE as u8
-                    };
+                let Some(claim_token) =
+                    control.board_crypto_mut().try_reserve_sec2_claim(claim_gen)
+                else {
+                    let err_code =
+                        if control.board_crypto().sec2_claim_generation() == Some(claim_gen) {
+                            wire::OD_SEC_ERR_BUSY as u8
+                        } else {
+                            wire::OD_SEC_ERR_NOT_IN_CLAIM_MODE as u8
+                        };
                     self.pending_claim_gen = None;
                     self.dispatcher.abort_pending_claim();
                     return (LiveSec2Outcome::Error(err_code), None);
@@ -511,12 +518,16 @@ impl LiveSec2Session {
                 {
                     // Release reservation on failure only if still current, and discard
                     // confirmation reply so client cannot accept an unpersisted claim.
-                    control.release_sec2_claim_reservation(claim_token);
+                    control
+                        .board_crypto_mut()
+                        .release_sec2_claim_reservation(claim_token);
                     self.pending_claim_gen = None;
                     self.dispatcher.abort_pending_claim();
                     return (LiveSec2Outcome::CommitFailed(err), None);
                 }
-                control.consume_sec2_claim_reservation(claim_token);
+                control
+                    .board_crypto_mut()
+                    .consume_sec2_claim_reservation(claim_token);
                 self.pending_claim_gen = None;
                 self.dispatcher.set_claim_mode(false);
                 self.install_keys(session_keys.k_h2d, session_keys.k_d2h);
