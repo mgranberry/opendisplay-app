@@ -1,0 +1,90 @@
+# `od-imaging` Architecture
+
+**Single source of truth** — [Scheme definitions](src/scheme.rs) own canonical ink codes. Callers that supply a palette must preserve its mapping through packing.
+
+Follows the [repository architecture and ownership registry rule](../../AGENTS.md#architecture-and-ownership-registry) and [crate AGENTS.md](AGENTS.md).
+
+`od-imaging` is an allocation-free, `no_std` (under `not(test)`), `#![forbid(unsafe_code)]` crate providing OpenDisplay framebuffer packing, panel wire-layout transforms, display color/calibration profile resolution, pull-based scanline encoding, streaming zlib upload bridging, and partial-update diff/patch/baseline planning. It depends only on `od-proto` and `embedded-graphics-core = "=0.4.1"`.
+
+## Ownership Registry
+
+| Responsibility / Resource | Authoritative Owner | State Owned | Writers | Callers / Readers / External Effects |
+| --- | --- | --- | --- | --- |
+| Color scheme metadata & canonical palette-to-plane codes | [src/scheme.rs](src/scheme.rs#L7-L146) (`ColorScheme`, `palette_plane_code`, `palette_panel_code`, `spectra6_panel_code`, `GRAY4_DEFAULT_CODE_MAP`) | Stateless (`ColorScheme` value enum) | None | `framebuffer`, `profile`, `scanline`, `od-photo`, firmware/host callers; excludes retired wire scheme `8` and mode-only `10` (`BWRY16`) |
+| Panel frame-layout validation & wire packing | [src/layout.rs](src/layout.rs#L9-L376) (`FrameLayout`, `FrameGeometry`, `PlanePackOptions`, `resolve_layout`, `pack_plane`, `pack_plane_by`, `map_layout_cell`, `pack_code_byte`) | Stateless; caller owns input/output slices | Caller slice written only after all preflight checks pass | `framebuffer::pack_layout`, `scanline::ScanlinePacker`, direct plane packers; aligns `part_stride * bits % 8 == 0` to match Python and `Firmware_Unified` rather than `cell_bits` in prose/JS |
+| Display mode color & calibration profile resolution | [src/profile.rs](src/profile.rs#L35-L448) (`ColorProfile<'a>`, `CalibrationPalette<'a>`, `CalibrationEntry`) | Immutable zero-copy borrow over `od_proto::config::FlexEnvelope<'a>` | None (constructed via `ColorProfile::from_flex`) | `Framebuffer::new_for_profile`, `Framebuffer::draw_profile_target`, `Framebuffer::pack_profile_layout`, `ScanlinePacker::new_for_profile`; always emits final panel codes (`uses_raw_panel_codes() == true`) |
+| Row-padded plane-major framebuffer & `DrawTarget` | [src/framebuffer.rs](src/framebuffer.rs#L38-L391) (`Framebuffer<'a>`, `FramebufferDrawTarget`) | Mutable borrow `&'a mut [u8]`, geometry, `raw_panel_codes`, `raw_white_code` | `Framebuffer::new`, `new_for_profile`, `set_pixel`, `as_bytes_mut`, `FramebufferDrawTarget::draw_iter` | `embedded-graphics` renderers, `od-photo::RenderResult::pack_with_layout`; delegates layout packing to `layout::pack_plane_by` |
+| Pull-based scanline packing | [src/scanline.rs](src/scanline.rs#L9-L466) (`ScanlinePlan`, `ScanlineRequest`, `ScanlineShape`, `ScanlineSource`, `ScanlinePacker<'a>`) | `ScanlinePacker` owns monotonic byte cursor `cursor: usize` (`0..=total_bytes`), `plan`, optional `ColorProfile<'a>` + `profile_pass`; caller owns pixel scratch and output buffers | `ScanlinePacker::write_next`, `ScanlinePacker::reset` | `CompressedFrameStream`, `ScanlineUploadGenerator`, firmware/host pull renderers; invokes `ScanlineSource::render_block` in sequential wire order (plane 0 before plane 1) |
+| Streaming zlib compression & upload-source adapter | [src/stream.rs](src/stream.rs#L37-L369) (`CompressedFrameStream`, `ScanlineUploadGenerator`, `NoZlibEncoder`) | `CompressedFrameStream` owns `ScanlinePacker`, caller-borrowed `raw: &'a mut [u8]`, `consumed`/`available`, sticky `finished`/`failed`; `ScanlineUploadGenerator` owns `mode: Option<GeneratorMode>`, `source`, `pixel_scratch`, `allow_raw_fallback` | `CompressedFrameStream::next_payload`, `ScanlineUploadGenerator::pull_bytes`, `reset_to_raw` | Implements `od_proto::image_upload::NonSeekableUploadGenerator` for `od-proto` upload pipelines (`OD-114` / `OD-117`); delegates compression to pluggable `od_proto::compress::ZlibEncoder` |
+| Scene baseline revision & in-flight attempt tracking | [src/update.rs](src/update.rs#L276-L407) (`SceneBaseline`) | `etag`, `revision`, `active_attempt`, monotonic non-zero `next_attempt`, `flags` (`BASELINE_HAS_REVISION`, `BASELINE_HAS_PRIOR_PIXELS`) | `begin_update`, `abort_refresh`, `invalidate`, `commit_refresh` | Partial-refresh callers deciding whether prior-scene pixels and ETag/revision remain valid across reconnects, aborts, and stale completions |
+| Partial-update scopes, patch sources, diffing & stripe replay | [src/update.rs](src/update.rs#L21-L274), [src/update.rs](src/update.rs#L409-L1016) (`DisplayRect`, `RegionScope<'a>`, `PatchOriginSource`, `ComposedPatchSource`, `PatchedScanlineSource`, `diff_scanline_sources`, `ClippedStripeTarget`, `ReplayDrawTargetSource`) | Mostly stateless / caller-owned scratch (`RegionScope`, `PatchedScanlineSource`, `ClippedStripeTarget`); `ReplayDrawTargetSource` owns `replay_count: usize` and wraps a deterministic draw closure | `RegionScope::normalize` (caller rect slice), `PatchedScanlineSource` / `ComposedPatchSource` / `ReplayDrawTargetSource::render_block`, `ClippedStripeTarget` (`DrawTarget`) | Feeds `ScanlinePacker` / `ScanlineUploadGenerator` without full-frame allocation; `diff_scanline_sources` compares two `ScanlineSource`s into caller-owned `hints` |
+
+## Architecture Diagram
+
+```mermaid
+flowchart LR
+    Proto["od-proto (FlexEnvelope, ZlibEncoder, NonSeekableUploadGenerator)"]
+    EG["embedded-graphics-core (DrawTarget, PixelColor)"]
+
+    Scheme["scheme.rs (ColorScheme, palette maps)"]
+    Layout["layout.rs (FrameLayout, resolve_layout, pack_plane)"]
+    Profile["profile.rs (ColorProfile, CalibrationPalette)"]
+    FB["framebuffer.rs (Framebuffer, FramebufferDrawTarget)"]
+    Scanline["scanline.rs (ScanlinePacker, ScanlinePlan, ScanlineSource)"]
+    Stream["stream.rs (CompressedFrameStream, ScanlineUploadGenerator)"]
+    Update["update.rs (SceneBaseline, RegionScope, Patched/Replay sources, diff)"]
+
+    Proto -->|"FlexEnvelope TLVs"| Profile
+    Scheme --> Profile
+    Layout --> Profile
+    Scheme --> FB
+    Layout --> FB
+    Profile --> FB
+    EG --> FB
+
+    Scheme --> Scanline
+    Layout --> Scanline
+    Profile --> Scanline
+    Update -->|"ScanlineSource impls"| Scanline
+    EG -->|"ClippedStripeTarget"| Update
+
+    Scanline --> Stream
+    Proto -->|"ZlibEncoder"| Stream
+    Stream -->|"NonSeekableUploadGenerator"| Proto
+```
+
+## Stateful Lifecycles
+
+### `SceneBaseline` ([src/update.rs](src/update.rs#L276-L407))
+
+| Current State | Trigger | Guard / Condition | Next State | Effect / Stale-Completion Rule |
+| --- | --- | --- | --- | --- |
+| Any (`empty` or `confirmed`) | `begin_update()` | Always legal (supersedes any prior active attempt) | In-flight (`active_attempt = id`) | Advances `next_attempt` (wrapping skips `0`); confirmed `etag`/`revision`/`flags` stay untouched |
+| In-flight | `commit_refresh(id, new_etag, new_rev, outside_matches, prior_available)` | `id != 0 && id == active_attempt` | Idle (`active_attempt = 0`) | Updates `etag`; advances `revision` iff `outside_matches`; sets `has_prior_pixels` iff `outside_matches && prior_available` |
+| Any | `commit_refresh(id, ...)` | `id == 0 \|\| id != active_attempt` | Unchanged | Returns `false`; stale completion after abort, invalidation, or superseding `begin_update` is ignored |
+| In-flight | `abort_refresh(id)` | `id != 0 && id == active_attempt` | Idle (`active_attempt = 0`) | Returns `true`; preserves last confirmed `etag`, `revision`, and `flags` |
+| Any | `abort_refresh(id)` | `id == 0 \|\| id != active_attempt` | Unchanged | Returns `false`; stale abort ignored |
+| Any | `invalidate()` | Always legal | Cleared idle (`etag = 0`, `revision = 0`, `active_attempt = 0`, `flags = 0`) | Preserves `next_attempt` so older in-flight IDs stay unmatchable |
+
+### `ScanlinePacker`, `CompressedFrameStream` & `ScanlineUploadGenerator` ([src/scanline.rs](src/scanline.rs#L179-L466), [src/stream.rs](src/stream.rs#L37-L369))
+
+| Owner | State | Trigger | Next State / Behavior |
+| --- | --- | --- | --- |
+| `ScanlinePacker` | `cursor < total_bytes` | `write_next(...)` | Pulls contiguous `ScanlineRequest` blocks; on source or invalid-index error returns `ScanlineWriteError { written, error }` with `cursor` advanced only by valid prefix bytes (retryable) |
+| `ScanlinePacker` | Any | `reset()` | Rewinds `cursor = 0` for deterministic replay |
+| `CompressedFrameStream` | Active (`!finished && !failed`) | `next_payload(...)` | Pulls into `raw` scratch and feeds `ZlibEncoder`; on `EncodeStatus::Finished` sets `finished = true`; on render/encoder/contract violation sets sticky `failed = true` (subsequent calls return `Err(Failed)`) |
+| `ScanlineUploadGenerator` | `Compressed` | `reset_to_raw()` | If `allow_raw_fallback`, drops encoder, recovers and resets `ScanlinePacker` to `0`, switches to `Raw`; otherwise returns `Err(Failed)` |
+
+## Invariants, Evidence & Gaps
+
+| Invariant | Enforcement | Evidence |
+| --- | --- | --- |
+| Zero heap allocation, `no_std`, no `unsafe` | `#![cfg_attr(not(test), no_std)]`, `#![forbid(unsafe_code)]`, caller-owned slices | [src/lib.rs](src/lib.rs#L2-L3) |
+| Invalid layout, short output, or out-of-range codes leave output untouched | Preflight validation in `resolve_layout` and `pack_plane_by` before first write; `Framebuffer::new` checks length before zeroing | [src/lib.rs](src/lib.rs#L118-L135) (`gray_formats_and_invalid_storage_are_checked`), [src/lib.rs](src/lib.rs#L291-L367) (`invalid_layout_and_short_output_leave_storage_unchanged`) |
+| `Framebuffer` + `pack_layout` and `ScanlinePacker` produce byte-identical wire streams across all schemes, layouts, odd widths, and split padding | Shared `layout::resolve_layout`, `map_layout_cell`, `pack_code_byte`, and `ColorProfile::pixel_code` | [src/lib.rs](src/lib.rs#L180-L289), [tests/scanline_stream.rs](tests/scanline_stream.rs#L100-L315) |
+| Raw panel-code profiles cannot be bypassed via `Framebuffer::set_pixel` and apply panel/calibration maps exactly once | `raw_panel_codes` flag checked in `set_pixel` (`ProfileDrawTargetRequired`) and `draw_profile_target` (`CodeModeMismatch`) | [src/profile.rs](src/profile.rs#L530-L1280) |
+| Scanline source/index errors preserve valid output prefix and leave failing byte pending | `cursor` and `written` advance per packed byte after validation | [tests/scanline_stream.rs](tests/scanline_stream.rs#L422-L538) |
+
+### Known Gaps & Follow-Ups
+- **No Kani harnesses in `od-imaging`**: `SceneBaseline` attempt correlation/stale-completion invariants, `RegionScope::normalize` fixed-point merge bounds, `CompressedFrameStream` sticky failure/encoder-progress validation, and `ScanlineUploadGenerator::reset_to_raw` are not yet backed by Kani proofs.
+- **Direct unit-test visibility for `stream.rs` and `update.rs`**: `src/stream.rs` and `src/update.rs` do not have inline `#[cfg(test)]` modules; verify any downstream integration coverage in `od-proto` / host crates or add focused crate-local tests when modifying those modules.

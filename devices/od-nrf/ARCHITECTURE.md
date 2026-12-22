@@ -1,0 +1,112 @@
+# `od-nrf` Architecture
+
+**Single source of truth** — [SharedHfclk](src/hfclk.rs) owns the application clock request. Consumers hold leases. [TimeslotFlash](src/timeslot_flash.rs) owns the in-flight NVMC operation.
+
+Shared `no_std` Nordic nRF52840 hardware platform library ([Cargo.toml](Cargo.toml)). It adapts nRF52840 peripherals (`NVMC`, `CLOCK`/`MPSL`, `GPIO`/`POWER`, `SAADC`, `LPCOMP`, `TEMP`, `RNG`, `SoftdeviceController`) to the hardware-agnostic traits in `od-device`, `od-device-ble`, and `od-crypto-rust`.
+
+Follow the [repository architecture rule](../../AGENTS.md#architecture-and-ownership-registry). Related crates and docs:
+- Board firmware consumers: [nrf52/ARCHITECTURE.md](../nrf52/ARCHITECTURE.md), [xiao-nrf52/ARCHITECTURE.md](../xiao-nrf52/ARCHITECTURE.md)
+- Shared device/transport policy contracts: [od-device/AGENTS.md](../../crates/od-device/AGENTS.md), [od-device-ble/AGENTS.md](../../crates/od-device-ble/AGENTS.md)
+
+## Ownership Registry
+
+| Responsibility / Resource | Authoritative Owner | State Owned | Writers | Callers / Readers & External Effects |
+| --- | --- | --- | --- | --- |
+| Internal NVMC timeslot flash driver | [src/timeslot_flash.rs](src/timeslot_flash.rs#L65-L185): `TimeslotFlash`, `STATE`, `timeslot_session_callback` | Singleton `NVMC` ownership, `taken`, `active_session`, `operation: FlashOp`, 512 B `write_buf`, `waker`, `result`, MPSL timeslot structs | `TimeslotFlash::take` / `do_op` (thread mode), `timeslot_session_callback` (P0/P4 MPSL IRQ) via `IrqFreeRawMutex` (`PRIMASK`) | Wrapped in `SharedFlash` for `NrfFlashRegion` and `embassy-boot` OTA sinks. Executes NVMC partial page erases & 32-bit word writes inside MPSL timeslots; restores `NVMC.CONFIG = Ren`. |
+| Config & bond NVMC flash region | [src/lib.rs](src/lib.rs#L425-L600): `storage::NrfFlashRegion`, `storage::SharedFlash` | Validated `base_offset` (3×4 KiB config sectors + 1×4 KiB bond sector); borrows `&'d SharedFlash` (`Mutex<NoopRawMutex, TimeslotFlash<'static>>`) | `AsyncNorFlashRegion::{write, erase_sector}`, `AsyncBondSector::{read_bond, write_bond}` (async lock on `SharedFlash`) | `od_device::storage::PersistentConfigStore` and board bond persistence (`read_bond`/`write_bond` await `SharedFlash` cooperatively so contention never disguises a bond as absent; `write_bond` rechecks `allow_write` after acquiring `SharedFlash` and before erasing, returning `NrfFlashError::Busy` -> `ConfigCommitError::Busy` on power drop; `AsyncNorFlashRegion::read` uses non-blocking `try_lock`). Delegated policy: slot headers, CRC, boot-log, and `WordProgram` alignment live in `od-device`. |
+| Shared application HFXO clock lease | [src/hfclk.rs](src/hfclk.rs#L8-L50): `SharedHfclk`, `HfclkLease` | `starting: Mutex<NoopRawMutex, ()>`, `active: RefCell<Option<(Hfclk, u8)>>` refcount over MPSL's single app HFXO request | `SharedHfclk::acquire`, `HfclkLease::drop` (single thread-mode executor) | USB console and `NrfPanelPowerGate`. Starts 32 MHz HFXO on first acquire and releases on final lease drop. |
+| Switched EPD power rail & SPI pin park | [src/lib.rs](src/lib.rs#L276-L361): `power::NrfPanelPowerGate` | `powered: bool`, optional `HfclkLease<'static>`, pin config (`rail`, `cs`, `sck`, `mosi`, `busy`) | `PanelPowerGate::{power_on, power_off}` | Driven by `od_device::flex_epd::FlexDisplaySink`. Switches display rail, parks `CS`/`SCK`/`MOSI` LOW, disconnects/reconnects `BUSY`, and holds HFXO while powered. |
+| Board power, GPIO, System OFF & reset (stateless) | [src/lib.rs](src/lib.rs#L11-L275), [src/lib.rs](src/lib.rs#L363-L416): `power::*` | Stateless (direct `PAC::P0`/`P1`/`POWER` and `SCB` register operations) | Callers (`nrf52` startup, `board_monitor_task`, panic/fault handlers, USB console) | Executes `od_device::power::SleepPinPlan` and `ChargerConfig` policy: DCDC config, pin drive/disconnect, QSPI `0xB9` DPD bit-bang, charger enable/sense, System OFF, `SYSRESETREQ`, UF2 `GPREGRET=0x57` reset. |
+| SAADC battery sampling (stateless) | [src/lib.rs](src/lib.rs#L563-L632): `adc::*` | Stateless (operates on caller-owned `Saadc<'_, 1>` and optional divider enable `Output`) | Callers (`board_monitor_task`, boot init) | Averages `SAADC_AVG_SAMPLES` (8) 12-bit `Gain1_6` readings with optional 10 ms divider settle; converts raw counts to mV. |
+| LPCOMP analog wake trigger | [src/lib.rs](src/lib.rs#L634-L746): `lpcomp::LpcompWake`, `InterruptHandler`, `LPCOMP_WAKER` | `ain`, `refsel`, static `LPCOMP_WAKER: AtomicWaker` | `LpcompWake::{wait_for_trigger, arm_deep_sleep_wake, stop}`, `InterruptHandler::on_interrupt` (`COMP_LPCOMP` IRQ) | Implements `od_device::power::AnalogWakeTrigger` for ~0.5 µA downward-crossing wake in System ON/OFF. |
+| Die temperature reader (stateless) | [src/lib.rs](src/lib.rs#L748-L757): `temp::read_half_c` | Stateless | Callers (`board_monitor_task`, boot init) | Reads MPSL temperature (`0.25 °C` raw) and converts to clamped `0.5 °C` MSD units. |
+| BLE SoftDevice Controller setup & address (stateless) | [src/lib.rs](src/lib.rs#L759-L884): `ble::*` | Stateless (`SDC_MEM_SIZE = 24576`, FICR read, `nrf_sdc::Builder` configuration) | Board `main()` | Derives factory static random address from `FICR.DEVICEADDR`; builds 1-peripheral SDC with DLE, 2M PHY, 12 TX / 32 RX buffers, 15 ms event length, and clamped `-40..=8 dBm` TX power. |
+| Hardware-seeded CSPRNG & crypto backend | [src/crypto.rs](src/crypto.rs#L17-L81): `NrfDirectRng`, `NrfSeededRng`, `NrfCryptoBackend` | `NrfSeededRng` owns `ChaCha12Rng` seeded from 32 B hardware `RNG`; `NrfDirectRng` borrows `Rng` | `from_hw_rng`, `from_seed`, `fill_bytes`, `RandomSource::fill_random` | Supplies `od_crypto_rust::RustCryptoBackend` and board auth challenges after `nrf-sdc` takes exclusive ownership of hardware `RNG`. |
+
+## Architecture Diagram
+
+```mermaid
+flowchart LR
+    Board["Board Firmware (od-device-nrf52 / od-device-xiao-nrf52)"]
+    Device["od-device / od-device-ble traits"]
+
+    subgraph ODNrf["od-nrf crate"]
+        TF["TimeslotFlash & STATE"]
+        Reg["storage::NrfFlashRegion & SharedFlash"]
+        Clk["hfclk::SharedHfclk & HfclkLease"]
+        Gate["power::NrfPanelPowerGate"]
+        Pwr["power::* (stateless GPIO / Sleep / Reset)"]
+        Adc["adc::* & lpcomp::LpcompWake"]
+        Temp["temp::read_half_c"]
+        Ble["ble::build_peripheral_controller*"]
+        Cry["crypto::NrfSeededRng / NrfDirectRng"]
+    end
+
+    subgraph HW["nRF52840 Hardware & Nordic Stacks"]
+        MPSL["nrf-mpsl (RADIO / TIMER0 / RTC0 / TEMP / CLOCK)"]
+        SDC["nrf-sdc SoftdeviceController"]
+        NVMC["NVMC Flash"]
+        PAC["GPIO / POWER / SAADC / LPCOMP / FICR / RNG"]
+    end
+
+    Board --> Reg
+    Board --> Clk
+    Board --> Gate
+    Board --> Pwr
+    Board --> Adc
+    Board --> Temp
+    Board --> Ble
+    Board --> Cry
+    Device -.-> Reg
+    Device -.-> Gate
+    Device -.-> Adc
+
+    Reg --> TF
+    Gate --> Clk
+    TF --> MPSL
+    TF --> NVMC
+    Clk --> MPSL
+    Temp --> MPSL
+    Ble --> SDC
+    Ble --> MPSL
+    Ble --> PAC
+    Pwr --> PAC
+    Adc --> PAC
+    Cry --> PAC
+```
+
+## Lifecycles
+
+### `TimeslotFlash::do_op` ([src/timeslot_flash.rs](src/timeslot_flash.rs#L371-L429))
+
+| State / Event | Transition | Notes / Stale & Cancellation Handling |
+| --- | --- | --- |
+| `Idle` -> `SessionOpen` | Wait until `active_session.is_none()` and `FlashOp::None`, call `mpsl_timeslot_session_open`, arm `OnDrop` close guard | Ensures prior cancelled session finishes `SIGNAL_SESSION_CLOSED` before reusing `STATE` and `write_buf`. |
+| `SessionOpen` -> `Active` | Copy up to 512 B into `STATE.write_buf`, set `active_session` + `operation`, call `mpsl_timeslot_request` | `write_buf` is driver-owned, so `core::mem::forget` on the future cannot dangle caller memory. |
+| `SIGNAL_START` (P0) | Take `operation` out of `STATE`, run `FlashOp::perform()` outside `PRIMASK`, unconditionally call `flash_enable_read()` | If `ControlFlow::Continue`, puts `operation` back and returns `ACTION_REQUEST`; if `Break`, stores `Ok(())`, wakes waker, returns `ACTION_END`. Ignores stale/idle `session_id`. |
+| `SIGNAL_BLOCKED` / `SIGNAL_CANCELLED` | Re-request timeslot at `PRIORITY_HIGH` outside `with_inner` | On request error, clears `operation`, stores `Err(Mpsl)`, wakes waker. |
+| `SIGNAL_SESSION_CLOSED` | Clears `active_session` and `operation`, wakes waker | Matches `active_session == Some(session_id)` only. |
+| Future dropped early | `OnDrop` calls `mpsl_timeslot_session_close(session_id)` | Next `do_op` waits for `SIGNAL_SESSION_CLOSED` before starting. |
+| `SIGNAL_OVERSTAYED` | Calls `flash_enable_read()`, panics | Hard fault-style guard against MPSL timing violation. |
+
+### `SharedHfclk` ([src/hfclk.rs](src/hfclk.rs#L15-L50))
+
+| State | Event | Next State | Effect |
+| --- | --- | --- | --- |
+| `None` | `acquire()` | `Some((Hfclk, 1))` | Serialized by `starting` mutex; calls `mpsl.request_hfclk()` + `Hfclk::wait()`. Cancellation drops local `Hfclk` guard cleanly. |
+| `Some((Hfclk, n))` | `acquire()` | `Some((Hfclk, n + 1))` | Returns `HfclkLease` immediately without re-requesting MPSL clock. |
+| `Some((Hfclk, n > 1))` | `HfclkLease::drop` | `Some((Hfclk, n - 1))` | Decrements count; HFXO stays running. |
+| `Some((Hfclk, 1))` | `HfclkLease::drop` | `None` | Drops `Hfclk` guard, releasing application HFXO request. |
+
+## Invariants & Verification Evidence
+
+| Invariant | Enforcement | Evidence / Gaps |
+| --- | --- | --- |
+| Single `TimeslotFlash` instance owns `NVMC` | `Peri<'d, NVMC>` + runtime `STATE.taken` check ([src/timeslot_flash.rs](src/timeslot_flash.rs#L337-L347)) | Type-enforced + runtime panic. Gap: no host unit test (bare-metal target crate). |
+| `IrqFreeRawMutex` (`PRIMASK`) never held across `FlashOp::perform` or `mpsl_timeslot_request` | `op` moved out of `STATE` before `perform()`, request pointer returned before C FFI call ([src/timeslot_flash.rs](src/timeslot_flash.rs#L254-L327)) | Code structure; prevents `RefCell` re-entrancy panic and MPSL radio stalls. Gap: verified on hardware only. |
+| `NVMC.CONFIG` always restored to `Ren` before exiting timeslot | Unconditional `flash_enable_read()` after `op.perform()` and in `SIGNAL_OVERSTAYED` ([src/timeslot_flash.rs](src/timeslot_flash.rs#L279-L333)) | Structural enforcement. Gap: hardware-only verification. |
+| Flash reads/writes/erases reject null address `0`, unaligned offsets/lengths, and out-of-bounds ranges | Checked arithmetic & alignment guards in `TimeslotFlash` ([src/timeslot_flash.rs](src/timeslot_flash.rs#L351-L483)) and `NrfFlashRegion::new` ([src/lib.rs](src/lib.rs#L448-L465)) | Runtime `Result` checks. Gap: no crate-local unit tests; `WordProgram` chunking invariants are tested/proved in `od-device`. |
+| `NrfFlashRegion` reserves 12 KiB config + 4 KiB bond sector within `reserved` and `FLASH_SIZE` | `NrfFlashRegion::new` checked arithmetic + 4 KiB alignment check ([src/lib.rs](src/lib.rs#L448-L465)) | Runtime `Result`; paired with linker `ASSERT` in `../nrf52/memory.x` and `../xiao-nrf52/memory.x`. |
+| Panel rail power-off cannot phantom-power EPD via SPI/BUSY | `NrfPanelPowerGate::power_off` disconnects `BUSY` and drives `CS`/`SCK`/`MOSI` LOW before cutting rail ([src/lib.rs](src/lib.rs#L345-L359)) | Sequential PAC writes; hardware-verified. |
+| `HfclkLease` cannot leak HFXO on early return or task drop | `#[must_use]` RAII `HfclkLease` with `Drop` ([src/hfclk.rs](src/hfclk.rs#L37-L50)) | Type system + lint. Gap: assumes single-thread executor (`NoopRawMutex` + `RefCell`). |
+| BLE TX power clamped to nRF52840 range `-40..=8 dBm` and FICR static random address has top two bits `0b11` and non-zero random bits | `tx_power_dbm.clamp(-40, 8)` and `ficr_static_random_address()` ([src/lib.rs](src/lib.rs#L819-L850)) | Direct clamping/masking in production code. Gap: no host unit test in crate. |

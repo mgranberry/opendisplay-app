@@ -1,0 +1,82 @@
+# `od-esp32` Architecture
+
+**Single source of truth** — The [power integration](src/lib.rs#L35-L111) configures the RTOS idle path. Board tasks express peripheral needs through the platform interfaces.
+
+Shared `no_std` ESP32 / ESP32-C3 platform adapter crate for OpenDisplay firmware. Follow [AGENTS.md](AGENTS.md) and the [repository architecture rule](../../AGENTS.md#architecture-and-ownership-registry).
+
+`od-esp32` owns **hardware-specific adapters** (clocks, light/deep sleep, GPIO pad-hold, BLE controller/retention, NOR flash framing, ADC/TSENS sampling, hardware TRNG and AES-128). Hardware-agnostic policy (slot headers, boot-loop recovery, sleep pin planning, drive sequences, crypto protocols) is delegated to [`od-device`](../../crates/od-device/AGENTS.md), [`od-device-ble`](../../crates/od-device-ble/AGENTS.md), and [`od-crypto-rust`](../../crates/od-crypto-rust/AGENTS.md). See also the [architecture specification](../../docs/specs/opendisplay_pure_rust_flutter_architecture_specification.md) and primary consumer [`devices/xteink-x4`](../xteink-x4/ARCHITECTURE.md).
+
+## Ownership Registry
+
+| Responsibility / Resource | Authoritative Symbol & Source | Owned State | Writers | Callers / Readers / External Effects |
+| --- | --- | --- | --- | --- |
+| CPU retention & RTOS auto light sleep | `power::CPU_RETENTION`, `power::low_power_clock_config`, `power::init_low_power`, `power::start_rtos_with_auto_light_sleep` ([src/lib.rs](src/lib.rs#L35-L111)) | `CPU_RETENTION: CpuRetentionStorage` (reclaimed RAM, taken once) | `start_rtos_with_auto_light_sleep` (boot only) | Board `main`; configures `CpuClock::max()`, `BleLpClkConfig::Xtal`, starts `esp-rtos` idle light-sleep hook and returns `DeepSleep` |
+| Awake CPU divider switching | `power::set_awake_cpu_speed` ([src/lib.rs](src/lib.rs#L45-L65)) | Stateless adapter over `SYSTEM::regs().cpu_per_conf()` + HAL `ClockTree` | Board tasks (`xteink-x4` monitor / transfer hooks) | Switches CPU PLL divider between 80 MHz and 160 MHz while keeping 480 MHz PLL + 80 MHz APB live; updates ROM CPU frequency |
+| USB light-sleep wake lock | `power::UsbWakeLock` ([src/lib.rs](src/lib.rs#L74-L99)) | `lock: Option<esp_hal::rtc_cntl::WakeLock>` | `UsbWakeLock::sync` | Board monitor task; inhibits automatic light sleep while USB VBUS is present so USB-Serial/JTAG stays responsive |
+| GPIO pad-hold, latch, charger & deep sleep | `power::set_pin_pad_hold`, `drive_pin_level`, `release_sleep_hold_pins`, `apply_sleep_hold_pins`, `release_power_latch`, `apply_charger_enable`, `read_charge_state`, `hold_power_latch`, `park_pin_high`, `park_pin_low`, `power_off_latch`, `enter_timed_deep_sleep`, `reboot`, `set_power_pin`, `pulse_dff_latch` ([src/lib.rs](src/lib.rs#L114-L394)) | Stateless adapters over `LPWR::regs()`, `GPIO::regs()`, `DeepSleep`, and `esp_hal::system::software_reset` | Board boot/monitor/shutdown paths | Executes policy produced by `od-device` (`SleepPinPlan`, `ChargerConfig`, `PowerLatchMode`); arms active-LOW GPIO wakeup and optional RTC timer deadline |
+| Panel power rail gate | `power::EspPanelPowerGate` ([src/lib.rs](src/lib.rs#L226-L287)) | `powered: bool`, `rail: Option<PowerRailConfig>`, SPI/busy pin numbers | `PanelPowerGate::power_on` / `power_off` | `od_device::flex_epd::FlexDisplaySink`; parks `CS`/`SCK`/`MOSI` LOW before cutting rail (anti-phantom-power) and waits `PANEL_RAIL_WAKE_SETTLE_MS` on wake |
+| BLE controller & modem-sleep retention | `ble::BLE_RETENTION_MEMORY`, `ble::tx_power_from_dbm`, `ble::init_ble_controller_with_tx_power`, `ble::init_ble_controller` ([src/lib.rs](src/lib.rs#L397-L447)) | `BLE_RETENTION_MEMORY: RetentionStorage` (reclaimed RAM, taken once) | `init_ble_controller_with_tx_power` (boot only) | Board `main`; constructs `BleController` (`ExternalController<BleConnector, 20>`) with `modem_sleep = true` and mapped `TxPower` |
+| Reserved NOR flash region (config + bond) | `storage::EspFlashRegion` ([src/lib.rs](src/lib.rs#L450-L580)) | `flash: Flash<'d, Blocking>`, `base_offset: u32` (4 sectors = 16 KiB) | `NorFlashRegion` (`0..3`) and `BondSector` (sector `3`) methods | `od_device::storage::PersistentConfigStore`, `od_device_ble::offline_erase::OfflineEraseFlash`; 4-byte-aligned DRAM reads/writes using `od_device::storage::WordProgram` |
+| ADC averaging & ladder sampling | `adc::read_averaged`, `read_averaged_async`, `read_ladder_async`, `read_averaged_with_enable` ([src/lib.rs](src/lib.rs#L584-L686)) | Stateless adapters (async path holds temporary `WakeLock` during conversion) | Board boot & monitor tasks | Reads calibrated battery mV or raw ladder counts; `read_ladder_async` fast-paths idle (`>= idle_threshold`) to 1 sample, otherwise averages `ADC_AVG_SAMPLES` (8) |
+| Internal temperature sampling | `tsens::read_half_c` ([src/lib.rs](src/lib.rs#L689-L704)) | Stateless adapter over `TemperatureSensor` | Board monitor task | Returns rounded 0.5 °C `i16` for OpenDisplay MSD |
+| Hardware TRNG adapter | `crypto::EspRngSource` ([src/crypto.rs](src/crypto.rs#L17-L44)) | Stateless wrapper around `esp_hal::rng::Rng` | Callers invoking `fill_bytes` / `RandomSource::fill_random` | `od-crypto-rust` (`RustCryptoBackend`) and board `BoardCrypto` implementations |
+| Hardware AES-128 block engine & self-test | `crypto::EspHwAes`, `EspCryptoBackend`, `EspHwCryptoBackend`, `verify_hw_aes_engine_matches_software`, `verify_hw_aes_matches_software` ([src/crypto.rs](src/crypto.rs#L47-L203)) | `aes: RefCell<Aes<'d>>` | `BlockCipher128::encrypt_block` (borrows `RefCell` mutably per block) | `od-crypto-rust` (`ccm::Ccm`, `cmac::Cmac`) via `BoardCrypto::aes_engine`; parity helpers compare HW vs `SoftwareAes128` on a pinned v1 vector |
+| EPD driver re-export | `pub use od_device::epd;` ([src/lib.rs](src/lib.rs#L582)) | Delegated (none) | Delegated to `od-device` | Re-exports `od_device::epd` for ESP32 board crates |
+
+## Architecture Diagram
+
+```mermaid
+flowchart LR
+    Board["Board Crate (e.g. xteink-x4)"]
+    OdDev["od-device (policy, storage, flex_epd)"]
+    OdBle["od-device-ble (OfflineEraseFlash, ExternalController)"]
+    OdCrypto["od-crypto-rust (RustCryptoBackend, CCM/CMAC)"]
+
+    subgraph EspCrate["od-esp32"]
+        Power["power (clocks, UsbWakeLock, pad-hold, deep sleep, EspPanelPowerGate)"]
+        Ble["ble (BLE_RETENTION_MEMORY, init_ble_controller*)"]
+        Storage["storage::EspFlashRegion (3 config + 1 bond sectors)"]
+        AdcTsens["adc & tsens (WakeLock-guarded SAR, TSENS)"]
+        Crypto["crypto (EspRngSource, EspHwAes, HW/SW parity)"]
+    end
+
+    Hal["esp-hal / esp-rtos / esp-radio / esp-rom-sys"]
+
+    Board -->|"boot, sleep, latch, divider"| Power
+    Board -->|"BT peripheral + TX dBm"| Ble
+    Board -->|"FLASH + base_offset"| Storage
+    Board -->|"ADC1 / TSENS"| AdcTsens
+    Board -->|"AES / RNG"| Crypto
+
+    OdDev -.->|"SleepPinPlan, ChargerConfig, PanelPowerGate"| Power
+    OdDev -.->|"NorFlashRegion, BondSector, WordProgram"| Storage
+    OdBle -.->|"OfflineEraseFlash"| Storage
+    Ble -->|"ExternalController"| OdBle
+    Crypto -->|"RandomSource, BlockCipher128"| OdCrypto
+
+    Power --> Hal
+    Ble --> Hal
+    Storage --> Hal
+    AdcTsens --> Hal
+    Crypto --> Hal
+```
+
+## Stateful Lifecycles
+
+| Component | Init | Active Transitions | Release / Reset / Failure |
+| --- | --- | --- | --- |
+| `CPU_RETENTION` & `BLE_RETENTION_MEMORY` ([src/lib.rs](src/lib.rs#L35-L410)) | Zeroed in reclaimed RAM at boot | Taken once by `start_rtos_with_auto_light_sleep` and `init_ble_controller_with_tx_power` | Never returned. `start_rtos_with_auto_light_sleep` falls back (`cpu_pd = false`) on error; calling `init_ble_controller*` twice panics on `.take().unwrap()` |
+| `UsbWakeLock` ([src/lib.rs](src/lib.rs#L74-L99)) | `new()` (`lock: None`) | `sync(true)` acquires `WakeLock`; `sync(false)` drops it; repeated same-state calls are no-ops | Dropping `UsbWakeLock` releases the inner `WakeLock` automatically |
+| `EspPanelPowerGate` ([src/lib.rs](src/lib.rs#L226-L287)) | `new(rail, pins, initially_powered)` | `power_on()` (if `Some(rail)` and `!powered`): enables rail -> waits `PANEL_RAIL_WAKE_SETTLE_MS` -> restores `CS` HIGH, `SCK`/`MOSI` LOW -> `powered = true`. `power_off()`: drives `CS`/`SCK`/`MOSI` LOW -> waits 1 ms -> disables rail -> `powered = false` | When `rail` is `None`, all methods are no-ops; `switches_power_rail()` returns `false` |
+| `EspFlashRegion` ([src/lib.rs](src/lib.rs#L456-L580)) | `new(flash, base_offset)` validates 4 KiB alignment and `base_offset + 16 KiB <= capacity` | `read` / `write` / `erase_sector` bound-checked to sectors `0..STORE_SECTORS`; `*_bond` bound-checked to sector `3` (`BOND_SECTOR_INDEX`) | Out-of-bounds or unaligned requests return `Err(FlashError::OutOfBounds \| NotAligned)` without issuing ROM flash ops |
+
+## Invariants, Evidence, and Gaps
+
+| Invariant | Enforcement | Evidence / Gap |
+| --- | --- | --- |
+| Flash accesses stay within the 4 reserved sectors (`base_offset..base_offset + 16 KiB`) and are 4 KiB aligned at `new()` | Checked arithmetic in `EspFlashRegion::new`, `bond_addr`, `NorFlashRegion::{read, write, erase_sector}` ([src/lib.rs](src/lib.rs#L465-L579)) | Code inspection only; **gap**: no host unit tests or Kani proofs in `od-esp32` (target-only `no_std` crate) |
+| Flash ROM writes are 4-byte aligned, reside in internal DRAM, and never span a 64-byte boundary | `EspFlashRegion::program_at` stages through local `[u32; 16]` and `od_device::storage::WordProgram::first` ([src/lib.rs](src/lib.rs#L502-L523)) | `WordProgram` chunking is tested in `od-device` ([crates/od-device/src/storage.rs](../../crates/od-device/src/storage.rs)); **gap**: `unsafe { self.flash.write(...) }` and `erase` are verified on hardware only |
+| Hardware AES-128 produces bit-for-bit identical CCM-12 and CMAC output to `SoftwareAes128` | On-chip parity checks `verify_hw_aes_engine_matches_software` and `verify_hw_aes_matches_software` ([src/crypto.rs](src/crypto.rs#L87-L203)) | Executed at every `xteink-x4` boot ([../xteink-x4/src/main.rs](../xteink-x4/src/main.rs#L618-L625)); **gap**: parity failure is logged by callers rather than hard-halting unless callers enforce it |
+| `EspHwAes` non-reentrant `RefCell` borrow safety | `RefCell<Aes<'d>>` panics on reentrant borrow ([src/crypto.rs](src/crypto.rs#L48-L65)) | Safe on single-core cooperative Embassy executors without ISR callers; **gap**: would panic if called from an interrupt or multi-core context |
+| Async ADC keeps SAR powered across light sleep | Local `WakeLock::new()` guard in `adc::sample_async` ([src/lib.rs](src/lib.rs#L646-L658)) | RAII drop guard; **gap**: verified on hardware only |
+| `enter_timed_deep_sleep` `LPWR::steal()` does not alias active `LowPower` users | Steal occurs immediately before `deep_sleep.deep_sleep()` (`-> !`) ([src/lib.rs](src/lib.rs#L368-L374)) | Audited by inspection; **gap**: no compile-time proof preventing a caller from holding a separate `LowPower` handle |

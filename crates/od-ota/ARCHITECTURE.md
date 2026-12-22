@@ -1,0 +1,59 @@
+# `od-ota` Architecture and Ownership Registry
+
+**Single source of truth** — [Wire definitions](src/wire.rs) govern OTA command and reply encoding. [Device OTA](../od-device/src/ota.rs) owns receiver admission and progress. Flash drivers implement the storage effects.
+
+Crate rules: [AGENTS.md](AGENTS.md) and [repository architecture rule](../../AGENTS.md#architecture-and-ownership-registry).
+
+`od-ota` is a pure-Rust, `#![no_std]`, `#![forbid(unsafe_code)]` crate providing the shared FIPS 180-4 streaming SHA-256 hasher and Unified Compressed BLE OTA wire framing (`0x00A0`–`0x00A3`) used by both embedded device receivers (`od-device` / `od-device-ble`) and host uploaders (`od-host`). Its only dependency is `od-proto` (for `WireReader` and `WireWriter`).
+
+## Architecture Diagram
+
+```mermaid
+flowchart TD
+    Host["Host Uploader (od-host)"] -->|"encode_start / encode_data / encode_finish / encode_abort"| Wire["src/wire.rs (Stateless OTA Wire Codec)"]
+    Host -->|"decode_reply / is_ota_reply_frame"| Wire
+    Host -->|"Sha256::digest"| Hash["src/sha256.rs (Sha256 Hasher)"]
+
+    Device["Device Receiver (od-device / od-device-ble)"] -->|"decode_command / is_ota_command_frame"| Wire
+    Device -->|"encode_ready_reply / encode_data_ack / encode_finish_ok / encode_abort_ok / encode_error_reply"| Wire
+    Device -->|"Sha256::new / update / finalize"| Hash
+
+    Wire -->|"checked BE/LE cursors"| ProtoWire["od-proto::wire (WireReader / WireWriter)"]
+```
+
+## Ownership Registry
+
+| Responsibility / Resource | Authoritative Module & Symbol | Owned State | Writers | Callers / Readers / Effects |
+| --- | --- | --- | --- | --- |
+| Streaming FIPS 180-4 SHA-256 verification | [src/sha256.rs](src/sha256.rs) (`Sha256`, `SHA256_LEN`) | `state: [u32; 8]`, `block: [u8; 64]`, `block_len: usize`, `total_len: u64` (112 B, zero heap) | Exclusive `&mut self` (`update`) and move-consuming `finalize(self)`; stateless `Sha256::digest` | Host image digesting and device incremental flash-staging verification |
+| Unified OTA wire framing (`0x00A0`–`0x00A3`, `0xFF` errors) | [src/wire.rs](src/wire.rs) (`encode_start`, `encode_data`, `encode_finish`, `encode_abort`, `decode_command`, `encode_ready_reply`, `encode_data_ack`, `encode_finish_ok`, `encode_abort_ok`, `encode_error_reply`, `decode_reply`, `is_ota_command_frame`, `is_ota_reply_frame`) | Stateless (writes into caller-provided `&mut [u8]`, borrows `&[u8]` payload) | Pure functions; no shared mutable state | Host uploaders and device GATT/transport dispatchers; delegates bounds-checked encoding/decoding to `od_proto::wire` |
+| Wire enums & framing DTOs | [src/wire.rs](src/wire.rs) (`OtaTarget`, `OtaErrorCode`, `OtaStartRequest`, `OtaReadyReply`, `OtaDataAck`, `OtaCommand`, `OtaReply`, `WireError`) | Value types (`Copy`, `#[repr(u8)]` wire enums) | Constructed by callers or `decode_command` / `decode_reply` | Cross-crate wire contract between host and firmware; `OtaTarget` enforces cross-target flash protection on the wire |
+| OTA session state, SACK window, decompression, flash staging, reboot/rollback | Delegated outside `od-ota` (`od-device` / `od-device-ble` / `od-host`) | None in `od-ota` | External session owners | `od-ota` intentionally owns no transport, flash, or timer policy |
+
+## Stateful Lifecycle
+
+### `Sha256` Streaming Lifecycle
+
+| Phase | Entry / Transition | Legal Next Transitions | Failure / Reset Semantics |
+| --- | --- | --- | --- |
+| Initialized | `Sha256::new()` / `Default::default()` (`H0`, empty block, `total_len = 0`) | `update(&mut self, data)` (0..N times), `finalize(self)` | Infallible; `Clone` creates an independent snapshot |
+| Absorbing | `update(&mut self, data)` buffers partial 64 B blocks and compresses full blocks | `update(&mut self, data)`, `finalize(self)` | Infallible; `total_len` uses `wrapping_add` |
+| Finalized | `finalize(self) -> [u8; 32]` pads (`0x80`, zeros, 64-bit BE bit length) and returns digest | None (`self` consumed by value) | Prevents post-finalize accidental updates at compile time |
+
+### Wire Exchange Sequence (Stateless Codec Contract)
+
+| Step | Host -> Device (`decode_command`) | Device -> Host (`decode_reply`) | Error Path |
+| --- | --- | --- | --- |
+| Start | `CMD_OTA_START` (`0x00A0`, 40 B: `total_len`, `sha256`, `flags`, `target`) | `OtaReply::Ready(OtaReadyReply)` (12 B) | `OtaReply::Error { op_lo: 0xA0, code }` (3 B) |
+| Stream | `CMD_OTA_DATA` (`0x00A1`, 3 + N B: `seq`, `payload`) | `OtaReply::DataAck(OtaDataAck)` (7 B: `highest_seq`, `ack_mask`) | `OtaReply::Error { op_lo: 0xA1, code }` (3 B) |
+| Finish | `CMD_OTA_FINISH` (`0x00A2`, 2 B) | `OtaReply::FinishOk` (2 B) | `OtaReply::Error { op_lo: 0xA2, code }` (3 B) |
+| Abort | `CMD_OTA_ABORT` (`0x00A3`, 2 B) | `OtaReply::AbortOk` (2 B) | `OtaReply::Error { op_lo: 0xA3, code }` (3 B) |
+
+## Invariants and Evidence
+
+| Invariant | Enforcement | Evidence | Gaps / Notes |
+| --- | --- | --- | --- |
+| Allocation-free `no_std`, zero `unsafe` | `#![no_std]`, `#![forbid(unsafe_code)]` in [src/lib.rs](src/lib.rs) | Compiler-enforced | None |
+| FIPS 180-4 SHA-256 correctness across empty, short, and 56-byte chunked padding boundaries | Deterministic compression + padding in [src/sha256.rs](src/sha256.rs) | Unit test `fips_180_4_known_vectors` in [src/sha256.rs](src/sha256.rs#L139-L185) | No Kani harness for `Sha256` padding or `total_len` overflow boundary (`>= 2^61` bytes, far above flash sizes) |
+| Exact buffer capacity, one-byte-short rejection, and command/reply round-trip fidelity | `WireReader` / `WireWriter` bounds checks in [src/wire.rs](src/wire.rs) | Unit test `command_and_reply_round_trips` ([src/wire.rs](src/wire.rs#L317-L370)); Kani proofs `proof_ota_start_and_data_command_roundtrip_and_capacity` ([src/wire.rs](src/wire.rs#L377-L448)) and `proof_ota_reply_roundtrip_error_codes_and_capacity` ([src/wire.rs](src/wire.rs#L451-L514)) | `decode_command` / `decode_reply` do not reject trailing bytes on fixed-size frames (`Start`, `Finish`, `Abort`, `Ready`, `DataAck`, `Error`); framing bounds are enforced by transport layers |
+| Unknown wire opcodes, targets, and error codes are rejected | `OtaTarget::from_wire`, `OtaErrorCode::from_wire`, exhaustive `match` in [src/wire.rs](src/wire.rs) | Both Kani proofs above cover all invalid `u8` target and error-code values (`WireError::InvalidField`) | Semantic validity of negotiated fields (`max_window == 0`, `slot_size == 0`) is enforced by host/device session drivers, not `od-ota` |

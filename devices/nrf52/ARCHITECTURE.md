@@ -1,0 +1,110 @@
+# `od-device-nrf52` Architecture
+
+**Single source of truth** — The [shared application](src/app.rs) also runs on XIAO. Select storage through the board build configuration. Keep protocol decisions in [od-device](../../crates/od-device/ARCHITECTURE.md).
+
+Standalone nRF52840 EN04 application firmware ([Cargo.toml](Cargo.toml)) using the internal NVMC dual-slot layout (`444 KiB` active / `448 KiB` DFU in [memory.x](memory.x)). Default features enable `ble`; `thread` is optional.
+
+This crate's `src/` tree is also compiled directly by [../xiao-nrf52/Cargo.toml](../xiao-nrf52/Cargo.toml) with `cfg(od_board_qspi_dfu)` set, which swaps `mod ota` to [../xiao-nrf52/src/ota.rs](../xiao-nrf52/src/ota.rs) for external QSPI NOR DFU staging and OpenThread settings persistence.
+
+Follow the [repository architecture rule](../../AGENTS.md#architecture-and-ownership-registry). Related architecture and subsystem docs:
+- Paired stage-2 bootloader: [../nrf52-boot/ARCHITECTURE.md](../nrf52-boot/ARCHITECTURE.md)
+- QSPI-DFU variant sharing this source tree: [../xiao-nrf52/ARCHITECTURE.md](../xiao-nrf52/ARCHITECTURE.md)
+- Platform primitives: [../od-nrf/ARCHITECTURE.md](../od-nrf/ARCHITECTURE.md)
+- Shared device/transport policy: [od-device/AGENTS.md](../../crates/od-device/AGENTS.md), [od-device-ble/AGENTS.md](../../crates/od-device-ble/AGENTS.md), [od-device-net/AGENTS.md](../../crates/od-device-net/AGENTS.md)
+
+## Ownership Registry
+
+| Responsibility / Resource | Authoritative Owner | State Owned | Writers | Callers / Readers & External Effects |
+| --- | --- | --- | --- | --- |
+| Boot sequencing, IRQ priorities, peripheral wiring & WDT | [src/main.rs](src/main.rs#L334-L932): `main`, `Irqs`, `watchdog_task` | Singleton `StaticCell`s (`MPSL`, `HFXO`, `SHARED_FLASH`, `EPD_STAGE`, `RNG_CELL`, `SDC_MEM`), WDT handle (120 s timeout, 30 s pet), NVIC priorities (MPSL P0/P4, `RTC2` P4, app IRQs P5) | `main` (init once), `watchdog_task` (pets WDT after MPSL + SDC init) | Hands peripherals to `mpsl_task`, `usb_console_task`, `button_task`, `board_monitor_task`, `ota::erase_worker`, and `app::run` / `app::run_thread_only`. Puts onboard QSPI NOR into DPD at boot when `not(od_board_qspi_dfu)`. |
+| USB VBUS & regulator-ready IRQ bridge | [src/main.rs](src/main.rs#L112-L157): `VbusInterruptHandler`, `VBUS_PRESENT`, `USB_READY`, `POWER_OFF_WAKE` | `VBUS_PRESENT` (`Watch<bool, 2>`), `USB_READY` (`Signal`), `POWER_OFF_WAKE` (`Signal`) | `VbusInterruptHandler` (`CLOCK_POWER` IRQ alongside MPSL), `NrfBleHooks`/`NrfThreadControl::power_off` | Wakes `usb_console_task` and `board_monitor_task` without polling VBUS. |
+| USB CDC-ACM diagnostic console | [src/usb_serial.rs](src/usb_serial.rs#L44-L263): `LOG_QUEUE`, `println`, `run_usb_serial`, `dump_diag`; [src/main.rs](src/main.rs#L228-L262): `usb_console_task` | `LOG_QUEUE` (`Channel<LogLine, 16>`, non-blocking drop-on-full), `SoftwareVbusDetect`, `HfclkLease` while VBUS present | Any module via `usb_println!`; `usb_console_task` | Streams logs to host; handles `1200` baud / `BOOT` (UF2 reset), `RESET`, `DIAG`, `CLAIM` (opens SEC2 claim window), `STATS` (Thread 802.15.4 stats). |
+| Warm-reset & fault/panic log | [src/reset_log.rs](src/reset_log.rs#L28-L150): `LAST` (`.uninit.od_reset`), `report_and_arm`, `progress`, `erase`, `panic`, `hard_fault`; [src/main.rs](src/main.rs#L48-L90): `panic`, `HardFault` | Uninitialized RAM `Record` (`magic`, OTA phase/offset, erase offset, panic/fault PC/LR/IPSR/NVMC/6-slot stack backtrace) | `panic`, `HardFault`, `ota::*`, `report_and_arm` (swap-and-rearm at boot) | Prints best-effort post-mortem evidence to USB console; flashes USB-only status LED and triggers `SCB::sys_reset()`. Never used for control flow. |
+| Board telemetry, buttons & power monitor | [src/app.rs](src/app.rs#L26-L55): `TELEMETRY`, `THREAD_MSD_CHANGED`, `notify_msd_changed`; [src/main.rs](src/main.rs#L269-L353): `button_task`, `board_monitor_task` | `TELEMETRY: BoardTelemetry`, `THREAD_MSD_CHANGED: Signal`, SAADC & charger/button inputs | `main` (initial reading), `board_monitor_task` (battery, charger, temp, System OFF), `button_task` (debounce, 3 s button-0 hold -> `open_claim_window`), transport persistence (`set_ble_connected`, `clear_reboot_flag`, `request_power_off`) | Feeds BLE MSD advertising, Thread SRP `msd=` TXT, `allow_write()` low-battery guard, and boot screen. |
+| SEC2 physical claim window & board crypto | [src/app.rs](src/app.rs#L172-L265): `CLAIM_WINDOW`, `NrfBoardCrypto`, `sec2_uid`, `open_claim_window` | `CLAIM_WINDOW: Mutex<ClaimWindow>`, per-transport `NrfSeededRng` (BLE XOR `0xA5`, Thread XOR `0x5A`), `FICR.DEVICEID` UID | `button_task` (3 s hold), `usb_serial` (`CLAIM`), `od_device` SEC2 claim reservation/commit/release | Implements `od_device::control::BoardCrypto` for both BLE and Thread sessions. |
+| Config persistence, boot-health & BLE bonding | [src/app.rs](src/app.rs#L64-L520): `NrfBleHooks`, `NrfConfigPersistence`, `od_device_ble::SharedConfigPersistence`, `NrfThreadControl`, `BootConfig`, `boot_config_async` | `ACTIVE_CONFIG_BUF` (4 KiB static), `PersistentConfigStore`, `NrfFlashRegion`, `ota_settled`, `config_loaded`, `has_wake_source` | `boot_config_async`, `commit_config`, `confirm_advertising_healthy`, `load_bond`, `save_bond` (all async flash ops serialized via `persistence_mutex` under `ble`+`thread`) | Serves `od_device_ble::ConfigPersistence` and `od_device::control::DeviceControl`. Commits validated configs to ping-pong NVMC slots, persists `ODBN` BLE bonds in the 4 KiB bond sector (`0x000E_7000`), and confirms boot health + OTA after stable transport milestone. |
+| Default EN04 board profile (stateless) | [src/en04.rs](src/en04.rs#L6-L98): `PANEL`, `BUTTON_PINS`, `build_en04_config` | Stateless constants + FlexTLV encoder | Boot fallback in `boot_config_async` | Encodes default Seeed EN04 + `EP75_800X480_GEN2` config into boot-only `epd_stage` scratch. |
+| Display pipeline & cross-transport device state | [src/app.rs](src/app.rs#L684-L1171): `PanelIo`, `TimedBootSink`, `SHARED_COMMITTED_ETAG`, `init_shared_device`, `init_thread_device`, `run`, `run_thread_only` | `SHARED_DEVICE`, `THREAD_DEVICE` (`SharedDevice<1_048_576>`), `SharedDisplayPool` (when `ble`+`thread`), `FlexDisplaySink` | BLE (`od_device_ble::run_with_device_and_ota`), Thread (`thread::run_thread_server`), boot screen | Streams EPD frames via SPIM2 (`8 MHz` max) + `NrfPanelPowerGate`; arbitrates single physical panel between BLE and Thread via `SharedDisplayPool`. |
+| Internal NVMC OTA sink & erase worker | [src/ota.rs](src/ota.rs#L22-L278): `OTA_SLOT`, `ERASE_REQUEST`, `ERASE_RESULT`, `erase_worker`, `mark_ota_booted`, `NrfOtaSink` | `OTA_SLOT: OtaSlotGuard`, `ERASE_REQUEST`/`ERASE_RESULT` signals, per-sink `OtaSlotLease`, `stage_base`/`stage_len`/`next_erase` | BLE (tag 1) / Thread (tag 2) `OtaSink` calls, `erase_worker` task, `confirm_advertising_healthy` -> `mark_ota_booted` | Writes decompressed firmware to 448 KiB internal NVMC `DFU` slot (4 KiB paged + 256 B readback verify), marks `BOOTLOADER_STATE` updated/booted via `embassy-boot`. `load_ot_settings`/`save_ot_settings` are no-op/Unsupported on internal-NVMC builds. |
+| OpenThread IPv6 TCP/UDP & SRP adapter (`feature = "thread"`) | [src/thread.rs](src/thread.rs#L97-L812): `extract_thread_config`, `device_ieee_eui64`, `run_thread_server` | `StaticCell`s (`SETTINGS_BUFS`, `OT_RESOURCES`, `SRP_RESOURCES`, `ENET_STATE`, `NET_RESOURCES`, `SERVER_BUFS`, `UDP_CFG_WRITER`), `DiscoveryPublisherState`, `RadioCadence`, `UdpSession` | `run_thread_server` (`enet_runner`, `net_runner`, `settings_persist_fut`, `ot_addr_fut`, `server_fut`) | Bridges `nrf-802154` + `openthread` + `embassy-net` into `od_device_net::{serve_tcp_connection, UdpSession}`. Manages SED poll cadence, SRP `_opendisplay._tcp`/`_udp` publishing, and TCP/UDP mutual exclusion. |
+| Linker flash partition map | [memory.x](memory.x), [build.rs](build.rs) | `FLASH` (`0x0000_3000`, 444 KiB), `DFU` (`0x0007_2000`, 448 KiB), `BOOTLOADER_STATE` (`0x000E_2000`, 8 KiB), `_od_storage` (`0x000E_4000..0x000E_A000`, 24 KiB) | Build-time linker script | Must match [../nrf52-boot/memory.x](../nrf52-boot/memory.x) exactly. |
+
+## Architecture Diagram
+
+```mermaid
+flowchart TD
+    Main["main.rs (Boot, WDT, Irqs, Peripherals)"]
+    MPSL["mpsl_task (nrf-mpsl)"]
+    USB["usb_console_task & usb_serial.rs"]
+    Mon["board_monitor_task & button_task"]
+    Reset["reset_log.rs (.uninit.od_reset)"]
+
+    subgraph App["app.rs Composition Root"]
+        Tel["TELEMETRY & CLAIM_WINDOW"]
+        Cfg["NrfConfigPersistence / SharedConfigPersistence / NrfThreadControl"]
+        Pool["SharedDisplayPool -> FlexDisplaySink"]
+    end
+
+    BLE["od-device-ble (nrf-sdc)"]
+    Thr["thread.rs -> od-device-net (openthread + embassy-net)"]
+    OTA["ota.rs (NrfOtaSink & erase_worker)"]
+    ODNrf["od-nrf (SharedFlash, SharedHfclk, NrfPanelPowerGate, power/adc/temp/crypto)"]
+    Panel["EN04 EPD (SPIM2 + Rail)"]
+
+    Main --> MPSL
+    Main --> USB
+    Main --> Mon
+    Main --> Reset
+    Main --> App
+    Main --> OTA
+
+    Mon --> Tel
+    Mon --> ODNrf
+    USB --> Tel
+    USB --> ODNrf
+
+    App --> BLE
+    App --> Thr
+    BLE --> Pool
+    Thr --> Pool
+    BLE --> Cfg
+    Thr --> Cfg
+    BLE --> OTA
+    Thr --> OTA
+
+    Pool --> Panel
+    Pool --> ODNrf
+    Cfg --> ODNrf
+    OTA --> ODNrf
+    OTA --> Reset
+```
+
+## Protocol Path Differences & Lifecycles
+
+### BLE vs Thread Adapter Mechanics
+- **Shared policy** (frame/pipe decoding, SEC2 auth/claim rules, `PersistentConfigStore` recovery, `OtaSlotGuard` lease & erase-generation correlation, `SharedDisplayPool` arbitration, `DiscoveryPublisherState`, `RadioCadence`) lives in `od-device`, `od-device-ble`, and `od-device-net`.
+- **BLE path** (`feature = "ble"`): runs `od_device_ble::run_with_device_and_ota` over `nrf-sdc`. Under `ble`+`thread`, `app::run` always wraps sink and persistence in `SharedDisplayPool` / `SharedConfigPersistence` so `run_with_device_and_ota` is monomorphized once and all async flash ops (`commit_config`, `confirm_advertising_healthy`, `load_bond`, `save_bond`) serialize cooperatively through one `NrfConfigPersistence` owner. Trial health confirmation (`confirm_advertising_healthy`) triggers after BLE advertising survives its stable window.
+- **Thread path** (`feature = "thread"`): runs `thread::run_thread_server` over `nrf-802154` + `openthread` + `embassy-net`. Supports IPv6 TCPv6 (`DEFAULT_TCP_PIPE_LIMITS`) and optional UDPv6 (`THREAD_UDP_PIPE_LIMITS`: 6-frame window, `PIPE_MAX_FRAME_IP`), switching OpenThread between sleepy (`idle_poll_ms`) and active (`active_poll_ms`) modes. Rejects competing TCP accepts while `UdpSession::is_busy()`, and expires stranded UDP sessions on `UDP_PEER_TIMEOUT_MS`. In dual-mode BLE+Thread, Thread startup failure parks Thread without rebooting BLE; in Thread-only builds (`run_thread_only`), local transport readiness (`ready_flag` after IPv6 up + socket bind/accept poll) drives trial confirmation without requiring a border router, and startup failure reboots for rollback.
+
+### Boot, OTA & Trial Confirmation Lifecycle
+
+| Stage | Owner | Action / Failure & Stale Handling |
+| --- | --- | --- |
+| 1. Reset & hardware init | `main.rs` | `init_low_power_config`, `reset_log::report_and_arm`, arm 120 s WDT (not petted yet), set NVIC priorities, put QSPI NOR in DPD, start MPSL + `usb_console_task`. MPSL failure reboots (after 10 s USB log if USB-powered). |
+| 2. Config & telemetry boot | `app::boot_config_async`, `main.rs` | Loads `PersistentConfigStore` (with boot-loop rollback) into `ACTIVE_CONFIG_BUF`, initializes pins/SPIM2/SAADC, takes initial battery/temp reading so `allow_write()` is live before radio start. |
+| 3. Radio & WDT start | `main.rs` | Harvests 32 B hardware TRNG seeds for auth/Thread before handing `RNG` to `nrf-sdc`; starts `watchdog_task` only after MPSL + SDC succeed; renders timed boot screen and powers panel off. |
+| 4. OTA staging | `ota::NrfOtaSink`, `erase_worker` | `begin` acquires RAII `OtaSlotLease` and requires `embassy-boot` `State::Boot`; `write_chunk` batches 4 KiB pages, waits for generation/offset-matched erase result (dropping stale responses), writes + 256 B readback-verifies; `abort` drains in-flight erase before releasing `OTA_SLOT`; `finish` calls `mark_updated()`. |
+| 5. Stable-window confirmation | `NrfConfigPersistence::confirm_advertising_healthy` | Requires `allow_write()`. Marks `PersistentConfigStore` healthy (`mark_boot_healthy_async`) and cancels OTA rollback (`mark_ota_booted` with retries). |
+
+## Invariants & Verification Evidence
+
+| Invariant | Enforcement | Evidence / Gaps |
+| --- | --- | --- |
+| Storage region is 4 KiB aligned and >= 16 KiB (12 KiB config + 4 KiB bond) | Linker `ASSERT` in [memory.x](memory.x#L28-L29) + `NrfFlashRegion::new` | Build-time linker check + runtime check. |
+| Application IRQs stay strictly below MPSL (`P0`/`P4`) and `RTC2` (`P4`) | Explicit `set_priority(Priority::P5)` loop + `RTC2` `Priority::P4` in [src/main.rs](src/main.rs#L353-L370) | Startup code; inspectable at runtime via USB `DIAG`. Gap: no automated test. |
+| Large buffers stay off async futures and task stacks | `StaticCell` in-place zeroing (`EPD_STAGE`, `ACTIVE_CONFIG_BUF`, `SETTINGS_BUFS`, `SERVER_BUFS`, etc.) | Verified by `cargo xtask check-stacks` (external tool). |
+| Cross-transport OTA slot & display exclusivity | `OtaSlotGuard`/`OtaSlotLease` ([src/ota.rs](src/ota.rs#L22-L278)) and `SharedDisplayPool` ([src/app.rs](src/app.rs#L918-L923)) | RAII leases + generation-tagged erase matching; lease state machine tested/proved in `od-device`. |
+| Unconfirmed trial cannot overwrite its own rollback image in `DFU` | `NrfOtaSink::begin` rejects when `updater.get_state() != State::Boot` ([src/ota.rs](src/ota.rs#L202-L210)) | Runtime check before acquiring active session state. |
+| Pairing keys never logged to USB console | `boot_info.boot_key` omitted from `format_boot_qr_url` in [src/app.rs](src/app.rs#L878-L893) | Code review invariant. |
+| BLE bond persistence under `ble`+`thread` | `ConfigPersistence: BleRuntimeHooks` with required `load_bond`/`save_bond` under `feature = "bonding"`; `SharedConfigPersistence` forwards both through `persistence_mutex.lock().await` and rechecks `allow_write()` after lock acquisition; `NrfFlashRegion::{read_bond, write_bond}` await `SharedFlash` and `write_bond` rechecks `allow_write()` immediately before erasing | Verified by host integration tests in `crates/od-device-ble/tests/bond_persistence.rs` (save/reopen, replacement, mutex + flash contention, power drop during both lock waits, queued-save cancellation + recovery, storage failures, no key material in logs). Hardware-only gap: real MPSL timeslot erase/write and SoftDevice Controller reconnection are verified on hardware. |
+| **Known gap — bare-metal test coverage** | No host unit tests or Kani proofs live directly in `devices/nrf52` | Core state machines (`PersistentConfigStore`, `OtaSlotGuard`, `SharedDisplayPool`, `ClaimWindow`, `UdpSession`, `DiscoveryPublisherState`) are tested/proved in `od-device` and `od-device-net`; board wiring is verified on hardware. |

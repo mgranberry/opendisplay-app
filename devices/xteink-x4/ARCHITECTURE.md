@@ -1,0 +1,91 @@
+# `od-device-xteink-x4` Architecture
+
+**Single source of truth** — The board wires [ESP power management](../od-esp32/ARCHITECTURE.md) and [device policy](../../crates/od-device/ARCHITECTURE.md). BLE and Wi-Fi share the physical panel and persistent configuration.
+
+ESP32-C3 (`riscv32imc`) firmware binary for the Xteink X4 4.26" SSD1677 (`EP426_800x480`) e-paper device. Follow [AGENTS.md](AGENTS.md) and the [repository architecture rule](../../AGENTS.md#architecture-and-ownership-registry).
+
+This crate is a **board composition root** that wires ESP32-C3 peripherals and board-specific pin/panel definitions into shared platform and protocol crates: [`od-esp32`](../od-esp32/ARCHITECTURE.md), [`od-device`](../../crates/od-device/AGENTS.md), [`od-device-ble`](../../crates/od-device-ble/AGENTS.md), [`od-device-net`](../../crates/od-device-net/AGENTS.md) (optional `wifi` feature), `od-ota`, and `od-proto`. See also [partitions.csv](partitions.csv) and the [architecture specification](../../docs/specs/opendisplay_pure_rust_flutter_architecture_specification.md).
+
+## Ownership Registry
+
+| Responsibility / Resource | Authoritative Symbol & Source | Owned State | Writers | Callers / Readers / External Effects |
+| --- | --- | --- | --- | --- |
+| Boot bring-up, SPI2 DMA bus, EPD stage buffer, panic reset | `main`, `panic`, `SPI_BUS`, `EPD_STAGE` ([src/main.rs](src/main.rs#L40-L50), [src/main.rs](src/main.rs#L597-L819)) | `SPI_BUS: StaticCell<Mutex<SpiDma>>`, `EPD_STAGE: StaticCell<[u8; WRITE_STAGE_LEN]>`, `HW_AES: StaticCell<EspHwAes>`, heap (`104 KiB` with `wifi`, `56 KiB` BLE-only) | `main` (boot init); `FlexDisplaySink` (SPI2 + `EPD_STAGE` after boot) | Initializes clocks/latch/WDT/HW-AES/RTOS/flash/BLE, spawns `board_monitor_task`, hands off to `app::run` |
+| Board monitor, input polling, WDT, wake hooks & deep sleep | `board_monitor_task`, `WAKE_QUEUE`, `WAKE_OPPORTUNITY`, `notify_wake_opportunity`, `enqueue_wake_hook` ([src/main.rs](src/main.rs#L64-L88), [src/main.rs](src/main.rs#L179-L593)) | `ADC1` + pins (`GPIO0`/`1`/`2`), `GPIO20` USB sense + `UsbWakeLock`, `GPIO3` pwr btn, `GPIO13` latch, `GPIO12` SD CS, `TSENS`, `TIMG0` WDT, `DeepSleep`, `BoardInputPoller`, `IdleSleepTracker`, `AdaptivePollCadence`, `WakeScheduler<8>` | `board_monitor_task` (exclusive owner of WDT feed, ADC/TSENS sampling, `UsbWakeLock`, deep-sleep entry); any task may signal `WAKE_OPPORTUNITY` or push `WAKE_QUEUE` | Updates `TELEMETRY`, opens `CLAIM_WINDOW` on `BTN_CONFIRM`, triggers `power_off_latch` / `enter_timed_deep_sleep` when `stay_awake` is false |
+| Shared board telemetry & MSD/power notifications | `app::TELEMETRY`, `WIFI_MSD_CHANGED`, `WIFI_POWER_CHANGED`, `notify_msd_changed`, `notify_wifi_power_changed` ([src/app.rs](src/app.rs#L81-L115)) | `BoardTelemetry` (battery mV, temp, USB/charging, buttons, BLE link, BLE/IP transfer flags, reboot flag, power-off req) | `board_monitor_task`, `X4BleHooks`, `X4ConfigPersistence`, `SharedWifiControl`, `wifi::run_wifi_server` | Read by BLE advertising/MSD, Wi-Fi mDNS TXT & `DeviceControl`, boot screen, and deep-sleep veto (`stay_awake`) |
+| Physical SEC2 claim window & crypto adapter | `app::CLAIM_WINDOW`, `open_claim_window`, `try_reserve_claim_window`, `release_claim_window_reservation`, `consume_claim_window_reservation`, `X4BoardCrypto` ([src/app.rs](src/app.rs#L177-L266)) | `Mutex<CriticalSectionRawMutex, od_device::security::ClaimWindow>` | `board_monitor_task` (`open_claim_window` on `BTN_CONFIRM`); `X4BoardCrypto` (`try_reserve`/`release`/`consume`) | Shared across BLE and Wi-Fi `DeviceControl`/`ConfigPersistence`; provides `EspRngSource`, `EspHwAes`, and eFuse-derived `sec2_uid` |
+| Config & bond persistence, boot-health & offline erase | `app::BootConfig`, `X4BleHooks`, `X4ConfigPersistence`, `SharedBlePersistence` (alias of `od_device_ble::SharedConfigPersistence`), `SharedWifiControl`, `PERSISTENCE_MUTEX` ([src/app.rs](src/app.rs#L268-L555), [src/app.rs](src/app.rs#L825-L915), [src/app.rs](src/app.rs#L1100-L1130)) | `ACTIVE_CONFIG_BUF` (4 KiB frozen per boot), `Option<OfflineEraseFlash<EspFlashRegion>>`, `PersistentConfigStore`, `boot_loaded`, `ota_settled`, `committed_new_config` | `boot_config` (boot load); BLE & Wi-Fi serialized via `PERSISTENCE_MUTEX` under `wifi` (or direct `&mut` without `wifi`) | Persists FlexTLV configs at `0x3F0000` and BLE bonds; confirms boot health + OTA validity offline in `confirm_advertising_healthy` |
+| Display sink & cross-transport ETag coherence | `app::X4DisplaySink`, `SINK_POOL`, `SHARED_COMMITTED_ETAG`, `TimedBootSink`, `init_shared_device`, `init_wifi_device` ([src/app.rs](src/app.rs#L685-L793), [src/app.rs](src/app.rs#L1172-L1250)) | `FlexDisplaySink` (SPI2 + `DC`/`RST`/`BUSY` + `EPD_STAGE`), `SharedDisplayPool` (under `wifi`), `SharedCommittedEtag`, `SHARED_DEVICE`, `WIFI_DEVICE` | `run_timed_boot_screen` (boot), then `ble_peripheral_task` and `wifi_server_task` via `LeasedDisplaySink` RAII leases (under `wifi`) | Serializes EPD access across BLE and Wi-Fi; shares committed ETag so deduplication stays coherent across transports |
+| BLE host stack & peripheral tasks | `app::init_ble_stack_static`, `ble_runner_task`, `ble_peripheral_task` ([src/app.rs](src/app.rs#L768-L774), [src/app.rs](src/app.rs#L1019-L1060)) | `HOST_RESOURCES: StaticCell<BleHostResources>`, `BLE_STACK: StaticCell<BleStack>` | `ble_runner_task` (controller I/O), `ble_peripheral_task` (`od_device_ble::run_peripheral_with_device_and_ota`) | Runs OpenDisplay BLE GATT/advertising/bonding/OTA; reboots on unexpected runner exit or fatal BLE error |
+| Dual-slot OTA sink & rollback confirmation | `ota::OTA_SLOT`, `ota::EspOtaSink`, `ota::mark_ota_valid` ([src/ota.rs](src/ota.rs#L19-L259)) | `OTA_SLOT: SingleCoreOwner(LocalExclusiveOwner)`, per-transport `active_lease`, erase cursor, 256 B stage cursor | `EspOtaSink` (`begin`/`write_chunk`/`finish`/`abort`) with tag `1` (BLE) or `2` (Wi-Fi); `mark_ota_valid` called from `confirm_advertising_healthy` | Writes inactive `ota_0`/`ota_1` partition via `esp-bootloader-esp-idf`, activates as `OtaImageState::New`, confirms `PendingVerify -> Valid` |
+| Wi-Fi STA, TCP/UDP sessions & mDNS discovery (`wifi` feature) | `wifi::run_wifi_server`, `apply_twt_state`, `NET_RESOURCES`, `SERVER_BUFS`, `UDP_CFG_WRITER` ([src/wifi.rs](src/wifi.rs#L48-L654)) | `WifiController`, `WifiPowerPolicy`, `StackResources<5>`, `SERVER_BUFS` (~15 KiB), `UdpSession`, `RadioCadence`, `DiscoveryPublisherState`, `ConfigWriteReassembler` | `conn_fut` (link + power-save/TWT), `net_runner` (DHCPv4/IPv4), `server_fut` (TCP/UDP/mDNS) | Serves OpenDisplay TCP + UDP on `OPENDISPLAY_TCP_PORT` and mDNS `_opendisplay._tcp`/`_udp`; updates `TELEMETRY.set_ip_transfer_active` |
+| Sleep diagnostics, RC calibration & leakage controls (`sleep-diagnostics`*) | `sleep_diagnostics::Reporter`, `CONNECTION`, `PAYLOAD`, `Trial`, `page`, `apply_and_readback_leak_pulls` ([src/sleep_diagnostics.rs](src/sleep_diagnostics.rs#L37-L594)) | `CONNECTION`, `PAYLOAD` (`Mutex<Cell<...>>`), `CalibratedGuardState`, `rtc_margin::Estimator`, `LeakageSchedule`, `Trial` | `board_monitor_task` (`Reporter`), BLE connect hook (`ble_connection_changed`) | Publishes rotating 10-byte MSD diagnostic frames, tunes `esp_radio::ble::set_rc_margin`, serves `CMD_SLEEP_TRACE` pages |
+
+### Intentional Protocol-Path Differences (BLE vs Wi-Fi)
+
+- **Persistence & maintenance**: `SharedBlePersistence` (`od_device_ble::SharedConfigPersistence` over `X4BleHooks` + `PERSISTENCE_MUTEX`) shares the single `X4BleHooks` runtime contract with `X4ConfigPersistence` (including `dynamic-cpu-clock` speed boost on `on_ble_transfer_active`) and forwards boot-health confirmation (`confirm_advertising_healthy`), offline flash maintenance (`on_ble_offline`), BLE bond storage (`load_bond`/`save_bond`), and `sleep_trace`; `SharedWifiControl` exposes only `DeviceControl` (config commit, write safety, reboot/power-off, MSD/temperature). Both serialize `commit_config` through `PERSISTENCE_MUTEX`.
+- **Radio coexistence**: Under `feature = "wifi"`, `wifi::run_wifi_server` maps both `WifiPowerState::HighPerformance` and `ModemSleepMin` to `PowerSaveMode::Minimum` (never `None`) so `esp-radio`'s software coex arbiter can time-share the 2.4 GHz radio with BLE.
+- **Transport concurrency**: BLE and Wi-Fi each own a `SharedDevice<FRAME_CAPACITY>` sharing `SHARED_COMMITTED_ETAG`, while physical display access (`SINK_POOL`) and OTA slot writes (`OTA_SLOT`) are mutually exclusive via RAII leases (`LeasedDisplaySink`, `LocalOwnerLease`). Within Wi-Fi, `server_fut` rejects TCP accept while `udp_session.is_busy()`.
+
+## Architecture Diagram
+
+```mermaid
+flowchart TD
+    Main["main (src/main.rs)"]
+    Monitor["board_monitor_task (ADC1, WDT, TSENS, DeepSleep, WakeScheduler)"]
+    Telemetry["app::TELEMETRY & Signals"]
+    Claim["app::CLAIM_WINDOW & X4BoardCrypto"]
+    Persist["X4ConfigPersistence / PERSISTENCE_MUTEX"]
+    SinkPool["FlexDisplaySink / SINK_POOL"]
+    OtaSlot["ota::OTA_SLOT (LocalExclusiveOwner)"]
+    BleTasks["ble_runner_task & ble_peripheral_task"]
+    WifiTask["wifi_server_task (conn_fut, net_runner, server_fut)"]
+    Diag["sleep_diagnostics::Reporter (optional)"]
+    Esp32["od-esp32 & ESP32-C3 HW / Flash"]
+
+    Main -->|"spawns"| Monitor
+    Main -->|"app::run"| BleTasks
+    Main -->|"app::run (wifi + creds)"| WifiTask
+
+    Monitor -->|"batt, temp, usb, buttons"| Telemetry
+    Monitor -->|"BTN_CONFIRM"| Claim
+    Monitor -->|"probe/guard hooks"| Diag
+    Monitor -->|"WDT, ADC, TSENS, DeepSleep"| Esp32
+
+    BleTasks -->|"link/xfer/MSD"| Telemetry
+    BleTasks -->|"SEC2 auth/claim"| Claim
+    BleTasks -->|"config, bonds, healthy/offline"| Persist
+    BleTasks -->|"LeasedDisplaySink"| SinkPool
+    BleTasks -->|"EspOtaSink (tag 1)"| OtaSlot
+
+    WifiTask -->|"ip_transfer_active, MSD wait"| Telemetry
+    WifiTask -->|"SEC2 auth/claim"| Claim
+    WifiTask -->|"commit_config"| Persist
+    WifiTask -->|"LeasedDisplaySink"| SinkPool
+    WifiTask -->|"EspOtaSink (tag 2)"| OtaSlot
+
+    Persist -->|"OfflineEraseFlash + mark_ota_valid"| Esp32
+    SinkPool -->|"SPI2 DMA + EPD GPIOs"| Esp32
+    OtaSlot -->|"ota_0 / ota_1 + otadata"| Esp32
+```
+
+## Stateful Lifecycles
+
+| Flow | Init | Active / Legal Transitions | Failure, Cancellation, Stale Handling & Release |
+| --- | --- | --- | --- |
+| Boot, config & OTA confirmation ([src/app.rs](src/app.rs#L279-L476), [src/ota.rs](src/ota.rs#L71-L82)) | `boot_config()` loads `PersistentConfigStore` into frozen `ACTIVE_CONFIG_BUF`, opens `OfflineEraseFlash`, sets `TELEMETRY.reboot_flag = true` | BLE advertising survives stable window -> `confirm_advertising_healthy()` runs offline: marks boot healthy, reclaims inactive/failed sectors (unless `committed_new_config`), calls `ota::mark_ota_valid()` (`PendingVerify -> Valid`) | Flash load error falls back to encoded default X4 config without guessing an erasable sector. Low battery (`!allow_write()`) defers confirmation. `committed_new_config = true` blocks `inactive_sector()` reclamation until post-reboot verification |
+| Dual-slot OTA write ([src/ota.rs](src/ota.rs#L162-L258)) | `EspOtaSink::probe_for_transport(tag)` discovers inactive slot size (`0` -> `Unsupported`) | `begin()` acquires `OTA_SLOT` lease & verifies `current_ota_state()` is `Valid`/`Undefined` -> `write_chunk()` stages 256 B chunks & erases 4 KiB sectors on demand -> `finish()` flushes tail & sets `OtaImageState::New` | Unconfirmed current slot returns `Busy` and drops lease via RAII. Offset mismatch returns `BadState`. Error in `finish()` or `abort()` resets cursors and drops `active_lease` |
+| Deep sleep & power-off ([src/main.rs](src/main.rs#L427-L591)) | `IdleSleepTracker::new()`, `GPIO13` latch held HIGH at boot | `board_monitor_task` ticks `idle_sleep` on poll wakes; enters `enter_timed_deep_sleep` when `stay_awake == false` and timeout expires; enters `power_off_latch` on 3 s power-button hold or `CMD_POWER_OFF` | `stay_awake` vetoes deep sleep while USB powered, button active, BLE connected, or any BLE/IP transfer is active. Opportunistic wakes (`WAKE_OPPORTUNITY`) skip button/sleep ticks and preserve `next_poll_at` |
+| Wi-Fi STA, TCP/UDP & mDNS ([src/wifi.rs](src/wifi.rs#L139-L600)) | `WifiController` connects STA; `embassy-net` obtains DHCPv4; `DiscoveryPublisherState` binds mDNS | `conn_fut` transitions `WifiPowerPolicy` on USB/activity/grace; `server_fut` serves TCP (when UDP idle) or UDP datagrams and publishes mDNS via move-only `PublishToken` | Disconnect triggers 5 s reconnect loop. TCP accept rejected if `udp_session.is_busy()`. mDNS RX paused while `udp_cfg_writer.is_active()` (shared `config_scratch`). mDNS TX bounded to 50 ms; failed encode/send keeps dirty state for backoff retry |
+
+## Invariants, Evidence, and Gaps
+
+| Invariant | Enforcement | Evidence / Gap |
+| --- | --- | --- |
+| Inactive config rollback slot and OTA rollback slot are never erased before the newly booted image/config is confirmed | `X4ConfigPersistence::committed_new_config` guards `confirm_advertising_healthy`/`on_ble_offline` ([src/app.rs](src/app.rs#L431-L479)); `EspOtaSink::begin` rejects `PendingVerify`/`New` ([src/ota.rs](src/ota.rs#L179-L194)) | Core state machines tested in [`crates/od-device/src/storage.rs`](../../crates/od-device/src/storage.rs), [`crates/od-device/src/ota.rs`](../../crates/od-device/src/ota.rs), and [`crates/od-device-ble/src/offline_erase.rs`](../../crates/od-device-ble/src/offline_erase.rs); **gap**: board wiring verified on hardware only |
+| Exclusive ownership of physical EPD sink and OTA slot across BLE and Wi-Fi | `SharedDisplayPool`/`LeasedDisplaySink` ([src/app.rs](src/app.rs#L1173-L1178)) and `OTA_SLOT` (`LocalExclusiveOwner`/`LocalOwnerLease`, [src/ota.rs](src/ota.rs#L19-L26)) | RAII lease semantics tested/proved in [`crates/od-device/src/lease.rs`](../../crates/od-device/src/lease.rs); **gap**: `SingleCoreOwner` `unsafe impl Sync` relies on single-core cooperative executor with no ISR access |
+| Large buffers stay off async task stacks | `EPD_STAGE` (4 KiB), `ACTIVE_CONFIG_BUF` (4 KiB), `SERVER_BUFS` (~15 KiB) initialized in place via `StaticCell::uninit()` ([src/main.rs](src/main.rs#L676-L685), [src/app.rs](src/app.rs#L648-L657), [src/wifi.rs](src/wifi.rs#L244-L265)) | Verified via `cargo xtask check-stacks` and `unsafe` zero-init of `[u8; N]` arrays |
+| No pairing key material emitted in boot logs | `format_boot_qr_url(..., None, ...)` logs only `key_on_screen` bool ([src/app.rs](src/app.rs#L1127-L1142)) | Code inspection; physical screen still receives `boot_key` when `SHOW_KEY_ON_SCREEN` is configured |
+| `EspOtaSink` and `EspFlashRegion` do not corrupt concurrent flash ops despite `FLASH::steal()` | Single-core cooperative executor; neither holds flash across `.await` ([src/ota.rs](src/ota.rs#L33-L250)) | **Gap**: enforced by discipline and inspection, not by a shared flash mutex type |
+| Mutually exclusive experimental sleep/leakage features fail at compile time | `compile_error!` guards ([src/sleep_diagnostics.rs](src/sleep_diagnostics.rs#L1-L32)) | Compile-time enforced across feature combinations |
+| Wi-Fi power-save, mDNS discovery publication, and UDP/TCP session invariants | Delegated to `WifiPowerPolicy`, `DiscoveryPublisherState`, `UdpSession`, `serve_tcp_connection` ([src/wifi.rs](src/wifi.rs#L140-L595)) | Unit/integration tests and Kani proofs in [`crates/od-device-net/src/wifi_power.rs`](../../crates/od-device-net/src/wifi_power.rs) and [`crates/od-device-net/src/discovery_state.rs`](../../crates/od-device-net/src/discovery_state.rs); **gap**: no host tests in `od-device-xteink-x4` itself |
