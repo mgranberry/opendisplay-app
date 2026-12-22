@@ -918,6 +918,34 @@ pub enum AuthOutcome {
     Failed(String),
 }
 
+/// Distinct newtype IDs prevent mixing `WriteId` and `ConnectionGeneration`
+/// at compile time (`OD-164`):
+///
+/// ```
+/// use od_host::coordinator::types::{
+///     ConnectionGeneration, ConnectionHandle, CoordinatorEvent, DeviceId, WriteId,
+/// };
+///
+/// let _ok = CoordinatorEvent::WriteCompleted {
+///     device_id: DeviceId(1),
+///     handle: ConnectionHandle(2),
+///     generation: ConnectionGeneration(3),
+///     write_id: WriteId(4),
+/// };
+/// ```
+///
+/// ```compile_fail
+/// use od_host::coordinator::types::{
+///     ConnectionHandle, CoordinatorEvent, DeviceId, WriteId,
+/// };
+///
+/// let _bad = CoordinatorEvent::WriteCompleted {
+///     device_id: DeviceId(1),
+///     handle: ConnectionHandle(2),
+///     generation: WriteId(4), // wrong ID type
+///     write_id: WriteId(4),
+/// };
+/// ```
 #[derive(Clone, Debug)]
 pub enum CoordinatorEvent {
     Connected {
