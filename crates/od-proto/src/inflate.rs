@@ -545,13 +545,16 @@ fn build_litlen_table(lengths: &[u8], out: &mut LitLenTable) -> Result<(), Infla
         sum += out.counts[b];
     }
 
-    for (sym, &len) in lengths.iter().enumerate() {
+    let mut sym = 0usize;
+    while sym < lengths.len() {
+        let len = lengths[sym];
         if len > 0 {
             let b = usize::from(len);
             let off = usize::from(offsets[b]);
             out.symbols[off] = sym as u16;
             offsets[b] += 1;
         }
+        sym += 1;
     }
 
     #[cfg(feature = "inflate-wide-lut")]
@@ -585,13 +588,16 @@ fn build_dist_table(lengths: &[u8], out: &mut DistTable) -> Result<(), InflateEr
         sum += out.counts[b];
     }
 
-    for (sym, &len) in lengths.iter().enumerate() {
+    let mut sym = 0usize;
+    while sym < lengths.len() {
+        let len = lengths[sym];
         if len > 0 {
             let b = usize::from(len);
             let off = usize::from(offsets[b]);
             out.symbols[off] = sym as u8;
             offsets[b] += 1;
         }
+        sym += 1;
     }
 
     #[cfg(feature = "inflate-wide-lut")]
@@ -618,13 +624,16 @@ fn build_cl_table(lengths: &[u8; NUM_CL_SYMS]) -> Result<ClTable, InflateError> 
         sum += counts[b];
     }
     let mut symbols = [0u8; NUM_CL_SYMS];
-    for (sym, &len) in lengths.iter().enumerate() {
+    let mut sym = 0usize;
+    while sym < lengths.len() {
+        let len = lengths[sym];
         if len > 0 {
             let b = usize::from(len);
             let off = usize::from(offsets[b]);
             symbols[off] = sym as u8;
             offsets[b] += 1;
         }
+        sym += 1;
     }
     Ok(ClTable { counts, symbols })
 }
@@ -2516,6 +2525,8 @@ mod kani_proofs {
     fn prove_stored_block_split_mid_payload_round_trip() {
         let payload: [u8; 6] = kani::any();
         verify_stored_split::<3>(payload);
+        kani::cover!(payload[0] == 0 && payload[5] == 0);
+        kani::cover!(payload[0] != payload[5]);
     }
 
     /// Prove that a valid `BFINAL=1, BTYPE=00` stored block over symbolic `[u8; 6]`
@@ -2525,6 +2536,8 @@ mod kani_proofs {
     fn prove_stored_block_split_mid_trailer_round_trip() {
         let payload: [u8; 6] = kani::any();
         verify_stored_split::<8>(payload);
+        kani::cover!(payload[0] == 0 && payload[5] == 0);
+        kani::cover!(payload[0] != payload[5]);
     }
 
     /// Prove that any stored block (`BTYPE=00`) with `LEN != !NLEN` fails closed
@@ -2548,6 +2561,9 @@ mod kani_proofs {
         let res = inf.push_chunk(&[len_le[0], len_le[1], nlen_le[0], nlen_le[1]], &mut out);
         assert!(matches!(res, Err(InflateError::CorruptStream)));
         assert!(inf.phase == Phase::Uninitialized);
+        kani::cover!(len == 0 && nlen == 0);
+        kani::cover!(len == u16::MAX && nlen == u16::MAX);
+        kani::cover!(len != 0 && nlen == ((!len) ^ 1));
     }
 
     /// Prove that reserved `BTYPE == 0b11` after a valid zlib header is unconditionally
@@ -2657,18 +2673,24 @@ mod kani_proofs {
         let raw: [u8; 2] = kani::any();
         let mut input: &[u8] = &raw;
         let mut bits = BitReader::new();
-        let _ = decode_litlen_from_table(&FIXED_LITLEN, &mut bits, &mut input);
+        let litlen_res = decode_litlen_from_table(&FIXED_LITLEN, &mut bits, &mut input);
         assert!(input.len() <= 2);
 
         let mut short: &[u8] = &raw[..1];
         let mut bits_short = BitReader::new();
-        let _ = decode_litlen_from_table(&FIXED_LITLEN, &mut bits_short, &mut short);
+        let short_res = decode_litlen_from_table(&FIXED_LITLEN, &mut bits_short, &mut short);
         assert!(short.len() <= 1);
 
         let mut input2: &[u8] = &raw;
         let mut bits2 = BitReader::new();
-        let _ = decode_dist_from_table(&FIXED_DIST, &mut bits2, &mut input2);
+        let dist_res = decode_dist_from_table(&FIXED_DIST, &mut bits2, &mut input2);
         assert!(input2.len() <= 2);
+
+        kani::cover!(matches!(litlen_res, Ok(Some(LitLenToken::Eob))));
+        kani::cover!(matches!(litlen_res, Err(InflateError::CorruptStream)));
+        kani::cover!(matches!(short_res, Ok(None)));
+        kani::cover!(matches!(dist_res, Ok(Some(_))));
+        kani::cover!(matches!(dist_res, Err(InflateError::CorruptStream)));
     }
 
     /// Prove that `validate_tree_lengths` never panics or overflows on arbitrary
@@ -2695,5 +2717,7 @@ mod kani_proofs {
         let chunked = adler32_update_chunked(1, 0, &data);
         let bytewise = adler32_update_bytewise(1, 0, &data);
         assert!(chunked == bytewise);
+        kani::cover!(data[0] == 0 && data[17] == 0);
+        kani::cover!(data[0] == 0xFF && data[17] == 0xFF);
     }
 }

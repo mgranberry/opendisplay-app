@@ -145,7 +145,8 @@ impl<'a> WireStage<'a> {
 ///
 /// Fields are private so callers cannot forge a `StagedSack` or bypass
 /// [`PreparedReply`] / [`ReplyProtection`] egress sealing in `gatt_reply`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use = "seal and notify a StagedSack via as_prepared() and mark_sack_sent()"]
+#[derive(Debug, PartialEq, Eq)]
 pub struct StagedSack {
     len: usize,
     protection: ReplyProtection,
@@ -185,7 +186,7 @@ impl StagedSack {
 }
 
 /// Outcome of admitting one incoming BLE packet during `DisplaySink::begin_frame()`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum StagedRxAction {
     /// Protected, non-sequential, or non-pipe frame parked until `begin_frame()` completes
     /// so it replays through the full `ConnectionSecurity::handle_ingress` path.
@@ -475,10 +476,16 @@ mod kani_proofs {
                     && pb[2] == frame0[2]
                     && pb[3] == frame0[3]
             );
+            kani::cover!(matches!(protection, ReplyProtection::V1(_)));
+            kani::cover!(matches!(protection, ReplyProtection::Sec2));
+            kani::cover!(matches!(action, StagedRxAction::Parked));
             return;
         }
 
-        let is_expected = u32::from(op) == wire::CMD_PIPE_WRITE_DATA && seq == start_seq;
+        // Independent pinned wire opcode for CMD_PIPE_WRITE_DATA (0x0081).
+        const EXPECTED_PIPE_DATA_OP: u8 = 0x81;
+        let is_expected = op == EXPECTED_PIPE_DATA_OP && seq == start_seq;
+        kani::cover!(matches!(protection, ReplyProtection::Plain));
         if is_expected {
             assert!(rx.next_seq == start_seq.wrapping_add(1));
             assert!(rx.staged_count == 1);
@@ -491,16 +498,20 @@ mod kani_proofs {
                 };
                 assert!(sack.len() == 7);
                 assert!(sack.protection() == ReplyProtection::Plain);
+                kani::cover!(sack.len() == 7 && sack.protection() == ReplyProtection::Plain);
                 if mark_sent {
                     rx.mark_sack_sent();
                     assert!(rx.acked_count == 1);
                     assert!(rx.since_ack == 0);
                     assert!(rx.is_already_acked(true, 0));
                     assert!(!rx.is_already_acked(false, 0));
+                    kani::cover!(rx.acked_count == 1 && rx.since_ack == 0);
                 }
             } else {
                 assert!(matches!(action, StagedRxAction::Staged));
+                kani::cover!(matches!(action, StagedRxAction::Staged));
             }
+            kani::cover!(start_seq == u8::MAX && rx.next_seq == 0);
             let mut cursor = 0usize;
             let Some(replayed0) = rx.next_frame(&mut cursor) else {
                 panic!("staged frame 0 preserved");
@@ -515,6 +526,7 @@ mod kani_proofs {
             assert!(rx.next_frame(&mut cursor).is_none());
         } else {
             assert!(matches!(action, StagedRxAction::Parked));
+            kani::cover!(matches!(action, StagedRxAction::Parked));
             assert!(rx.next_seq == start_seq);
             assert!(rx.staged_count == 0);
             assert!(rx.since_ack == 0);

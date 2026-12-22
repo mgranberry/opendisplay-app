@@ -261,6 +261,7 @@ impl<T> SendRequest<T> {
 /// Single-use, move-only ticket minted before off-lock image preparation and
 /// consumed by [`DeviceCache::publish_if_current`] or
 /// [`PreparedFrameCache::publish_if_current`].
+#[must_use = "consume a PreparationTicket via publish_if_current to commit prepared data"]
 #[derive(Debug)]
 pub struct PreparationTicket {
     job_id: u64,

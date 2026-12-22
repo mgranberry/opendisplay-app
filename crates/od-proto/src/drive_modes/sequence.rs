@@ -265,6 +265,31 @@ impl FillSpec {
 ///     }
 /// }
 /// ```
+///
+/// Compiling twin: handling every [`FlexSeqStep`] variant compiles cleanly:
+///
+/// ```
+/// use od_proto::drive_modes::sequence::{FlexSeqCursor, FlexSeqStep};
+/// let mut cur = FlexSeqCursor::new(&[0x00, 0x01]);
+/// let step = cur.next_step().unwrap().unwrap();
+/// let is_busy = match step {
+///     FlexSeqStep::Busy => true,
+///     FlexSeqStep::Command { .. }
+///     | FlexSeqStep::Subst(_)
+///     | FlexSeqStep::Image
+///     | FlexSeqStep::Lut
+///     | FlexSeqStep::DelayMs(_)
+///     | FlexSeqStep::SetPin { .. }
+///     | FlexSeqStep::ImageSlice { .. }
+///     | FlexSeqStep::CsSelect(_)
+///     | FlexSeqStep::ReadScratch { .. }
+///     | FlexSeqStep::WriteScratch { .. }
+///     | FlexSeqStep::LutSlice { .. }
+///     | FlexSeqStep::Window(_)
+///     | FlexSeqStep::Fill(_) => false,
+/// };
+/// assert!(is_busy);
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FlexSeqStep<'a> {
     /// Normal SPI command byte followed by zero or more data bytes.
@@ -315,6 +340,17 @@ pub struct SequenceSummary {
 /// ```compile_fail
 /// use od_proto::drive_modes::sequence::FlexSeqCursor;
 /// let _ = FlexSeqCursor { bytes: &[], pos: 0 };
+/// ```
+///
+/// Compiling twin: construct a cursor through [`FlexSeqCursor::new`]:
+///
+/// ```
+/// use od_proto::drive_modes::sequence::{FlexSeqCursor, FlexSeqStep};
+/// let mut cur = FlexSeqCursor::new(&[0x00, 0x01]);
+/// assert_eq!(cur.position(), 0);
+/// assert_eq!(cur.next_step(), Ok(Some(FlexSeqStep::Busy)));
+/// assert_eq!(cur.position(), 2);
+/// assert_eq!(cur.next_step(), Ok(None));
 /// ```
 #[derive(Clone, Copy, Debug)]
 pub struct FlexSeqCursor<'a> {
@@ -795,7 +831,8 @@ mod kani_proofs {
     fn proof_flex_seq_cursor_step_monotonic_on_32b() {
         let raw: [u8; 32] = kani::any();
         let mut cursor = FlexSeqCursor::new(&raw);
-        match cursor.next_step() {
+        let res = cursor.next_step();
+        match res {
             Ok(None) => {
                 assert!(cursor.position() == raw.len());
             }
@@ -807,8 +844,9 @@ mod kani_proofs {
                 assert!(cursor.position() == 0);
             }
         }
-        kani::cover!(cursor.position() >= 2);
-        kani::cover!(cursor.position() == 0);
+        kani::cover!(matches!(res, Ok(None)));
+        kani::cover!(matches!(res, Ok(Some(_))) && cursor.position() >= 2);
+        kani::cover!(res.is_err() && cursor.position() == 0);
     }
 
     /// Prove `summarize_sequence` and `scan_drive_sequence` (both backed by
@@ -844,7 +882,17 @@ mod kani_proofs {
         let win_seq = [0x00, 0x0c, 0x01, win_kind, win_val, 0x00, 0x03];
         let win_summary = summarize_sequence(&win_seq);
         let win_features = scan_drive_sequence(&win_seq);
-        if is_valid_window_pair(win_kind, win_val) {
+        // Independent wire-bitmask specification for Window pairs:
+        // - kind == 0 (literal): any value byte is valid
+        // - kind == 1 (geometry): reserved bits 7..=6 (0xC0) must be 0, and
+        //   mirror bit 4 (0x10) is forbidden for width/height selectors (6..=7)
+        // - any other kind: invalid
+        let expected_valid = match win_kind {
+            0 => true,
+            1 => (win_val & 0xC0) == 0 && !((win_val & 0x10) != 0 && (win_val & 0x07) >= 6),
+            _ => false,
+        };
+        if expected_valid {
             let Ok(s) = win_summary else {
                 panic!("valid window+image sequence must summarize");
             };
@@ -866,13 +914,19 @@ mod kani_proofs {
         const MAX_KNOWN_ESCAPE: u8 = 13;
 
         let esc: u8 = kani::any();
+        let mut rejected_unknown = false;
         if esc > MAX_KNOWN_ESCAPE {
             let buf = [0x00, esc, 0x01, 0x00, 0x00, 0x00];
             let mut cur = FlexSeqCursor::new(&buf);
             let res = cur.next_step();
             assert!(res == Err(FlexSeqError::UnknownEscape(esc)));
             assert!(cur.position() == 0);
+            rejected_unknown = true;
         }
+        kani::cover!(rejected_unknown);
+        kani::cover!(esc == MAX_KNOWN_ESCAPE + 1);
+        kani::cover!(esc == u8::MAX);
+        kani::cover!(esc <= MAX_KNOWN_ESCAPE);
 
         // Fixed-length multi-byte escapes must reject 1-byte-short inputs without advancing.
         // Delay (0x05) = 4 B, SetPin (0x06) = 4 B, ImageSlice (0x07) = 4 B,
