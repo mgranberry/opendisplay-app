@@ -1,0 +1,358 @@
+//! Host-side FW 3.x SEC2 (`0x0054` status + `0x0056` P-256 ECDH + SECTION 10
+//! AES-CCM record layer) client session and [`AsyncTransport`] wrapper.
+//!
+//! Used by the `od` CLI (`info`, `upload`, `config`, `ota`) when
+//! `--encryption-key <HEX32>` or `OD_ENCRYPTION_KEY` is provided.
+
+mod fence;
+mod transport;
+
+#[cfg(test)]
+mod regression;
+
+use std::io::Read as _;
+
+use od_crypto_rust::handshake::{
+    encode_sec2_fragments, Sec2AuthClient, Sec2Reassembler, SEC2_FRAG_HDR_LEN, SEC2_MAX_BODY_LEN,
+};
+use od_crypto_rust::sec2::ecdh::EphemeralKeyPair;
+use od_crypto_rust::sec2::UID_LEN;
+use od_crypto_rust::{ccm_open_in_place, ccm_seal_in_place, RandomSource, SoftwareAes128};
+pub use od_proto::crypto::is_always_plaintext_opcode;
+use od_proto::crypto::{
+    classify_sec2_d2h_frame, open_sec2_d2h_with, seal_sec2_h2d_with, CryptoOpenError,
+    Sec2D2hFrameClass, Sec2RecordError, CRYPTO_KEY_LEN,
+};
+use od_proto::generated::wire_constants as wire;
+
+pub use transport::Sec2AsyncTransport;
+
+#[cfg(test)]
+use crate::coordinator::types::{CoordinatorEffect, CoordinatorEvent, WriteId};
+#[cfg(test)]
+use crate::update::AsyncTransport;
+
+/// Per-frame H->D SEC2 sealing overhead (`2B opcode + 4B ctr + 12B tag`).
+pub const SEC2_H2D_OVERHEAD: usize = wire::OD_SEC2_SEALED_OVERHEAD_H2D as usize;
+
+/// Pure ASCII-hex byte-array decoder (`A18`, panic-free and Kani-provable).
+pub(crate) fn decode_hex_key_bytes(bytes: &[u8]) -> Result<[u8; CRYPTO_KEY_LEN], usize> {
+    let mut i = 0;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_hexdigit() {
+            return Err(i);
+        }
+        i += 1;
+    }
+    if bytes.len() != CRYPTO_KEY_LEN * 2 {
+        return Err(bytes.len());
+    }
+    let hex_val = |b: u8| -> u8 {
+        match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            b'A'..=b'F' => b - b'A' + 10,
+            _ => unreachable!("validated ascii hexdigit"),
+        }
+    };
+    let mut key = [0u8; CRYPTO_KEY_LEN];
+    let (pairs, _) = bytes.as_chunks::<2>();
+    let mut j = 0;
+    while j < CRYPTO_KEY_LEN {
+        key[j] = (hex_val(pairs[j][0]) << 4) | hex_val(pairs[j][1]);
+        j += 1;
+    }
+    Ok(key)
+}
+
+/// Parses a 32-hex-character (16-byte) encryption key, allowing optional `0x` prefix.
+///
+/// Validates ASCII hex bytes without slicing on UTF-8 boundaries (`A18`) and
+/// never echoes supplied key material in error messages.
+pub fn parse_encryption_key_hex(input: &str) -> Result<[u8; CRYPTO_KEY_LEN], String> {
+    let trimmed = input.trim();
+    let hex = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    let bytes = hex.as_bytes();
+    decode_hex_key_bytes(bytes).map_err(|pos| {
+        if pos < bytes.len() {
+            format!("invalid non-hex character at byte offset {pos} in encryption key")
+        } else {
+            format!(
+                "encryption key must be {} hex characters (16 bytes), got {}",
+                CRYPTO_KEY_LEN * 2,
+                bytes.len()
+            )
+        }
+    })
+}
+
+/// OS CSPRNG backed by `/dev/urandom` (fails closed if unreadable).
+pub struct OsRandomSource;
+
+impl RandomSource for OsRandomSource {
+    type Error = String;
+
+    fn fill_random(&mut self, dest: &mut [u8]) -> Result<(), Self::Error> {
+        let mut f = std::fs::File::open("/dev/urandom")
+            .map_err(|e| format!("failed to open /dev/urandom: {e}"))?;
+        f.read_exact(dest)
+            .map_err(|e| format!("failed to read OS randomness: {e}"))
+    }
+}
+
+/// Active per-connection SEC2 SECTION 10 record-layer state (zeroized on drop).
+pub struct Sec2ClientSession {
+    k_h2d: [u8; CRYPTO_KEY_LEN],
+    k_d2h: [u8; CRYPTO_KEY_LEN],
+    tx_counter: u32,
+    rx_counter: u32,
+}
+
+impl Drop for Sec2ClientSession {
+    fn drop(&mut self) {
+        self.k_h2d.fill(0);
+        self.k_d2h.fill(0);
+        self.tx_counter = 0;
+        self.rx_counter = 0;
+    }
+}
+
+impl Sec2ClientSession {
+    pub fn new(k_h2d: [u8; CRYPTO_KEY_LEN], k_d2h: [u8; CRYPTO_KEY_LEN]) -> Self {
+        Self {
+            k_h2d,
+            k_d2h,
+            tx_counter: 0,
+            rx_counter: 0,
+        }
+    }
+
+    /// Seals an outgoing H->D command frame (`[cmd_hi, cmd_lo, payload...]`),
+    /// leaving always-plaintext opcodes untouched.
+    pub fn seal_h2d(&mut self, frame: &[u8]) -> Result<Vec<u8>, String> {
+        if frame.len() < 2 {
+            return Ok(frame.to_vec());
+        }
+        let opcode = u16::from_be_bytes([frame[0], frame[1]]);
+        if is_always_plaintext_opcode(opcode) {
+            return Ok(frame.to_vec());
+        }
+        let total_len = frame
+            .len()
+            .checked_add(SEC2_H2D_OVERHEAD - 2)
+            .ok_or_else(|| "SEC2 frame length overflow".to_string())?;
+        let mut out = vec![0u8; total_len];
+        let k_h2d = &self.k_h2d;
+        let written =
+            seal_sec2_h2d_with(frame, &mut out, &mut self.tx_counter, |n, aad, buf, tag| {
+                ccm_seal_in_place(&SoftwareAes128, k_h2d, n, aad, buf, tag)
+            })
+            .map_err(|err| match err {
+                Sec2RecordError::ReplayCounter => "SEC2 TX counter exhausted".to_string(),
+                Sec2RecordError::InvalidFrame => "invalid H->D frame for SEC2 seal".to_string(),
+                Sec2RecordError::Backend(e) => format!("SEC2 seal failed: {e:?}"),
+                Sec2RecordError::AuthenticationFailed => {
+                    "SEC2 seal authentication error".to_string()
+                }
+            })?;
+        out.truncate(written);
+        Ok(out)
+    }
+
+    /// Opens an incoming D->H frame inside an active SEC2 session (`A17`) using
+    /// `od_proto::crypto::{classify_sec2_d2h_frame, open_sec2_d2h_with}` as SSOT.
+    pub fn open_d2h(&mut self, frame: &[u8]) -> Result<Vec<u8>, String> {
+        match classify_sec2_d2h_frame(frame) {
+            Sec2D2hFrameClass::Sealed { payload_len, .. } => {
+                let mut plain = vec![0u8; payload_len];
+                let k_d2h = &self.k_d2h;
+                let written = open_sec2_d2h_with(
+                    frame,
+                    &mut plain,
+                    &mut self.rx_counter,
+                    |n, aad, buf, tag| {
+                        ccm_open_in_place(&SoftwareAes128, k_d2h, n, aad, buf, tag)
+                            .map_err(|_| CryptoOpenError::<()>::AuthenticationFailed)
+                    },
+                )
+                .map_err(|err| match err {
+                    Sec2RecordError::ReplayCounter => {
+                        format!("SEC2 replay/invalid counter (last={})", self.rx_counter)
+                    }
+                    Sec2RecordError::AuthenticationFailed => {
+                        "SEC2 D->H integrity verification failed".to_string()
+                    }
+                    Sec2RecordError::InvalidFrame | Sec2RecordError::Backend(()) => {
+                        "invalid SEC2 D->H frame".to_string()
+                    }
+                })?;
+                plain.truncate(written);
+                Ok(plain)
+            }
+            Sec2D2hFrameClass::TruncatedSealed => Err(format!(
+                "truncated SEC2 sealed frame ({} B < {} B)",
+                frame.len(),
+                wire::OD_SEC2_SEALED_OVERHEAD_D2H
+            )),
+            Sec2D2hFrameClass::AllowedPlaintext => Ok(frame.to_vec()),
+            Sec2D2hFrameClass::UnexpectedUnsealed => Err(format!(
+                "unexpected unsealed D->H frame ({} B) inside active SEC2 session",
+                frame.len()
+            )),
+        }
+    }
+}
+
+/// Minimal frame send/receive link used by [`sec2_authenticate_async`].
+#[allow(async_fn_in_trait)]
+pub trait Sec2FrameLink {
+    async fn send_frame(&mut self, frame: &[u8]) -> Result<(), String>;
+    async fn recv_frame(&mut self) -> Result<Vec<u8>, String>;
+}
+
+/// Runs `CMD_SEC_STATUS` (`0x0054`) and, if the device is claimed, completes a
+/// live P-256 ECDH `CMD_SEC_AUTH` (`0x0056` HELLO/FINISH) handshake.
+///
+/// Returns `Ok(None)` when the device reports `UNCLAIMED` (open).
+pub async fn sec2_authenticate_async<L: Sec2FrameLink>(
+    key: &[u8; CRYPTO_KEY_LEN],
+    frag_max: usize,
+    link: &mut L,
+) -> Result<Option<Sec2ClientSession>, String> {
+    let frag_cap = frag_max.clamp(20, SEC2_FRAG_HDR_LEN + SEC2_MAX_BODY_LEN);
+
+    // 1. Query CMD_SEC_STATUS (0x0054).
+    link.send_frame(&[0x00, wire::CMD_SEC_STATUS as u8]).await?;
+    let status = link.recv_frame().await?;
+    if status.len() < wire::OD_SEC2_STATUS_LEN as usize
+        || status[0] != wire::RESP_ACK as u8
+        || status[1] != wire::CMD_SEC_STATUS as u8
+    {
+        return Err(format!(
+            "unexpected CMD_SEC_STATUS reply ({} B): {:02x?}",
+            status.len(),
+            &status[..status.len().min(8)]
+        ));
+    }
+    let state = u32::from(status[3]);
+    if state == wire::OD_SEC2_STATE_UNCLAIMED {
+        return Ok(None);
+    }
+    if state == wire::OD_SEC2_STATE_LOCKED {
+        return Err("device is locked out; factory reset required".into());
+    }
+    if state != wire::OD_SEC2_STATE_CLAIMED {
+        return Err(format!("device is not claimed (sec_status state={state})"));
+    }
+    let uid: [u8; UID_LEN] = status[7..15].try_into().expect("8-byte uid");
+
+    // 2. Generate ephemeral P-256 keypair + 16-byte client nonce.
+    let mut rng = OsRandomSource;
+    let kp = EphemeralKeyPair::generate(&mut rng)
+        .map_err(|e| format!("ECDH keypair generation failed: {e:?}"))?;
+    let mut nc = [0u8; 16];
+    rng.fill_random(&mut nc)?;
+    let mut cli = Sec2AuthClient::new(uid, key, kp.public_xy(), nc);
+
+    // 3. Send HELLO fragments and reassemble HELLO reply.
+    let mut body_buf = [0u8; SEC2_MAX_BODY_LEN];
+    let hello_len = cli
+        .encode_hello_body(frag_cap as u8, &mut body_buf)
+        .map_err(|e| format!("encode SEC2 HELLO failed: {e:?}"))?;
+    let mut hello_frags = Vec::new();
+    encode_sec2_fragments(
+        wire::CMD_SEC_AUTH as u8,
+        wire::OD_SEC2_AUTH_HELLO as u8,
+        &body_buf[..hello_len],
+        frag_cap,
+        |f| {
+            hello_frags.push(f.to_vec());
+            Ok::<(), ()>(())
+        },
+    )
+    .map_err(|e| format!("fragment SEC2 HELLO failed: {e:?}"))?;
+    for f in &hello_frags {
+        link.send_frame(f).await?;
+    }
+    let hello_reply = recv_sec2_message(link, wire::CMD_SEC_AUTH as u8).await?;
+
+    // 4. Derive session keys, send FINISH fragments, and verify device proof.
+    let finish_len = cli
+        .handle_hello_reply(&hello_reply, |peer| kp.agree(peer), &mut body_buf)
+        .map_err(|e| format!("SEC2 HELLO verification failed: {e:?}"))?;
+    let mut finish_frags = Vec::new();
+    encode_sec2_fragments(
+        wire::CMD_SEC_AUTH as u8,
+        wire::OD_SEC2_AUTH_FINISH as u8,
+        &body_buf[..finish_len],
+        frag_cap,
+        |f| {
+            finish_frags.push(f.to_vec());
+            Ok::<(), ()>(())
+        },
+    )
+    .map_err(|e| format!("fragment SEC2 FINISH failed: {e:?}"))?;
+    for f in &finish_frags {
+        link.send_frame(f).await?;
+    }
+    let finish_reply = recv_sec2_message(link, wire::CMD_SEC_AUTH as u8).await?;
+    let auth = cli
+        .handle_finish_reply::<()>(&finish_reply)
+        .map_err(|e| format!("SEC2 FINISH mutual-auth failed (wrong key?): {e:?}"))?;
+
+    Ok(Some(Sec2ClientSession::new(
+        auth.session_keys.k_h2d,
+        auth.session_keys.k_d2h,
+    )))
+}
+
+async fn recv_sec2_message<L: Sec2FrameLink>(
+    link: &mut L,
+    expected_cmd_lo: u8,
+) -> Result<Vec<u8>, String> {
+    let mut reasm = Sec2Reassembler::new();
+    loop {
+        let frame = link.recv_frame().await?;
+        if frame.len() >= 2 && frame[0] == wire::RESP_NACK as u8 && frame[1] == expected_cmd_lo {
+            let code = frame.get(2).copied().unwrap_or(0);
+            return Err(format!(
+                "device rejected SEC2 command 0x{expected_cmd_lo:02x} with error 0x{code:02x}"
+            ));
+        }
+        match reasm.push(&frame) {
+            Ok(Some(msg)) => return Ok(msg.body.to_vec()),
+            Ok(None) => continue,
+            Err(e) => return Err(format!("malformed SEC2 reply fragment: {e:?}")),
+        }
+    }
+}
+
+#[cfg(kani)]
+mod kani_hex_proofs {
+    use super::*;
+
+    fn check_decode_fixed<const N: usize>() {
+        let buf: [u8; N] = kani::any();
+        let res = decode_hex_key_bytes(&buf);
+        let mut all_hex = true;
+        let mut i = 0;
+        while i < N {
+            if !buf[i].is_ascii_hexdigit() {
+                all_hex = false;
+            }
+            i += 1;
+        }
+        assert!(res.is_ok() == (N == 32 && all_hex));
+    }
+
+    #[kani::proof]
+    fn proof_od29_a18_decode_hex_key_bytes_total_and_exact() {
+        check_decode_fixed::<32>();
+        check_decode_fixed::<31>();
+        check_decode_fixed::<33>();
+        check_decode_fixed::<0>();
+    }
+}

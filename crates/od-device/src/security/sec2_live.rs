@@ -11,7 +11,7 @@ use od_crypto_rust::handshake::{
 use od_crypto_rust::sec2::ecdh::EphemeralKeyPair;
 use od_crypto_rust::sec2::{POINT_LEN, UID_LEN};
 use od_crypto_rust::{ccm_open_in_place, ccm_seal_in_place, RandomSource, RustCryptoBackend};
-use od_proto::crypto::{sec2_nonce, CryptoOpenError, CRYPTO_KEY_LEN, CRYPTO_TAG_LEN};
+use od_proto::crypto::{open_sec2_h2d_with, seal_sec2_d2h_with, Sec2RecordError, CRYPTO_KEY_LEN};
 use od_proto::generated::wire_constants as wire;
 
 use super::sec2_dispatch::{
@@ -306,8 +306,8 @@ impl LiveSec2Session {
         self.bad_tags = 0;
     }
 
-    /// Unwraps an incoming SEC2 H->D sealed application record (`SECTION 10`):
-    /// `[cmd_hi][cmd_lo][ctr:4 LE][C][T:12]`, `aad = [0x02, cmd_hi, cmd_lo]`.
+    /// Unwraps an incoming SEC2 H->D sealed application record (`SECTION 10`)
+    /// via `od_proto::crypto::open_sec2_h2d_with`.
     pub fn open_record(
         &mut self,
         aes: &dyn BlockCipher128,
@@ -324,51 +324,21 @@ impl LiveSec2Session {
         if is_always_plaintext_opcode(opcode) {
             return Sec2UnwrapOutcome::Plaintext;
         }
-        let overhead = wire::OD_SEC2_SEALED_OVERHEAD_H2D as usize;
-        if frame.len() < overhead {
-            return Sec2UnwrapOutcome::Rejected {
-                code: wire::OD_SEC_NACK_RECORD as u8,
-                teardown: false,
-            };
-        }
-        let ctr = u32::from_le_bytes([frame[2], frame[3], frame[4], frame[5]]);
-        if ctr == 0 || ctr == u32::MAX || ctr <= self.rx_counter {
-            return Sec2UnwrapOutcome::Rejected {
+        match open_sec2_h2d_with(
+            frame,
+            plain_out,
+            &mut self.rx_counter,
+            |n, aad, buf, tag| ccm_open_in_place(&aes, &k_h2d, n, aad, buf, tag),
+        ) {
+            Ok(plain_len) => {
+                self.bad_tags = 0;
+                Sec2UnwrapOutcome::Decrypted { plain_len }
+            }
+            Err(Sec2RecordError::ReplayCounter) => Sec2UnwrapOutcome::Rejected {
                 code: wire::OD_SEC_NACK_REPLAY as u8,
                 teardown: false,
-            };
-        }
-        let payload_len = frame.len() - overhead;
-        if 2 + payload_len > plain_out.len() {
-            return Sec2UnwrapOutcome::Rejected {
-                code: wire::OD_SEC_NACK_RECORD as u8,
-                teardown: false,
-            };
-        }
-        plain_out[0] = frame[0];
-        plain_out[1] = frame[1];
-        plain_out[2..2 + payload_len].copy_from_slice(&frame[6..6 + payload_len]);
-        let tag: [u8; CRYPTO_TAG_LEN] = frame[frame.len() - CRYPTO_TAG_LEN..]
-            .try_into()
-            .expect("12-byte tag");
-        let nonce = sec2_nonce(false, ctr);
-        let aad = [wire::OD_SEC2_VERSION as u8, frame[0], frame[1]];
-        match ccm_open_in_place(
-            &aes,
-            &k_h2d,
-            &nonce,
-            &aad,
-            &mut plain_out[2..2 + payload_len],
-            &tag,
-        ) {
-            Ok(()) => {
-                self.rx_counter = ctr;
-                self.bad_tags = 0;
-                Sec2UnwrapOutcome::Decrypted {
-                    plain_len: 2 + payload_len,
-                }
-            }
-            Err(CryptoOpenError::AuthenticationFailed) => {
+            },
+            Err(Sec2RecordError::AuthenticationFailed) => {
                 self.bad_tags = self.bad_tags.saturating_add(1);
                 let teardown = self.bad_tags >= 3;
                 if teardown {
@@ -379,15 +349,17 @@ impl LiveSec2Session {
                     teardown,
                 }
             }
-            Err(CryptoOpenError::Backend(_)) => Sec2UnwrapOutcome::Rejected {
-                code: wire::OD_SEC_NACK_RECORD as u8,
-                teardown: false,
-            },
+            Err(Sec2RecordError::InvalidFrame | Sec2RecordError::Backend(_)) => {
+                Sec2UnwrapOutcome::Rejected {
+                    code: wire::OD_SEC_NACK_RECORD as u8,
+                    teardown: false,
+                }
+            }
         }
     }
 
-    /// Seals a D->H application response frame (`[status][cmd_echo][data...]`) into
-    /// `[0xE5][ctr:4 LE][C][T:12]`, `aad = [0x02, 0xE5]` (`SECTION 10`).
+    /// Seals a D->H application response frame (`SECTION 10`) via
+    /// `od_proto::crypto::seal_sec2_d2h_with`.
     pub fn seal_reply(
         &mut self,
         aes: &dyn BlockCipher128,
@@ -395,36 +367,13 @@ impl LiveSec2Session {
         out: &mut [u8],
     ) -> Option<usize> {
         let (_, k_d2h) = self.session_keys?;
-        let overhead = wire::OD_SEC2_SEALED_OVERHEAD_D2H as usize;
-        let total = plain_reply.len().checked_add(overhead)?;
-        if out.len() < total {
-            return None;
-        }
-        let next_ctr = self.tx_counter.checked_add(1)?;
-        if next_ctr == u32::MAX {
-            return None;
-        }
-        out[0] = wire::OD_SEC2_SEALED_STATUS as u8;
-        out[1..5].copy_from_slice(&next_ctr.to_le_bytes());
-        out[5..5 + plain_reply.len()].copy_from_slice(plain_reply);
-        let nonce = sec2_nonce(true, next_ctr);
-        let aad = [
-            wire::OD_SEC2_VERSION as u8,
-            wire::OD_SEC2_SEALED_STATUS as u8,
-        ];
-        let mut tag = [0u8; CRYPTO_TAG_LEN];
-        ccm_seal_in_place(
-            &aes,
-            &k_d2h,
-            &nonce,
-            &aad,
-            &mut out[5..5 + plain_reply.len()],
-            &mut tag,
+        seal_sec2_d2h_with(
+            plain_reply,
+            out,
+            &mut self.tx_counter,
+            |n, aad, buf, tag| ccm_seal_in_place(&aes, &k_d2h, n, aad, buf, tag),
         )
-        .ok()?;
-        out[5 + plain_reply.len()..total].copy_from_slice(&tag);
-        self.tx_counter = next_ctr;
-        Some(total)
+        .ok()
     }
 
     /// Processes one incoming SEC2 fragment, returning an optional staged logical

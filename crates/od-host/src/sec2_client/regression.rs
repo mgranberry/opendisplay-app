@@ -1,4 +1,6 @@
 //! OD-29 transport contracts. No cryptographic operations are under test.
+use std::collections::VecDeque;
+
 use super::*;
 use crate::coordinator::types::{ConnectionGeneration, ConnectionHandle, DeviceId};
 

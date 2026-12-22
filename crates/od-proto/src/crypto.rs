@@ -226,22 +226,146 @@ pub const fn sec2_nonce(device_to_host: bool, counter: u32) -> [u8; CRYPTO_NONCE
     nonce
 }
 
-/// Authenticate a D→H SEC2 record into caller-owned scratch, advancing the
-/// connection-wide receive watermark only after successful authentication.
-/// Initialize `last_accepted_counter` to zero for each fresh SEC2 key pair,
-/// including re-authentication on an existing transport. Scratch contents are
-/// unspecified on error and are authenticated plaintext only on success.
-pub fn open_sec2_record<B: CryptoBackend>(
-    backend: &mut B,
-    key_slot: KeySlot,
+/// Seals a H→D SEC2 SECTION 10 record (`[cmd_hi][cmd_lo][ctr:4 LE][C][T:12]`,
+/// `aad = [0x02, cmd_hi, cmd_lo]`), advancing `tx_counter` only on success.
+pub fn seal_sec2_h2d_with<E>(
+    frame: &[u8],
+    out: &mut [u8],
+    tx_counter: &mut u32,
+    seal_in_place: impl FnOnce(
+        &[u8; CRYPTO_NONCE_LEN],
+        &[u8],
+        &mut [u8],
+        &mut [u8; CRYPTO_TAG_LEN],
+    ) -> Result<(), E>,
+) -> Result<usize, Sec2RecordError<E>> {
+    use crate::generated::wire_constants as wire;
+    if frame.len() < 2 {
+        return Err(Sec2RecordError::InvalidFrame);
+    }
+    let payload_len = frame.len() - 2;
+    let total = payload_len
+        .checked_add(wire::OD_SEC2_SEALED_OVERHEAD_H2D as usize)
+        .ok_or(Sec2RecordError::InvalidFrame)?;
+    let dst = out.get_mut(..total).ok_or(Sec2RecordError::InvalidFrame)?;
+    let next_ctr = tx_counter
+        .checked_add(1)
+        .filter(|&c| c < u32::MAX)
+        .ok_or(Sec2RecordError::ReplayCounter)?;
+    dst[0] = frame[0];
+    dst[1] = frame[1];
+    dst[2..6].copy_from_slice(&next_ctr.to_le_bytes());
+    dst[6..6 + payload_len].copy_from_slice(&frame[2..]);
+    let nonce = sec2_nonce(false, next_ctr);
+    let aad = [wire::OD_SEC2_VERSION as u8, frame[0], frame[1]];
+    let mut tag = [0u8; CRYPTO_TAG_LEN];
+    seal_in_place(&nonce, &aad, &mut dst[6..6 + payload_len], &mut tag)
+        .map_err(Sec2RecordError::Backend)?;
+    dst[6 + payload_len..total].copy_from_slice(&tag);
+    *tx_counter = next_ctr;
+    Ok(total)
+}
+
+/// Opens a H→D SEC2 SECTION 10 record into `out` (`[cmd_hi, cmd_lo, plaintext...]`),
+/// advancing `last_accepted_counter` only after tag verification succeeds.
+pub fn open_sec2_h2d_with<E>(
+    frame: &[u8],
+    out: &mut [u8],
+    last_accepted_counter: &mut u32,
+    open_in_place: impl FnOnce(
+        &[u8; CRYPTO_NONCE_LEN],
+        &[u8],
+        &mut [u8],
+        &[u8; CRYPTO_TAG_LEN],
+    ) -> Result<(), CryptoOpenError<E>>,
+) -> Result<usize, Sec2RecordError<E>> {
+    use crate::generated::wire_constants as wire;
+    let overhead = wire::OD_SEC2_SEALED_OVERHEAD_H2D as usize;
+    if frame.len() < overhead {
+        return Err(Sec2RecordError::InvalidFrame);
+    }
+    let counter = u32::from_le_bytes([frame[2], frame[3], frame[4], frame[5]]);
+    if counter == 0 || counter == u32::MAX || counter <= *last_accepted_counter {
+        return Err(Sec2RecordError::ReplayCounter);
+    }
+    let payload_len = frame.len() - overhead;
+    let dst = out
+        .get_mut(..2 + payload_len)
+        .ok_or(Sec2RecordError::InvalidFrame)?;
+    dst[0] = frame[0];
+    dst[1] = frame[1];
+    dst[2..2 + payload_len].copy_from_slice(&frame[6..6 + payload_len]);
+    let tag: &[u8; CRYPTO_TAG_LEN] = frame[frame.len() - CRYPTO_TAG_LEN..]
+        .try_into()
+        .expect("12-byte tag");
+    let nonce = sec2_nonce(false, counter);
+    let aad = [wire::OD_SEC2_VERSION as u8, frame[0], frame[1]];
+    match open_in_place(&nonce, &aad, &mut dst[2..2 + payload_len], tag) {
+        Ok(()) => {
+            *last_accepted_counter = counter;
+            Ok(2 + payload_len)
+        }
+        Err(CryptoOpenError::AuthenticationFailed) => Err(Sec2RecordError::AuthenticationFailed),
+        Err(CryptoOpenError::Backend(error)) => Err(Sec2RecordError::Backend(error)),
+    }
+}
+
+/// Seals a D→H SEC2 SECTION 10 record (`[0xE5][ctr:4 LE][C][T:12]`,
+/// `aad = [0x02, 0xE5]`), advancing `tx_counter` only on success.
+pub fn seal_sec2_d2h_with<E>(
+    plain_reply: &[u8],
+    out: &mut [u8],
+    tx_counter: &mut u32,
+    seal_in_place: impl FnOnce(
+        &[u8; CRYPTO_NONCE_LEN],
+        &[u8],
+        &mut [u8],
+        &mut [u8; CRYPTO_TAG_LEN],
+    ) -> Result<(), E>,
+) -> Result<usize, Sec2RecordError<E>> {
+    use crate::generated::wire_constants as wire;
+    let overhead = wire::OD_SEC2_SEALED_OVERHEAD_D2H as usize;
+    let total = plain_reply
+        .len()
+        .checked_add(overhead)
+        .ok_or(Sec2RecordError::InvalidFrame)?;
+    let dst = out.get_mut(..total).ok_or(Sec2RecordError::InvalidFrame)?;
+    let next_ctr = tx_counter
+        .checked_add(1)
+        .filter(|&c| c < u32::MAX)
+        .ok_or(Sec2RecordError::ReplayCounter)?;
+    dst[0] = wire::OD_SEC2_SEALED_STATUS as u8;
+    dst[1..5].copy_from_slice(&next_ctr.to_le_bytes());
+    dst[5..5 + plain_reply.len()].copy_from_slice(plain_reply);
+    let nonce = sec2_nonce(true, next_ctr);
+    let aad = [
+        wire::OD_SEC2_VERSION as u8,
+        wire::OD_SEC2_SEALED_STATUS as u8,
+    ];
+    let mut tag = [0u8; CRYPTO_TAG_LEN];
+    seal_in_place(&nonce, &aad, &mut dst[5..5 + plain_reply.len()], &mut tag)
+        .map_err(Sec2RecordError::Backend)?;
+    dst[5 + plain_reply.len()..total].copy_from_slice(&tag);
+    *tx_counter = next_ctr;
+    Ok(total)
+}
+
+/// Opens a D→H SEC2 SECTION 10 record into `plaintext`, advancing
+/// `last_accepted_counter` only after tag verification succeeds.
+pub fn open_sec2_d2h_with<E>(
     frame: &[u8],
     plaintext: &mut [u8],
     last_accepted_counter: &mut u32,
-) -> Result<usize, Sec2RecordError<B::Error>> {
-    let minimum_len = 1 + 4 + CRYPTO_TAG_LEN;
-    if frame.len() < minimum_len
-        || frame[0] != crate::generated::wire_constants::OD_SEC2_SEALED_STATUS as u8
-    {
+    open_in_place: impl FnOnce(
+        &[u8; CRYPTO_NONCE_LEN],
+        &[u8],
+        &mut [u8],
+        &[u8; CRYPTO_TAG_LEN],
+    ) -> Result<(), CryptoOpenError<E>>,
+) -> Result<usize, Sec2RecordError<E>> {
+    use crate::generated::wire_constants as wire;
+    let minimum_len = wire::OD_SEC2_SEALED_OVERHEAD_D2H as usize;
+    if frame.len() < minimum_len || frame[0] != wire::OD_SEC2_SEALED_STATUS as u8 {
         return Err(Sec2RecordError::InvalidFrame);
     }
     let counter = u32::from_le_bytes([frame[1], frame[2], frame[3], frame[4]]);
@@ -259,10 +383,10 @@ pub fn open_sec2_record<B: CryptoBackend>(
         .expect("tag length is fixed by the checked frame layout");
     let nonce = sec2_nonce(true, counter);
     let aad = [
-        crate::generated::wire_constants::OD_SEC2_VERSION as u8,
-        crate::generated::wire_constants::OD_SEC2_SEALED_STATUS as u8,
+        wire::OD_SEC2_VERSION as u8,
+        wire::OD_SEC2_SEALED_STATUS as u8,
     ];
-    match backend.open_in_place(key_slot, &nonce, &aad, output, tag) {
+    match open_in_place(&nonce, &aad, output, tag) {
         Ok(()) => {
             *last_accepted_counter = counter;
             Ok(plaintext_len)
@@ -270,6 +394,26 @@ pub fn open_sec2_record<B: CryptoBackend>(
         Err(CryptoOpenError::AuthenticationFailed) => Err(Sec2RecordError::AuthenticationFailed),
         Err(CryptoOpenError::Backend(error)) => Err(Sec2RecordError::Backend(error)),
     }
+}
+
+/// Authenticate a D→H SEC2 record into caller-owned scratch, advancing the
+/// connection-wide receive watermark only after successful authentication.
+/// Initialize `last_accepted_counter` to zero for each fresh SEC2 key pair,
+/// including re-authentication on an existing transport. Scratch contents are
+/// unspecified on error and are authenticated plaintext only on success.
+pub fn open_sec2_record<B: CryptoBackend>(
+    backend: &mut B,
+    key_slot: KeySlot,
+    frame: &[u8],
+    plaintext: &mut [u8],
+    last_accepted_counter: &mut u32,
+) -> Result<usize, Sec2RecordError<B::Error>> {
+    open_sec2_d2h_with(
+        frame,
+        plaintext,
+        last_accepted_counter,
+        |n, aad, buf, tag| backend.open_in_place(key_slot, n, aad, buf, tag),
+    )
 }
 
 /// Single-source-of-truth allow-list of opcodes that always travel in plaintext
@@ -337,8 +481,57 @@ pub fn classify_sec2_d2h_frame(frame: &[u8]) -> Sec2D2hFrameClass {
 }
 
 #[cfg(kani)]
-mod kani_sec2_classify_proofs {
+mod kani_sec2_proofs {
     use super::*;
+
+    fn xor_stub_seal(
+        nonce: &[u8; CRYPTO_NONCE_LEN],
+        aad: &[u8],
+        buf: &mut [u8],
+        tag: &mut [u8; CRYPTO_TAG_LEN],
+    ) {
+        let mut acc = nonce[0] ^ nonce[1] ^ nonce[2] ^ nonce[3] ^ nonce[4];
+        let mut i = 0;
+        while i < aad.len() {
+            acc ^= aad[i];
+            i += 1;
+        }
+        let mut j = 0;
+        while j < buf.len() {
+            buf[j] ^= nonce[j];
+            acc ^= buf[j];
+            j += 1;
+        }
+        *tag = [acc; CRYPTO_TAG_LEN];
+    }
+
+    fn xor_stub_open(
+        nonce: &[u8; CRYPTO_NONCE_LEN],
+        aad: &[u8],
+        buf: &mut [u8],
+        tag: &[u8; CRYPTO_TAG_LEN],
+    ) -> Result<(), CryptoOpenError<u8>> {
+        let mut acc = nonce[0] ^ nonce[1] ^ nonce[2] ^ nonce[3] ^ nonce[4];
+        let mut i = 0;
+        while i < aad.len() {
+            acc ^= aad[i];
+            i += 1;
+        }
+        let mut j = 0;
+        while j < buf.len() {
+            acc ^= buf[j];
+            j += 1;
+        }
+        if *tag != [acc; CRYPTO_TAG_LEN] {
+            return Err(CryptoOpenError::AuthenticationFailed);
+        }
+        let mut m = 0;
+        while m < buf.len() {
+            buf[m] ^= nonce[m];
+            m += 1;
+        }
+        Ok(())
+    }
 
     #[kani::proof]
     fn proof_od29_a17_classify_sec2_d2h_frame() {
@@ -390,5 +583,187 @@ mod kani_sec2_classify_proofs {
             class == Sec2D2hFrameClass::UnexpectedUnsealed,
             "rejected plain"
         );
+    }
+
+    #[kani::proof]
+    fn proof_od29_sec2_preflight_rejections_leave_state_unchanged() {
+        let frame: [u8; 6] = kani::any();
+        let initial_tx: u32 = kani::any();
+
+        // H2D: one-byte-short output buffer leaves tx_counter and output untouched.
+        let mut h2d_short = [0xA5u8; 21];
+        let mut tx = initial_tx;
+        assert!(
+            seal_sec2_h2d_with::<u8>(&frame, &mut h2d_short, &mut tx, |_, _, _, _| {
+                unreachable!("short H2D buffer rejected before backend")
+            }) == Err(Sec2RecordError::InvalidFrame)
+        );
+        assert!(tx == initial_tx && h2d_short[0] == 0xA5);
+
+        // D2H: one-byte-short output buffer leaves tx_counter and output untouched.
+        let mut d2h_short = [0xA5u8; 20];
+        assert!(
+            seal_sec2_d2h_with::<u8>(&frame[..4], &mut d2h_short, &mut tx, |_, _, _, _| {
+                unreachable!("short D2H buffer rejected before backend")
+            }) == Err(Sec2RecordError::InvalidFrame)
+        );
+        assert!(tx == initial_tx && d2h_short[0] == 0xA5);
+
+        // Counter exhaustion (u32::MAX - 1 or u32::MAX) leaves state untouched for both directions.
+        let exhausted: u32 = if kani::any() { u32::MAX - 1 } else { u32::MAX };
+        let mut tx_ex = exhausted;
+        let mut h2d_out = [0x5Au8; 22];
+        assert!(
+            seal_sec2_h2d_with::<u8>(&frame, &mut h2d_out, &mut tx_ex, |_, _, _, _| {
+                unreachable!("exhausted H2D counter rejected before backend")
+            }) == Err(Sec2RecordError::ReplayCounter)
+        );
+        assert!(tx_ex == exhausted && h2d_out[0] == 0x5A);
+
+        let mut d2h_out = [0x5Au8; 21];
+        assert!(
+            seal_sec2_d2h_with::<u8>(&frame[..4], &mut d2h_out, &mut tx_ex, |_, _, _, _| {
+                unreachable!("exhausted D2H counter rejected before backend")
+            }) == Err(Sec2RecordError::ReplayCounter)
+        );
+        assert!(tx_ex == exhausted && d2h_out[0] == 0x5A);
+
+        // Non-0xE5 D2H header rejected before crypto without advancing rx_counter.
+        let bad_first: u8 = kani::any();
+        kani::assume(bad_first != 0xE5);
+        let mut bad_d2h = [0u8; 17];
+        bad_d2h[0] = bad_first;
+        bad_d2h[1] = 1;
+        let mut rx = 0u32;
+        let mut plain = [0u8; 0];
+        assert!(
+            open_sec2_d2h_with::<u8>(&bad_d2h, &mut plain, &mut rx, |_, _, _, _| {
+                unreachable!("non-0xE5 frame rejected before backend")
+            }) == Err(Sec2RecordError::InvalidFrame)
+        );
+        assert!(rx == 0);
+    }
+
+    #[kani::proof]
+    fn proof_od29_sec2_h2d_seal_open_roundtrip_and_invariants() {
+        let frame: [u8; 6] = kani::any();
+        let initial_tx: u32 = kani::any();
+        kani::assume(initial_tx < u32::MAX - 1);
+
+        let mut out = [0u8; 22];
+        let mut tx = initial_tx;
+        if kani::any() {
+            assert!(
+                seal_sec2_h2d_with::<u8>(&frame, &mut out, &mut tx, |_, _, _, _| Err(7))
+                    == Err(Sec2RecordError::Backend(7))
+            );
+            assert!(tx == initial_tx);
+            return;
+        }
+
+        let sealed_len = seal_sec2_h2d_with::<u8>(&frame, &mut out, &mut tx, |n, aad, buf, tag| {
+            assert!(n[0] == 0x48);
+            assert!(aad == [0x02, frame[0], frame[1]]);
+            xor_stub_seal(n, aad, buf, tag);
+            Ok(())
+        })
+        .expect("valid H2D seal");
+        assert!(sealed_len == 22 && tx == initial_tx + 1);
+
+        let mut tampered = out;
+        tampered[21] ^= 0x01;
+        let mut rx = initial_tx;
+        let mut plain = [0u8; 6];
+        assert!(
+            open_sec2_h2d_with(&tampered, &mut plain, &mut rx, xor_stub_open)
+                == Err(Sec2RecordError::AuthenticationFailed)
+        );
+        assert!(rx == initial_tx);
+
+        let open_len =
+            open_sec2_h2d_with(&out, &mut plain, &mut rx, xor_stub_open).expect("valid H2D open");
+        assert!(open_len == 6 && plain == frame && rx == tx);
+
+        assert!(
+            open_sec2_h2d_with(&out, &mut plain, &mut rx, xor_stub_open)
+                == Err(Sec2RecordError::ReplayCounter)
+        );
+        assert!(rx == tx);
+    }
+
+    #[kani::proof]
+    fn proof_od29_sec2_d2h_seal_open_roundtrip_and_invariants() {
+        let plain_reply: [u8; 4] = kani::any();
+        let initial_tx: u32 = kani::any();
+        kani::assume(initial_tx < u32::MAX - 1);
+
+        let mut out = [0u8; 21];
+        let mut tx = initial_tx;
+        if kani::any() {
+            assert!(
+                seal_sec2_d2h_with::<u8>(&plain_reply, &mut out, &mut tx, |_, _, _, _| Err(9))
+                    == Err(Sec2RecordError::Backend(9))
+            );
+            assert!(tx == initial_tx);
+            return;
+        }
+
+        let sealed_len =
+            seal_sec2_d2h_with::<u8>(&plain_reply, &mut out, &mut tx, |n, aad, buf, tag| {
+                assert!(n[0] == 0x44);
+                assert!(aad == [0x02, 0xE5]);
+                xor_stub_seal(n, aad, buf, tag);
+                Ok(())
+            })
+            .expect("valid D2H seal");
+        assert!(sealed_len == 21 && out[0] == 0xE5 && tx == initial_tx + 1);
+
+        let mut tampered = out;
+        tampered[20] ^= 0x01;
+        let mut rx = initial_tx;
+        let mut plain = [0u8; 4];
+        assert!(
+            open_sec2_d2h_with(&tampered, &mut plain, &mut rx, xor_stub_open)
+                == Err(Sec2RecordError::AuthenticationFailed)
+        );
+        assert!(rx == initial_tx);
+
+        let open_len =
+            open_sec2_d2h_with(&out, &mut plain, &mut rx, xor_stub_open).expect("valid D2H open");
+        assert!(open_len == 4 && plain == plain_reply && rx == tx);
+
+        assert!(
+            open_sec2_d2h_with(&out, &mut plain, &mut rx, xor_stub_open)
+                == Err(Sec2RecordError::ReplayCounter)
+        );
+        assert!(rx == tx);
+    }
+
+    #[kani::proof]
+    fn proof_od29_sec2_open_rejects_zero_max_and_stale_counters_before_crypto() {
+        let last: u32 = kani::any();
+        let ctr: u32 = kani::any();
+        kani::assume(ctr == 0 || ctr == u32::MAX || ctr <= last);
+
+        let mut h2d = [0u8; 18];
+        h2d[2..6].copy_from_slice(&ctr.to_le_bytes());
+        let mut h2d_last = last;
+        let mut h2d_out = [0u8; 2];
+        let r1 = open_sec2_h2d_with::<u8>(&h2d, &mut h2d_out, &mut h2d_last, |_, _, _, _| {
+            unreachable!("invalid H2D counter must be rejected before crypto");
+        });
+        assert!(r1 == Err(Sec2RecordError::ReplayCounter));
+        assert!(h2d_last == last);
+
+        let mut d2h = [0u8; 17];
+        d2h[0] = 0xE5;
+        d2h[1..5].copy_from_slice(&ctr.to_le_bytes());
+        let mut d2h_last = last;
+        let mut d2h_out = [0u8; 0];
+        let r2 = open_sec2_d2h_with::<u8>(&d2h, &mut d2h_out, &mut d2h_last, |_, _, _, _| {
+            unreachable!("invalid D2H counter must be rejected before crypto");
+        });
+        assert!(r2 == Err(Sec2RecordError::ReplayCounter));
+        assert!(d2h_last == last);
     }
 }

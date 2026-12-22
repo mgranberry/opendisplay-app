@@ -3,9 +3,9 @@ use embedded_hal::digital::{InputPin, OutputPin};
 use embedded_hal_async::digital::Wait;
 use embedded_hal_async::spi::SpiDevice;
 use od_device::config::DevicePowerConfig;
-use od_device::control::{FW_VERSION_STR, MsdTelemetry, MSD_EXTRA_DYNAMIC_LEN};
 #[cfg(feature = "thread")]
 use od_device::control::MSD_PAYLOAD_LEN;
+use od_device::control::{MsdTelemetry, FW_VERSION_STR, MSD_EXTRA_DYNAMIC_LEN};
 use od_device::flex_epd::FlexDisplaySink;
 #[cfg(all(feature = "ble", feature = "thread"))]
 use od_device::lease::SharedDisplayPool;
@@ -71,7 +71,7 @@ struct NrfConfigPersistence<'d> {
     has_wake_source: bool,
     config_loaded: bool,
     ota_settled: bool,
-    auth_rng: Option<od_nrf::crypto::NrfSeededRng>,
+    crypto: NrfBoardCrypto,
 }
 
 impl<'d> NrfConfigPersistence<'d> {
@@ -134,7 +134,7 @@ impl<'d> NrfConfigPersistence<'d> {
             has_wake_source: false,
             config_loaded,
             ota_settled: false,
-            auth_rng: None,
+            crypto: NrfBoardCrypto { auth_rng: None },
         }
     }
 }
@@ -242,7 +242,12 @@ pub fn consume_claim_window_reservation(token: u32) {
     CLAIM_WINDOW.lock(|w| w.consume_reservation(token));
 }
 
-impl ConfigPersistence for NrfConfigPersistence<'_> {
+/// Shared nRF52 board cryptography & SEC2 claim-window provider (`OD-29`).
+struct NrfBoardCrypto {
+    auth_rng: Option<od_nrf::crypto::NrfSeededRng>,
+}
+
+impl od_device::control::BoardCrypto for NrfBoardCrypto {
     fn fill_auth_random(&mut self, dest: &mut [u8]) -> bool {
         let Some(rng) = self.auth_rng.as_mut() else {
             return false;
@@ -273,6 +278,36 @@ impl ConfigPersistence for NrfConfigPersistence<'_> {
 
     fn consume_sec2_claim_reservation(&mut self, token: u32) {
         consume_claim_window_reservation(token);
+    }
+}
+
+impl ConfigPersistence for NrfConfigPersistence<'_> {
+    fn fill_auth_random(&mut self, dest: &mut [u8]) -> bool {
+        od_device::control::BoardCrypto::fill_auth_random(&mut self.crypto, dest)
+    }
+
+    fn sec2_uid(&self) -> [u8; 8] {
+        od_device::control::BoardCrypto::sec2_uid(&self.crypto)
+    }
+
+    fn sec2_claim_window_s(&self) -> u16 {
+        od_device::control::BoardCrypto::sec2_claim_window_s(&self.crypto)
+    }
+
+    fn sec2_claim_generation(&self) -> Option<u32> {
+        od_device::control::BoardCrypto::sec2_claim_generation(&self.crypto)
+    }
+
+    fn try_reserve_sec2_claim(&mut self, generation: u32) -> Option<u32> {
+        od_device::control::BoardCrypto::try_reserve_sec2_claim(&mut self.crypto, generation)
+    }
+
+    fn release_sec2_claim_reservation(&mut self, token: u32) {
+        od_device::control::BoardCrypto::release_sec2_claim_reservation(&mut self.crypto, token);
+    }
+
+    fn consume_sec2_claim_reservation(&mut self, token: u32) {
+        od_device::control::BoardCrypto::consume_sec2_claim_reservation(&mut self.crypto, token);
     }
 
     fn current_config(&self) -> &[u8] {
@@ -413,41 +448,37 @@ struct SharedBlePersistence<'a, 'd> {
     >,
     active_blob: &'static [u8],
     has_wake_source: bool,
-    auth_rng: Option<od_nrf::crypto::NrfSeededRng>,
+    crypto: NrfBoardCrypto,
 }
 
 #[cfg(all(feature = "ble", feature = "thread"))]
 impl ConfigPersistence for SharedBlePersistence<'_, '_> {
     fn fill_auth_random(&mut self, dest: &mut [u8]) -> bool {
-        let Some(rng) = self.auth_rng.as_mut() else {
-            return false;
-        };
-        rng.fill_bytes(dest);
-        true
+        od_device::control::BoardCrypto::fill_auth_random(&mut self.crypto, dest)
     }
 
     fn sec2_uid(&self) -> [u8; 8] {
-        sec2_uid()
+        od_device::control::BoardCrypto::sec2_uid(&self.crypto)
     }
 
     fn sec2_claim_window_s(&self) -> u16 {
-        claim_window_remaining_s()
+        od_device::control::BoardCrypto::sec2_claim_window_s(&self.crypto)
     }
 
     fn sec2_claim_generation(&self) -> Option<u32> {
-        claim_window_generation()
+        od_device::control::BoardCrypto::sec2_claim_generation(&self.crypto)
     }
 
     fn try_reserve_sec2_claim(&mut self, generation: u32) -> Option<u32> {
-        try_reserve_claim_window(generation)
+        od_device::control::BoardCrypto::try_reserve_sec2_claim(&mut self.crypto, generation)
     }
 
     fn release_sec2_claim_reservation(&mut self, token: u32) {
-        release_claim_window_reservation(token);
+        od_device::control::BoardCrypto::release_sec2_claim_reservation(&mut self.crypto, token);
     }
 
     fn consume_sec2_claim_reservation(&mut self, token: u32) {
-        consume_claim_window_reservation(token);
+        od_device::control::BoardCrypto::consume_sec2_claim_reservation(&mut self.crypto, token);
     }
 
     fn current_config(&self) -> &[u8] {
@@ -513,109 +544,7 @@ impl ConfigPersistence for SharedBlePersistence<'_, '_> {
     }
 }
 
-#[cfg(all(feature = "ble", feature = "thread"))]
-struct SharedThreadControl<'a, 'd> {
-    mutex: &'a embassy_sync::mutex::Mutex<
-        embassy_sync::blocking_mutex::raw::NoopRawMutex,
-        NrfConfigPersistence<'d>,
-    >,
-    active_blob: &'static [u8],
-    has_wake_source: bool,
-    ident: od_device::control::DeviceIdentConfig,
-    auth_rng: od_nrf::crypto::NrfSeededRng,
-}
-
-#[cfg(all(feature = "ble", feature = "thread"))]
-impl od_device::control::DeviceControl for SharedThreadControl<'_, '_> {
-    fn ident(&self) -> od_device::control::DeviceIdentConfig {
-        self.ident
-    }
-
-    fn current_config(&self) -> &[u8] {
-        self.active_blob
-    }
-
-    async fn commit_config(
-        &mut self,
-        blob: &[u8],
-    ) -> Result<(), od_device::control::ControlCommitError> {
-        self.mutex
-            .lock()
-            .await
-            .commit_config(blob)
-            .await
-            .map_err(|e| match e {
-                ConfigCommitError::Busy => od_device::control::ControlCommitError::Busy,
-                ConfigCommitError::Failed => od_device::control::ControlCommitError::Failed,
-            })
-    }
-
-    fn allow_write(&self) -> bool {
-        TELEMETRY.is_safe_for_write()
-    }
-
-    fn clear_reboot_flag(&mut self) {
-        if TELEMETRY.clear_reboot_flag() {
-            notify_msd_changed();
-        }
-    }
-
-    fn msd_payload(&self) -> Option<[u8; MSD_PAYLOAD_LEN]> {
-        current_msd_bytes()
-    }
-
-    fn fill_auth_random(&mut self, dest: &mut [u8]) -> bool {
-        self.auth_rng.fill_bytes(dest);
-        true
-    }
-
-    fn sec2_uid(&self) -> [u8; 8] {
-        sec2_uid()
-    }
-
-    fn sec2_claim_window_s(&self) -> u16 {
-        claim_window_remaining_s()
-    }
-
-    fn sec2_claim_generation(&self) -> Option<u32> {
-        claim_window_generation()
-    }
-
-    fn try_reserve_sec2_claim(&mut self, generation: u32) -> Option<u32> {
-        try_reserve_claim_window(generation)
-    }
-
-    fn release_sec2_claim_reservation(&mut self, token: u32) {
-        release_claim_window_reservation(token);
-    }
-
-    fn consume_sec2_claim_reservation(&mut self, token: u32) {
-        consume_claim_window_reservation(token);
-    }
-
-    fn temperature_c(&self) -> i8 {
-        od_device::temp_c_from_half_c(TELEMETRY.snapshot().temperature_half_c)
-    }
-
-    fn power_off(&mut self) -> bool {
-        if od_nrf::power::usb_vbus_present() || !self.has_wake_source {
-            return false;
-        }
-        TELEMETRY.request_power_off();
-        crate::POWER_OFF_WAKE.signal(());
-        true
-    }
-
-    fn on_transfer_timings(&mut self, t: &TransferTimings) {
-        log_transfer_timings(t);
-    }
-
-    fn reboot(&mut self) -> ! {
-        od_nrf::power::reboot();
-    }
-}
-
-#[cfg(all(feature = "thread", not(feature = "ble")))]
+#[cfg(feature = "thread")]
 struct NrfThreadControl<'a, 'd> {
     mutex: &'a embassy_sync::mutex::Mutex<
         embassy_sync::blocking_mutex::raw::NoopRawMutex,
@@ -624,10 +553,10 @@ struct NrfThreadControl<'a, 'd> {
     active_blob: &'static [u8],
     has_wake_source: bool,
     ident: od_device::control::DeviceIdentConfig,
-    auth_rng: od_nrf::crypto::NrfSeededRng,
+    crypto: NrfBoardCrypto,
 }
 
-#[cfg(all(feature = "thread", not(feature = "ble")))]
+#[cfg(feature = "thread")]
 impl od_device::control::DeviceControl for NrfThreadControl<'_, '_> {
     fn ident(&self) -> od_device::control::DeviceIdentConfig {
         self.ident
@@ -667,32 +596,31 @@ impl od_device::control::DeviceControl for NrfThreadControl<'_, '_> {
     }
 
     fn fill_auth_random(&mut self, dest: &mut [u8]) -> bool {
-        self.auth_rng.fill_bytes(dest);
-        true
+        od_device::control::BoardCrypto::fill_auth_random(&mut self.crypto, dest)
     }
 
     fn sec2_uid(&self) -> [u8; 8] {
-        sec2_uid()
+        od_device::control::BoardCrypto::sec2_uid(&self.crypto)
     }
 
     fn sec2_claim_window_s(&self) -> u16 {
-        claim_window_remaining_s()
+        od_device::control::BoardCrypto::sec2_claim_window_s(&self.crypto)
     }
 
     fn sec2_claim_generation(&self) -> Option<u32> {
-        claim_window_generation()
+        od_device::control::BoardCrypto::sec2_claim_generation(&self.crypto)
     }
 
     fn try_reserve_sec2_claim(&mut self, generation: u32) -> Option<u32> {
-        try_reserve_claim_window(generation)
+        od_device::control::BoardCrypto::try_reserve_sec2_claim(&mut self.crypto, generation)
     }
 
     fn release_sec2_claim_reservation(&mut self, token: u32) {
-        release_claim_window_reservation(token);
+        od_device::control::BoardCrypto::release_sec2_claim_reservation(&mut self.crypto, token);
     }
 
     fn consume_sec2_claim_reservation(&mut self, token: u32) {
-        consume_claim_window_reservation(token);
+        od_device::control::BoardCrypto::consume_sec2_claim_reservation(&mut self.crypto, token);
     }
 
     fn temperature_c(&self) -> i8 {
@@ -733,7 +661,7 @@ impl BootConfig<'_> {
     pub fn set_auth_seed(&mut self, seed: [u8; 32]) {
         let mut ble_seed = seed;
         ble_seed[0] ^= 0xA5;
-        self.persistence.auth_rng = Some(od_nrf::crypto::NrfSeededRng::from_seed(ble_seed));
+        self.persistence.crypto.auth_rng = Some(od_nrf::crypto::NrfSeededRng::from_seed(ble_seed));
     }
 
     pub fn spi_speed_hz(&self, default_hz: u32) -> u32 {
@@ -1038,17 +966,19 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
         let Some((ble_sink, mut thread_sink)) = sink_pool.try_split() else {
             od_nrf::power::reboot();
         };
-        let ble_auth_rng = persistence.auth_rng.take();
-        let persistence_mutex =
-            embassy_sync::mutex::Mutex::<embassy_sync::blocking_mutex::raw::NoopRawMutex, _>::new(
-                persistence,
-            );
+        let ble_auth_rng = persistence.crypto.auth_rng.take();
+        let persistence_mutex = embassy_sync::mutex::Mutex::<
+            embassy_sync::blocking_mutex::raw::NoopRawMutex,
+            _,
+        >::new(persistence);
 
         let mut ble_persistence = SharedBlePersistence {
             mutex: &persistence_mutex,
             active_blob,
             has_wake_source,
-            auth_rng: ble_auth_rng,
+            crypto: NrfBoardCrypto {
+                auth_rng: ble_auth_rng,
+            },
         };
         let ble_fut = od_device_ble::run_with_device_and_ota::<FRAME_CAPACITY, _, _, _, _>(
             controller,
@@ -1070,7 +1000,7 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
         if let Some((radio, seed, tcfg, thread_device)) = thread_start {
             let mut auth_seed = seed;
             auth_seed[0] ^= 0x5A;
-            let mut thread_control = SharedThreadControl {
+            let mut thread_control = NrfThreadControl {
                 mutex: &persistence_mutex,
                 active_blob,
                 has_wake_source,
@@ -1080,7 +1010,9 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
                     panel_ic_type: app_cfg.panel_ic_type,
                     board: app_cfg.board,
                 },
-                auth_rng: od_nrf::crypto::NrfSeededRng::from_seed(auth_seed),
+                crypto: NrfBoardCrypto {
+                    auth_rng: Some(od_nrf::crypto::NrfSeededRng::from_seed(auth_seed)),
+                },
             };
             let mut thread_ota_sink = crate::ota::NrfOtaSink::new_for_transport(shared_flash, 2);
 
@@ -1225,10 +1157,10 @@ pub async fn run_thread_only<'d, SPI, DC, RST, BUSY, PWR, P>(
 
     let has_wake_source = persistence.has_wake_source;
     let ready_flag = core::sync::atomic::AtomicBool::new(false);
-    let persistence_mutex =
-        embassy_sync::mutex::Mutex::<embassy_sync::blocking_mutex::raw::NoopRawMutex, _>::new(
-            persistence,
-        );
+    let persistence_mutex = embassy_sync::mutex::Mutex::<
+        embassy_sync::blocking_mutex::raw::NoopRawMutex,
+        _,
+    >::new(persistence);
     let mut auth_seed = thread_radio.1;
     auth_seed[0] ^= 0x5A;
     let mut control = NrfThreadControl {
@@ -1241,7 +1173,9 @@ pub async fn run_thread_only<'d, SPI, DC, RST, BUSY, PWR, P>(
             panel_ic_type: PANEL.panel_ic_type,
             board: Some("en04"),
         },
-        auth_rng: od_nrf::crypto::NrfSeededRng::from_seed(auth_seed),
+        crypto: NrfBoardCrypto {
+            auth_rng: Some(od_nrf::crypto::NrfSeededRng::from_seed(auth_seed)),
+        },
     };
     let mut ota_sink = crate::ota::NrfOtaSink::new(shared_flash);
     let confirm_trial_fut = async {
