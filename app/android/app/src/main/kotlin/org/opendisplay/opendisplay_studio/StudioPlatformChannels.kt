@@ -1,7 +1,6 @@
 package org.opendisplay.opendisplay_studio
 
 import android.content.Context
-import android.net.wifi.WifiManager
 import android.os.Handler
 import android.os.Looper
 import io.flutter.plugin.common.BinaryMessenger
@@ -227,317 +226,46 @@ class StudioChannelRegistration(
         }
     }
 
+    private val deviceStoreHandler = DeviceStoreChannelHandler(
+        capabilities = capabilities,
+        executor = executor,
+        deviceStore = deviceStore,
+        registrationId = registrationId,
+        transportOwnerFencing = transportOwnerFencing,
+        isFencedAlive = ::isFencedAlive,
+        onAcquireMulticast = {
+            val acquired = multicastLock.acquire()
+            if (acquired) {
+                multicastAcquired.set(true)
+                multicastReleased.set(false)
+            }
+            acquired
+        },
+        onReleaseMulticast = ::releaseMulticastOnce,
+    )
+
+    private val notificationHandler = NotificationMirrorChannelHandler(
+        capabilities = capabilities,
+        notifications = notifications,
+        isFencedAlive = ::isFencedAlive,
+    )
+
+    private val widgetHandler = WidgetMirrorChannelHandler(
+        capabilities = capabilities,
+        executor = executor,
+        widgets = widgets,
+        isFencedAlive = ::isFencedAlive,
+    )
+
     init {
         registrar.setHandler(StudioChannelNames.DEVICE_STORE) { call, rawResult ->
-            handleDeviceStore(call, fenceResult(rawResult))
+            deviceStoreHandler.handle(call, fenceResult(rawResult))
         }
         registrar.setHandler(StudioChannelNames.NOTIFICATION_MIRROR) { call, rawResult ->
-            handleNotificationMirror(call, fenceResult(rawResult))
+            notificationHandler.handle(call, fenceResult(rawResult))
         }
         registrar.setHandler(StudioChannelNames.WIDGET_MIRROR) { call, rawResult ->
-            handleWidgetMirror(call, fenceResult(rawResult))
-        }
-    }
-
-    private fun handleDeviceStore(call: StudioChannelCall, result: StudioChannelResult) {
-        if (!isFencedAlive()) return
-        when (call.method) {
-            "load" -> result.success(deviceStore.loadDevices())
-            "save" -> {
-                val payload = call.argument<String>("json")
-                val existing = deviceStore.loadDevices()
-                if (DeviceStoreRevisionCommitter.isLegacySaveBlocked(existing, payload)) {
-                    result.error(
-                        "stale_schema",
-                        "Legacy whole-list save rejected after v2 registry cutover",
-                        null,
-                    )
-                    return
-                }
-                deviceStore.saveDevices(payload)
-                result.success(true)
-            }
-            "commitDevices" -> {
-                val expectedRev = (call.argument<Number>("expectedRevision"))?.toLong()
-                val nextRev = (call.argument<Number>("nextRevision"))?.toLong()
-                val payload = call.argument<String>("json")
-                if (expectedRev == null || nextRev == null || payload.isNullOrEmpty()) {
-                    result.error("invalid_args", "commitDevices requires expectedRevision, nextRevision, and json", null)
-                    return
-                }
-                executor.postIo {
-                    val reply = try {
-                        deviceStore.commitDevices(expectedRev, nextRev, payload)
-                    } catch (err: Exception) {
-                        executor.postMain {
-                            result.error("io_error", err.message ?: "commitDevices failed", null)
-                        }
-                        return@postIo
-                    }
-                    executor.postMain {
-                        if (reply["ioError"] == true) {
-                            result.error(
-                                "io_error",
-                                reply["error"] as? String ?: "Device store commit failed",
-                                null,
-                            )
-                        } else {
-                            result.success(reply)
-                        }
-                    }
-                }
-            }
-            "loadMirrorRules" -> result.success(deviceStore.loadMirrorRules())
-            "saveMirrorRules" -> {
-                deviceStore.saveMirrorRules(
-                    call.argument<String>("json"),
-                    syncPeriodic = capabilities.syncPeriodicOnRuleSave,
-                )
-                result.success(true)
-            }
-            "mutateMirrorRule" -> {
-                @Suppress("UNCHECKED_CAST")
-                val args = (call.arguments as? Map<String, Any?>) ?: emptyMap()
-                result.success(deviceStore.mutateMirrorRule(args))
-            }
-            "loadMirrorPolicy" -> result.success(deviceStore.loadMirrorPolicy())
-            "saveMirrorPolicy" -> {
-                deviceStore.saveMirrorPolicy(call.argument<String>("json"))
-                result.success(true)
-            }
-            "loadWidgetLayouts" -> result.success(deviceStore.loadWidgetLayouts())
-            "saveWidgetLayouts" -> {
-                deviceStore.saveWidgetLayouts(call.argument<String>("json"))
-                result.success(true)
-            }
-            "syncBackgroundMirror" -> {
-                if (!capabilities.allowSchedulingControls) {
-                    result.notImplemented()
-                    return
-                }
-                val intervalSeconds = call.argument<Int>("intervalSeconds") ?: 900
-                result.success(deviceStore.syncBackgroundMirror(intervalSeconds))
-            }
-            "triggerBackgroundMirrorNow" -> {
-                if (!capabilities.allowSchedulingControls) {
-                    result.notImplemented()
-                    return
-                }
-                result.success(deviceStore.triggerBackgroundMirrorNow())
-            }
-            "getBackgroundMirrorStatus" -> result.success(deviceStore.getBackgroundMirrorStatus())
-            "getMirrorStatePath" -> result.success(deviceStore.getMirrorStatePath())
-            "loadMirrorBootstrap" -> {
-                try {
-                    result.success(deviceStore.loadMirrorBootstrap())
-                } catch (err: Exception) {
-                    result.error("bootstrap_failed", err.message, null)
-                }
-            }
-            "reconcileMirrorSchedule" -> {
-                val gen = (call.argument<Number>("stateGeneration"))?.toLong()
-                result.success(deviceStore.reconcileMirrorSchedule(gen))
-            }
-            "readMirrorDemandInbox" -> {
-                executor.postIo {
-                    try {
-                        val snap = deviceStore.readMirrorDemandInbox()
-                        executor.postMain {
-                            if (isFencedAlive()) result.success(snap)
-                        }
-                    } catch (err: Exception) {
-                        executor.postMain {
-                            if (isFencedAlive()) result.error("inbox_read_failed", err.message, null)
-                        }
-                    }
-                }
-            }
-            "ackMirrorDemandInbox" -> {
-                val epoch = call.argument<String>("epoch") ?: ""
-                @Suppress("UNCHECKED_CAST")
-                val rawEntries = call.argument<Map<String, Any?>>("ackedEntries") ?: emptyMap()
-                val acked = HashMap<String, Long>()
-                for ((k, v) in rawEntries) {
-                    val n = (v as? Number)?.toLong()
-                    if (k.isNotEmpty() && n != null) acked[k] = n
-                }
-                val rescanNo = (call.argument<Number>("ackedRescanEventNumber"))?.toLong()
-                executor.postIo {
-                    try {
-                        val ok = deviceStore.ackMirrorDemandInbox(epoch, acked, rescanNo)
-                        executor.postMain {
-                            if (isFencedAlive()) result.success(ok)
-                        }
-                    } catch (err: Exception) {
-                        executor.postMain {
-                            if (isFencedAlive()) result.error("inbox_ack_failed", err.message, null)
-                        }
-                    }
-                }
-            }
-            "acquireMulticastLock" -> {
-                val acquired = multicastLock.acquire()
-                if (acquired) {
-                    multicastAcquired.set(true)
-                    multicastReleased.set(false)
-                }
-                result.success(acquired)
-            }
-            "releaseMulticastLock" -> {
-                releaseMulticastOnce()
-                result.success(true)
-            }
-            "registerTransportOwner" -> {
-                val ownerId = (call.argument<Number>("ownerId"))?.toLong()
-                if (ownerId == null || ownerId <= 0L) {
-                    result.error("invalid_args", "registerTransportOwner requires positive ownerId", null)
-                    return
-                }
-                result.success(transportOwnerFencing.registerOwner(registrationId, ownerId))
-            }
-            "unregisterTransportOwner" -> {
-                val ownerId = (call.argument<Number>("ownerId"))?.toLong()
-                if (ownerId == null || ownerId <= 0L) {
-                    result.error("invalid_args", "unregisterTransportOwner requires positive ownerId", null)
-                    return
-                }
-                result.success(transportOwnerFencing.unregisterOwner(registrationId, ownerId))
-            }
-            else -> result.notImplemented()
-        }
-    }
-
-    private fun handleNotificationMirror(call: StudioChannelCall, result: StudioChannelResult) {
-        if (!isFencedAlive()) return
-        when (call.method) {
-            "isAccessEnabled" -> result.success(notifications.isAccessEnabled())
-            "openAccessSettings" -> {
-                if (!capabilities.allowOpenAccessSettings) {
-                    result.notImplemented()
-                    return
-                }
-                try {
-                    notifications.openAccessSettings()
-                    result.success(true)
-                } catch (err: Exception) {
-                    result.error("settings_failed", err.message, null)
-                }
-            }
-            "getCapturedNotifications" -> result.success(notifications.getCapturedNotifications())
-            "getNotificationAssets" -> {
-                val key = call.argument<String>("key")
-                if (key == null) {
-                    result.error("bad_args", "Missing notification key", null)
-                    return
-                }
-                result.success(notifications.getNotificationAssets(key))
-            }
-            "clearNotifications" -> {
-                if (!capabilities.allowClearNotifications) {
-                    result.notImplemented()
-                    return
-                }
-                notifications.clearNotifications()
-                result.success(true)
-            }
-            else -> result.notImplemented()
-        }
-    }
-
-    private fun handleWidgetMirror(call: StudioChannelCall, result: StudioChannelResult) {
-        if (!isFencedAlive()) return
-        when (call.method) {
-            "listInstalledWidgets" -> {
-                if (!capabilities.allowListInstalledWidgets) {
-                    result.notImplemented()
-                    return
-                }
-                executor.postIo {
-                    if (!isFencedAlive()) return@postIo
-                    try {
-                        val list = widgets.listInstalledWidgets()
-                        executor.postMain {
-                            if (isFencedAlive()) result.success(list)
-                        }
-                    } catch (err: Exception) {
-                        executor.postMain {
-                            if (isFencedAlive()) {
-                                result.error("list_failed", err.message ?: "Unable to list widgets", null)
-                            }
-                        }
-                    }
-                }
-            }
-            "getBoundWidgets" -> result.success(widgets.getBoundWidgets())
-            "pickAndBindWidget" -> {
-                if (!capabilities.allowWidgetBindingUi) {
-                    result.notImplemented()
-                    return
-                }
-                val providerStr = call.argument<String>("provider")
-                widgets.launchPickAndBind(providerStr, result)
-            }
-            "captureWidgetSnapshot" -> {
-                val appWidgetId = call.argument<Int>("appWidgetId")
-                if (appWidgetId == null) {
-                    result.error("bad_args", "Missing appWidgetId", null)
-                    return
-                }
-                val width = call.argument<Int>("width")
-                if (width == null) {
-                    result.error("bad_args", "Missing width", null)
-                    return
-                }
-                val height = call.argument<Int>("height")
-                if (height == null) {
-                    result.error("bad_args", "Missing height", null)
-                    return
-                }
-                val scaleFactor = (call.argument<Number>("scaleFactor")?.toDouble() ?: 1.0).toFloat()
-                val targetDensity = (call.argument<Number>("targetDensity")?.toDouble() ?: 0.0).toFloat()
-
-                executor.postMain {
-                    if (!isFencedAlive()) return@postMain
-                    val rendered = try {
-                        widgets.renderSnapshotOnMain(
-                            appWidgetId,
-                            width,
-                            height,
-                            scaleFactor,
-                            targetDensity,
-                        )
-                    } catch (err: Exception) {
-                        result.error("snapshot_failed", err.message, null)
-                        return@postMain
-                    }
-                    executor.postIo {
-                        try {
-                            val png = widgets.encodeSnapshotOffMain(rendered)
-                            executor.postMain {
-                                if (isFencedAlive()) result.success(png)
-                            }
-                        } catch (err: Exception) {
-                            executor.postMain {
-                                if (isFencedAlive()) result.error("snapshot_failed", err.message, null)
-                            }
-                        }
-                    }
-                }
-            }
-            "removeWidget" -> {
-                if (!capabilities.allowRemoveWidget) {
-                    result.notImplemented()
-                    return
-                }
-                val appWidgetId = call.argument<Int>("appWidgetId")
-                if (appWidgetId == null) {
-                    result.error("bad_args", "Missing appWidgetId", null)
-                    return
-                }
-                widgets.deleteWidgetId(appWidgetId)
-                result.success(true)
-            }
-            else -> result.notImplemented()
+            widgetHandler.handle(call, fenceResult(rawResult))
         }
     }
 
@@ -639,196 +367,14 @@ object StudioPlatformChannels {
             }
         }
 
-        val deviceStore = object : StudioDeviceStoreBackend {
-            private fun prefs() =
-                appCtx.getSharedPreferences(MirrorJobScheduler.PREFS_NAME, Context.MODE_PRIVATE)
-
-            override fun loadDevices(): String? = synchronized(DeviceStoreRevisionCommitter.PROCESS_LOCK) {
-                prefs().getString(StudioChannelNames.DEVICE_STORE_KEY, null)
-            }
-
-            override fun saveDevices(json: String?) {
-                synchronized(DeviceStoreRevisionCommitter.PROCESS_LOCK) {
-                    prefs().edit().putString(StudioChannelNames.DEVICE_STORE_KEY, json).commit()
-                }
-            }
-
-            override fun commitDevices(
-                expectedRevision: Long,
-                nextRevision: Long,
-                json: String,
-            ): Map<String, Any?> = DeviceStoreRevisionCommitter.commit(
-                expectedRevision = expectedRevision,
-                nextRevision = nextRevision,
-                candidateJson = json,
-                readCurrent = { prefs().getString(StudioChannelNames.DEVICE_STORE_KEY, null) },
-                writeNew = { next ->
-                    prefs().edit().putString(StudioChannelNames.DEVICE_STORE_KEY, next).commit()
-                },
-            )
-
-            override fun loadMirrorRules(): String? =
-                prefs().getString(MirrorJobScheduler.KEY_MIRROR_RULES, null)
-
-            override fun saveMirrorRules(json: String?, syncPeriodic: Boolean) {
-                prefs().edit().putString(MirrorJobScheduler.KEY_MIRROR_RULES, json).apply()
-                if (syncPeriodic) {
-                    MirrorJobScheduler.syncPeriodic(appCtx)
-                }
-            }
-
-            override fun mutateMirrorRule(args: Map<String, Any?>): String =
-                MirrorJobScheduler.applyRuleMutation(appCtx, args)
-
-            override fun loadMirrorPolicy(): String? =
-                prefs().getString(MirrorJobScheduler.KEY_MIRROR_POLICY, null)
-
-            override fun saveMirrorPolicy(json: String?) {
-                prefs().edit().putString(MirrorJobScheduler.KEY_MIRROR_POLICY, json).apply()
-            }
-
-            override fun loadWidgetLayouts(): String? =
-                prefs().getString(MirrorJobScheduler.KEY_WIDGET_LAYOUTS, null)
-
-            override fun saveWidgetLayouts(json: String?) {
-                prefs().edit().putString(MirrorJobScheduler.KEY_WIDGET_LAYOUTS, json).apply()
-            }
-
-            override fun syncBackgroundMirror(intervalSeconds: Int): Boolean =
-                MirrorJobScheduler.syncPeriodic(appCtx, intervalSeconds)
-
-            override fun triggerBackgroundMirrorNow(): Boolean =
-                MirrorJobScheduler.scheduleImmediate(appCtx, force = true)
-
-            override fun getBackgroundMirrorStatus(): Map<String, Any?> =
-                MirrorJobScheduler.getStatus(appCtx)
-
-            override fun getMirrorStatePath(): String =
-                MirrorWakePlanReader.stateFile(appCtx).absolutePath
-
-            override fun reconcileMirrorSchedule(stateGeneration: Long?): Boolean {
-                MirrorJobScheduler.reconcileFromCommittedPlan(appCtx)
-                return true
-            }
-
-            override fun readMirrorDemandInbox(): Map<String, Any?> =
-                MirrorDemandInbox.readSnapshot(appCtx).toMap()
-
-            override fun ackMirrorDemandInbox(
-                epoch: String,
-                ackedEntries: Map<String, Long>,
-                ackedRescanEventNumber: Long?,
-            ): Boolean = MirrorDemandInbox.acknowledge(
-                appCtx,
-                epoch,
-                ackedEntries,
-                ackedRescanEventNumber,
-            )
-        }
-
-        val notifications = object : StudioNotificationBackend {
-            override fun isAccessEnabled(): Boolean =
-                NotificationMirrorService.isAccessEnabled(appCtx)
-
-            override fun openAccessSettings() {
-                val launcher = openAccessSettings
-                    ?: throw IllegalStateException("openAccessSettings unavailable")
-                launcher()
-            }
-
-            override fun getCapturedNotifications(): List<Map<String, Any?>>? =
-                NotificationMirrorService.getCapturedOrNull()
-
-            override fun getNotificationAssets(key: String): Map<String, ByteArray?>? =
-                NotificationMirrorService.getAssets(key)
-
-            override fun clearNotifications() {
-                NotificationMirrorService.clearCaptured()
-            }
-        }
-
-        val widgets = object : StudioWidgetBackend {
-            override fun listInstalledWidgets(): List<Map<String, Any?>> =
-                widgetMirrorHost.listInstalledWidgets()
-
-            override fun getBoundWidgets(): List<Map<String, Any?>> =
-                widgetMirrorHost.getBoundWidgets()
-
-            override fun launchPickAndBind(provider: String?, result: StudioChannelResult) {
-                val launcher = launchPickAndBindWidget
-                if (launcher == null) {
-                    result.notImplemented()
-                    return
-                }
-                launcher(provider, result)
-            }
-
-            override fun renderSnapshotOnMain(
-                appWidgetId: Int,
-                width: Int,
-                height: Int,
-                scaleFactor: Float,
-                targetDensity: Float,
-            ): Any = widgetMirrorHost.renderSnapshotBitmap(
-                appWidgetId,
-                width,
-                height,
-                scaleFactor = scaleFactor,
-                targetDensityOverride = targetDensity,
-            )
-
-            override fun encodeSnapshotOffMain(rendered: Any): ByteArray =
-                widgetMirrorHost.encodeAndRecyclePng(rendered as android.graphics.Bitmap)
-
-            override fun deleteWidgetId(appWidgetId: Int) {
-                widgetMirrorHost.deleteWidgetId(appWidgetId)
-            }
-
-            override fun stopListening() {
-                widgetMirrorHost.stopListening()
-            }
-        }
-
-        val multicastLock = object : StudioMulticastLockBackend {
-            private var lock: WifiManager.MulticastLock? = null
-
-            override fun acquire(): Boolean {
-                return try {
-                    val wm = appCtx.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-                        ?: return false
-                    val existing = lock ?: wm.createMulticastLock(multicastTag).also {
-                        it.setReferenceCounted(false)
-                        lock = it
-                    }
-                    if (!existing.isHeld) {
-                        existing.acquire()
-                    }
-                    true
-                } catch (_: Exception) {
-                    false
-                }
-            }
-
-            override fun release() {
-                try {
-                    lock?.let { l ->
-                        if (l.isHeld) {
-                            l.release()
-                        }
-                    }
-                } catch (_: Exception) {
-                }
-            }
-        }
-
         return StudioChannelRegistration(
             capabilities = capabilities,
             registrar = registrar,
             executor = executor,
-            deviceStore = deviceStore,
-            notifications = notifications,
-            widgets = widgets,
-            multicastLock = multicastLock,
+            deviceStore = AndroidDeviceStoreBackend(appCtx),
+            notifications = AndroidNotificationBackend(appCtx, openAccessSettings),
+            widgets = AndroidWidgetBackend(widgetMirrorHost, launchPickAndBindWidget),
+            multicastLock = AndroidMulticastLockBackend(appCtx, multicastTag),
             ownWidgetHostLifecycle = ownWidgetHostLifecycle,
             isOwnerAlive = isOwnerAlive,
             onClosed = onClosed,
