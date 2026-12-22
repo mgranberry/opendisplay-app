@@ -8,17 +8,17 @@ import '../rust/lan.dart' as frb_lan;
 /// The adapter performs probe/upload I/O only; target admission and lease
 /// retirement remain owned by `TransportRunner`.
 abstract class LanTransportAdapter {
-  Future<frb_ble.BleProbedTagConfig> probeTag({
+  Future<frb_ble.ProbedDisplayConfig> probeTag({
     required BigInt jobId,
     required String host,
     required int port,
     required String deviceKey,
   });
 
-  Stream<frb_ble.BleProgressEvent> openProgressStream(BigInt jobId) =>
+  Stream<frb_ble.TransferProgressEvent> openProgressStream(BigInt jobId) =>
       const Stream.empty();
 
-  Future<frb_ble.BleSessionReport> runUploadSession({
+  Future<frb_ble.TransferSessionReport> runUploadSession({
     required frb_lan.LanUploadRequest req,
   });
 }
@@ -28,11 +28,11 @@ class RustLanTransportAdapter implements LanTransportAdapter {
   const RustLanTransportAdapter();
 
   @override
-  Stream<frb_ble.BleProgressEvent> openProgressStream(BigInt jobId) =>
-      frb.openLanProgressStream(jobId: jobId);
+  Stream<frb_ble.TransferProgressEvent> openProgressStream(BigInt jobId) =>
+      frb.openJobProgressStream(jobId: jobId);
 
   @override
-  Future<frb_ble.BleProbedTagConfig> probeTag({
+  Future<frb_ble.ProbedDisplayConfig> probeTag({
     required BigInt jobId,
     required String host,
     required int port,
@@ -45,7 +45,7 @@ class RustLanTransportAdapter implements LanTransportAdapter {
   );
 
   @override
-  Future<frb_ble.BleSessionReport> runUploadSession({
+  Future<frb_ble.TransferSessionReport> runUploadSession({
     required frb_lan.LanUploadRequest req,
   }) => frb.lanRunUploadSession(req: req);
 }

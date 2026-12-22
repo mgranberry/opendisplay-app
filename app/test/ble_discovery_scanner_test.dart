@@ -179,21 +179,21 @@ void main() {
       final gateA = Completer<void>();
       driver.connectGates['AA:BB:CC:DD:EE:A1'] = gateA;
 
-      final tagA = frb_ble.BleDiscoveredTag(
+      final tagA = frb_ble.DiscoveredDisplay(
         deviceKey: 'AA:BB:CC:DD:EE:A1',
         scanGeneration: BigInt.from(1),
         localName: 'Tag A',
         rssi: -50,
         hasMsd: true,
       );
-      final tagB = frb_ble.BleDiscoveredTag(
+      final tagB = frb_ble.DiscoveredDisplay(
         deviceKey: 'AA:BB:CC:DD:EE:B2',
         scanGeneration: BigInt.from(1),
         localName: 'Tag B',
         rssi: -55,
         hasMsd: true,
       );
-      final tagC = frb_ble.BleDiscoveredTag(
+      final tagC = frb_ble.DiscoveredDisplay(
         deviceKey: 'AA:BB:CC:DD:EE:C3',
         scanGeneration: BigInt.from(1),
         localName: 'Tag C',

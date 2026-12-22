@@ -59,7 +59,7 @@ pub struct BleAdvInput {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct BleDiscoveredTag {
+pub struct DiscoveredDisplay {
     pub device_key: String,
     pub scan_generation: u64,
     pub local_name: Option<String>,
@@ -74,7 +74,7 @@ pub struct BleDiscoveredTag {
 pub struct BleIngestResult {
     pub accepted: bool,
     pub status: String,
-    pub tag: Option<BleDiscoveredTag>,
+    pub tag: Option<DiscoveredDisplay>,
 }
 
 /// Single source of truth for Rust coordinator and Dart GATT timeout budgets.
@@ -83,7 +83,7 @@ pub struct BleIngestResult {
 /// before the enclosing Rust coordinator timer fires, preventing hung Android
 /// GATT callbacks from trapping `_cmdQueue` or racing coordinator timeouts.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct BleTimeoutBudget {
+pub struct TransportTimeoutBudget {
     pub connect_timeout_ms: u64,
     pub upload_inactivity_timeout_ms: u64,
     pub refresh_timeout_ms: u64,
@@ -96,7 +96,7 @@ pub struct BleTimeoutBudget {
     pub cmd_queue_drain_ms: u64,
 }
 
-pub const BLE_TIMEOUT_BUDGET: BleTimeoutBudget = BleTimeoutBudget {
+pub const BLE_TIMEOUT_BUDGET: TransportTimeoutBudget = TransportTimeoutBudget {
     connect_timeout_ms: 15_000,
     upload_inactivity_timeout_ms: 30_000,
     refresh_timeout_ms: 60_000,
@@ -121,7 +121,7 @@ const _: () = {
     assert!(BLE_TIMEOUT_BUDGET.gatt_disconnect_ms < BLE_TIMEOUT_BUDGET.cmd_queue_drain_ms);
 };
 
-impl BleTimeoutBudget {
+impl TransportTimeoutBudget {
     pub fn coordinator_config(self) -> CoordinatorConfig {
         CoordinatorConfig {
             connect_timeout_ms: self.connect_timeout_ms,
@@ -132,7 +132,7 @@ impl BleTimeoutBudget {
     }
 }
 
-pub fn ble_timeout_budget() -> BleTimeoutBudget {
+pub fn ble_timeout_budget() -> TransportTimeoutBudget {
     BLE_TIMEOUT_BUDGET
 }
 
@@ -165,7 +165,7 @@ pub struct BleUploadSessionRequest {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct BleSessionReport {
+pub struct TransferSessionReport {
     pub job_id: u64,
     pub connection_id: u64,
     pub device_key: String,
@@ -190,7 +190,7 @@ pub struct BleSessionReport {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct BleDriveMode {
+pub struct DisplayDriveMode {
     pub mode_index: u8,
     pub name: String,
     pub color_scheme_wire: u8,
@@ -199,14 +199,14 @@ pub struct BleDriveMode {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct BleProbedTagConfig {
+pub struct ProbedDisplayConfig {
     pub device_key: String,
     pub config_read_ok: bool,
     pub panel_width: u16,
     pub panel_height: u16,
     pub color_scheme_wire: u8,
     pub has_calibration: bool,
-    pub drive_modes: Vec<BleDriveMode>,
+    pub drive_modes: Vec<DisplayDriveMode>,
     pub friendly_name: Option<String>,
     pub model_name: Option<String>,
     pub manufacturer_name: Option<String>,
@@ -217,12 +217,10 @@ pub struct BleProbedTagConfig {
     pub display_count: u8,
 }
 
-pub(crate) const UPLOAD_PROGRESS_START: f64 = 0.25;
-pub(crate) const UPLOAD_PROGRESS_END: f64 = 0.92;
-pub(crate) const UPLOAD_PROGRESS_SPAN: f64 = UPLOAD_PROGRESS_END - UPLOAD_PROGRESS_START;
+use crate::progress::{UPLOAD_PROGRESS_END, UPLOAD_PROGRESS_SPAN, UPLOAD_PROGRESS_START};
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct BleProgressEvent {
+pub struct TransferProgressEvent {
     pub job_id: u64,
     pub stage: String,
     pub fraction: f64,
@@ -260,11 +258,11 @@ pub fn ble_scan_stop(scan_gen: u64) {
     }
 }
 
-pub fn ble_list_discovered_tags() -> Vec<BleDiscoveredTag> {
+pub fn ble_list_discovered_tags() -> Vec<DiscoveredDisplay> {
     let reg = scan_registry().lock().unwrap_or_else(|e| e.into_inner());
     reg.tracker
         .devices()
-        .map(|d| BleDiscoveredTag {
+        .map(|d| DiscoveredDisplay {
             device_key: d.device_key.0.clone(),
             scan_generation: d.scan_generation.0,
             local_name: d.local_name.clone(),
@@ -333,7 +331,7 @@ pub fn ble_ingest_advertisement(input: BleAdvInput) -> BleIngestResult {
                     }
                 }
             }
-            let tag = discovered.map(|d| BleDiscoveredTag {
+            let tag = discovered.map(|d| DiscoveredDisplay {
                 device_key: d.device_key.0.clone(),
                 scan_generation: d.scan_generation.0,
                 local_name: d.local_name.clone(),
@@ -409,7 +407,7 @@ impl PreparedUploadFrame {
 pub(crate) struct DeviceCache {
     pub(crate) known_panels: HashMap<String, (u16, u16, ColorScheme)>,
     pub(crate) known_palettes: HashMap<(String, u8, Option<u8>), DisplayPalette>,
-    pub(crate) known_configs: HashMap<String, BleProbedTagConfig>,
+    pub(crate) known_configs: HashMap<String, ProbedDisplayConfig>,
     pub(crate) known_snapshots: HashMap<String, od_host::coordinator::types::DeviceSnapshot>,
     pub(crate) known_baselines: HashMap<String, (u32, IndexedFrame)>,
     pub(crate) prepared_frames: HashMap<u64, PreparedUploadFrame>,
@@ -938,7 +936,7 @@ pub extern "system" fn Java_org_opendisplay_opendisplay_1studio_TransportOwnerNa
 }
 
 type TxSinkFn = Arc<dyn Fn(BleTxCommand) + Send + Sync>;
-type ProgressSinkFn = Arc<dyn Fn(BleProgressEvent) + Send + Sync>;
+type ProgressSinkFn = Arc<dyn Fn(TransferProgressEvent) + Send + Sync>;
 
 struct BleLinkInner {
     device_key: String,
@@ -1006,7 +1004,7 @@ impl BleLinkInner {
         self.last_progress_emit_ms = elapsed_ms;
         self.last_progress_fraction = clamped;
         if let Some(sink) = &self.progress_sink {
-            sink(BleProgressEvent {
+            sink(TransferProgressEvent {
                 job_id: self.job_id,
                 stage: stage.to_owned(),
                 fraction: clamped,
@@ -1150,7 +1148,7 @@ impl BleLinkHandle {
         }));
     }
 
-    pub fn open_progress_stream(&self, sink: StreamSink<BleProgressEvent>) {
+    pub fn open_progress_stream(&self, sink: StreamSink<TransferProgressEvent>) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.progress_sink = Some(Arc::new(move |ev| {
             let _ = sink.add(ev);
@@ -1177,7 +1175,7 @@ impl BleLinkHandle {
     #[cfg(test)]
     fn set_test_progress_handler(
         &self,
-        handler: impl Fn(BleProgressEvent) + Send + Sync + 'static,
+        handler: impl Fn(TransferProgressEvent) + Send + Sync + 'static,
     ) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.progress_sink = Some(Arc::new(handler));
@@ -1307,7 +1305,7 @@ impl BleLinkHandle {
         &self,
         job_id: u64,
         cancel_flag: Arc<AtomicBool>,
-    ) -> Result<BleProbedTagConfig, String> {
+    ) -> Result<ProbedDisplayConfig, String> {
         let device_key = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.job_id = job_id;
@@ -1361,7 +1359,7 @@ impl BleLinkHandle {
         &self,
         req: BleUploadSessionRequest,
         cancel_flag: Arc<AtomicBool>,
-    ) -> Result<BleSessionReport, String> {
+    ) -> Result<TransferSessionReport, String> {
         {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.job_id = req.job_id;
@@ -1715,7 +1713,7 @@ impl BleLinkHandle {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .emit_terminal_progress("completed", raw_bytes);
-                Ok(BleSessionReport {
+                Ok(TransferSessionReport {
                     job_id: req.job_id,
                     connection_id: 1,
                     device_key: req.device_key,
@@ -1776,7 +1774,7 @@ impl BleLinkHandle {
                         last_ops.join(" -> ")
                     )
                 };
-                Ok(BleSessionReport {
+                Ok(TransferSessionReport {
                     job_id: req.job_id,
                     connection_id: 1,
                     device_key: req.device_key,
@@ -2704,11 +2702,11 @@ pub(crate) fn build_probed_tag_config(
     panel_height: u16,
     probed_scheme: ColorScheme,
     snap: &od_host::coordinator::types::DeviceSnapshot,
-) -> BleProbedTagConfig {
+) -> ProbedDisplayConfig {
     let drive_modes = snap
         .drive_modes
         .iter()
-        .map(|m| BleDriveMode {
+        .map(|m| DisplayDriveMode {
             mode_index: m.mode_index,
             name: m.name.clone(),
             color_scheme_wire: m.color_scheme,
@@ -2717,7 +2715,7 @@ pub(crate) fn build_probed_tag_config(
         })
         .collect();
     let meta = snap.config_metadata.as_ref();
-    BleProbedTagConfig {
+    ProbedDisplayConfig {
         device_key: device_key.to_owned(),
         config_read_ok,
         panel_width,
@@ -2736,7 +2734,7 @@ pub(crate) fn build_probed_tag_config(
     }
 }
 
-pub fn ble_get_cached_tag_config(device_key: String) -> Option<BleProbedTagConfig> {
+pub fn ble_get_cached_tag_config(device_key: String) -> Option<ProbedDisplayConfig> {
     device_cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -2761,7 +2759,7 @@ fn cancelled_ble_report(
     panel_height: u16,
     color_scheme_wire: u8,
     raw_bytes: u64,
-) -> BleSessionReport {
+) -> TransferSessionReport {
     let (att_mtu, max_write_value, max_write_nr_value) = link.limits_snapshot();
     let actually_compressed = link
         .inner
@@ -2769,7 +2767,7 @@ fn cancelled_ble_report(
         .unwrap_or_else(|e| e.into_inner())
         .actually_compressed;
     let metrics = link.metrics_snapshot();
-    BleSessionReport {
+    TransferSessionReport {
         job_id: req.job_id,
         connection_id: 1,
         device_key: req.device_key.clone(),
@@ -3060,7 +3058,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let progress = Arc::new(Mutex::new(Vec::<BleProgressEvent>::new()));
+        let progress = Arc::new(Mutex::new(Vec::<TransferProgressEvent>::new()));
         let pe = Arc::clone(&progress);
         link.set_test_progress_handler(move |ev| {
             pe.lock().unwrap().push(ev);

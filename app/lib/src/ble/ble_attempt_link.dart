@@ -78,7 +78,7 @@ class BleAttemptLink {
     required bool Function() isAttemptAlive,
     required void Function() checkAttemptAlive,
     required void Function() onTransferring,
-    required void Function(frb_ble.BleProgressEvent ev) onProgress,
+    required void Function(frb_ble.TransferProgressEvent ev) onProgress,
   }) : _driver = driver,
        _isAttemptAlive = isAttemptAlive,
        _checkAttemptAlive = checkAttemptAlive,
@@ -94,7 +94,7 @@ class BleAttemptLink {
   final bool Function() _isAttemptAlive;
   final void Function() _checkAttemptAlive;
   final void Function() _onTransferring;
-  final void Function(frb_ble.BleProgressEvent ev) _onProgress;
+  final void Function(frb_ble.TransferProgressEvent ev) _onProgress;
 
   final BleCloseTracker _closeTracker = BleCloseTracker();
   bool _connectAttempted = false;
@@ -104,7 +104,7 @@ class BleAttemptLink {
   StreamSubscription<bool>? _connSub;
   StreamSubscription<Uint8List>? _notifySub;
   StreamSubscription<frb_ble.BleTxCommand>? _txSub;
-  StreamSubscription<frb_ble.BleProgressEvent>? _progressSub;
+  StreamSubscription<frb_ble.TransferProgressEvent>? _progressSub;
   Future<void> _writeChain = Future<void>.value();
 
   bool get connectAttempted => _connectAttempted;

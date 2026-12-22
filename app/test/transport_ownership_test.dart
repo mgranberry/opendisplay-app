@@ -239,18 +239,18 @@ class _BarrierLanAdapter implements LanTransportAdapter {
   String nextOutcome = 'completed';
 
   @override
-  Stream<frb_ble.BleProgressEvent> openProgressStream(BigInt jobId) =>
+  Stream<frb_ble.TransferProgressEvent> openProgressStream(BigInt jobId) =>
       const Stream.empty();
 
   @override
-  Future<frb_ble.BleProbedTagConfig> probeTag({
+  Future<frb_ble.ProbedDisplayConfig> probeTag({
     required BigInt jobId,
     required String host,
     required int port,
     required String deviceKey,
   }) async {
     probeCalls += 1;
-    return frb_ble.BleProbedTagConfig(
+    return frb_ble.ProbedDisplayConfig(
       deviceKey: deviceKey,
       configReadOk: true,
       panelWidth: 296,
@@ -266,7 +266,7 @@ class _BarrierLanAdapter implements LanTransportAdapter {
   }
 
   @override
-  Future<frb_ble.BleSessionReport> runUploadSession({
+  Future<frb_ble.TransferSessionReport> runUploadSession({
     required frb_lan.LanUploadRequest req,
   }) async {
     uploadCalls += 1;
@@ -276,7 +276,7 @@ class _BarrierLanAdapter implements LanTransportAdapter {
     if (uploadGate != null) {
       await uploadGate!.future;
     }
-    return frb_ble.BleSessionReport(
+    return frb_ble.TransferSessionReport(
       jobId: req.jobId,
       connectionId: BigInt.one,
       deviceKey: req.deviceKey,
@@ -1139,7 +1139,7 @@ void main() {
           ApplyProbeMetadataCommand(
             deviceKey: key,
             expectedMembershipGeneration: memGen,
-            config: frb_ble.BleProbedTagConfig(
+            config: frb_ble.ProbedDisplayConfig(
               deviceKey: key,
               configReadOk: true,
               panelWidth: 400,

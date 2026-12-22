@@ -472,7 +472,7 @@ class _StudioShellPageState extends State<StudioShellPage>
     }
   }
 
-  void _onDismissReport(frb_ble.BleSessionReport report) {
+  void _onDismissReport(frb_ble.TransferSessionReport report) {
     if (report.outcome == 'uncertain') {
       _ble.acknowledgeUncertainUpload(report.deviceKey);
     }

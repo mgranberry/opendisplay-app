@@ -381,15 +381,15 @@ class DeviceRegistry {
 
   bool isLanDevice(String key) => lanEndpointFor(key) != null;
 
-  frb_ble.BleProbedTagConfig? cachedConfigFor(String key) =>
+  frb_ble.ProbedDisplayConfig? cachedConfigFor(String key) =>
       findRememberedTarget(key)?.cachedConfig;
 
   /// Projects remembered targets + active transient observations into a
-  /// read-only list of [frb_ble.BleDiscoveredTag]s assembled by stable identity.
-  List<frb_ble.BleDiscoveredTag> get projectedTags {
+  /// read-only list of [frb_ble.DiscoveredDisplay]s assembled by stable identity.
+  List<frb_ble.DiscoveredDisplay> get projectedTags {
     final now = _clock();
 
-    final out = <frb_ble.BleDiscoveredTag>[];
+    final out = <frb_ble.DiscoveredDisplay>[];
     final coveredObsKeys = <String>{};
 
     for (final t in _snapshot.targets) {
@@ -415,7 +415,7 @@ class DeviceRegistry {
 
       final heard = isHeard(t.legacyDeviceKey);
       out.add(
-        frb_ble.BleDiscoveredTag(
+        frb_ble.DiscoveredDisplay(
           deviceKey: t.legacyDeviceKey,
           scanGeneration: bestObs?.scanGeneration ?? BigInt.zero,
           localName: t.effectiveName ?? bestObs?.localName,
@@ -471,7 +471,7 @@ class DeviceRegistry {
         if (og != null && og > scanGen) scanGen = og;
       }
       out.add(
-        frb_ble.BleDiscoveredTag(
+        frb_ble.DiscoveredDisplay(
           deviceKey: primary.deviceKey,
           scanGeneration: scanGen,
           localName: localName,
@@ -491,7 +491,7 @@ class DeviceRegistry {
   }
 
   /// Unignored tags with claimed targets sorted first (preserving existing order).
-  List<frb_ble.BleDiscoveredTag> get visibleTags {
+  List<frb_ble.DiscoveredDisplay> get visibleTags {
     final visible = projectedTags
         .where((tag) => !isIgnored(tag.deviceKey))
         .toList();
@@ -503,13 +503,13 @@ class DeviceRegistry {
     return List.unmodifiable(visible);
   }
 
-  List<frb_ble.BleDiscoveredTag> get ignoredTags => List.unmodifiable(
+  List<frb_ble.DiscoveredDisplay> get ignoredTags => List.unmodifiable(
     projectedTags.where((tag) => isIgnored(tag.deviceKey)),
   );
 
   /// Finds a projected tag by `targetId`, `legacyDeviceKey`, or verified alias.
   /// Works even when the target is remembered and offline with zero live routes.
-  frb_ble.BleDiscoveredTag? findProjectedTag(String keyOrTargetId) {
+  frb_ble.DiscoveredDisplay? findProjectedTag(String keyOrTargetId) {
     final target = findRememberedTarget(keyOrTargetId);
     final lookupKey = target?.legacyDeviceKey ?? keyOrTargetId;
     for (final tag in projectedTags) {
@@ -1294,13 +1294,13 @@ class DeviceRegistry {
   /// Preserves the existing cached config merge semantics: fills missing fields
   /// from [prev] while allowing a complete (`configReadOk`) update to supersede
   /// older values.
-  static frb_ble.BleProbedTagConfig mergeCachedConfig(
-    frb_ble.BleProbedTagConfig? prev,
-    frb_ble.BleProbedTagConfig next,
+  static frb_ble.ProbedDisplayConfig mergeCachedConfig(
+    frb_ble.ProbedDisplayConfig? prev,
+    frb_ble.ProbedDisplayConfig next,
   ) {
     if (prev == null) return next;
     final keepPrevScheme = !next.configReadOk && prev.configReadOk;
-    return frb_ble.BleProbedTagConfig(
+    return frb_ble.ProbedDisplayConfig(
       deviceKey: prev.deviceKey.isNotEmpty ? prev.deviceKey : next.deviceKey,
       configReadOk: next.configReadOk || prev.configReadOk,
       panelWidth: next.panelWidth > 0 ? next.panelWidth : prev.panelWidth,
@@ -1338,8 +1338,8 @@ class DeviceRegistry {
   }
 
   static bool _configsEqual(
-    frb_ble.BleProbedTagConfig? a,
-    frb_ble.BleProbedTagConfig? b,
+    frb_ble.ProbedDisplayConfig? a,
+    frb_ble.ProbedDisplayConfig? b,
   ) {
     if (identical(a, b)) return true;
     if (a == null || b == null) return false;

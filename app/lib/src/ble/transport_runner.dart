@@ -140,7 +140,7 @@ class TransportProbeMetadataDelta {
   final String deviceKey;
   final int expectedMembershipGeneration;
   final int? expectedProfileRevision;
-  final frb_ble.BleProbedTagConfig config;
+  final frb_ble.ProbedDisplayConfig config;
 }
 
 /// Captures the full ownership tuple for a single probe or upload attempt.
@@ -206,7 +206,7 @@ class TransportRunner {
     required bool simulated,
     required ExternalLibrary? externalLibrary,
     required LanEndpoint? Function(String deviceKey) pendingLanEndpointFor,
-    required frb_ble.BleProbedTagConfig? Function(String deviceKey)
+    required frb_ble.ProbedDisplayConfig? Function(String deviceKey)
     cachedConfigFor,
     required Future<void> Function() stopScanBeforeBle,
     required void Function(TransportProbeMetadataDelta delta) onProbeMetadata,
@@ -233,7 +233,7 @@ class TransportRunner {
   final bool _simulated;
   final ExternalLibrary? _externalLibrary;
   final LanEndpoint? Function(String deviceKey) _pendingLanEndpointFor;
-  final frb_ble.BleProbedTagConfig? Function(String deviceKey) _cachedConfigFor;
+  final frb_ble.ProbedDisplayConfig? Function(String deviceKey) _cachedConfigFor;
   final Future<void> Function() _stopScanBeforeBle;
   final void Function(TransportProbeMetadataDelta delta) _onProbeMetadata;
   final VoidCallback _onStateChanged;
@@ -249,20 +249,20 @@ class TransportRunner {
   Future<void>? _closeFuture;
   BigInt _ownerId = BigInt.zero;
   int _nextAttemptSeq = 1;
-  frb_ble.BleTimeoutBudget? _timeoutBudget;
+  frb_ble.TransportTimeoutBudget? _timeoutBudget;
 
   final Map<String, TransportAttempt> _activeByCanonical = {};
   final Map<String, TransportAttempt> _activeByKey = {};
   final Set<String> _uploadingDeviceKeys = {};
-  final Map<String, frb_ble.BleProgressEvent> _progressByDevice = {};
-  final Map<String, frb_ble.BleSessionReport> _reportByDevice = {};
+  final Map<String, frb_ble.TransferProgressEvent> _progressByDevice = {};
+  final Map<String, frb_ble.TransferSessionReport> _reportByDevice = {};
   final Set<String> _uncertainDeviceKeys = {};
   final Map<String, Future<void>> _recoveringTargets = {};
 
   String? _activeUploadDeviceKey;
   BigInt? _activeJobId;
-  frb_ble.BleSessionReport? _lastReport;
-  frb_ble.BleProgressEvent? _latestProgress;
+  frb_ble.TransferSessionReport? _lastReport;
+  frb_ble.TransferProgressEvent? _latestProgress;
   String? _lastError;
   String _lastUploadTrigger = 'foreground';
   String _lastUploadTransport = 'ble';
@@ -281,12 +281,12 @@ class TransportRunner {
       _uploadingDeviceKeys.contains(deviceKey);
   Set<String> get uploadingDeviceKeys => Set.unmodifiable(_uploadingDeviceKeys);
   String? get activeUploadDeviceKey => _activeUploadDeviceKey;
-  frb_ble.BleProgressEvent? progressForDevice(String deviceKey) =>
+  frb_ble.TransferProgressEvent? progressForDevice(String deviceKey) =>
       _progressByDevice[deviceKey];
-  frb_ble.BleSessionReport? reportForDevice(String deviceKey) =>
+  frb_ble.TransferSessionReport? reportForDevice(String deviceKey) =>
       _reportByDevice[deviceKey];
-  frb_ble.BleSessionReport? get lastReport => _lastReport;
-  frb_ble.BleProgressEvent? get latestProgress => _latestProgress;
+  frb_ble.TransferSessionReport? get lastReport => _lastReport;
+  frb_ble.TransferProgressEvent? get latestProgress => _latestProgress;
   String? get lastError => _lastError;
   String get lastUploadTrigger => _lastUploadTrigger;
   String get lastUploadTransport => _lastUploadTransport;
@@ -395,7 +395,7 @@ class TransportRunner {
     );
   }
 
-  frb_ble.BleSessionReport syntheticReport({
+  frb_ble.TransferSessionReport syntheticReport({
     required BigInt jobId,
     required String deviceKey,
     required String outcome,
@@ -404,7 +404,7 @@ class TransportRunner {
     int colorSchemeWire = 0xFF,
     String? error,
   }) {
-    return frb_ble.BleSessionReport(
+    return frb_ble.TransferSessionReport(
       jobId: jobId,
       connectionId: BigInt.zero,
       deviceKey: deviceKey,
@@ -470,7 +470,7 @@ class TransportRunner {
 
   /// Executes a single probe attempt under the unified target lease and
   /// retirement lifecycle.
-  Future<frb_ble.BleProbedTagConfig?> probeTag({
+  Future<frb_ble.ProbedDisplayConfig?> probeTag({
     required String deviceKey,
     required bool force,
     required bool isIgnored,
@@ -613,7 +613,7 @@ class TransportRunner {
   /// Waits for an external/remote peer rendezvous WITHOUT acquiring any physical
   /// target lease during the wait, then re-validates the OD-148 target binding
   /// on contact before admitting the upload (`OD-149` acceptance trace #8).
-  Future<frb_ble.BleSessionReport?> sendAfterRendezvous({
+  Future<frb_ble.TransferSessionReport?> sendAfterRendezvous({
     required String deviceKey,
     required Future<bool> Function() waitForPeer,
     String refreshMode = 'full',
@@ -691,7 +691,7 @@ class TransportRunner {
   /// Executes a single upload attempt with synchronous cancellation tracking,
   /// canonical target admission across BLE and LAN, generation-fenced callbacks,
   /// and unified idempotent retirement.
-  Future<frb_ble.BleSessionReport?> sendUpload({
+  Future<frb_ble.TransferSessionReport?> sendUpload({
     required String deviceKey,
     String refreshMode = 'full',
     String algorithm = 'burkes',
@@ -836,7 +836,7 @@ class TransportRunner {
           ? colorSchemeWire
           : knownScheme;
 
-      final frb_ble.BleSessionReport report;
+      final frb_ble.TransferSessionReport report;
       if (routeKind == 'lan') {
         report = await _runLanUpload(
           attempt,
@@ -933,7 +933,7 @@ class TransportRunner {
               expectedProfileRevision: binding.profileRevision > 0
                   ? binding.profileRevision
                   : null,
-              config: frb_ble.BleProbedTagConfig(
+              config: frb_ble.ProbedDisplayConfig(
                 deviceKey: deviceKey,
                 configReadOk: report.configReadOk,
                 panelWidth: report.panelWidth,
@@ -1053,7 +1053,7 @@ class TransportRunner {
     attempt.state = TransportAttemptState.admitted;
   }
 
-  Future<frb_ble.BleProbedTagConfig> _runLanProbe(
+  Future<frb_ble.ProbedDisplayConfig> _runLanProbe(
     TransportAttempt attempt,
     BigInt jobId,
   ) async {
@@ -1069,7 +1069,7 @@ class TransportRunner {
   void _recordProgress(
     TransportAttempt attempt,
     TransportTargetBinding binding,
-    frb_ble.BleProgressEvent ev,
+    frb_ble.TransferProgressEvent ev,
   ) {
     _progressByDevice[attempt.requestedKey] = ev;
     _latestProgress = ev;
@@ -1114,7 +1114,7 @@ class TransportRunner {
     _recordProgress(
       attempt,
       binding,
-      frb_ble.BleProgressEvent(
+      frb_ble.TransferProgressEvent(
         jobId: jobId,
         stage: stage,
         fraction: fraction.clamp(0.0, 1.0),
@@ -1130,7 +1130,7 @@ class TransportRunner {
     );
   }
 
-  Future<frb_ble.BleSessionReport> _runLanUpload(
+  Future<frb_ble.TransferSessionReport> _runLanUpload(
     TransportAttempt attempt,
     TransportTargetBinding binding,
     frb_lan.LanUploadRequest req,
@@ -1154,7 +1154,7 @@ class TransportRunner {
       }
       _recordProgress(attempt, binding, ev);
     });
-    final frb_ble.BleSessionReport report;
+    final frb_ble.TransferSessionReport report;
     try {
       report = await _lanAdapter.runUploadSession(req: req);
     } finally {

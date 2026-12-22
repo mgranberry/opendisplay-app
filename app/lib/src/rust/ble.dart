@@ -50,92 +50,10 @@ class BleAdvInput {
           rssi == other.rssi;
 }
 
-class BleDiscoveredTag {
-  final String deviceKey;
-  final BigInt scanGeneration;
-  final String? localName;
-  final int? rssi;
-  final bool hasMsd;
-  final int? batteryMv;
-  final int? temperatureC;
-  final String? msdError;
-
-  const BleDiscoveredTag({
-    required this.deviceKey,
-    required this.scanGeneration,
-    this.localName,
-    this.rssi,
-    required this.hasMsd,
-    this.batteryMv,
-    this.temperatureC,
-    this.msdError,
-  });
-
-  @override
-  int get hashCode =>
-      deviceKey.hashCode ^
-      scanGeneration.hashCode ^
-      localName.hashCode ^
-      rssi.hashCode ^
-      hasMsd.hashCode ^
-      batteryMv.hashCode ^
-      temperatureC.hashCode ^
-      msdError.hashCode;
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is BleDiscoveredTag &&
-          runtimeType == other.runtimeType &&
-          deviceKey == other.deviceKey &&
-          scanGeneration == other.scanGeneration &&
-          localName == other.localName &&
-          rssi == other.rssi &&
-          hasMsd == other.hasMsd &&
-          batteryMv == other.batteryMv &&
-          temperatureC == other.temperatureC &&
-          msdError == other.msdError;
-}
-
-class BleDriveMode {
-  final int modeIndex;
-  final String name;
-  final int colorSchemeWire;
-  final int passes;
-  final bool supported;
-
-  const BleDriveMode({
-    required this.modeIndex,
-    required this.name,
-    required this.colorSchemeWire,
-    required this.passes,
-    required this.supported,
-  });
-
-  @override
-  int get hashCode =>
-      modeIndex.hashCode ^
-      name.hashCode ^
-      colorSchemeWire.hashCode ^
-      passes.hashCode ^
-      supported.hashCode;
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is BleDriveMode &&
-          runtimeType == other.runtimeType &&
-          modeIndex == other.modeIndex &&
-          name == other.name &&
-          colorSchemeWire == other.colorSchemeWire &&
-          passes == other.passes &&
-          supported == other.supported;
-}
-
 class BleIngestResult {
   final bool accepted;
   final String status;
-  final BleDiscoveredTag? tag;
+  final DiscoveredDisplay? tag;
 
   const BleIngestResult({
     required this.accepted,
@@ -172,299 +90,6 @@ class BleMsdEntry {
           runtimeType == other.runtimeType &&
           companyId == other.companyId &&
           payload == other.payload;
-}
-
-class BleProbedTagConfig {
-  final String deviceKey;
-  final bool configReadOk;
-  final int panelWidth;
-  final int panelHeight;
-  final int colorSchemeWire;
-  final bool hasCalibration;
-  final List<BleDriveMode> driveModes;
-  final String? friendlyName;
-  final String? modelName;
-  final String? manufacturerName;
-  final String? deviceLocation;
-  final int activeWidthMm;
-  final int activeHeightMm;
-  final int screenDiagonalTenthsInch;
-  final int displayCount;
-
-  const BleProbedTagConfig({
-    required this.deviceKey,
-    required this.configReadOk,
-    required this.panelWidth,
-    required this.panelHeight,
-    required this.colorSchemeWire,
-    required this.hasCalibration,
-    required this.driveModes,
-    this.friendlyName,
-    this.modelName,
-    this.manufacturerName,
-    this.deviceLocation,
-    required this.activeWidthMm,
-    required this.activeHeightMm,
-    required this.screenDiagonalTenthsInch,
-    required this.displayCount,
-  });
-
-  @override
-  int get hashCode =>
-      deviceKey.hashCode ^
-      configReadOk.hashCode ^
-      panelWidth.hashCode ^
-      panelHeight.hashCode ^
-      colorSchemeWire.hashCode ^
-      hasCalibration.hashCode ^
-      driveModes.hashCode ^
-      friendlyName.hashCode ^
-      modelName.hashCode ^
-      manufacturerName.hashCode ^
-      deviceLocation.hashCode ^
-      activeWidthMm.hashCode ^
-      activeHeightMm.hashCode ^
-      screenDiagonalTenthsInch.hashCode ^
-      displayCount.hashCode;
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is BleProbedTagConfig &&
-          runtimeType == other.runtimeType &&
-          deviceKey == other.deviceKey &&
-          configReadOk == other.configReadOk &&
-          panelWidth == other.panelWidth &&
-          panelHeight == other.panelHeight &&
-          colorSchemeWire == other.colorSchemeWire &&
-          hasCalibration == other.hasCalibration &&
-          driveModes == other.driveModes &&
-          friendlyName == other.friendlyName &&
-          modelName == other.modelName &&
-          manufacturerName == other.manufacturerName &&
-          deviceLocation == other.deviceLocation &&
-          activeWidthMm == other.activeWidthMm &&
-          activeHeightMm == other.activeHeightMm &&
-          screenDiagonalTenthsInch == other.screenDiagonalTenthsInch &&
-          displayCount == other.displayCount;
-}
-
-class BleProgressEvent {
-  final BigInt jobId;
-  final String stage;
-  final double fraction;
-  final BigInt bytesSent;
-  final BigInt bytesAcked;
-  final BigInt totalBytes;
-  final BigInt writes;
-  final BigInt elapsedMs;
-  final int panelWidth;
-  final int panelHeight;
-  final int colorSchemeWire;
-
-  const BleProgressEvent({
-    required this.jobId,
-    required this.stage,
-    required this.fraction,
-    required this.bytesSent,
-    required this.bytesAcked,
-    required this.totalBytes,
-    required this.writes,
-    required this.elapsedMs,
-    required this.panelWidth,
-    required this.panelHeight,
-    required this.colorSchemeWire,
-  });
-
-  @override
-  int get hashCode =>
-      jobId.hashCode ^
-      stage.hashCode ^
-      fraction.hashCode ^
-      bytesSent.hashCode ^
-      bytesAcked.hashCode ^
-      totalBytes.hashCode ^
-      writes.hashCode ^
-      elapsedMs.hashCode ^
-      panelWidth.hashCode ^
-      panelHeight.hashCode ^
-      colorSchemeWire.hashCode;
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is BleProgressEvent &&
-          runtimeType == other.runtimeType &&
-          jobId == other.jobId &&
-          stage == other.stage &&
-          fraction == other.fraction &&
-          bytesSent == other.bytesSent &&
-          bytesAcked == other.bytesAcked &&
-          totalBytes == other.totalBytes &&
-          writes == other.writes &&
-          elapsedMs == other.elapsedMs &&
-          panelWidth == other.panelWidth &&
-          panelHeight == other.panelHeight &&
-          colorSchemeWire == other.colorSchemeWire;
-}
-
-class BleSessionReport {
-  final BigInt jobId;
-  final BigInt connectionId;
-  final String deviceKey;
-  final bool simulated;
-  final int? attMtu;
-  final int maxWriteValue;
-  final int maxWriteNrValue;
-  final bool configReadOk;
-  final int panelWidth;
-  final int panelHeight;
-  final int colorSchemeWire;
-  final bool compressedUpload;
-  final String outcome;
-  final BigInt writes;
-  final BigInt retransmissions;
-  final BigInt rawBytes;
-  final BigInt encodedBytes;
-  final BigInt transferUs;
-  final BigInt refreshUs;
-  final BigInt e2EUs;
-  final String? error;
-
-  const BleSessionReport({
-    required this.jobId,
-    required this.connectionId,
-    required this.deviceKey,
-    required this.simulated,
-    this.attMtu,
-    required this.maxWriteValue,
-    required this.maxWriteNrValue,
-    required this.configReadOk,
-    required this.panelWidth,
-    required this.panelHeight,
-    required this.colorSchemeWire,
-    required this.compressedUpload,
-    required this.outcome,
-    required this.writes,
-    required this.retransmissions,
-    required this.rawBytes,
-    required this.encodedBytes,
-    required this.transferUs,
-    required this.refreshUs,
-    required this.e2EUs,
-    this.error,
-  });
-
-  @override
-  int get hashCode =>
-      jobId.hashCode ^
-      connectionId.hashCode ^
-      deviceKey.hashCode ^
-      simulated.hashCode ^
-      attMtu.hashCode ^
-      maxWriteValue.hashCode ^
-      maxWriteNrValue.hashCode ^
-      configReadOk.hashCode ^
-      panelWidth.hashCode ^
-      panelHeight.hashCode ^
-      colorSchemeWire.hashCode ^
-      compressedUpload.hashCode ^
-      outcome.hashCode ^
-      writes.hashCode ^
-      retransmissions.hashCode ^
-      rawBytes.hashCode ^
-      encodedBytes.hashCode ^
-      transferUs.hashCode ^
-      refreshUs.hashCode ^
-      e2EUs.hashCode ^
-      error.hashCode;
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is BleSessionReport &&
-          runtimeType == other.runtimeType &&
-          jobId == other.jobId &&
-          connectionId == other.connectionId &&
-          deviceKey == other.deviceKey &&
-          simulated == other.simulated &&
-          attMtu == other.attMtu &&
-          maxWriteValue == other.maxWriteValue &&
-          maxWriteNrValue == other.maxWriteNrValue &&
-          configReadOk == other.configReadOk &&
-          panelWidth == other.panelWidth &&
-          panelHeight == other.panelHeight &&
-          colorSchemeWire == other.colorSchemeWire &&
-          compressedUpload == other.compressedUpload &&
-          outcome == other.outcome &&
-          writes == other.writes &&
-          retransmissions == other.retransmissions &&
-          rawBytes == other.rawBytes &&
-          encodedBytes == other.encodedBytes &&
-          transferUs == other.transferUs &&
-          refreshUs == other.refreshUs &&
-          e2EUs == other.e2EUs &&
-          error == other.error;
-}
-
-/// Single source of truth for Rust coordinator and Dart GATT timeout budgets.
-///
-/// Compile-time assertions guarantee every platform GATT call times out strictly
-/// before the enclosing Rust coordinator timer fires, preventing hung Android
-/// GATT callbacks from trapping `_cmdQueue` or racing coordinator timeouts.
-class BleTimeoutBudget {
-  final BigInt connectTimeoutMs;
-  final BigInt uploadInactivityTimeoutMs;
-  final BigInt refreshTimeoutMs;
-  final BigInt gattConnectMs;
-  final BigInt gattDiscoverMs;
-  final BigInt gattMtuMs;
-  final BigInt gattSubscribeMs;
-  final BigInt gattWriteMs;
-  final BigInt gattDisconnectMs;
-  final BigInt cmdQueueDrainMs;
-
-  const BleTimeoutBudget({
-    required this.connectTimeoutMs,
-    required this.uploadInactivityTimeoutMs,
-    required this.refreshTimeoutMs,
-    required this.gattConnectMs,
-    required this.gattDiscoverMs,
-    required this.gattMtuMs,
-    required this.gattSubscribeMs,
-    required this.gattWriteMs,
-    required this.gattDisconnectMs,
-    required this.cmdQueueDrainMs,
-  });
-
-  @override
-  int get hashCode =>
-      connectTimeoutMs.hashCode ^
-      uploadInactivityTimeoutMs.hashCode ^
-      refreshTimeoutMs.hashCode ^
-      gattConnectMs.hashCode ^
-      gattDiscoverMs.hashCode ^
-      gattMtuMs.hashCode ^
-      gattSubscribeMs.hashCode ^
-      gattWriteMs.hashCode ^
-      gattDisconnectMs.hashCode ^
-      cmdQueueDrainMs.hashCode;
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is BleTimeoutBudget &&
-          runtimeType == other.runtimeType &&
-          connectTimeoutMs == other.connectTimeoutMs &&
-          uploadInactivityTimeoutMs == other.uploadInactivityTimeoutMs &&
-          refreshTimeoutMs == other.refreshTimeoutMs &&
-          gattConnectMs == other.gattConnectMs &&
-          gattDiscoverMs == other.gattDiscoverMs &&
-          gattMtuMs == other.gattMtuMs &&
-          gattSubscribeMs == other.gattSubscribeMs &&
-          gattWriteMs == other.gattWriteMs &&
-          gattDisconnectMs == other.gattDisconnectMs &&
-          cmdQueueDrainMs == other.cmdQueueDrainMs;
 }
 
 /// Outbound GATT write command emitted by a single [`BleLinkHandle`].
@@ -572,6 +197,163 @@ class BleUploadSessionRequest {
           refreshMode == other.refreshMode;
 }
 
+class DiscoveredDisplay {
+  final String deviceKey;
+  final BigInt scanGeneration;
+  final String? localName;
+  final int? rssi;
+  final bool hasMsd;
+  final int? batteryMv;
+  final int? temperatureC;
+  final String? msdError;
+
+  const DiscoveredDisplay({
+    required this.deviceKey,
+    required this.scanGeneration,
+    this.localName,
+    this.rssi,
+    required this.hasMsd,
+    this.batteryMv,
+    this.temperatureC,
+    this.msdError,
+  });
+
+  @override
+  int get hashCode =>
+      deviceKey.hashCode ^
+      scanGeneration.hashCode ^
+      localName.hashCode ^
+      rssi.hashCode ^
+      hasMsd.hashCode ^
+      batteryMv.hashCode ^
+      temperatureC.hashCode ^
+      msdError.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is DiscoveredDisplay &&
+          runtimeType == other.runtimeType &&
+          deviceKey == other.deviceKey &&
+          scanGeneration == other.scanGeneration &&
+          localName == other.localName &&
+          rssi == other.rssi &&
+          hasMsd == other.hasMsd &&
+          batteryMv == other.batteryMv &&
+          temperatureC == other.temperatureC &&
+          msdError == other.msdError;
+}
+
+class DisplayDriveMode {
+  final int modeIndex;
+  final String name;
+  final int colorSchemeWire;
+  final int passes;
+  final bool supported;
+
+  const DisplayDriveMode({
+    required this.modeIndex,
+    required this.name,
+    required this.colorSchemeWire,
+    required this.passes,
+    required this.supported,
+  });
+
+  @override
+  int get hashCode =>
+      modeIndex.hashCode ^
+      name.hashCode ^
+      colorSchemeWire.hashCode ^
+      passes.hashCode ^
+      supported.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is DisplayDriveMode &&
+          runtimeType == other.runtimeType &&
+          modeIndex == other.modeIndex &&
+          name == other.name &&
+          colorSchemeWire == other.colorSchemeWire &&
+          passes == other.passes &&
+          supported == other.supported;
+}
+
+class ProbedDisplayConfig {
+  final String deviceKey;
+  final bool configReadOk;
+  final int panelWidth;
+  final int panelHeight;
+  final int colorSchemeWire;
+  final bool hasCalibration;
+  final List<DisplayDriveMode> driveModes;
+  final String? friendlyName;
+  final String? modelName;
+  final String? manufacturerName;
+  final String? deviceLocation;
+  final int activeWidthMm;
+  final int activeHeightMm;
+  final int screenDiagonalTenthsInch;
+  final int displayCount;
+
+  const ProbedDisplayConfig({
+    required this.deviceKey,
+    required this.configReadOk,
+    required this.panelWidth,
+    required this.panelHeight,
+    required this.colorSchemeWire,
+    required this.hasCalibration,
+    required this.driveModes,
+    this.friendlyName,
+    this.modelName,
+    this.manufacturerName,
+    this.deviceLocation,
+    required this.activeWidthMm,
+    required this.activeHeightMm,
+    required this.screenDiagonalTenthsInch,
+    required this.displayCount,
+  });
+
+  @override
+  int get hashCode =>
+      deviceKey.hashCode ^
+      configReadOk.hashCode ^
+      panelWidth.hashCode ^
+      panelHeight.hashCode ^
+      colorSchemeWire.hashCode ^
+      hasCalibration.hashCode ^
+      driveModes.hashCode ^
+      friendlyName.hashCode ^
+      modelName.hashCode ^
+      manufacturerName.hashCode ^
+      deviceLocation.hashCode ^
+      activeWidthMm.hashCode ^
+      activeHeightMm.hashCode ^
+      screenDiagonalTenthsInch.hashCode ^
+      displayCount.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ProbedDisplayConfig &&
+          runtimeType == other.runtimeType &&
+          deviceKey == other.deviceKey &&
+          configReadOk == other.configReadOk &&
+          panelWidth == other.panelWidth &&
+          panelHeight == other.panelHeight &&
+          colorSchemeWire == other.colorSchemeWire &&
+          hasCalibration == other.hasCalibration &&
+          driveModes == other.driveModes &&
+          friendlyName == other.friendlyName &&
+          modelName == other.modelName &&
+          manufacturerName == other.manufacturerName &&
+          deviceLocation == other.deviceLocation &&
+          activeWidthMm == other.activeWidthMm &&
+          activeHeightMm == other.activeHeightMm &&
+          screenDiagonalTenthsInch == other.screenDiagonalTenthsInch &&
+          displayCount == other.displayCount;
+}
+
 /// Result of attempting to acquire the process-wide exclusive target lease (`OD-149`).
 ///
 /// This narrow exclusivity boundary delegates transport execution and protocol state to
@@ -622,4 +404,222 @@ class TargetLeaseGrant {
           holderOwnerId == other.holderOwnerId &&
           holderRoute == other.holderRoute &&
           holderRetiring == other.holderRetiring;
+}
+
+class TransferProgressEvent {
+  final BigInt jobId;
+  final String stage;
+  final double fraction;
+  final BigInt bytesSent;
+  final BigInt bytesAcked;
+  final BigInt totalBytes;
+  final BigInt writes;
+  final BigInt elapsedMs;
+  final int panelWidth;
+  final int panelHeight;
+  final int colorSchemeWire;
+
+  const TransferProgressEvent({
+    required this.jobId,
+    required this.stage,
+    required this.fraction,
+    required this.bytesSent,
+    required this.bytesAcked,
+    required this.totalBytes,
+    required this.writes,
+    required this.elapsedMs,
+    required this.panelWidth,
+    required this.panelHeight,
+    required this.colorSchemeWire,
+  });
+
+  @override
+  int get hashCode =>
+      jobId.hashCode ^
+      stage.hashCode ^
+      fraction.hashCode ^
+      bytesSent.hashCode ^
+      bytesAcked.hashCode ^
+      totalBytes.hashCode ^
+      writes.hashCode ^
+      elapsedMs.hashCode ^
+      panelWidth.hashCode ^
+      panelHeight.hashCode ^
+      colorSchemeWire.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is TransferProgressEvent &&
+          runtimeType == other.runtimeType &&
+          jobId == other.jobId &&
+          stage == other.stage &&
+          fraction == other.fraction &&
+          bytesSent == other.bytesSent &&
+          bytesAcked == other.bytesAcked &&
+          totalBytes == other.totalBytes &&
+          writes == other.writes &&
+          elapsedMs == other.elapsedMs &&
+          panelWidth == other.panelWidth &&
+          panelHeight == other.panelHeight &&
+          colorSchemeWire == other.colorSchemeWire;
+}
+
+class TransferSessionReport {
+  final BigInt jobId;
+  final BigInt connectionId;
+  final String deviceKey;
+  final bool simulated;
+  final int? attMtu;
+  final int maxWriteValue;
+  final int maxWriteNrValue;
+  final bool configReadOk;
+  final int panelWidth;
+  final int panelHeight;
+  final int colorSchemeWire;
+  final bool compressedUpload;
+  final String outcome;
+  final BigInt writes;
+  final BigInt retransmissions;
+  final BigInt rawBytes;
+  final BigInt encodedBytes;
+  final BigInt transferUs;
+  final BigInt refreshUs;
+  final BigInt e2EUs;
+  final String? error;
+
+  const TransferSessionReport({
+    required this.jobId,
+    required this.connectionId,
+    required this.deviceKey,
+    required this.simulated,
+    this.attMtu,
+    required this.maxWriteValue,
+    required this.maxWriteNrValue,
+    required this.configReadOk,
+    required this.panelWidth,
+    required this.panelHeight,
+    required this.colorSchemeWire,
+    required this.compressedUpload,
+    required this.outcome,
+    required this.writes,
+    required this.retransmissions,
+    required this.rawBytes,
+    required this.encodedBytes,
+    required this.transferUs,
+    required this.refreshUs,
+    required this.e2EUs,
+    this.error,
+  });
+
+  @override
+  int get hashCode =>
+      jobId.hashCode ^
+      connectionId.hashCode ^
+      deviceKey.hashCode ^
+      simulated.hashCode ^
+      attMtu.hashCode ^
+      maxWriteValue.hashCode ^
+      maxWriteNrValue.hashCode ^
+      configReadOk.hashCode ^
+      panelWidth.hashCode ^
+      panelHeight.hashCode ^
+      colorSchemeWire.hashCode ^
+      compressedUpload.hashCode ^
+      outcome.hashCode ^
+      writes.hashCode ^
+      retransmissions.hashCode ^
+      rawBytes.hashCode ^
+      encodedBytes.hashCode ^
+      transferUs.hashCode ^
+      refreshUs.hashCode ^
+      e2EUs.hashCode ^
+      error.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is TransferSessionReport &&
+          runtimeType == other.runtimeType &&
+          jobId == other.jobId &&
+          connectionId == other.connectionId &&
+          deviceKey == other.deviceKey &&
+          simulated == other.simulated &&
+          attMtu == other.attMtu &&
+          maxWriteValue == other.maxWriteValue &&
+          maxWriteNrValue == other.maxWriteNrValue &&
+          configReadOk == other.configReadOk &&
+          panelWidth == other.panelWidth &&
+          panelHeight == other.panelHeight &&
+          colorSchemeWire == other.colorSchemeWire &&
+          compressedUpload == other.compressedUpload &&
+          outcome == other.outcome &&
+          writes == other.writes &&
+          retransmissions == other.retransmissions &&
+          rawBytes == other.rawBytes &&
+          encodedBytes == other.encodedBytes &&
+          transferUs == other.transferUs &&
+          refreshUs == other.refreshUs &&
+          e2EUs == other.e2EUs &&
+          error == other.error;
+}
+
+/// Single source of truth for Rust coordinator and Dart GATT timeout budgets.
+///
+/// Compile-time assertions guarantee every platform GATT call times out strictly
+/// before the enclosing Rust coordinator timer fires, preventing hung Android
+/// GATT callbacks from trapping `_cmdQueue` or racing coordinator timeouts.
+class TransportTimeoutBudget {
+  final BigInt connectTimeoutMs;
+  final BigInt uploadInactivityTimeoutMs;
+  final BigInt refreshTimeoutMs;
+  final BigInt gattConnectMs;
+  final BigInt gattDiscoverMs;
+  final BigInt gattMtuMs;
+  final BigInt gattSubscribeMs;
+  final BigInt gattWriteMs;
+  final BigInt gattDisconnectMs;
+  final BigInt cmdQueueDrainMs;
+
+  const TransportTimeoutBudget({
+    required this.connectTimeoutMs,
+    required this.uploadInactivityTimeoutMs,
+    required this.refreshTimeoutMs,
+    required this.gattConnectMs,
+    required this.gattDiscoverMs,
+    required this.gattMtuMs,
+    required this.gattSubscribeMs,
+    required this.gattWriteMs,
+    required this.gattDisconnectMs,
+    required this.cmdQueueDrainMs,
+  });
+
+  @override
+  int get hashCode =>
+      connectTimeoutMs.hashCode ^
+      uploadInactivityTimeoutMs.hashCode ^
+      refreshTimeoutMs.hashCode ^
+      gattConnectMs.hashCode ^
+      gattDiscoverMs.hashCode ^
+      gattMtuMs.hashCode ^
+      gattSubscribeMs.hashCode ^
+      gattWriteMs.hashCode ^
+      gattDisconnectMs.hashCode ^
+      cmdQueueDrainMs.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is TransportTimeoutBudget &&
+          runtimeType == other.runtimeType &&
+          connectTimeoutMs == other.connectTimeoutMs &&
+          uploadInactivityTimeoutMs == other.uploadInactivityTimeoutMs &&
+          refreshTimeoutMs == other.refreshTimeoutMs &&
+          gattConnectMs == other.gattConnectMs &&
+          gattDiscoverMs == other.gattDiscoverMs &&
+          gattMtuMs == other.gattMtuMs &&
+          gattSubscribeMs == other.gattSubscribeMs &&
+          gattWriteMs == other.gattWriteMs &&
+          gattDisconnectMs == other.gattDisconnectMs &&
+          cmdQueueDrainMs == other.cmdQueueDrainMs;
 }

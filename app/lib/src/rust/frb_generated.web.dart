@@ -51,14 +51,13 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
-  RustStreamSink<BleProgressEvent> dco_decode_StreamSink_ble_progress_event_Sse(
+  RustStreamSink<BleTxCommand> dco_decode_StreamSink_ble_tx_command_Sse(
     dynamic raw,
   );
 
   @protected
-  RustStreamSink<BleTxCommand> dco_decode_StreamSink_ble_tx_command_Sse(
-    dynamic raw,
-  );
+  RustStreamSink<TransferProgressEvent>
+  dco_decode_StreamSink_transfer_progress_event_Sse(dynamic raw);
 
   @protected
   RustStreamSink<UploadProgressEvent>
@@ -71,28 +70,10 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   BleAdvInput dco_decode_ble_adv_input(dynamic raw);
 
   @protected
-  BleDiscoveredTag dco_decode_ble_discovered_tag(dynamic raw);
-
-  @protected
-  BleDriveMode dco_decode_ble_drive_mode(dynamic raw);
-
-  @protected
   BleIngestResult dco_decode_ble_ingest_result(dynamic raw);
 
   @protected
   BleMsdEntry dco_decode_ble_msd_entry(dynamic raw);
-
-  @protected
-  BleProbedTagConfig dco_decode_ble_probed_tag_config(dynamic raw);
-
-  @protected
-  BleProgressEvent dco_decode_ble_progress_event(dynamic raw);
-
-  @protected
-  BleSessionReport dco_decode_ble_session_report(dynamic raw);
-
-  @protected
-  BleTimeoutBudget dco_decode_ble_timeout_budget(dynamic raw);
 
   @protected
   BleTxCommand dco_decode_ble_tx_command(dynamic raw);
@@ -107,15 +88,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   BleAdvInput dco_decode_box_autoadd_ble_adv_input(dynamic raw);
 
   @protected
-  BleDiscoveredTag dco_decode_box_autoadd_ble_discovered_tag(dynamic raw);
-
-  @protected
-  BleProbedTagConfig dco_decode_box_autoadd_ble_probed_tag_config(dynamic raw);
-
-  @protected
   BleUploadSessionRequest dco_decode_box_autoadd_ble_upload_session_request(
     dynamic raw,
   );
+
+  @protected
+  DiscoveredDisplay dco_decode_box_autoadd_discovered_display(dynamic raw);
 
   @protected
   EncodedPreviewRequest dco_decode_box_autoadd_encoded_preview_request(
@@ -133,6 +111,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   PreviewRequest dco_decode_box_autoadd_preview_request(dynamic raw);
+
+  @protected
+  ProbedDisplayConfig dco_decode_box_autoadd_probed_display_config(dynamic raw);
 
   @protected
   ScriptedUploadRequest dco_decode_box_autoadd_scripted_upload_request(
@@ -153,6 +134,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   BridgeDeviceInfo dco_decode_bridge_device_info(dynamic raw);
+
+  @protected
+  DiscoveredDisplay dco_decode_discovered_display(dynamic raw);
+
+  @protected
+  DisplayDriveMode dco_decode_display_drive_mode(dynamic raw);
 
   @protected
   EncodedPreviewRequest dco_decode_encoded_preview_request(dynamic raw);
@@ -176,16 +163,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   LanUploadRequest dco_decode_lan_upload_request(dynamic raw);
 
   @protected
-  List<BleDiscoveredTag> dco_decode_list_ble_discovered_tag(dynamic raw);
-
-  @protected
-  List<BleDriveMode> dco_decode_list_ble_drive_mode(dynamic raw);
-
-  @protected
   List<BleMsdEntry> dco_decode_list_ble_msd_entry(dynamic raw);
 
   @protected
   List<BridgeDeviceInfo> dco_decode_list_bridge_device_info(dynamic raw);
+
+  @protected
+  List<DiscoveredDisplay> dco_decode_list_discovered_display(dynamic raw);
+
+  @protected
+  List<DisplayDriveMode> dco_decode_list_display_drive_mode(dynamic raw);
 
   @protected
   List<LanDiscoveredTag> dco_decode_list_lan_discovered_tag(dynamic raw);
@@ -203,18 +190,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   String? dco_decode_opt_String(dynamic raw);
 
   @protected
-  BleDiscoveredTag? dco_decode_opt_box_autoadd_ble_discovered_tag(dynamic raw);
-
-  @protected
-  BleProbedTagConfig? dco_decode_opt_box_autoadd_ble_probed_tag_config(
-    dynamic raw,
-  );
+  DiscoveredDisplay? dco_decode_opt_box_autoadd_discovered_display(dynamic raw);
 
   @protected
   int? dco_decode_opt_box_autoadd_i_16(dynamic raw);
 
   @protected
   int? dco_decode_opt_box_autoadd_i_8(dynamic raw);
+
+  @protected
+  ProbedDisplayConfig? dco_decode_opt_box_autoadd_probed_display_config(
+    dynamic raw,
+  );
 
   @protected
   int? dco_decode_opt_box_autoadd_u_16(dynamic raw);
@@ -238,10 +225,22 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PreviewResponse dco_decode_preview_response(dynamic raw);
 
   @protected
+  ProbedDisplayConfig dco_decode_probed_display_config(dynamic raw);
+
+  @protected
   ScriptedUploadRequest dco_decode_scripted_upload_request(dynamic raw);
 
   @protected
   TargetLeaseGrant dco_decode_target_lease_grant(dynamic raw);
+
+  @protected
+  TransferProgressEvent dco_decode_transfer_progress_event(dynamic raw);
+
+  @protected
+  TransferSessionReport dco_decode_transfer_session_report(dynamic raw);
+
+  @protected
+  TransportTimeoutBudget dco_decode_transport_timeout_budget(dynamic raw);
 
   @protected
   int dco_decode_u_16(dynamic raw);
@@ -289,12 +288,13 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
-  RustStreamSink<BleProgressEvent> sse_decode_StreamSink_ble_progress_event_Sse(
+  RustStreamSink<BleTxCommand> sse_decode_StreamSink_ble_tx_command_Sse(
     SseDeserializer deserializer,
   );
 
   @protected
-  RustStreamSink<BleTxCommand> sse_decode_StreamSink_ble_tx_command_Sse(
+  RustStreamSink<TransferProgressEvent>
+  sse_decode_StreamSink_transfer_progress_event_Sse(
     SseDeserializer deserializer,
   );
 
@@ -309,30 +309,10 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   BleAdvInput sse_decode_ble_adv_input(SseDeserializer deserializer);
 
   @protected
-  BleDiscoveredTag sse_decode_ble_discovered_tag(SseDeserializer deserializer);
-
-  @protected
-  BleDriveMode sse_decode_ble_drive_mode(SseDeserializer deserializer);
-
-  @protected
   BleIngestResult sse_decode_ble_ingest_result(SseDeserializer deserializer);
 
   @protected
   BleMsdEntry sse_decode_ble_msd_entry(SseDeserializer deserializer);
-
-  @protected
-  BleProbedTagConfig sse_decode_ble_probed_tag_config(
-    SseDeserializer deserializer,
-  );
-
-  @protected
-  BleProgressEvent sse_decode_ble_progress_event(SseDeserializer deserializer);
-
-  @protected
-  BleSessionReport sse_decode_ble_session_report(SseDeserializer deserializer);
-
-  @protected
-  BleTimeoutBudget sse_decode_ble_timeout_budget(SseDeserializer deserializer);
 
   @protected
   BleTxCommand sse_decode_ble_tx_command(SseDeserializer deserializer);
@@ -351,17 +331,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
-  BleDiscoveredTag sse_decode_box_autoadd_ble_discovered_tag(
-    SseDeserializer deserializer,
-  );
-
-  @protected
-  BleProbedTagConfig sse_decode_box_autoadd_ble_probed_tag_config(
-    SseDeserializer deserializer,
-  );
-
-  @protected
   BleUploadSessionRequest sse_decode_box_autoadd_ble_upload_session_request(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  DiscoveredDisplay sse_decode_box_autoadd_discovered_display(
     SseDeserializer deserializer,
   );
 
@@ -387,6 +362,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  ProbedDisplayConfig sse_decode_box_autoadd_probed_display_config(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   ScriptedUploadRequest sse_decode_box_autoadd_scripted_upload_request(
     SseDeserializer deserializer,
   );
@@ -405,6 +385,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   BridgeDeviceInfo sse_decode_bridge_device_info(SseDeserializer deserializer);
+
+  @protected
+  DiscoveredDisplay sse_decode_discovered_display(SseDeserializer deserializer);
+
+  @protected
+  DisplayDriveMode sse_decode_display_drive_mode(SseDeserializer deserializer);
 
   @protected
   EncodedPreviewRequest sse_decode_encoded_preview_request(
@@ -430,20 +416,20 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   LanUploadRequest sse_decode_lan_upload_request(SseDeserializer deserializer);
 
   @protected
-  List<BleDiscoveredTag> sse_decode_list_ble_discovered_tag(
-    SseDeserializer deserializer,
-  );
-
-  @protected
-  List<BleDriveMode> sse_decode_list_ble_drive_mode(
-    SseDeserializer deserializer,
-  );
-
-  @protected
   List<BleMsdEntry> sse_decode_list_ble_msd_entry(SseDeserializer deserializer);
 
   @protected
   List<BridgeDeviceInfo> sse_decode_list_bridge_device_info(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<DiscoveredDisplay> sse_decode_list_discovered_display(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<DisplayDriveMode> sse_decode_list_display_drive_mode(
     SseDeserializer deserializer,
   );
 
@@ -465,12 +451,7 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   String? sse_decode_opt_String(SseDeserializer deserializer);
 
   @protected
-  BleDiscoveredTag? sse_decode_opt_box_autoadd_ble_discovered_tag(
-    SseDeserializer deserializer,
-  );
-
-  @protected
-  BleProbedTagConfig? sse_decode_opt_box_autoadd_ble_probed_tag_config(
+  DiscoveredDisplay? sse_decode_opt_box_autoadd_discovered_display(
     SseDeserializer deserializer,
   );
 
@@ -479,6 +460,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   int? sse_decode_opt_box_autoadd_i_8(SseDeserializer deserializer);
+
+  @protected
+  ProbedDisplayConfig? sse_decode_opt_box_autoadd_probed_display_config(
+    SseDeserializer deserializer,
+  );
 
   @protected
   int? sse_decode_opt_box_autoadd_u_16(SseDeserializer deserializer);
@@ -502,12 +488,32 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PreviewResponse sse_decode_preview_response(SseDeserializer deserializer);
 
   @protected
+  ProbedDisplayConfig sse_decode_probed_display_config(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   ScriptedUploadRequest sse_decode_scripted_upload_request(
     SseDeserializer deserializer,
   );
 
   @protected
   TargetLeaseGrant sse_decode_target_lease_grant(SseDeserializer deserializer);
+
+  @protected
+  TransferProgressEvent sse_decode_transfer_progress_event(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  TransferSessionReport sse_decode_transfer_session_report(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  TransportTimeoutBudget sse_decode_transport_timeout_budget(
+    SseDeserializer deserializer,
+  );
 
   @protected
   int sse_decode_u_16(SseDeserializer deserializer);
@@ -566,14 +572,14 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
-  void sse_encode_StreamSink_ble_progress_event_Sse(
-    RustStreamSink<BleProgressEvent> self,
+  void sse_encode_StreamSink_ble_tx_command_Sse(
+    RustStreamSink<BleTxCommand> self,
     SseSerializer serializer,
   );
 
   @protected
-  void sse_encode_StreamSink_ble_tx_command_Sse(
-    RustStreamSink<BleTxCommand> self,
+  void sse_encode_StreamSink_transfer_progress_event_Sse(
+    RustStreamSink<TransferProgressEvent> self,
     SseSerializer serializer,
   );
 
@@ -590,15 +596,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_ble_adv_input(BleAdvInput self, SseSerializer serializer);
 
   @protected
-  void sse_encode_ble_discovered_tag(
-    BleDiscoveredTag self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_ble_drive_mode(BleDriveMode self, SseSerializer serializer);
-
-  @protected
   void sse_encode_ble_ingest_result(
     BleIngestResult self,
     SseSerializer serializer,
@@ -606,30 +603,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_ble_msd_entry(BleMsdEntry self, SseSerializer serializer);
-
-  @protected
-  void sse_encode_ble_probed_tag_config(
-    BleProbedTagConfig self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_ble_progress_event(
-    BleProgressEvent self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_ble_session_report(
-    BleSessionReport self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_ble_timeout_budget(
-    BleTimeoutBudget self,
-    SseSerializer serializer,
-  );
 
   @protected
   void sse_encode_ble_tx_command(BleTxCommand self, SseSerializer serializer);
@@ -650,20 +623,14 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
-  void sse_encode_box_autoadd_ble_discovered_tag(
-    BleDiscoveredTag self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_box_autoadd_ble_probed_tag_config(
-    BleProbedTagConfig self,
-    SseSerializer serializer,
-  );
-
-  @protected
   void sse_encode_box_autoadd_ble_upload_session_request(
     BleUploadSessionRequest self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_discovered_display(
+    DiscoveredDisplay self,
     SseSerializer serializer,
   );
 
@@ -692,6 +659,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_box_autoadd_probed_display_config(
+    ProbedDisplayConfig self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_box_autoadd_scripted_upload_request(
     ScriptedUploadRequest self,
     SseSerializer serializer,
@@ -712,6 +685,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_bridge_device_info(
     BridgeDeviceInfo self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_discovered_display(
+    DiscoveredDisplay self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_display_drive_mode(
+    DisplayDriveMode self,
     SseSerializer serializer,
   );
 
@@ -746,18 +731,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
-  void sse_encode_list_ble_discovered_tag(
-    List<BleDiscoveredTag> self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_list_ble_drive_mode(
-    List<BleDriveMode> self,
-    SseSerializer serializer,
-  );
-
-  @protected
   void sse_encode_list_ble_msd_entry(
     List<BleMsdEntry> self,
     SseSerializer serializer,
@@ -766,6 +739,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_list_bridge_device_info(
     List<BridgeDeviceInfo> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_discovered_display(
+    List<DiscoveredDisplay> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_display_drive_mode(
+    List<DisplayDriveMode> self,
     SseSerializer serializer,
   );
 
@@ -794,14 +779,8 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_opt_String(String? self, SseSerializer serializer);
 
   @protected
-  void sse_encode_opt_box_autoadd_ble_discovered_tag(
-    BleDiscoveredTag? self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_opt_box_autoadd_ble_probed_tag_config(
-    BleProbedTagConfig? self,
+  void sse_encode_opt_box_autoadd_discovered_display(
+    DiscoveredDisplay? self,
     SseSerializer serializer,
   );
 
@@ -810,6 +789,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_opt_box_autoadd_i_8(int? self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_opt_box_autoadd_probed_display_config(
+    ProbedDisplayConfig? self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_opt_box_autoadd_u_16(int? self, SseSerializer serializer);
@@ -842,6 +827,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_probed_display_config(
+    ProbedDisplayConfig self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_scripted_upload_request(
     ScriptedUploadRequest self,
     SseSerializer serializer,
@@ -850,6 +841,24 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_target_lease_grant(
     TargetLeaseGrant self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_transfer_progress_event(
+    TransferProgressEvent self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_transfer_session_report(
+    TransferSessionReport self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_transport_timeout_budget(
+    TransportTimeoutBudget self,
     SseSerializer serializer,
   );
 

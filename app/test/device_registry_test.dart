@@ -89,7 +89,7 @@ class _ControllableDeviceStore implements DeviceRegistryStore {
   }
 }
 
-frb_ble.BleProbedTagConfig _sampleConfig(
+frb_ble.ProbedDisplayConfig _sampleConfig(
   String key, {
   int width = 800,
   int height = 480,
@@ -105,7 +105,7 @@ frb_ble.BleProbedTagConfig _sampleConfig(
   int diagonalTenths = 75,
   int displayCount = 1,
 }) {
-  return frb_ble.BleProbedTagConfig(
+  return frb_ble.ProbedDisplayConfig(
     deviceKey: key,
     configReadOk: configReadOk,
     panelWidth: width,
@@ -113,14 +113,14 @@ frb_ble.BleProbedTagConfig _sampleConfig(
     colorSchemeWire: scheme,
     hasCalibration: hasCalibration,
     driveModes: [
-      const frb_ble.BleDriveMode(
+      const frb_ble.DisplayDriveMode(
         modeIndex: 0,
         colorSchemeWire: 4,
         passes: 2,
         supported: true,
         name: 'Spectra6',
       ),
-      const frb_ble.BleDriveMode(
+      const frb_ble.DisplayDriveMode(
         modeIndex: 1,
         colorSchemeWire: 0,
         passes: 1,

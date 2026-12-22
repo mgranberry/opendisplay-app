@@ -4,12 +4,12 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:opendisplay_studio/src/rust/ble.dart' as frb_ble;
 import 'package:opendisplay_studio/src/widgets/display_studio_card.dart';
 
-frb_ble.BleDiscoveredTag _tag({
+frb_ble.DiscoveredDisplay _tag({
   String key = 'AA:BB:CC:DD:EE:FF',
   String? name = 'Desk Frame',
   int? rssi = -58,
 }) {
-  return frb_ble.BleDiscoveredTag(
+  return frb_ble.DiscoveredDisplay(
     deviceKey: key,
     scanGeneration: BigInt.one,
     localName: name,
@@ -20,7 +20,7 @@ frb_ble.BleDiscoveredTag _tag({
   );
 }
 
-frb_ble.BleProbedTagConfig _config({
+frb_ble.ProbedDisplayConfig _config({
   String key = 'AA:BB:CC:DD:EE:FF',
   String? friendlyName,
   String? modelName,
@@ -31,7 +31,7 @@ frb_ble.BleProbedTagConfig _config({
   int screenDiagonalTenthsInch = 0,
   int displayCount = 1,
 }) {
-  return frb_ble.BleProbedTagConfig(
+  return frb_ble.ProbedDisplayConfig(
     deviceKey: key,
     configReadOk: true,
     panelWidth: 800,
@@ -132,7 +132,7 @@ void main() {
                 fitMode: 'cover',
                 activeColorSchemeWire: 4,
                 progress: isUploading
-                    ? frb_ble.BleProgressEvent(
+                    ? frb_ble.TransferProgressEvent(
                         jobId: BigInt.one,
                         stage: 'uploading',
                         fraction: 0.64,

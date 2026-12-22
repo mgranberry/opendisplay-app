@@ -82,9 +82,9 @@ class TransferProgressCard extends StatefulWidget {
     required this.report,
   });
 
-  final frb_ble.BleProgressEvent? progress;
+  final frb_ble.TransferProgressEvent? progress;
   final bool isUploading;
-  final frb_ble.BleSessionReport? report;
+  final frb_ble.TransferSessionReport? report;
 
   @override
   State<TransferProgressCard> createState() => _TransferProgressCardState();

@@ -228,7 +228,7 @@ void main() {
       String stage,
       double fraction, {
       bool uploading = true,
-      frb_ble.BleSessionReport? report,
+      frb_ble.TransferSessionReport? report,
     }) async {
       await tester.pumpWidget(
         MaterialApp(
@@ -236,7 +236,7 @@ void main() {
             body: TransferProgressCard(
               isUploading: uploading,
               report: report,
-              progress: frb_ble.BleProgressEvent(
+              progress: frb_ble.TransferProgressEvent(
                 jobId: BigInt.one,
                 stage: stage,
                 fraction: fraction,
@@ -270,7 +270,7 @@ void main() {
       'completed',
       1.0,
       uploading: false,
-      report: frb_ble.BleSessionReport(
+      report: frb_ble.TransferSessionReport(
         jobId: BigInt.one,
         connectionId: BigInt.one,
         deviceKey: 'X4',

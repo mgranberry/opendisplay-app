@@ -159,17 +159,17 @@ BleIngestResult bleIngestAdvertisement({required BleAdvInput input}) =>
     RustLib.instance.api.crateApiBleIngestAdvertisement(input: input);
 
 /// List deduplicated OpenDisplay BLE tags for the current scan generation.
-List<BleDiscoveredTag> bleListDiscoveredTags() =>
+List<DiscoveredDisplay> bleListDiscoveredTags() =>
     RustLib.instance.api.crateApiBleListDiscoveredTags();
 
 /// Returns the single-source-of-truth timeout budget shared between Rust's
 /// coordinator and Flutter's GATT driver.
-BleTimeoutBudget bleTimeoutBudget() =>
+TransportTimeoutBudget bleTimeoutBudget() =>
     RustLib.instance.api.crateApiBleTimeoutBudget();
 
 /// Return the cached probed configuration (including advertised drive modes)
 /// for a BLE device key if already probed or uploaded in this session.
-BleProbedTagConfig? bleGetCachedTagConfig({required String deviceKey}) =>
+ProbedDisplayConfig? bleGetCachedTagConfig({required String deviceKey}) =>
     RustLib.instance.api.crateApiBleGetCachedTagConfig(deviceKey: deviceKey);
 
 /// Pre-dithers an upload frame *before* opening a BLE connection whenever the
@@ -182,8 +182,8 @@ Future<List<LanDiscoveredTag>> lanDiscoverTags({required BigInt timeoutMs}) =>
     RustLib.instance.api.crateApiLanDiscoverTags(timeoutMs: timeoutMs);
 
 /// Connect to a LAN OpenDisplay endpoint over framed TCP, run `ReadIdent` +
-/// `ReadConfig`, cache panel & calibration metadata, and return `BleProbedTagConfig`.
-Future<BleProbedTagConfig> lanProbeTag({
+/// `ReadConfig`, cache panel & calibration metadata, and return `ProbedDisplayConfig`.
+Future<ProbedDisplayConfig> lanProbeTag({
   required BigInt jobId,
   required String host,
   required int port,
@@ -195,14 +195,15 @@ Future<BleProbedTagConfig> lanProbeTag({
   deviceKey: deviceKey,
 );
 
-/// Opens a live progress event stream for a LAN upload job (`job_id`).
-/// Call before invoking `lan_run_upload_session` with the same `job_id`.
-Stream<BleProgressEvent> openLanProgressStream({required BigInt jobId}) =>
-    RustLib.instance.api.crateApiOpenLanProgressStream(jobId: jobId);
+/// Opens a live progress event stream for any transport upload job (`job_id`).
+/// Call before invoking `lan_run_upload_session` (or another job runner) with the same `job_id`.
+Stream<TransferProgressEvent> openJobProgressStream({required BigInt jobId}) =>
+    RustLib.instance.api.crateApiOpenJobProgressStream(jobId: jobId);
 
 /// Run a full LAN upload session (`ReadIdent`, `ReadConfig`, dither, framed TCP upload).
-Future<BleSessionReport> lanRunUploadSession({required LanUploadRequest req}) =>
-    RustLib.instance.api.crateApiLanRunUploadSession(req: req);
+Future<TransferSessionReport> lanRunUploadSession({
+  required LanUploadRequest req,
+}) => RustLib.instance.api.crateApiLanRunUploadSession(req: req);
 
 /// Lazily initializes the single-writer mirror state store at `store_path` off
 /// the Flutter UI thread (`OD-145`). Safe under simultaneous startup.
@@ -279,17 +280,19 @@ abstract class BleLink implements RustOpaqueInterface {
   bool onWriteComplete({required BigInt writeToken, String? error});
 
   /// Open this link's live upload progress stream.
-  Stream<BleProgressEvent> openProgressStream();
+  Stream<TransferProgressEvent> openProgressStream();
 
   /// Open this link's outbound GATT write command stream.
   Stream<BleTxCommand> openTxStream();
 
   /// Run `ReadIdent` + `ReadConfig` over this link and cache tag metadata.
-  Future<BleProbedTagConfig> probe({required BigInt jobId});
+  Future<ProbedDisplayConfig> probe({required BigInt jobId});
 
   /// Run a full `OD-31` upload (`ReadIdent`, `ReadConfig`, dither/encode,
   /// upload, refresh confirmation) over this link.
-  Future<BleSessionReport> runUpload({required BleUploadSessionRequest req});
+  Future<TransferSessionReport> runUpload({
+    required BleUploadSessionRequest req,
+  });
 }
 
 /// Device summary returned by Rust discovery (`OD-42`).

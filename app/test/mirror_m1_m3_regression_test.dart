@@ -125,7 +125,7 @@ class _RecordingBleController extends BleBridgeController {
   int uploadCount = 0;
 
   @override
-  Future<frb_ble.BleSessionReport?> sendTestPattern({
+  Future<frb_ble.TransferSessionReport?> sendTestPattern({
     String? deviceKeyOverride,
     String refreshMode = 'full',
     String algorithm = 'burkes',
@@ -139,7 +139,7 @@ class _RecordingBleController extends BleBridgeController {
     String trigger = 'foreground',
   }) async {
     uploadCount++;
-    return frb_ble.BleSessionReport(
+    return frb_ble.TransferSessionReport(
       jobId: BigInt.from(uploadCount),
       connectionId: BigInt.one,
       deviceKey: deviceKeyOverride ?? 'ble:AA:BB:CC:DD:EE:01',

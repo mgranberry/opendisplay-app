@@ -92,7 +92,7 @@ class QuickSendCoordinator {
     unawaited(driver.updateTileState(targetName: targetName, state: state));
   }
 
-  _QuickSendAdmission _checkAdmission(frb_ble.BleDiscoveredTag? selected) {
+  _QuickSendAdmission _checkAdmission(frb_ble.DiscoveredDisplay? selected) {
     if (selected == null) return _QuickSendAdmission.noDevice;
     if (ble.isUploadingDevice(selected.deviceKey)) {
       return _QuickSendAdmission.busy;

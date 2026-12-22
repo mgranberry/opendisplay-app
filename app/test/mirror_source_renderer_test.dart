@@ -38,7 +38,7 @@ class _RecordingBle extends BleBridgeController {
   final List<String> refreshModes = [];
 
   @override
-  Future<frb_ble.BleSessionReport?> sendTestPattern({
+  Future<frb_ble.TransferSessionReport?> sendTestPattern({
     String? deviceKeyOverride,
     String refreshMode = 'full',
     String algorithm = 'burkes',
@@ -52,7 +52,7 @@ class _RecordingBle extends BleBridgeController {
     String trigger = 'foreground',
   }) async {
     refreshModes.add(refreshMode);
-    return frb_ble.BleSessionReport(
+    return frb_ble.TransferSessionReport(
       jobId: BigInt.from(refreshModes.length),
       connectionId: BigInt.one,
       deviceKey: deviceKeyOverride ?? 'ble:AA:BB:CC:DD:EE:01',

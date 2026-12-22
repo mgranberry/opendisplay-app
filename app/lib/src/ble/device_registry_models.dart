@@ -132,8 +132,8 @@ class DiscoveryObservation {
 
   bool isExpiredAt(DateTime now) => !now.isBefore(expiresAt);
 
-  frb_ble.BleDiscoveredTag toDiscoveredTag() {
-    return frb_ble.BleDiscoveredTag(
+  frb_ble.DiscoveredDisplay toDiscoveredTag() {
+    return frb_ble.DiscoveredDisplay(
       deviceKey: deviceKey,
       scanGeneration: scanGeneration ?? BigInt.zero,
       localName: localName,
@@ -274,7 +274,7 @@ class TargetResolution {
   final int bindingRevision;
   final String? hardwareId;
   final List<RouteCandidate> routes;
-  final frb_ble.BleProbedTagConfig? cachedConfig;
+  final frb_ble.ProbedDisplayConfig? cachedConfig;
   final String? conflictReason;
 
   bool get isDeliverable => status == TargetResolutionStatus.resolved;
@@ -346,7 +346,7 @@ class RememberedTarget {
   /// Manually configured LAN endpoint preference (does not imply the tag is currently online).
   final LanEndpoint? manualLanEndpoint;
 
-  final frb_ble.BleProbedTagConfig? cachedConfig;
+  final frb_ble.ProbedDisplayConfig? cachedConfig;
 
   /// Set when verified hardware evidence collides with conflicting user preferences.
   final bool identityConflict;
@@ -425,7 +425,7 @@ class RememberedTarget {
           : manualLanEndpoint as LanEndpoint?,
       cachedConfig: identical(cachedConfig, _sentinel)
           ? this.cachedConfig
-          : cachedConfig as frb_ble.BleProbedTagConfig?,
+          : cachedConfig as frb_ble.ProbedDisplayConfig?,
       identityConflict: identityConflict ?? this.identityConflict,
       conflictReason: identical(conflictReason, _sentinel)
           ? this.conflictReason
@@ -564,7 +564,7 @@ class ApplyProbeMetadataCommand extends RegistryCommand {
 
   final String deviceKey;
   final int expectedMembershipGeneration;
-  final frb_ble.BleProbedTagConfig config;
+  final frb_ble.ProbedDisplayConfig config;
   final int? expectedProfileRevision;
   final String? hardwareId;
   final VerifiedRouteBinding? observedRoute;
@@ -951,7 +951,7 @@ class DeviceRegistryCodec {
     );
   }
 
-  static (frb_ble.BleProbedTagConfig?, Map<String, dynamic>) _decodeConfig(
+  static (frb_ble.ProbedDisplayConfig?, Map<String, dynamic>) _decodeConfig(
     String deviceKey,
     Object? rawCfg,
   ) {
@@ -964,12 +964,12 @@ class DeviceRegistryCodec {
       return (null, const {});
     }
     final modesJson = rawCfg['driveModes'];
-    final modes = <frb_ble.BleDriveMode>[];
+    final modes = <frb_ble.DisplayDriveMode>[];
     if (modesJson is List) {
       for (final m in modesJson) {
         if (m is! Map<String, dynamic>) continue;
         modes.add(
-          frb_ble.BleDriveMode(
+          frb_ble.DisplayDriveMode(
             modeIndex: (m['modeIndex'] as num?)?.toInt() ?? 0,
             colorSchemeWire: (m['colorSchemeWire'] as num?)?.toInt() ?? 0,
             passes: (m['passes'] as num?)?.toInt() ?? 1,
@@ -983,7 +983,7 @@ class DeviceRegistryCodec {
       for (final e in rawCfg.entries)
         if (!_knownConfigKeys.contains(e.key)) e.key: e.value,
     };
-    final cfg = frb_ble.BleProbedTagConfig(
+    final cfg = frb_ble.ProbedDisplayConfig(
       deviceKey: deviceKey,
       configReadOk: rawCfg['configReadOk'] as bool? ?? true,
       panelWidth: pw,
@@ -1050,7 +1050,7 @@ class DeviceRegistryCodec {
   }
 
   static Map<String, dynamic> _encodeConfig(
-    frb_ble.BleProbedTagConfig cfg,
+    frb_ble.ProbedDisplayConfig cfg,
     Map<String, dynamic> extraFields,
   ) {
     return <String, dynamic>{

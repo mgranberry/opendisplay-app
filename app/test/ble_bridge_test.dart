@@ -303,7 +303,7 @@ void main() {
   testWidgets('TransferProgressCard stays at 100% when completed report lands', (
     tester,
   ) async {
-    final report = frb_ble.BleSessionReport(
+    final report = frb_ble.TransferSessionReport(
       jobId: BigInt.from(7),
       connectionId: BigInt.from(1),
       deviceKey: 'AA:BB:CC:DD:EE:01',
@@ -326,7 +326,7 @@ void main() {
       e2EUs: BigInt.from(28000000),
       error: null,
     );
-    final staleRefreshing = frb_ble.BleProgressEvent(
+    final staleRefreshing = frb_ble.TransferProgressEvent(
       jobId: BigInt.from(7),
       stage: 'refreshing',
       fraction: 0.92,
@@ -604,7 +604,7 @@ void main() {
         ApplyProbeMetadataCommand(
           deviceKey: 'AA:BB:CC:DD:EE:41',
           expectedMembershipGeneration: gen41,
-          config: frb_ble.BleProbedTagConfig(
+          config: frb_ble.ProbedDisplayConfig(
             deviceKey: 'AA:BB:CC:DD:EE:41',
             configReadOk: true,
             panelWidth: 800,

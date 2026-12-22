@@ -61,7 +61,7 @@ class DisplayStudioCard extends StatefulWidget {
     required this.onDismissReport,
   });
 
-  final frb_ble.BleDiscoveredTag tag;
+  final frb_ble.DiscoveredDisplay tag;
   final bool isSelected;
   final bool isClaimed;
   final bool isHeard;
@@ -69,7 +69,7 @@ class DisplayStudioCard extends StatefulWidget {
   final bool isProbing;
   final bool isUploadingThis;
   final bool anyUploading;
-  final frb_ble.BleProbedTagConfig? config;
+  final frb_ble.ProbedDisplayConfig? config;
   final ui.Image? lastSentImage;
   final ui.Image? primedPreviewImage;
   final bool hasPrimedPhoto;
@@ -83,8 +83,8 @@ class DisplayStudioCard extends StatefulWidget {
   final String algorithm;
   final int? selectedDriveMode;
   final int activeColorSchemeWire;
-  final frb_ble.BleProgressEvent? progress;
-  final frb_ble.BleSessionReport? report;
+  final frb_ble.TransferProgressEvent? progress;
+  final frb_ble.TransferSessionReport? report;
 
   final VoidCallback onSelect;
   final VoidCallback onClaim;
@@ -185,7 +185,7 @@ class _DisplayStudioCardState extends State<DisplayStudioCard> {
     };
   }
 
-  String _driveModeLabel(frb_ble.BleDriveMode mode) {
+  String _driveModeLabel(frb_ble.DisplayDriveMode mode) {
     final base = mode.name.isNotEmpty
         ? mode.name
         : _schemeLabel(mode.colorSchemeWire);
@@ -297,7 +297,7 @@ class _DisplayStudioCardState extends State<DisplayStudioCard> {
     );
   }
 
-  String? _diagonalLabel(frb_ble.BleProbedTagConfig? cfg) {
+  String? _diagonalLabel(frb_ble.ProbedDisplayConfig? cfg) {
     if (cfg == null || cfg.screenDiagonalTenthsInch == 0) return null;
     final tenths = cfg.screenDiagonalTenthsInch;
     final whole = tenths ~/ 10;
@@ -306,8 +306,8 @@ class _DisplayStudioCardState extends State<DisplayStudioCard> {
   }
 
   String _resolvedTitle(
-    frb_ble.BleDiscoveredTag tag,
-    frb_ble.BleProbedTagConfig? cfg,
+    frb_ble.DiscoveredDisplay tag,
+    frb_ble.ProbedDisplayConfig? cfg,
   ) {
     final friendly = cfg?.friendlyName?.trim();
     if (friendly != null && friendly.isNotEmpty) return friendly;
@@ -333,7 +333,7 @@ class _DisplayStudioCardState extends State<DisplayStudioCard> {
     return 'OpenDisplay';
   }
 
-  String? _hardwareDetails(frb_ble.BleProbedTagConfig? cfg) {
+  String? _hardwareDetails(frb_ble.ProbedDisplayConfig? cfg) {
     if (cfg == null) return null;
     final parts = <String>[
       if (cfg.manufacturerName != null && cfg.manufacturerName!.trim().isNotEmpty)
@@ -348,8 +348,8 @@ class _DisplayStudioCardState extends State<DisplayStudioCard> {
   }
 
   Widget _buildHeader(
-    frb_ble.BleDiscoveredTag tag,
-    frb_ble.BleProbedTagConfig? cfg,
+    frb_ble.DiscoveredDisplay tag,
+    frb_ble.ProbedDisplayConfig? cfg,
     int effectiveWire,
   ) {
     final name = _resolvedTitle(tag, cfg);
@@ -600,7 +600,7 @@ class _DisplayStudioCardState extends State<DisplayStudioCard> {
 
   Widget _buildFrameBezel({
     required double frameHeight,
-    required frb_ble.BleProbedTagConfig? cfg,
+    required frb_ble.ProbedDisplayConfig? cfg,
     required int effectiveWire,
   }) {
     final panelW = (cfg != null && cfg.panelWidth > 0) ? cfg.panelWidth : 800;
@@ -705,7 +705,7 @@ class _DisplayStudioCardState extends State<DisplayStudioCard> {
 
   Widget _buildFooter({
     required bool isColorPanel,
-    required frb_ble.BleProbedTagConfig? cfg,
+    required frb_ble.ProbedDisplayConfig? cfg,
   }) {
     if (widget.isUploadingThis) {
       return _buildUploadStage();
@@ -863,7 +863,7 @@ class _DisplayStudioCardState extends State<DisplayStudioCard> {
     );
   }
 
-  Widget _buildReportStage(frb_ble.BleSessionReport report) {
+  Widget _buildReportStage(frb_ble.TransferSessionReport report) {
     final ok = report.outcome == 'completed';
     final uncertain = report.outcome == 'uncertain';
     final tone = ok
@@ -920,7 +920,7 @@ class _DisplayStudioCardState extends State<DisplayStudioCard> {
 
   Widget _buildSelectedControls({
     required bool isColorPanel,
-    required frb_ble.BleProbedTagConfig? cfg,
+    required frb_ble.ProbedDisplayConfig? cfg,
   }) {
     return Padding(
       key: const ValueKey('selected_controls'),
@@ -1060,7 +1060,7 @@ class _DisplayStudioCardState extends State<DisplayStudioCard> {
 
   Widget _buildMoreCaretDropdown({
     required bool isColorPanel,
-    required frb_ble.BleProbedTagConfig? cfg,
+    required frb_ble.ProbedDisplayConfig? cfg,
   }) {
     return Container(
       margin: const EdgeInsets.only(top: 12),

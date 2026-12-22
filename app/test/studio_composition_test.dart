@@ -160,20 +160,20 @@ class _StubBleDriver implements BlePlatformDriver {
 class _ControllableBleController extends BleBridgeController {
   _ControllableBleController({
     required super.driver,
-    List<frb_ble.BleDiscoveredTag> initialTags = const [],
+    List<frb_ble.DiscoveredDisplay> initialTags = const [],
   }) : _tags = List.of(initialTags),
        _selected = initialTags.isEmpty ? null : initialTags.first,
        super(simulated: true);
 
-  final List<frb_ble.BleDiscoveredTag> _tags;
-  frb_ble.BleDiscoveredTag? _selected;
+  final List<frb_ble.DiscoveredDisplay> _tags;
+  frb_ble.DiscoveredDisplay? _selected;
   final Map<String, Completer<String>> delayedUploads = {};
   final List<({String deviceKey, String trigger, String algorithm, String fitMode, bool autoContrast})>
   sentRequests = [];
 
   bool get hasActiveListeners => hasListeners;
 
-  void setSelected(frb_ble.BleDiscoveredTag? tag) {
+  void setSelected(frb_ble.DiscoveredDisplay? tag) {
     _selected = tag;
     notifyListeners();
   }
@@ -189,13 +189,13 @@ class _ControllableBleController extends BleBridgeController {
   BleAdapterStatus get status => BleAdapterStatus.ready;
 
   @override
-  frb_ble.BleDiscoveredTag? get selectedTag => _selected;
+  frb_ble.DiscoveredDisplay? get selectedTag => _selected;
 
   @override
-  List<frb_ble.BleDiscoveredTag> get visibleTags => List.unmodifiable(_tags);
+  List<frb_ble.DiscoveredDisplay> get visibleTags => List.unmodifiable(_tags);
 
   @override
-  void selectTag(frb_ble.BleDiscoveredTag tag, {bool autoProbe = true}) {
+  void selectTag(frb_ble.DiscoveredDisplay tag, {bool autoProbe = true}) {
     _selected = tag;
     notifyListeners();
   }
@@ -222,7 +222,7 @@ class _ControllableBleController extends BleBridgeController {
   }
 
   @override
-  Future<frb_ble.BleSessionReport?> sendTestPattern({
+  Future<frb_ble.TransferSessionReport?> sendTestPattern({
     String? deviceKeyOverride,
     String refreshMode = 'full',
     String algorithm = 'burkes',
@@ -249,7 +249,7 @@ class _ControllableBleController extends BleBridgeController {
       outcome = await pending.future;
       delayedUploads.remove(key);
     }
-    return frb_ble.BleSessionReport(
+    return frb_ble.TransferSessionReport(
       jobId: BigInt.from(sentRequests.length),
       connectionId: BigInt.one,
       deviceKey: key,
@@ -780,7 +780,7 @@ void main() {
       });
 
       final bleDriver = _StubBleDriver();
-      final tag = frb_ble.BleDiscoveredTag(
+      final tag = frb_ble.DiscoveredDisplay(
         deviceKey: 'ble:AA:BB:CC:DD:EE:01',
         scanGeneration: BigInt.one,
         localName: 'Desk Tag',
@@ -1040,14 +1040,14 @@ void main() {
     'OD-147 Quick-Send serializes cold pending + simultaneous resume/stream, supports cancel/retry, and blocks mid-pick target change',
     (tester) async {
       final bleDriver = _StubBleDriver();
-      final tagA = frb_ble.BleDiscoveredTag(
+      final tagA = frb_ble.DiscoveredDisplay(
         deviceKey: 'ble:AA:AA:AA:AA:AA:01',
         scanGeneration: BigInt.one,
         localName: 'Tag A',
         rssi: -50,
         hasMsd: true,
       );
-      final tagB = frb_ble.BleDiscoveredTag(
+      final tagB = frb_ble.DiscoveredDisplay(
         deviceKey: 'ble:BB:BB:BB:BB:BB:02',
         scanGeneration: BigInt.one,
         localName: 'Tag B',
@@ -1314,14 +1314,14 @@ void main() {
       });
 
       final bleDriver = _StubBleDriver();
-      final tag1 = frb_ble.BleDiscoveredTag(
+      final tag1 = frb_ble.DiscoveredDisplay(
         deviceKey: 'ble:11:11:11:11:11:01',
         scanGeneration: BigInt.one,
         localName: 'Gallery Tag 1',
         rssi: -50,
         hasMsd: true,
       );
-      final tag2 = frb_ble.BleDiscoveredTag(
+      final tag2 = frb_ble.DiscoveredDisplay(
         deviceKey: 'ble:22:22:22:22:22:02',
         scanGeneration: BigInt.one,
         localName: 'Gallery Tag 2',
@@ -1472,7 +1472,7 @@ void main() {
       final ownerId = frb.bleAllocateOwnerId();
       final rendezvous = _FakeRendezvousCoordinator(ownerId: ownerId);
       final bleDriver = _StubBleDriver();
-      final localTag = frb_ble.BleDiscoveredTag(
+      final localTag = frb_ble.DiscoveredDisplay(
         deviceKey: 'ble:33:33:33:33:33:01',
         scanGeneration: BigInt.one,
         localName: 'Local Tag',
@@ -1602,7 +1602,7 @@ void main() {
       });
 
       final bleDriver = _StubBleDriver();
-      final tag = frb_ble.BleDiscoveredTag(
+      final tag = frb_ble.DiscoveredDisplay(
         deviceKey: 'ble:AA:BB:CC:DD:EE:11',
         scanGeneration: BigInt.one,
         localName: 'Office 7.5',

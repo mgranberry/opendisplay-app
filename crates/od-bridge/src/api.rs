@@ -18,9 +18,9 @@ use od_photo::{
 use crate::frb_generated::StreamSink;
 
 pub use crate::ble::{
-    BleAdvInput, BleDiscoveredTag, BleDriveMode, BleIngestResult, BleLinkHandle, BleMsdEntry,
-    BleProbedTagConfig, BleProgressEvent, BleSessionReport, BleTimeoutBudget, BleTxCommand,
-    BleUploadSessionRequest, TargetLeaseGrant,
+    BleAdvInput, BleIngestResult, BleLinkHandle, BleMsdEntry, BleTxCommand,
+    BleUploadSessionRequest, DiscoveredDisplay, DisplayDriveMode, ProbedDisplayConfig,
+    TargetLeaseGrant, TransferProgressEvent, TransferSessionReport, TransportTimeoutBudget,
 };
 pub use crate::lan::{LanDiscoveredTag, LanUploadRequest};
 
@@ -643,21 +643,21 @@ pub fn ble_ingest_advertisement(input: BleAdvInput) -> BleIngestResult {
 
 /// List deduplicated OpenDisplay BLE tags for the current scan generation.
 #[flutter_rust_bridge::frb(sync)]
-pub fn ble_list_discovered_tags() -> Vec<BleDiscoveredTag> {
+pub fn ble_list_discovered_tags() -> Vec<DiscoveredDisplay> {
     crate::ble::ble_list_discovered_tags()
 }
 
 /// Returns the single-source-of-truth timeout budget shared between Rust's
 /// coordinator and Flutter's GATT driver.
 #[flutter_rust_bridge::frb(sync)]
-pub fn ble_timeout_budget() -> BleTimeoutBudget {
+pub fn ble_timeout_budget() -> TransportTimeoutBudget {
     crate::ble::ble_timeout_budget()
 }
 
 /// Return the cached probed configuration (including advertised drive modes)
 /// for a BLE device key if already probed or uploaded in this session.
 #[flutter_rust_bridge::frb(sync)]
-pub fn ble_get_cached_tag_config(device_key: String) -> Option<BleProbedTagConfig> {
+pub fn ble_get_cached_tag_config(device_key: String) -> Option<ProbedDisplayConfig> {
     crate::ble::ble_get_cached_tag_config(device_key)
 }
 
@@ -708,7 +708,7 @@ impl BleLink {
     }
 
     /// Open this link's live upload progress stream.
-    pub fn open_progress_stream(&self, sink: StreamSink<BleProgressEvent>) {
+    pub fn open_progress_stream(&self, sink: StreamSink<TransferProgressEvent>) {
         self.inner.open_progress_stream(sink);
     }
 
@@ -738,7 +738,7 @@ impl BleLink {
     }
 
     /// Run `ReadIdent` + `ReadConfig` over this link and cache tag metadata.
-    pub async fn probe(&self, job_id: u64) -> Result<BleProbedTagConfig, String> {
+    pub async fn probe(&self, job_id: u64) -> Result<ProbedDisplayConfig, String> {
         let guard = JobGuard::register(job_id);
         self.inner.probe(job_id, Arc::clone(&guard.cancelled)).await
     }
@@ -748,7 +748,7 @@ impl BleLink {
     pub async fn run_upload(
         &self,
         req: BleUploadSessionRequest,
-    ) -> Result<BleSessionReport, String> {
+    ) -> Result<TransferSessionReport, String> {
         let guard = JobGuard::register(req.job_id);
         self.inner
             .run_upload(req, Arc::clone(&guard.cancelled))
@@ -762,25 +762,25 @@ pub fn lan_discover_tags(timeout_ms: u64) -> Result<Vec<LanDiscoveredTag>, Strin
 }
 
 /// Connect to a LAN OpenDisplay endpoint over framed TCP, run `ReadIdent` +
-/// `ReadConfig`, cache panel & calibration metadata, and return `BleProbedTagConfig`.
+/// `ReadConfig`, cache panel & calibration metadata, and return `ProbedDisplayConfig`.
 pub fn lan_probe_tag(
     job_id: u64,
     host: String,
     port: u16,
     device_key: String,
-) -> Result<BleProbedTagConfig, String> {
+) -> Result<ProbedDisplayConfig, String> {
     let guard = JobGuard::register(job_id);
     crate::lan::lan_probe_tag(job_id, host, port, device_key, Arc::clone(&guard.cancelled))
 }
 
-/// Opens a live progress event stream for a LAN upload job (`job_id`).
-/// Call before invoking `lan_run_upload_session` with the same `job_id`.
-pub fn open_lan_progress_stream(job_id: u64, sink: StreamSink<BleProgressEvent>) {
-    crate::lan::open_lan_progress_stream(job_id, sink);
+/// Opens a live progress event stream for any transport upload job (`job_id`).
+/// Call before invoking `lan_run_upload_session` (or another job runner) with the same `job_id`.
+pub fn open_job_progress_stream(job_id: u64, sink: StreamSink<TransferProgressEvent>) {
+    crate::progress::open_job_progress_stream(job_id, sink);
 }
 
 /// Run a full LAN upload session (`ReadIdent`, `ReadConfig`, dither, framed TCP upload).
-pub fn lan_run_upload_session(req: LanUploadRequest) -> Result<BleSessionReport, String> {
+pub fn lan_run_upload_session(req: LanUploadRequest) -> Result<TransferSessionReport, String> {
     let guard = JobGuard::register(req.job_id);
     crate::lan::lan_run_upload_session(req, Arc::clone(&guard.cancelled))
 }

@@ -196,14 +196,14 @@ class _FakeBleController extends BleBridgeController {
   bool _fakeUploading = false;
   bool _fakeScanning = false;
   BleAdapterStatus _fakeStatus = BleAdapterStatus.ready;
-  frb_ble.BleDiscoveredTag? _fakeSelected;
+  frb_ble.DiscoveredDisplay? _fakeSelected;
   int admittedUploads = 0;
 
   void setFakeState({
     bool? uploading,
     bool? scanning,
     BleAdapterStatus? status,
-    frb_ble.BleDiscoveredTag? selected,
+    frb_ble.DiscoveredDisplay? selected,
   }) {
     if (uploading != null) _fakeUploading = uploading;
     if (scanning != null) _fakeScanning = scanning;
@@ -226,10 +226,10 @@ class _FakeBleController extends BleBridgeController {
   BleAdapterStatus get status => _fakeStatus;
 
   @override
-  frb_ble.BleDiscoveredTag? get selectedTag => _fakeSelected;
+  frb_ble.DiscoveredDisplay? get selectedTag => _fakeSelected;
 
   @override
-  List<frb_ble.BleDiscoveredTag> get visibleTags =>
+  List<frb_ble.DiscoveredDisplay> get visibleTags =>
       _fakeSelected == null ? const [] : [_fakeSelected!];
 
   @override
@@ -248,7 +248,7 @@ class _FakeBleController extends BleBridgeController {
   }
 
   @override
-  Future<frb_ble.BleSessionReport?> sendTestPattern({
+  Future<frb_ble.TransferSessionReport?> sendTestPattern({
     String? deviceKeyOverride,
     String refreshMode = 'full',
     String algorithm = 'burkes',
@@ -321,7 +321,7 @@ void main() {
       // 2) Denied permission -> actionable message + banner, 0 admitted jobs.
       ble.setFakeState(
         status: BleAdapterStatus.permissionDenied,
-        selected: frb_ble.BleDiscoveredTag(
+        selected: frb_ble.DiscoveredDisplay(
           deviceKey: 'AA:BB:CC:DD:EE:01',
           scanGeneration: BigInt.one,
           localName: 'Kitchen Display',
@@ -452,14 +452,14 @@ void main() {
     'DisplayStudioCard shows explicit uncertain report copy and Acknowledge button',
     (tester) async {
       var dismissed = false;
-      final tag = frb_ble.BleDiscoveredTag(
+      final tag = frb_ble.DiscoveredDisplay(
         deviceKey: 'ble:AA:BB:CC:DD:EE:FF',
         scanGeneration: BigInt.one,
         localName: 'Studio Tag',
         rssi: -50,
         hasMsd: false,
       );
-      final report = frb_ble.BleSessionReport(
+      final report = frb_ble.TransferSessionReport(
         jobId: BigInt.from(7),
         connectionId: BigInt.one,
         deviceKey: tag.deviceKey,

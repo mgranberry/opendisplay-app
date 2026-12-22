@@ -17,3 +17,4 @@ pub mod ble;
 mod frb_generated;
 pub mod lan;
 pub mod mirror_store;
+pub mod progress;

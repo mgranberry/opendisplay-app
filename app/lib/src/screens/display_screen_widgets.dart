@@ -57,9 +57,9 @@ class DisplayCardViewCallbacks {
   final Map<String, LastSentPreview> lastSentPreviews;
   final ValueChanged<int?> onDriveModeChanged;
   final VoidCallback onSendToSelectedTag;
-  final ValueChanged<frb_ble.BleSessionReport> onDismissReport;
+  final ValueChanged<frb_ble.TransferSessionReport> onDismissReport;
 
-  Widget buildCard(frb_ble.BleDiscoveredTag tag) {
+  Widget buildCard(frb_ble.DiscoveredDisplay tag) {
     final selected = ble.selectedTag;
     final isSelected = selected?.deviceKey == tag.deviceKey;
     final cfg = ble.cachedConfigFor(tag.deviceKey);
@@ -312,7 +312,7 @@ class IgnoredDisplaysSection extends StatelessWidget {
     required this.onRestore,
   });
 
-  final List<frb_ble.BleDiscoveredTag> ignoredTags;
+  final List<frb_ble.DiscoveredDisplay> ignoredTags;
   final ValueChanged<String> onRestore;
 
   @override

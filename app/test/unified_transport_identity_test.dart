@@ -70,7 +70,7 @@ void main() {
         ApplyProbeMetadataCommand(
           deviceKey: 'AA:BB:CC:DD:EE:77',
           expectedMembershipGeneration: claimRes.membershipGeneration!,
-          config: const frb_ble.BleProbedTagConfig(
+          config: const frb_ble.ProbedDisplayConfig(
             deviceKey: 'AA:BB:CC:DD:EE:77',
             configReadOk: true,
             panelWidth: 800,

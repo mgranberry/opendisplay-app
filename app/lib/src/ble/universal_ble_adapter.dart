@@ -436,12 +436,12 @@ class BleBridgeController extends ChangeNotifier {
   bool _bound = false;
   BleAdapterStatus _status = BleAdapterStatus.ready;
   String? _selectedTargetId;
-  frb_ble.BleDiscoveredTag? _selectedFallbackTag;
+  frb_ble.DiscoveredDisplay? _selectedFallbackTag;
   static const MethodChannel _deviceStoreChannel = MethodChannel(
     'org.opendisplay.studio/device_store',
   );
   // Ephemeral probed configs for transient (non-remembered) tags only.
-  final Map<String, frb_ble.BleProbedTagConfig> _transientConfigs = {};
+  final Map<String, frb_ble.ProbedDisplayConfig> _transientConfigs = {};
   // Short-lived optimistic overlay for synchronous void UI callbacks (`claimTag`,
   // `ignoreTag`, `restoreIgnoredTag`, `addLanEndpoint`) while their underlying
   // durable commit is in-flight; cleared unconditionally when the commit settles.
@@ -461,8 +461,8 @@ class BleBridgeController extends ChangeNotifier {
   DeviceStoreStatus get registryStatus => _registry.status;
   RegistryError? get registryError => _registry.lastError;
   BleAdapterStatus get status => _status;
-  List<frb_ble.BleDiscoveredTag> get tags => _registry.projectedTags;
-  List<frb_ble.BleDiscoveredTag> get visibleTags {
+  List<frb_ble.DiscoveredDisplay> get tags => _registry.projectedTags;
+  List<frb_ble.DiscoveredDisplay> get visibleTags {
     final visible = _registry.projectedTags
         .where((tag) => !_isEffectivelyIgnored(tag.deviceKey))
         .toList();
@@ -473,7 +473,7 @@ class BleBridgeController extends ChangeNotifier {
     });
     return List.unmodifiable(visible);
   }
-  List<frb_ble.BleDiscoveredTag> get ignoredTags => List.unmodifiable(
+  List<frb_ble.DiscoveredDisplay> get ignoredTags => List.unmodifiable(
     _registry.projectedTags.where((tag) => _isEffectivelyIgnored(tag.deviceKey)),
   );
   bool _isEffectivelyIgnored(String deviceKey) {
@@ -529,7 +529,7 @@ class BleBridgeController extends ChangeNotifier {
       'error': report.error,
     });
   }
-  frb_ble.BleDiscoveredTag? get selectedTag {
+  frb_ble.DiscoveredDisplay? get selectedTag {
     final id = _selectedTargetId;
     if (id == null) return null;
     return _registry.findProjectedTag(id) ?? _selectedFallbackTag;
@@ -540,21 +540,21 @@ class BleBridgeController extends ChangeNotifier {
   bool isUploadingDevice(String deviceKey) =>
       _runner.isUploadingDevice(deviceKey);
   Set<String> get uploadingDeviceKeys => _runner.uploadingDeviceKeys;
-  frb_ble.BleProgressEvent? progressForDevice(String deviceKey) =>
+  frb_ble.TransferProgressEvent? progressForDevice(String deviceKey) =>
       _runner.progressForDevice(deviceKey);
-  frb_ble.BleSessionReport? reportForDevice(String deviceKey) =>
+  frb_ble.TransferSessionReport? reportForDevice(String deviceKey) =>
       _runner.reportForDevice(deviceKey);
   String? get activeUploadDeviceKey => _runner.activeUploadDeviceKey;
   bool get isProbing => _runner.isProbing;
   String? get probingDeviceKey => _runner.probingDeviceKey;
-  frb_ble.BleProbedTagConfig? get selectedTagConfig {
+  frb_ble.ProbedDisplayConfig? get selectedTagConfig {
     final sel = selectedTag;
     return sel == null ? null : cachedConfigFor(sel.deviceKey);
   }
-  frb_ble.BleProbedTagConfig? cachedConfigFor(String deviceKey) =>
+  frb_ble.ProbedDisplayConfig? cachedConfigFor(String deviceKey) =>
       _registry.cachedConfigFor(deviceKey) ?? _transientConfigs[deviceKey];
-  frb_ble.BleSessionReport? get lastReport => _runner.lastReport;
-  frb_ble.BleProgressEvent? get latestProgress => _runner.latestProgress;
+  frb_ble.TransferSessionReport? get lastReport => _runner.lastReport;
+  frb_ble.TransferProgressEvent? get latestProgress => _runner.latestProgress;
   String? get lastError => _runner.lastError ?? _lastError;
 
   void _onRegistryChanged() {
@@ -599,7 +599,7 @@ class BleBridgeController extends ChangeNotifier {
 
   Future<void> stopScan() => _scanner.stopScan();
 
-  void selectTag(frb_ble.BleDiscoveredTag tag, {bool autoProbe = true}) {
+  void selectTag(frb_ble.DiscoveredDisplay tag, {bool autoProbe = true}) {
     if (_disposed) return;
     _selectedTargetId = tag.deviceKey;
     _selectedFallbackTag = tag;
@@ -634,7 +634,7 @@ class BleBridgeController extends ChangeNotifier {
   void _recordProbedConfig({
     required String deviceKey,
     required int expectedMembershipGeneration,
-    required frb_ble.BleProbedTagConfig config,
+    required frb_ble.ProbedDisplayConfig config,
     int? expectedProfileRevision,
   }) {
     if (config.panelWidth <= 0 || config.panelHeight <= 0) return;
@@ -901,7 +901,7 @@ class BleBridgeController extends ChangeNotifier {
     return res;
   }
 
-  Future<frb_ble.BleProbedTagConfig?> probeSelectedTag({
+  Future<frb_ble.ProbedDisplayConfig?> probeSelectedTag({
     bool force = false,
     TransportRoutePreference routePreference = TransportRoutePreference.auto,
   }) async {
@@ -914,7 +914,7 @@ class BleBridgeController extends ChangeNotifier {
     );
   }
 
-  Future<frb_ble.BleProbedTagConfig?> probeTagByKey(
+  Future<frb_ble.ProbedDisplayConfig?> probeTagByKey(
     String deviceKey, {
     bool force = false,
     TransportRoutePreference routePreference = TransportRoutePreference.auto,
@@ -991,7 +991,7 @@ class BleBridgeController extends ChangeNotifier {
         _pendingIgnoredKeys.remove(key);
         _pendingClaimedKeys.add(key);
         _selectedTargetId = key;
-        _selectedFallbackTag = frb_ble.BleDiscoveredTag(
+        _selectedFallbackTag = frb_ble.DiscoveredDisplay(
           deviceKey: key,
           scanGeneration: BigInt.zero,
           localName: (name != null && name.trim().isNotEmpty)
@@ -1021,7 +1021,7 @@ class BleBridgeController extends ChangeNotifier {
 
   /// Waits for a remote peer rendezvous without holding a physical target lease,
   /// then re-validates the OD-148 target binding on contact before uploading.
-  Future<frb_ble.BleSessionReport?> sendAfterRendezvous({
+  Future<frb_ble.TransferSessionReport?> sendAfterRendezvous({
     String? deviceKeyOverride,
     required Future<bool> Function() waitForPeer,
     String refreshMode = 'full',
@@ -1063,7 +1063,7 @@ class BleBridgeController extends ChangeNotifier {
   /// boundary into an owned Rust `Vec<u8>` when `bleRunUploadSession` or
   /// `lanRunUploadSession` is invoked, so caller mutations to the Dart list
   /// after the call starts do not alias native memory.
-  Future<frb_ble.BleSessionReport?> sendTestPattern({
+  Future<frb_ble.TransferSessionReport?> sendTestPattern({
     String? deviceKeyOverride,
     String refreshMode = 'full',
     String algorithm = 'burkes',
@@ -1093,7 +1093,7 @@ class BleBridgeController extends ChangeNotifier {
   /// Executes an upload with an explicit [routePreference] (`auto`, `ble`, or
   /// `lan`). Forced routes fail with a typed `route_unavailable` report rather
   /// than silently switching transports (`OD-149`).
-  Future<frb_ble.BleSessionReport?> sendUploadWithRoute({
+  Future<frb_ble.TransferSessionReport?> sendUploadWithRoute({
     String? deviceKeyOverride,
     String refreshMode = 'full',
     String algorithm = 'burkes',

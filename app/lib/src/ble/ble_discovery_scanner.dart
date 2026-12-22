@@ -29,7 +29,7 @@ class BleDiscoveryScanner {
     required bool Function(String deviceKey) isEffectivelyIgnored,
     required bool Function(String deviceKey) hasCachedConfig,
     required List<String> Function() visibleTagKeys,
-    required Future<frb_ble.BleProbedTagConfig?> Function(String deviceKey)
+    required Future<frb_ble.ProbedDisplayConfig?> Function(String deviceKey)
     probeTagByKey,
     required void Function(BleAdapterStatus status, {String? error})
     onStatusChanged,
@@ -69,7 +69,7 @@ class BleDiscoveryScanner {
   final bool Function(String deviceKey) _isEffectivelyIgnored;
   final bool Function(String deviceKey) _hasCachedConfig;
   final List<String> Function() _visibleTagKeys;
-  final Future<frb_ble.BleProbedTagConfig?> Function(String deviceKey)
+  final Future<frb_ble.ProbedDisplayConfig?> Function(String deviceKey)
   _probeTagByKey;
   final void Function(BleAdapterStatus status, {String? error})
   _onStatusChanged;

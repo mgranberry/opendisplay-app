@@ -1,11 +1,10 @@
 //! OD-43 + OD-32: Native LAN discovery (`_opendisplay._tcp.local.`) and
 //! framed TCP probe/upload bridge over `od_host::lan`.
 
-use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -31,11 +30,12 @@ use crate::api::resolve_render_settings;
 use crate::ble::{
     build_probed_tag_config, check_or_acquire_route_lease, device_cache, plan_bridge_upload,
     remap_gray4_pixels, resolve_device_palette, resolve_probed_scheme,
-    resolve_upload_scheme_and_mode, BleProbedTagConfig, BleProgressEvent, BleSessionReport,
-    BridgeUploadPlan, BLE_TIMEOUT_BUDGET, UPLOAD_PROGRESS_END, UPLOAD_PROGRESS_SPAN,
-    UPLOAD_PROGRESS_START,
+    resolve_upload_scheme_and_mode, BridgeUploadPlan, ProbedDisplayConfig, TransferSessionReport,
+    BLE_TIMEOUT_BUDGET,
 };
-use crate::frb_generated::StreamSink;
+use crate::progress::{
+    JobProgressGuard, UPLOAD_PROGRESS_END, UPLOAD_PROGRESS_SPAN, UPLOAD_PROGRESS_START,
+};
 
 enum Select2<A, B> {
     First(A),
@@ -73,93 +73,6 @@ pub struct LanDiscoveredTag {
     pub has_msd: bool,
     pub battery_mv: Option<u16>,
     pub temperature_c: Option<i8>,
-}
-
-type LanProgressSink = Arc<dyn Fn(BleProgressEvent) + Send + Sync>;
-
-fn lan_progress_sinks() -> &'static Mutex<HashMap<u64, LanProgressSink>> {
-    static SINKS: OnceLock<Mutex<HashMap<u64, LanProgressSink>>> = OnceLock::new();
-    SINKS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-pub fn open_lan_progress_stream(job_id: u64, sink: StreamSink<BleProgressEvent>) {
-    let sink_fn: LanProgressSink = Arc::new(move |ev| {
-        let _ = sink.add(ev);
-    });
-    lan_progress_sinks()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(job_id, sink_fn);
-}
-
-struct LanProgressGuard {
-    job_id: u64,
-    started: Instant,
-    panel_width: u16,
-    panel_height: u16,
-    color_scheme_wire: u8,
-    last_fraction: f64,
-    last_sent: u64,
-    last_acked: u64,
-    total_bytes: u64,
-}
-
-impl LanProgressGuard {
-    fn new(job_id: u64, started: Instant, width: u16, height: u16, scheme_wire: u8) -> Self {
-        Self {
-            job_id,
-            started,
-            panel_width: width,
-            panel_height: height,
-            color_scheme_wire: scheme_wire,
-            last_fraction: 0.0,
-            last_sent: 0,
-            last_acked: 0,
-            total_bytes: 0,
-        }
-    }
-
-    fn emit(&mut self, stage: &str, fraction: f64, sent: u64, acked: u64, total: u64) {
-        let clamped = fraction.clamp(0.0, 1.0);
-        let clamped_sent = if total > 0 { sent.min(total) } else { sent };
-        let clamped_acked = acked.min(clamped_sent);
-        self.last_fraction = clamped;
-        self.last_sent = clamped_sent;
-        self.last_acked = clamped_acked;
-        if total > 0 {
-            self.total_bytes = total;
-        }
-        let sink = lan_progress_sinks()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&self.job_id)
-            .cloned();
-        if let Some(sink) = sink {
-            let elapsed_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
-            sink(BleProgressEvent {
-                job_id: self.job_id,
-                stage: stage.to_owned(),
-                fraction: clamped,
-                bytes_sent: clamped_sent,
-                bytes_acked: clamped_acked,
-                total_bytes: self.total_bytes,
-                writes: 0,
-                elapsed_ms,
-                panel_width: self.panel_width,
-                panel_height: self.panel_height,
-                color_scheme_wire: self.color_scheme_wire,
-            });
-        }
-    }
-}
-
-impl Drop for LanProgressGuard {
-    fn drop(&mut self) {
-        lan_progress_sinks()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.job_id);
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -425,7 +338,7 @@ pub fn lan_probe_tag(
     port: u16,
     device_key: String,
     cancel_flag: Arc<AtomicBool>,
-) -> Result<BleProbedTagConfig, String> {
+) -> Result<ProbedDisplayConfig, String> {
     let _lease = check_or_acquire_route_lease(&device_key, job_id, "lan")?;
     let session = block_on_cancellable(
         run_lan_probe_phase(&host, port, &device_key, None, &cancel_flag),
@@ -468,10 +381,10 @@ pub fn lan_probe_tag(
 pub fn lan_run_upload_session(
     req: LanUploadRequest,
     cancel_flag: Arc<AtomicBool>,
-) -> Result<BleSessionReport, String> {
+) -> Result<TransferSessionReport, String> {
     let _lease = check_or_acquire_route_lease(&req.device_key, req.job_id, "lan")?;
     let started = Instant::now();
-    let mut progress = LanProgressGuard::new(
+    let mut progress = JobProgressGuard::new(
         req.job_id,
         started,
         req.width,
@@ -807,7 +720,7 @@ pub fn lan_run_upload_session(
         .unwrap_or_else(|e| e.into_inner())
         .record_upload_outcome(&req.device_key, &frame, &out);
     let e2e_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-    Ok(BleSessionReport {
+    Ok(TransferSessionReport {
         job_id: req.job_id,
         connection_id: 0,
         device_key: req.device_key,
@@ -1048,7 +961,7 @@ mod tests {
             let mut cache = device_cache().lock().unwrap_or_else(|e| e.into_inner());
             cache.known_configs.insert(
                 key.clone(),
-                BleProbedTagConfig {
+                ProbedDisplayConfig {
                     device_key: key.clone(),
                     config_read_ok: true,
                     panel_width: 24,
