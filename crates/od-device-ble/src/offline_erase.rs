@@ -2,8 +2,11 @@
 //! Reclaim space only at the healthy startup milestone (between advertising windows,
 //! with no active BLE link). A config commit consumes one blank sector and the
 //! protocol then reboots.
-use crate::bond::{decode_bond_record, encode_bond_record, merge_bond, BondList, BOND_RECORD_LEN};
-use crate::BondInformation;
+use crate::bond::{
+    apply_recency, decode_bond_record, encode_bond_record, merge_bond, BondList, BondRecency,
+    BOND_RECORD_LEN, MAX_PERSISTED_BONDS,
+};
+use crate::{BondInformation, Identity};
 use embassy_futures::yield_now;
 use od_device::storage::{
     AsyncNorFlashRegion, BondSector, PersistentConfigStore, StorageError, SECTOR_SIZE,
@@ -24,7 +27,8 @@ pub enum Error<E> {
 pub struct OfflineEraseFlash<F> {
     flash: F,
     blank: Option<u32>,
-    latest: Option<Record>,
+    bonds: BondList,
+    recency: BondRecency,
     pending_bond: Option<Record>,
     next: usize,
     backup_sector: Option<u32>,
@@ -44,9 +48,9 @@ impl<F: BondSector> OfflineEraseFlash<F> {
     }
 
     /// The first journal entry is also a valid legacy single-record sector.
-    /// A torn entry consumes its slot but does not replace the last good bond.
+    /// A torn entry consumes its slot but does not replace previously committed bonds.
     pub fn open(mut flash: F, store: &PersistentConfigStore) -> Result<Self, F::Error> {
-        let mut latest = None;
+        let mut bonds = BondList::new();
         let mut next = 0;
         for i in 0..RECORDS {
             let mut record = [0; BOND_RECORD_LEN];
@@ -55,27 +59,41 @@ impl<F: BondSector> OfflineEraseFlash<F> {
                 continue;
             }
             next = i + 1;
-            if decode_bond_record(&record).is_some() {
-                latest = Some(record);
+            if let Some(bond) = decode_bond_record(&record) {
+                merge_bond(&mut bonds, bond);
             }
         }
-        // Compaction temporarily parks a complete ODBN record in an inactive
-        // ODCF slot. Scan both non-active config slots so a subsequent
-        // FellBackToDefaults (which flips `inactive_sector()` to Slot A) still
-        // recovers a backup parked in Slot B.
+        // Compaction temporarily parks up to `MAX_PERSISTED_BONDS` complete ODBN records
+        // in an inactive ODCF slot. Scan both non-active config slots so a subsequent
+        // FellBackToDefaults (which flips `inactive_sector()` to Slot A) still recovers
+        // a multi-bond backup parked in Slot B.
         let mut backup_sector = None;
         for sector in [0u32, 1u32] {
             if store.active_slot() == Some(sector) {
                 continue;
             }
+            let base = sector * SECTOR_SIZE as u32;
             let mut scratch = [0; BOND_RECORD_LEN];
-            flash.read(sector * SECTOR_SIZE as u32, &mut scratch)?;
-            if decode_bond_record(&scratch).is_some() {
-                latest = Some(scratch);
+            flash.read(base, &mut scratch)?;
+            if let Some(first) = decode_bond_record(&scratch) {
+                let mut backed_up = BondList::new();
+                merge_bond(&mut backed_up, first);
+                for slot in 1..MAX_PERSISTED_BONDS {
+                    flash.read(base + (slot * BOND_RECORD_LEN) as u32, &mut scratch)?;
+                    if scratch == [0xff; BOND_RECORD_LEN] {
+                        break;
+                    }
+                    if let Some(b) = decode_bond_record(&scratch) {
+                        merge_bond(&mut backed_up, b);
+                    }
+                }
+                bonds = backed_up;
                 backup_sector = Some(sector);
                 break;
             }
         }
+        let mut recency = BondRecency::new();
+        recency.seed_from(&bonds);
         // On routine boots (no crashing slots awaiting reclaim, no interrupted
         // bond backup, and inactive sector already blank), make `blank` ready
         // immediately without any erase so fast-adv config commits succeed.
@@ -90,7 +108,8 @@ impl<F: BondSector> OfflineEraseFlash<F> {
         Ok(Self {
             flash,
             blank,
-            latest,
+            bonds,
+            recency,
             pending_bond: None,
             next,
             backup_sector,
@@ -98,32 +117,17 @@ impl<F: BondSector> OfflineEraseFlash<F> {
     }
 
     pub fn load_bond(&self) -> Option<BondInformation> {
-        self.latest.as_ref().and_then(decode_bond_record)
+        self.bonds.last().cloned()
     }
 
-    /// Load all deduplicated live bonds from the 85-slot bond journal (oldest -> newest).
-    pub fn load_bonds(&mut self) -> BondList {
-        let mut bonds = BondList::new();
-        for i in 0..RECORDS {
-            let mut record = [0; BOND_RECORD_LEN];
-            if self
-                .flash
-                .read_bond(i * BOND_RECORD_LEN, &mut record)
-                .is_err()
-            {
-                break;
-            }
-            if record == [0xff; BOND_RECORD_LEN] {
-                continue;
-            }
-            if let Some(bond) = decode_bond_record(&record) {
-                merge_bond(&mut bonds, bond);
-            }
-        }
-        if let Some(latest) = self.load_bond() {
-            merge_bond(&mut bonds, latest);
-        }
-        bonds
+    /// Return all deduplicated live bonds from the 85-slot bond journal (oldest -> newest).
+    pub fn load_bonds(&self) -> BondList {
+        self.bonds.clone()
+    }
+
+    /// Mark `identity` as recently used in RAM so offline compaction preserves active peers.
+    pub fn note_bond_used(&mut self, identity: &Identity) {
+        self.recency.record_used(identity);
     }
 
     /// Whether an inactive config sector is currently pre-erased and ready for a live commit.
@@ -162,20 +166,28 @@ impl<F: BondSector> OfflineEraseFlash<F> {
             .map_err(Error::Boot)?;
         let sector = store.inactive_sector();
         let base = sector * SECTOR_SIZE as u32;
-        let target_bond = self.pending_bond.or(self.latest);
         if self.backup_sector.is_some() || self.next == RECORDS || self.pending_bond.is_some() {
+            let mut target_bonds = self.bonds.clone();
+            apply_recency(&mut target_bonds, &self.recency);
+            if let Some(pending) = self.pending_bond.and_then(|r| decode_bond_record(&r)) {
+                merge_bond(&mut target_bonds, pending);
+            }
             let backup_sec = match self.backup_sector {
                 Some(sec) => sec,
                 None => {
                     if !Self::is_sector_blank(&mut self.flash, sector).map_err(Error::Flash)? {
                         self.flash.erase_sector(sector).map_err(Error::Flash)?;
                     }
-                    if let Some(record) = target_bond {
-                        self.flash.write(base, &record).map_err(Error::Flash)?;
-                        let mut copy = [0; BOND_RECORD_LEN];
-                        self.flash.read(base, &mut copy).map_err(Error::Flash)?;
-                        if copy != record {
-                            return Err(Error::Verification);
+                    if !target_bonds.is_empty() {
+                        for (i, bond) in target_bonds.iter().enumerate() {
+                            let record = encode_bond_record(bond);
+                            let addr = base + (i * BOND_RECORD_LEN) as u32;
+                            self.flash.write(addr, &record).map_err(Error::Flash)?;
+                            let mut copy = [0; BOND_RECORD_LEN];
+                            self.flash.read(addr, &mut copy).map_err(Error::Flash)?;
+                            if copy != record {
+                                return Err(Error::Verification);
+                            }
                         }
                         self.backup_sector = Some(sector);
                     }
@@ -184,19 +196,26 @@ impl<F: BondSector> OfflineEraseFlash<F> {
             };
             self.flash.erase_bond().map_err(Error::Flash)?;
             self.next = 0;
-            if let Some(record) = target_bond {
-                self.flash.program_bond(0, &record).map_err(Error::Flash)?;
+            for (i, bond) in target_bonds.iter().enumerate() {
+                let record = encode_bond_record(bond);
+                let offset = i * BOND_RECORD_LEN;
+                self.flash
+                    .program_bond(offset, &record)
+                    .map_err(Error::Flash)?;
                 let mut copy = [0; BOND_RECORD_LEN];
-                self.flash.read_bond(0, &mut copy).map_err(Error::Flash)?;
+                self.flash
+                    .read_bond(offset, &mut copy)
+                    .map_err(Error::Flash)?;
                 if copy != record {
                     return Err(Error::Verification);
                 }
-                self.next = 1;
-                self.latest = Some(record);
-                if self.backup_sector.is_some() {
-                    self.flash.erase_sector(backup_sec).map_err(Error::Flash)?;
-                    self.backup_sector = None;
-                }
+            }
+            self.next = target_bonds.len();
+            self.bonds = target_bonds;
+            self.recency.seed_from(&self.bonds);
+            if self.backup_sector.is_some() {
+                self.flash.erase_sector(backup_sec).map_err(Error::Flash)?;
+                self.backup_sector = None;
             }
             self.pending_bond = None;
         }
@@ -208,14 +227,20 @@ impl<F: BondSector> OfflineEraseFlash<F> {
     }
 
     pub async fn save_bond(&mut self, bond: &BondInformation) -> Result<(), Error<F::Error>> {
+        self.recency.record_used(&bond.identity);
         let record = encode_bond_record(bond);
-        if self.latest == Some(record) && self.pending_bond.is_none() {
+        if self
+            .bonds
+            .last()
+            .is_some_and(|b| encode_bond_record(b) == record)
+            && self.pending_bond.is_none()
+        {
             return Ok(());
         }
         if self.backup_sector.is_some() || self.next == RECORDS {
             // Queue the updated bond so the next offline `prepare()` compacts
             // and flushes it rather than silently dropping the pairing. Keep
-            // `self.latest` reflecting the last durable record until committed.
+            // `self.bonds` reflecting the last durable set until committed.
             self.pending_bond = Some(record);
             return Err(Error::NotPrepared);
         }
@@ -238,7 +263,7 @@ impl<F: BondSector> OfflineEraseFlash<F> {
         if copy != record {
             return Err(Error::Verification);
         }
-        self.latest = Some(record);
+        merge_bond(&mut self.bonds, bond.clone());
         self.pending_bond = None;
         Ok(())
     }
