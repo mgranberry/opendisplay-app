@@ -406,15 +406,32 @@ class DeviceRegistry {
 
   /// Returns `true` iff [key] currently has a live, non-expired LAN route
   /// observed via mDNS/SRP discovery (`OD-183`).
-  bool hasReachableLanRoute(String key) {
+  bool hasReachableLanRoute(String key) => reachableLanEndpointFor(key) != null;
+
+  /// Returns the preferred live, non-expired LAN endpoint for [key], if any
+  /// (`OD-183`). Prefers a non-Thread (Wi-Fi) route when both exist, and
+  /// prefers endpoints carrying explicit `linkClass` metadata.
+  LanEndpoint? reachableLanEndpointFor(String key) {
     final res = resolveTarget(key);
-    return res.routes.any(
-      (r) =>
-          (r.kind == RegistryRouteKind.lan ||
-              r.kind == RegistryRouteKind.manualLan) &&
-          r.reachable &&
-          r.lanEndpoint != null,
-    );
+    LanEndpoint? best;
+    for (final r in res.routes) {
+      if ((r.kind != RegistryRouteKind.lan &&
+              r.kind != RegistryRouteKind.manualLan) ||
+          !r.reachable ||
+          r.lanEndpoint == null) {
+        continue;
+      }
+      final ep = r.lanEndpoint!;
+      if (best == null) {
+        best = ep;
+      } else if (best.isThreadLink && !ep.isThreadLink) {
+        best = ep;
+      } else if (best.linkClass == null && ep.linkClass != null &&
+          best.isThreadLink == ep.isThreadLink) {
+        best = ep;
+      }
+    }
+    return best;
   }
 
   /// Reachability-aware alias for [hasReachableLanRoute] (`OD-183`).

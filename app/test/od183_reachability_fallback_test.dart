@@ -821,7 +821,116 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(find.text('LAN'), findsOneWidget);
+        expect(find.byIcon(Icons.lan), findsOneWidget);
         expect(find.text('CDM · Ready'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'DisplayStudioCard surfaces Thread, Wi-Fi, and legacy LAN transport labels',
+      (tester) async {
+        final origPlatform = debugDefaultTargetPlatformOverride;
+        debugDefaultTargetPlatformOverride = TargetPlatform.android;
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        messenger.setMockMethodCallHandler(
+          const MethodChannel('opendisplay.studio/companion_device'),
+          (call) async {
+            if (call.method == 'isSupported') return false;
+            return null;
+          },
+        );
+        addTearDown(() {
+          messenger.setMockMethodCallHandler(
+            const MethodChannel('opendisplay.studio/companion_device'),
+            null,
+          );
+          debugDefaultTargetPlatformOverride = origPlatform;
+        });
+
+        final tag = frb_ble.DiscoveredDisplay(
+          deviceKey: 'lan:AA:BB:CC:DD:EE:44',
+          scanGeneration: BigInt.one,
+          localName: 'Studio Frame',
+          rssi: -60,
+          hasMsd: false,
+          batteryMv: null,
+          temperatureC: null,
+        );
+
+        Widget buildCard(LanEndpoint? ep) => MaterialApp(
+          home: Scaffold(
+            body: DisplayStudioCard(
+              tag: tag,
+              isSelected: false,
+              isClaimed: true,
+              isHeard: true,
+              isLan: true,
+              lanEndpoint: ep,
+              isProbing: false,
+              isUploadingThis: false,
+              anyUploading: false,
+              onSelect: () {},
+              onClaim: () {},
+              onIgnore: () {},
+              onPickPhoto: () {},
+              onRotate: () {},
+              onToggleFitMode: () {},
+              onToggleAutoContrast: (_) {},
+              onAlgorithmChanged: (_) {},
+              onDriveModeChanged: (_) {},
+              onPrevPhoto: () {},
+              onNextPhoto: () {},
+              onSend: () {},
+              onCancelUpload: () {},
+              onDismissReport: () {},
+            ),
+          ),
+        );
+
+        // 1. Explicit net=thread -> Thread + Icons.hub_outlined
+        await tester.pumpWidget(
+          buildCard(
+            LanEndpoint.tryParse(
+              'fd11:22::10',
+              2446,
+              linkClass: LanLinkClass.thread,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('Thread'), findsOneWidget);
+        expect(find.byIcon(Icons.hub_outlined), findsOneWidget);
+
+        // 2. Legacy IPv6 ULA without net= -> Thread fallback
+        await tester.pumpWidget(
+          buildCard(LanEndpoint.tryParse('fd11:22::11', 2446)),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('Thread'), findsOneWidget);
+        expect(find.byIcon(Icons.hub_outlined), findsOneWidget);
+
+        // 3. Explicit net=wifi -> Wi-Fi + Icons.wifi
+        await tester.pumpWidget(
+          buildCard(
+            LanEndpoint.tryParse(
+              '192.168.1.44',
+              2446,
+              linkClass: LanLinkClass.wifi,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('Wi-Fi'), findsOneWidget);
+        expect(find.byIcon(Icons.wifi), findsOneWidget);
+
+        // 4. Legacy/unknown IPv4 without net= -> LAN + Icons.lan
+        await tester.pumpWidget(
+          buildCard(LanEndpoint.tryParse('192.168.1.44', 2446)),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('LAN'), findsOneWidget);
+        expect(find.byIcon(Icons.lan), findsOneWidget);
       },
     );
 

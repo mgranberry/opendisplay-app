@@ -4,6 +4,7 @@ import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 
+import '../ble/device_registry_models.dart' show LanEndpoint, LanLinkClass;
 import '../rust/ble.dart' as frb_ble;
 import '../theme/studio_theme.dart';
 import 'companion_association_controller.dart';
@@ -26,6 +27,7 @@ class DisplayStudioCard extends StatefulWidget {
     required this.isClaimed,
     this.isHeard = true,
     this.isLan = false,
+    this.lanEndpoint,
     required this.isProbing,
     required this.isUploadingThis,
     required this.anyUploading,
@@ -67,6 +69,7 @@ class DisplayStudioCard extends StatefulWidget {
   final bool isClaimed;
   final bool isHeard;
   final bool isLan;
+  final LanEndpoint? lanEndpoint;
   final bool isProbing;
   final bool isUploadingThis;
   final bool anyUploading;
@@ -469,24 +472,49 @@ class _DisplayStudioCardState extends State<DisplayStudioCard> {
                   ),
                   const SizedBox(width: 8),
                   if (widget.isLan) ...[
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 6,
-                        vertical: 2,
-                      ),
-                      decoration: BoxDecoration(
-                        color: StudioColors.pillSurface,
-                        borderRadius: BorderRadius.circular(StudioRadii.pill),
-                        border: Border.all(color: StudioColors.hairline),
-                      ),
-                      child: const Text(
-                        'LAN',
-                        style: TextStyle(
-                          fontSize: 10,
-                          fontWeight: FontWeight.w700,
-                          color: StudioColors.charcoal,
-                        ),
-                      ),
+                    Builder(
+                      builder: (_) {
+                        final ep = widget.lanEndpoint;
+                        final (IconData icon, String label) = switch (ep) {
+                          final e? when e.isThreadLink => (
+                            Icons.hub_outlined,
+                            'Thread',
+                          ),
+                          final e? when e.linkClass == LanLinkClass.wifi => (
+                            Icons.wifi,
+                            'Wi-Fi',
+                          ),
+                          _ => (Icons.lan, 'LAN'),
+                        };
+                        return Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 6,
+                            vertical: 2,
+                          ),
+                          decoration: BoxDecoration(
+                            color: StudioColors.pillSurface,
+                            borderRadius: BorderRadius.circular(
+                              StudioRadii.pill,
+                            ),
+                            border: Border.all(color: StudioColors.hairline),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(icon, size: 11, color: StudioColors.charcoal),
+                              const SizedBox(width: 3),
+                              Text(
+                                label,
+                                style: const TextStyle(
+                                  fontSize: 10,
+                                  fontWeight: FontWeight.w700,
+                                  color: StudioColors.charcoal,
+                                ),
+                              ),
+                            ],
+                          ),
+                        );
+                      },
                     ),
                     const SizedBox(width: 6),
                   ],
