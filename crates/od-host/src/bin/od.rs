@@ -416,14 +416,16 @@ fn run_info(args: &[String]) -> u8 {
             Ok((host, port)) => {
                 let ep = format!("{host}:{port}");
                 let max_payload = mtu.unwrap_or(LAN_MAX_PAYLOAD).min(LAN_MAX_PAYLOAD);
-                let effective_payload =
-                    match effective_cli_payload(max_payload, encryption_key.is_some()) {
-                        Ok(p) => p,
-                        Err(msg) => {
-                            eprintln!("error: {msg}");
-                            return EXIT_USAGE;
-                        }
-                    };
+                let effective_payload = match effective_cli_payload(
+                    max_payload,
+                    cli_protection_overhead(encryption_key.as_ref()),
+                ) {
+                    Ok(p) => p,
+                    Err(msg) => {
+                        eprintln!("error: {msg}");
+                        return EXIT_USAGE;
+                    }
+                };
                 let probe_ms = timeout_ms.unwrap_or(5_000);
                 let cfg = CoordinatorConfig {
                     connect_timeout_ms: probe_ms,
@@ -1093,14 +1095,16 @@ fn run_upload(args: &[String]) -> u8 {
             };
             let ep = format!("{host}:{port}");
             let max_payload = opts.mtu.unwrap_or(LAN_MAX_PAYLOAD).min(LAN_MAX_PAYLOAD);
-            let effective_payload =
-                match effective_cli_payload(max_payload, opts.encryption_key.is_some()) {
-                    Ok(p) => p,
-                    Err(msg) => {
-                        eprintln!("error: {msg}");
-                        return EXIT_USAGE;
-                    }
-                };
+            let effective_payload = match effective_cli_payload(
+                max_payload,
+                cli_protection_overhead(opts.encryption_key.as_ref()),
+            ) {
+                Ok(p) => p,
+                Err(msg) => {
+                    eprintln!("error: {msg}");
+                    return EXIT_USAGE;
+                }
+            };
             let upload_timeout_ms = opts.timeout_ms.unwrap_or(10_000);
             let cfg = CoordinatorConfig {
                 connect_timeout_ms: upload_timeout_ms,
@@ -1377,20 +1381,30 @@ async fn execute_single_update(
     }
 }
 
-/// Checked CLI plaintext payload budget after accounting for optional SEC2
-/// H2D record overhead (`OD-165`). Rejects routes too small to carry even a
-/// 2-byte command header instead of clamping upward to 20 bytes.
-pub(crate) fn effective_cli_payload(raw_payload: usize, encrypted: bool) -> Result<usize, String> {
-    let overhead = if encrypted {
-        od_proto::budget::ProtectionOverhead::Sec2H2d.bytes()
-    } else {
-        od_proto::budget::ProtectionOverhead::Plain.bytes()
-    };
-    od_proto::budget::effective_plaintext_budget(raw_payload, overhead, 2)
+/// Selects the [`od_proto::budget::ProtectionOverhead`] for a CLI transport session
+/// based on the negotiated/configured session protection (`OD-165` / `OD-172`).
+pub(crate) const fn cli_protection_overhead(
+    encryption_key: Option<&[u8; 16]>,
+) -> od_proto::budget::ProtectionOverhead {
+    match encryption_key {
+        Some(_) => od_proto::budget::ProtectionOverhead::Sec2H2d,
+        None => od_proto::budget::ProtectionOverhead::Plain,
+    }
+}
+
+/// Checked CLI plaintext payload budget after accounting for session
+/// [`od_proto::budget::ProtectionOverhead`] (`OD-165` / `OD-172`). Rejects routes
+/// too small to carry even a 2-byte command header instead of clamping upward to 20 bytes.
+pub(crate) fn effective_cli_payload(
+    raw_payload: usize,
+    overhead: od_proto::budget::ProtectionOverhead,
+) -> Result<usize, String> {
+    let overhead_bytes = overhead.bytes();
+    od_proto::budget::effective_plaintext_budget(raw_payload, overhead_bytes, 2)
         .map(|cap| cap.0)
         .map_err(|err| {
             format!(
-                "route payload budget too small (raw={raw_payload} B, overhead={overhead} B): {err:?}"
+                "route payload budget too small (raw={raw_payload} B, overhead={overhead_bytes} B): {err:?}"
             )
         })
 }
@@ -2116,7 +2130,10 @@ fn run_info_ble(
     };
     let _ble_guard = BleDisconnectGuard(raw_transport.clone());
     let raw_payload = raw_transport.max_payload();
-    let effective_payload = match effective_cli_payload(raw_payload, encryption_key.is_some()) {
+    let effective_payload = match effective_cli_payload(
+        raw_payload,
+        cli_protection_overhead(encryption_key.as_ref()),
+    ) {
         Ok(p) => p,
         Err(msg) => {
             eprintln!("error: {msg}");
@@ -2233,8 +2250,10 @@ fn run_upload_ble(
     };
     let _ble_guard = BleDisconnectGuard(raw_transport.clone());
     let raw_payload = raw_transport.max_payload();
-    let effective_payload = match effective_cli_payload(raw_payload, opts.encryption_key.is_some())
-    {
+    let effective_payload = match effective_cli_payload(
+        raw_payload,
+        cli_protection_overhead(opts.encryption_key.as_ref()),
+    ) {
         Ok(p) => p,
         Err(msg) => {
             eprintln!("error: {msg}");
@@ -2392,17 +2411,42 @@ mod od165_budget_tests {
     fn od165_cli_effective_payload_never_clamps_up_to_twenty() {
         let h2d = ProtectionOverhead::Sec2H2d.bytes();
         // 20 B wire - 16 B SEC2 overhead = 4 B (NOT 20 B).
-        assert_eq!(effective_cli_payload(20, true), Ok(20 - h2d));
+        assert_eq!(
+            effective_cli_payload(20, ProtectionOverhead::Sec2H2d),
+            Ok(20 - h2d)
+        );
         // Exact 2 B minimum passes; 1 B short rejects.
-        assert_eq!(effective_cli_payload(h2d + 2, true), Ok(2));
-        assert!(effective_cli_payload(h2d + 1, true).is_err());
-        assert!(effective_cli_payload(h2d, true).is_err());
-        // Standard BLE 244 B and larger LAN 1024 B frames.
-        assert_eq!(effective_cli_payload(244, false), Ok(244));
-        assert_eq!(effective_cli_payload(244, true), Ok(244 - h2d));
-        assert_eq!(effective_cli_payload(1024, false), Ok(1024));
-        assert_eq!(effective_cli_payload(1024, true), Ok(1024 - h2d));
+        assert_eq!(
+            effective_cli_payload(h2d + 2, ProtectionOverhead::Sec2H2d),
+            Ok(2)
+        );
+        assert!(effective_cli_payload(h2d + 1, ProtectionOverhead::Sec2H2d).is_err());
+        assert!(effective_cli_payload(h2d, ProtectionOverhead::Sec2H2d).is_err());
+        // Standard BLE 244 B and larger LAN 1024 B frames across Plain, V1 (+31), and Sec2 (+16).
+        assert_eq!(
+            effective_cli_payload(244, ProtectionOverhead::Plain),
+            Ok(244)
+        );
+        assert_eq!(
+            effective_cli_payload(244, ProtectionOverhead::Sec2H2d),
+            Ok(244 - h2d)
+        );
+        assert_eq!(
+            effective_cli_payload(244, ProtectionOverhead::Custom(31)),
+            Ok(244 - 31)
+        );
+        assert_eq!(
+            effective_cli_payload(1024, ProtectionOverhead::Plain),
+            Ok(1024)
+        );
+        assert_eq!(
+            effective_cli_payload(1024, ProtectionOverhead::Sec2H2d),
+            Ok(1024 - h2d)
+        );
         // MTU reduction across attempts reflects the smaller route ceiling immediately.
-        assert_eq!(effective_cli_payload(185 - 3, true), Ok(182 - h2d));
+        assert_eq!(
+            effective_cli_payload(185 - 3, ProtectionOverhead::Sec2H2d),
+            Ok(182 - h2d)
+        );
     }
 }

@@ -924,3 +924,273 @@ impl Sec2AuthClient {
         })
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    struct InjectiveStubCrypto {
+        open_calls: u8,
+        seal_calls: u8,
+        force_auth_fail: bool,
+        corrupt_inner_len: bool,
+    }
+
+    impl InjectiveStubCrypto {
+        const fn new() -> Self {
+            Self {
+                open_calls: 0,
+                seal_calls: 0,
+                force_auth_fail: false,
+                corrupt_inner_len: false,
+            }
+        }
+    }
+
+    impl CryptoBackend for InjectiveStubCrypto {
+        type Error = ();
+
+        fn fill_random(&mut self, buf: &mut [u8]) -> Result<(), ()> {
+            for b in buf.iter_mut() {
+                *b = 0x5A;
+            }
+            Ok(())
+        }
+
+        fn seal_in_place(
+            &mut self,
+            slot: od_proto::crypto::KeySlot,
+            nonce: &[u8; CRYPTO_NONCE_LEN],
+            aad: &[u8],
+            in_out: &mut [u8],
+            tag_out: &mut [u8; CRYPTO_TAG_LEN],
+        ) -> Result<(), ()> {
+            self.seal_calls = self.seal_calls.saturating_add(1);
+            let mask = nonce[12] ^ slot.0 ^ aad.first().copied().unwrap_or(0);
+            for b in in_out.iter_mut() {
+                *b ^= mask;
+            }
+            tag_out[0] = mask;
+            tag_out[1] = nonce[11];
+            Ok(())
+        }
+
+        fn open_in_place(
+            &mut self,
+            slot: od_proto::crypto::KeySlot,
+            nonce: &[u8; CRYPTO_NONCE_LEN],
+            aad: &[u8],
+            in_out: &mut [u8],
+            tag: &[u8; CRYPTO_TAG_LEN],
+        ) -> Result<(), CryptoOpenError<()>> {
+            self.open_calls = self.open_calls.saturating_add(1);
+            let mask = nonce[12] ^ slot.0 ^ aad.first().copied().unwrap_or(0);
+            if self.force_auth_fail || tag[0] != mask || tag[1] != nonce[11] {
+                return Err(CryptoOpenError::AuthenticationFailed);
+            }
+            for b in in_out.iter_mut() {
+                *b ^= mask;
+            }
+            if self.corrupt_inner_len && !in_out.is_empty() {
+                in_out[0] = u8::MAX;
+            }
+            Ok(())
+        }
+
+        fn transcript_mac(
+            &mut self,
+            slot: od_proto::crypto::KeySlot,
+            transcript: &[u8],
+            mac_out: &mut [u8; CRYPTO_KEY_LEN],
+        ) -> Result<(), ()> {
+            mac_out[0] = slot.0 ^ transcript.first().copied().unwrap_or(0);
+            Ok(())
+        }
+    }
+
+    /// Proves `V1SessionState` round-trip, strict counter monotonicity on `Ok` only,
+    /// `u64::MAX` exhaustion rejection, reject-before-crypto for wrong `session_id` and
+    /// replay counters (`<= last_rx_counter`), and fail-closed `inner_len` mismatch.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn proof_v1_session_state_counters_and_reject_before_crypto() {
+        let sid: [u8; 8] = kani::any();
+        let initial_tx: u64 = kani::any();
+        let initial_rx: u64 = kani::any();
+        kani::assume(initial_tx < u64::MAX);
+        kani::assume(initial_rx < initial_tx.saturating_add(1));
+
+        let mut sess = V1SessionState {
+            session_key: [0x11; CRYPTO_KEY_LEN],
+            session_id: sid,
+            tx_counter: initial_tx,
+            last_rx_counter: initial_rx,
+        };
+        let mut backend = InjectiveStubCrypto::new();
+        let opcode: u16 = kani::any();
+        let payload: [u8; 4] = kani::any();
+        let mut wire = [0u8; 2 + 16 + 1 + 4 + CRYPTO_TAG_LEN];
+
+        let Ok(len) = sess.seal_command(&mut backend, opcode, &payload, &mut wire) else {
+            panic!("seal_command must succeed when tx_counter < u64::MAX");
+        };
+        assert!(len == wire.len());
+        assert!(sess.tx_counter == initial_tx + 1);
+        assert!(backend.seal_calls == 1);
+
+        // 1. Wrong session_id must reject BEFORE backend.open_in_place.
+        let mut bad_sid_wire = wire;
+        bad_sid_wire[2] ^= 0x01;
+        let mut out = [0u8; 8];
+        let res_sid = sess.open_response(&mut backend, &bad_sid_wire, &mut out);
+        assert!(res_sid == Err(HandshakeError::IntegrityFailure));
+        assert!(backend.open_calls == 0);
+        assert!(sess.last_rx_counter == initial_rx);
+
+        // 2. Replay counter (<= last_rx_counter) or 0 must reject BEFORE backend.open_in_place.
+        let replay_ctr: u64 = kani::any();
+        kani::assume(replay_ctr == 0 || replay_ctr <= initial_rx);
+        let mut replay_wire = wire;
+        replay_wire[10..18].copy_from_slice(&replay_ctr.to_be_bytes());
+        let res_replay = sess.open_response(&mut backend, &replay_wire, &mut out);
+        assert!(res_replay == Err(HandshakeError::ReplayCounter));
+        assert!(backend.open_calls == 0);
+        assert!(sess.last_rx_counter == initial_rx);
+
+        // 3. Tag/auth failure must fail closed without advancing last_rx_counter.
+        backend.force_auth_fail = true;
+        let res_tag = sess.open_response(&mut backend, &wire, &mut out);
+        assert!(res_tag == Err(HandshakeError::IntegrityFailure));
+        assert!(backend.open_calls == 1);
+        assert!(sess.last_rx_counter == initial_rx);
+        backend.force_auth_fail = false;
+
+        // 4. Inner-length mismatch must fail closed without advancing last_rx_counter.
+        backend.corrupt_inner_len = true;
+        let res_len = sess.open_response(&mut backend, &wire, &mut out);
+        assert!(res_len == Err(HandshakeError::MalformedFrame));
+        assert!(sess.last_rx_counter == initial_rx);
+        backend.corrupt_inner_len = false;
+
+        // 5. Valid open succeeds and advances last_rx_counter to tx_counter.
+        let Ok((dec_op, dec_len)) = sess.open_response(&mut backend, &wire, &mut out) else {
+            panic!("valid sealed response must open");
+        };
+        assert!(dec_op == opcode && dec_len == 4);
+        assert!(out[0] == payload[0] && out[3] == payload[3]);
+        assert!(sess.last_rx_counter == initial_tx + 1);
+
+        // 6. u64::MAX exhaustion rejects without calling seal_in_place.
+        sess.tx_counter = u64::MAX;
+        let calls_before = backend.seal_calls;
+        let res_max = sess.seal_command(&mut backend, opcode, &payload, &mut wire);
+        assert!(res_max == Err(HandshakeError::ReplayCounter));
+        assert!(backend.seal_calls == calls_before);
+        assert!(sess.tx_counter == u64::MAX);
+        kani::cover!(true, "v1_session_all_paths");
+    }
+
+    /// Proves `encode_sec2_fragments` <-> `Sec2Reassembler` bijection and clean reset on
+    /// out-of-order `frag_seq`, changed `sub_op`, and `> SEC2_MAX_BODY_LEN` overflow.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn proof_sec2_reassembler_bijection_and_malformed_rejection() {
+        let cmd_lo: u8 = kani::any();
+        let sub_op: u8 = kani::any();
+        let body: [u8; 12] = kani::any();
+
+        // Constant frag_max = 8 -> 3 fragments of 4 bytes each (exercises seq 0, 1, 2|LAST).
+        let mut rx = Sec2Reassembler::new();
+        let mut completed = false;
+        let mut got_len = 0usize;
+        let mut got_b0 = 0u8;
+        let mut got_b11 = 0u8;
+
+        let res = encode_sec2_fragments(cmd_lo, sub_op, &body, 8, |frag| {
+            let Ok(maybe_msg) = rx.push(frag) else {
+                return Err(());
+            };
+            if let Some(msg) = maybe_msg {
+                assert!(!completed);
+                assert!(msg.cmd_lo == cmd_lo && msg.sub_op == sub_op);
+                completed = true;
+                got_len = msg.body.len();
+                got_b0 = msg.body[0];
+                got_b11 = msg.body[11];
+            }
+            Ok(())
+        });
+        assert!(
+            res.is_ok() && completed && got_len == 12 && got_b0 == body[0] && got_b11 == body[11]
+        );
+
+        // Negative 1: out-of-order seq (seq=2 after seq=0) must fail and reset.
+        let mut rx_neg = Sec2Reassembler::new();
+        let f0 = [0x00, cmd_lo, sub_op, 0x00, 1, 2];
+        assert!(rx_neg.push(&f0).is_ok());
+        let f_ooo = [0x00, cmd_lo, sub_op, 0x82, 3, 4];
+        assert!(rx_neg.push(&f_ooo) == Err(HandshakeError::MalformedFrame));
+
+        // Negative 2: changed sub_op mid-stream must fail and reset.
+        assert!(rx_neg.push(&f0).is_ok());
+        let f_sub = [0x00, cmd_lo, sub_op.wrapping_add(1), 0x81, 3, 4];
+        assert!(rx_neg.push(&f_sub) == Err(HandshakeError::MalformedFrame));
+
+        // Negative 3: > 96 B overflow must fail cleanly with BufferTooSmall.
+        let mut big = [0u8; 4 + 50];
+        big[1] = cmd_lo;
+        big[2] = sub_op;
+        big[3] = 0x00;
+        assert!(rx_neg.push(&big).is_ok());
+        big[3] = 0x81; // 50 + 50 = 100 > 96
+        assert!(rx_neg.push(&big) == Err(HandshakeError::BufferTooSmall));
+
+        kani::cover!(true, "sec2_reassembler_bijection_and_rejections");
+    }
+
+    /// Proves directional key-slot separation (`H2D != D2H`), claim-mode admission gate,
+    /// and fail-closed state machine rejection before hello/begin (without invoking AES).
+    #[kani::proof]
+    fn proof_sec2_key_slot_separation_and_fail_closed_gates() {
+        assert!(H2D_KEY_SLOT.0 == 0);
+        assert!(D2H_KEY_SLOT.0 == 1);
+        assert!(H2D_KEY_SLOT != D2H_KEY_SLOT);
+
+        // ClaimDevice with claim_mode == false rejects begin without leaving Idle.
+        let uid: [u8; 8] = kani::any();
+        let mut claim_dev = Sec2ClaimDevice::new(uid, 0, 30);
+        let begin_body = [0x02u8; 65];
+        let mut reply_out = [0u8; 96];
+        let res = claim_dev.handle_begin(
+            &begin_body,
+            [0u8; 64],
+            [0u8; 16],
+            [0u8; 16],
+            |_| Ok::<[u8; 32], ()>([0u8; 32]),
+            &mut reply_out,
+        );
+        assert!(matches!(
+            res,
+            Err(HandshakeError::Rejected(code)) if code == wire::OD_SEC_ERR_NOT_IN_CLAIM_MODE as u8
+        ));
+
+        // ClaimDevice rejects handle_nonce and handle_confirm while Idle.
+        assert!(matches!(
+            claim_dev.handle_nonce::<()>(&[0u8; 16], &mut reply_out),
+            Err(HandshakeError::InvalidState)
+        ));
+        assert!(matches!(
+            claim_dev.handle_confirm::<()>(&[0u8; 16], &mut reply_out),
+            Err(HandshakeError::InvalidState)
+        ));
+
+        // V1AuthClient rejects verify_proof before handle_challenge.
+        let mut v1_client = V1AuthClient::new([0xAA; 16]);
+        let proof_reply = [0x00u8, 0x50, 0x00];
+        assert!(matches!(
+            v1_client.verify_proof::<()>(&proof_reply),
+            Err(HandshakeError::InvalidState)
+        ));
+        kani::cover!(true, "sec2_slot_and_gates");
+    }
+}

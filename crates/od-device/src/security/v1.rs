@@ -124,9 +124,14 @@ impl DeviceSecurityConfig {
         }
     }
 
-    /// Session timeout duration in milliseconds.
+    /// Session timeout duration in milliseconds (enforcing [`MIN_SESSION_TIMEOUT_SECS`]).
     pub const fn session_timeout_ms(&self) -> u64 {
-        (self.session_timeout_seconds as u64) * 1000
+        let secs = if self.session_timeout_seconds < MIN_SESSION_TIMEOUT_SECS {
+            MIN_SESSION_TIMEOUT_SECS
+        } else {
+            self.session_timeout_seconds
+        };
+        (secs as u64) * 1000
     }
 }
 
@@ -218,11 +223,29 @@ impl DeviceAuthSession {
 
     /// Marks this connection as authenticated by an active SEC2 (`0x0055`/`0x0056`)
     /// session so decrypted SEC2 application commands pass the v1 plaintext gate.
-    #[cfg(feature = "sec2-ecdh")]
     pub fn mark_sec2_authenticated(&mut self, now_ms: u64) {
         self.authenticated = true;
         self.v1_session_key = None;
         self.expires_ms = now_ms.saturating_add(self.config.session_timeout_ms());
+    }
+
+    /// Returns `true` while authentication attempts are blocked by the 30 s cooldown window.
+    #[inline]
+    pub fn is_rate_limited(&self, now_ms: u64) -> bool {
+        now_ms < self.rate_limit_until_ms
+    }
+
+    /// Records one failed authentication attempt at `now_ms`, returning `true` when the
+    /// 5-failure cooldown window (`AUTH_RATE_LIMIT_WINDOW_MS`) trips.
+    pub(crate) fn record_auth_failure(&mut self, now_ms: u64) -> bool {
+        self.failed_attempts = self.failed_attempts.saturating_add(1);
+        if self.failed_attempts >= MAX_AUTH_FAILURES {
+            self.failed_attempts = 0;
+            self.rate_limit_until_ms = now_ms.saturating_add(AUTH_RATE_LIMIT_WINDOW_MS);
+            true
+        } else {
+            false
+        }
     }
 
     /// Revokes session authorization on transport disconnect so the next connection
@@ -485,10 +508,7 @@ impl DeviceAuthSession {
         );
 
         if !ct_eq(received_mac, &expected_mac) {
-            self.failed_attempts = self.failed_attempts.saturating_add(1);
-            let status = if self.failed_attempts >= MAX_AUTH_FAILURES {
-                self.failed_attempts = 0;
-                self.rate_limit_until_ms = now_ms.saturating_add(AUTH_RATE_LIMIT_WINDOW_MS);
+            let status = if self.record_auth_failure(now_ms) {
                 wire::AUTH_STATUS_RATE_LIMIT as u8
             } else {
                 wire::AUTH_STATUS_FAILED as u8

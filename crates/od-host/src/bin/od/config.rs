@@ -511,9 +511,11 @@ fn run_job_tcp(args: &ConfigArgs, spec: JobSpec) -> Result<JobResult, (u8, Strin
     let (host, port) = parse_tcp_endpoint(&args.device).map_err(usage_err)?;
     let ep = format!("{host}:{port}");
     let max_payload = args.mtu.unwrap_or(LAN_MAX_PAYLOAD).min(LAN_MAX_PAYLOAD);
-    let effective_payload =
-        super::effective_cli_payload(max_payload, args.encryption_key.is_some())
-            .map_err(usage_err)?;
+    let effective_payload = super::effective_cli_payload(
+        max_payload,
+        super::cli_protection_overhead(args.encryption_key.as_ref()),
+    )
+    .map_err(usage_err)?;
     let mut coord = new_coordinator(args.timeout_ms);
     let dev = ingest(
         &mut coord,
@@ -543,9 +545,11 @@ fn run_job_ble(args: &ConfigArgs, spec: JobSpec) -> Result<JobResult, (u8, Strin
     .map_err(runtime)?;
     let _guard = super::BleDisconnectGuard(raw_transport.clone());
     let raw_payload = raw_transport.max_payload();
-    let effective_payload =
-        super::effective_cli_payload(raw_payload, args.encryption_key.is_some())
-            .map_err(usage_err)?;
+    let effective_payload = super::effective_cli_payload(
+        raw_payload,
+        super::cli_protection_overhead(args.encryption_key.as_ref()),
+    )
+    .map_err(usage_err)?;
     let mut transport =
         Sec2AsyncTransport::new(raw_transport.clone(), args.encryption_key, raw_payload);
     let mut coord = new_coordinator(args.timeout_ms);

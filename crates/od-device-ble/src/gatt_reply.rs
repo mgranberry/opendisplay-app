@@ -8,80 +8,12 @@
 use embassy_futures::select::{select, Either};
 use embassy_time::{Instant, Timer};
 use od_device::control::TransferTimings;
-use od_device::security::{seal_v1_reply_session, DeviceAuthSession};
+use od_device::security::{ConnectionSecurity, ReplyProtection};
 use od_device::DisplaySink;
-#[cfg(feature = "sec2-ecdh")]
-use od_proto::generated::wire_constants as wire;
 use trouble_host::prelude::*;
 
 use crate::persistence::ConfigPersistence;
 use crate::{Client, CHARACTERISTIC_CAPACITY};
-
-/// Outbound reply protection mode matching the inbound command's security wrapper.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ReplyProtection {
-    Plain,
-    V1(u16),
-    #[cfg(feature = "sec2-ecdh")]
-    Sec2,
-}
-
-impl ReplyProtection {
-    /// Returns `true` when the outbound reply must be sealed before transmission.
-    #[inline]
-    pub(crate) const fn is_protected(self) -> bool {
-        !matches!(self, Self::Plain)
-    }
-
-    /// Maximum plaintext bytes that fit inside `att_cap` after applying this protection wrapper.
-    #[cfg(any(feature = "sleep-trace", test, kani))]
-    #[inline]
-    pub(crate) fn plaintext_budget(self, att_cap: usize) -> usize {
-        match self {
-            Self::Plain => att_cap,
-            Self::V1(_) => od_device::security::v1_plaintext_budget(att_cap),
-            #[cfg(feature = "sec2-ecdh")]
-            Self::Sec2 => att_cap.saturating_sub(wire::OD_SEC2_SEALED_OVERHEAD_D2H as usize),
-        }
-    }
-
-    /// Returns `true` when sealing `plain_len` bytes under this protection wrapper fits in `att_cap`.
-    #[inline]
-    pub(crate) fn sealed_fits(self, plain_len: usize, att_cap: usize) -> bool {
-        match self {
-            Self::Plain => plain_len <= att_cap,
-            Self::V1(_) => od_device::security::v1_sealed_fits(plain_len, att_cap),
-            #[cfg(feature = "sec2-ecdh")]
-            Self::Sec2 => plain_len
-                .checked_add(wire::OD_SEC2_SEALED_OVERHEAD_D2H as usize)
-                .is_some_and(|n| n <= att_cap),
-        }
-    }
-
-    /// Seals `plain_reply` into `out` when protected; returns `None` on overflow or crypto error.
-    pub(crate) fn seal_into(
-        self,
-        auth: &mut DeviceAuthSession,
-        #[cfg(feature = "sec2-ecdh")] sec2: &mut od_device::security::LiveSec2Session,
-        aes: &dyn od_device::control::BlockCipher128,
-        plain_reply: &[u8],
-        now_ms: u64,
-        out: &mut [u8],
-    ) -> Option<usize> {
-        match self {
-            Self::Plain => {
-                if plain_reply.len() > out.len() {
-                    return None;
-                }
-                out[..plain_reply.len()].copy_from_slice(plain_reply);
-                Some(plain_reply.len())
-            }
-            Self::V1(op) => seal_v1_reply_session(auth, aes, op, plain_reply, now_ms, out),
-            #[cfg(feature = "sec2-ecdh")]
-            Self::Sec2 => sec2.seal_reply(aes, plain_reply, out),
-        }
-    }
-}
 
 /// Pure ATT notification value capacity (`ATT_MTU - 3`) clamped to
 /// `CHARACTERISTIC_CAPACITY` (`OD-159` / `A10`).
@@ -204,8 +136,7 @@ pub(crate) async fn seal_and_notify_or_teardown<
 >(
     command: &Characteristic<heapless::Vec<u8, CHARACTERISTIC_CAPACITY>>,
     connection: &GattConnection<'_, '_, DefaultPacketPool>,
-    auth: &mut DeviceAuthSession,
-    #[cfg(feature = "sec2-ecdh")] sec2: &mut od_device::security::LiveSec2Session,
+    sec: &mut ConnectionSecurity,
     protection: ReplyProtection,
     plain_reply: &[u8],
     deadline: Instant,
@@ -216,11 +147,9 @@ pub(crate) async fn seal_and_notify_or_teardown<
 ) -> bool {
     let mut sealed_buf = [0u8; 288];
     let tx_slice: &[u8] = if protection.is_protected() {
-        let Some(n) = protection.seal_into(
-            auth,
-            #[cfg(feature = "sec2-ecdh")]
-            sec2,
+        let Some(sealed) = sec.seal_reply(
             od_device::control::BoardCrypto::aes_engine(persistence.board_crypto()),
+            protection,
             plain_reply,
             Instant::now().as_millis(),
             &mut sealed_buf,
@@ -228,7 +157,7 @@ pub(crate) async fn seal_and_notify_or_teardown<
             teardown_session(client, sink, persistence, timings, connection, true).await;
             return false;
         };
-        &sealed_buf[..n]
+        sealed.as_bytes()
     } else {
         plain_reply
     };
@@ -257,8 +186,7 @@ pub(crate) async fn stream_protected_config_read<
 >(
     command: &Characteristic<heapless::Vec<u8, CHARACTERISTIC_CAPACITY>>,
     connection: &GattConnection<'_, '_, DefaultPacketPool>,
-    auth: &mut DeviceAuthSession,
-    #[cfg(feature = "sec2-ecdh")] sec2: &mut od_device::security::LiveSec2Session,
+    sec: &mut ConnectionSecurity,
     protection: ReplyProtection,
     deadline: Instant,
     client: &mut Client<'_, FRAME>,
@@ -278,15 +206,14 @@ pub(crate) async fn stream_protected_config_read<
             blob,
             |plain_len| protection.sealed_fits(plain_len, cap),
             |plain, sealed_buf| {
-                protection.seal_into(
-                    auth,
-                    #[cfg(feature = "sec2-ecdh")]
-                    sec2,
+                sec.seal_reply(
                     aes,
+                    protection,
                     plain,
                     Instant::now().as_millis(),
                     sealed_buf,
                 )
+                .map(|s| s.len())
             },
             async |chunk| {
                 if try_notify_bounded(command, connection, chunk, deadline).await {
@@ -312,9 +239,8 @@ pub(crate) async fn stream_protected_config_read<
 
 #[cfg(test)]
 mod tests {
-    use super::ReplyProtection;
     use od_device::control::SoftwareAes128;
-    use od_device::security::{DeviceAuthSession, DeviceSecurityConfig};
+    use od_device::security::{ConnectionSecurity, DeviceSecurityConfig, ReplyProtection};
 
     #[test]
     fn reply_protection_budgets_and_plain_roundtrip() {
@@ -332,42 +258,28 @@ mod tests {
         assert!(v1.sealed_fits(v1.plaintext_budget(244), 244));
         assert!(!v1.sealed_fits(v1.plaintext_budget(244) + 1, 244));
 
-        let mut auth = DeviceAuthSession::new(DeviceSecurityConfig::default());
-        #[cfg(feature = "sec2-ecdh")]
-        let mut sec2 = od_device::security::LiveSec2Session::new([0u8; 8], 0, 30, None, 100);
+        let mut sec = ConnectionSecurity::new(DeviceSecurityConfig::default());
         let mut out = [0u8; 16];
-        let n = ReplyProtection::Plain
-            .seal_into(
-                &mut auth,
-                #[cfg(feature = "sec2-ecdh")]
-                &mut sec2,
+        let sealed = sec
+            .seal_reply(
                 &SoftwareAes128,
+                ReplyProtection::Plain,
                 &[0x00, 0x70],
                 0,
                 &mut out,
             )
             .expect("plain copy fits");
-        assert_eq!(&out[..n], &[0x00, 0x70]);
+        assert_eq!(sealed.as_bytes(), &[0x00, 0x70]);
 
-        #[cfg(feature = "sec2-ecdh")]
-        {
-            let s2 = ReplyProtection::Sec2;
-            assert!(s2.is_protected());
-            assert_eq!(s2.plaintext_budget(244), 244 - 17);
-            assert!(s2.sealed_fits(244 - 17, 244));
-            assert!(!s2.sealed_fits(244 - 16, 244));
-            // Without active SEC2 session keys, sealing fails closed.
-            assert!(s2
-                .seal_into(
-                    &mut auth,
-                    &mut sec2,
-                    &SoftwareAes128,
-                    &[0x00, 0x70],
-                    0,
-                    &mut out
-                )
-                .is_none());
-        }
+        let s2 = ReplyProtection::Sec2;
+        assert!(s2.is_protected());
+        assert_eq!(s2.plaintext_budget(244), 244 - 17);
+        assert!(s2.sealed_fits(244 - 17, 244));
+        assert!(!s2.sealed_fits(244 - 16, 244));
+        // Without active SEC2 session keys, sealing fails closed.
+        assert!(sec
+            .seal_reply(&SoftwareAes128, s2, &[0x00, 0x70], 0, &mut out)
+            .is_none());
     }
 
     #[test]

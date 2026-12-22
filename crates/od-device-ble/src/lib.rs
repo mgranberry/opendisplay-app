@@ -16,8 +16,9 @@ pub use persistence::{
 
 use gatt_reply::{
     notify_or_teardown, seal_and_notify_or_teardown, stream_protected_config_read,
-    teardown_session, try_notify_bounded, ReplyProtection,
+    teardown_session, try_notify_bounded,
 };
+use od_device::security::{ConnectionSecurity, ReplyProtection};
 
 use bt_hci::cmd::le::{LeReadLocalSupportedFeatures, LeReadPhy, LeSetDataLength, LeSetPhy};
 use bt_hci::controller::{ControllerCmdAsync, ControllerCmdSync};
@@ -1658,25 +1659,25 @@ where
         return DisconnectState::Pending;
     };
     let mut config_writer = ConfigWriteReassembler::new();
-    let mut auth = od_device::security::DeviceAuthSession::new(
-        od_device::security::DeviceSecurityConfig::from_blob(persistence.current_config()),
-    );
-    #[cfg(feature = "sec2-ecdh")]
-    let mut sec2 = {
+    let mut sec = {
         let sec_cfg =
             od_device::security::DeviceSecurityConfig::from_blob(persistence.current_config());
-        let existing_key = sec_cfg.is_locked().then_some(&sec_cfg.encryption_key);
-        let timeout_s = (sec_cfg.session_timeout_ms() / 1000).min(u16::MAX as u64) as u16;
-        let crypto = persistence.board_crypto();
-        let mut s = od_device::security::LiveSec2Session::new(
-            od_device::control::BoardCrypto::sec2_uid(crypto),
-            od_device::control::BoardCrypto::sec2_dflags(crypto),
-            timeout_s,
-            existing_key,
-            usize::from(connection.raw().att_mtu().saturating_sub(3)).min(98),
-        );
-        s.set_claim_mode(od_device::control::BoardCrypto::sec2_claim_mode(crypto));
-        s
+        #[cfg(feature = "sec2-ecdh")]
+        {
+            let crypto = persistence.board_crypto();
+            let frag_max = usize::from(connection.raw().att_mtu().saturating_sub(3)).min(98);
+            ConnectionSecurity::new_with_sec2_params(
+                sec_cfg,
+                od_device::control::BoardCrypto::sec2_uid(crypto),
+                od_device::control::BoardCrypto::sec2_dflags(crypto),
+                od_device::control::BoardCrypto::sec2_claim_mode(crypto),
+                frag_max,
+            )
+        }
+        #[cfg(not(feature = "sec2-ecdh"))]
+        {
+            ConnectionSecurity::new(sec_cfg)
+        }
     };
     let mut timings = TransferTimings::default();
     let mut upload_start: Option<Instant> = None;
@@ -1854,7 +1855,7 @@ where
                                     persistence,
                                 };
                                 od_device::security::dispatch_sec2_transport_frame(
-                                    &mut sec2,
+                                    sec.sec2_mut(),
                                     bytes,
                                     live_frag_max,
                                     busy,
@@ -1877,11 +1878,11 @@ where
                                     od_device::security::LiveSec2Outcome::Claimed { .. }
                                     | od_device::security::LiveSec2Outcome::Authenticated { .. },
                                 ) => {
-                                    auth.mark_sec2_authenticated(now_ms);
+                                    sec.mark_sec2_authenticated(now_ms);
                                 }
                                 Ok(_) => {}
                                 Err(()) => {
-                                    sec2.on_disconnect();
+                                    sec.on_disconnect();
                                     ota_rx.abort_if_active(ota_sink).await;
                                     teardown_session(
                                         &mut client,
@@ -1901,8 +1902,8 @@ where
                         #[cfg(feature = "sec2-ecdh")]
                         let mut sec2_opened = false;
                         #[cfg(feature = "sec2-ecdh")]
-                        if sec2.is_active() {
-                            match sec2.open_record(
+                        if sec.is_sec2_active() {
+                            match sec.sec2_mut().open_record(
                                 od_device::control::BoardCrypto::aes_engine(
                                     persistence.board_crypto(),
                                 ),
@@ -1921,17 +1922,19 @@ where
                                 } => {
                                     let nack = [wire::RESP_NACK as u8, bytes[1], code];
                                     let mut sealed_nack = [0u8; 32];
-                                    if let Some(sn) = sec2.seal_reply(
+                                    if let Some(sealed) = sec.seal_reply(
                                         od_device::control::BoardCrypto::aes_engine(
                                             persistence.board_crypto(),
                                         ),
+                                        ReplyProtection::Sec2,
                                         &nack,
+                                        now_ms,
                                         &mut sealed_nack,
                                     ) {
                                         if !notify_or_teardown(
                                             command,
                                             connection,
-                                            &sealed_nack[..sn],
+                                            sealed.as_bytes(),
                                             deadline,
                                             &mut client,
                                             sink,
@@ -1940,12 +1943,12 @@ where
                                         )
                                         .await
                                         {
-                                            sec2.on_disconnect();
+                                            sec.on_disconnect();
                                             break;
                                         }
                                     }
                                     if teardown {
-                                        sec2.on_disconnect();
+                                        sec.on_disconnect();
                                         ota_rx.abort_if_active(ota_sink).await;
                                         teardown_session(
                                             &mut client,
@@ -1967,7 +1970,7 @@ where
                         let sec2_opened = false;
                         if !sec2_opened {
                             let mut auth_buf = [0u8; 23];
-                            if let Some(n) = auth.dispatch_auth_frame(
+                            if let Some(n) = sec.auth_mut().dispatch_auth_frame(
                                 bytes,
                                 now_ms,
                                 |dest| {
@@ -1997,7 +2000,7 @@ where
                             }
                             let mut enc_err = [0u8; 3];
                             match od_device::security::try_open_v1_command_session(
-                                &mut auth,
+                                sec.auth_mut(),
                                 od_device::control::BoardCrypto::aes_engine(
                                     persistence.board_crypto(),
                                 ),
@@ -2008,9 +2011,11 @@ where
                             ) {
                                 od_device::security::V1UnwrapOutcome::Plaintext => {
                                     let mut auth_reply = [0u8; 3];
-                                    if let Some(n) =
-                                        auth.check_frame_plaintext(bytes, now_ms, &mut auth_reply)
-                                    {
+                                    if let Some(n) = sec.auth_mut().check_frame_plaintext(
+                                        bytes,
+                                        now_ms,
+                                        &mut auth_reply,
+                                    ) {
                                         if !notify_or_teardown(
                                             command,
                                             connection,
@@ -2073,9 +2078,7 @@ where
                             if !stream_protected_config_read(
                                 command,
                                 connection,
-                                &mut auth,
-                                #[cfg(feature = "sec2-ecdh")]
-                                &mut sec2,
+                                &mut sec,
                                 reply_protection,
                                 deadline,
                                 &mut client,
@@ -2119,9 +2122,7 @@ where
                                     if !seal_and_notify_or_teardown(
                                         command,
                                         connection,
-                                        &mut auth,
-                                        #[cfg(feature = "sec2-ecdh")]
-                                        &mut sec2,
+                                        &mut sec,
                                         reply_protection,
                                         &ota_reply[..n],
                                         deadline,
@@ -2137,22 +2138,20 @@ where
                                     }
                                 }
                                 OtaAction::RebootAfterReply(n) => {
-                                    let mut sealed_ota = [0u8; 288];
+                                    // OTA replies are <= 32 B; 32 + 31 B max overhead = 63 B <= 96 B.
+                                    let mut sealed_ota = [0u8; 96];
                                     let tx_slice: Option<&[u8]> = if reply_protection.is_protected()
                                     {
-                                        reply_protection
-                                            .seal_into(
-                                                &mut auth,
-                                                #[cfg(feature = "sec2-ecdh")]
-                                                &mut sec2,
-                                                od_device::control::BoardCrypto::aes_engine(
-                                                    persistence.board_crypto(),
-                                                ),
-                                                &ota_reply[..n],
-                                                Instant::now().as_millis(),
-                                                &mut sealed_ota,
-                                            )
-                                            .map(|sn| &sealed_ota[..sn])
+                                        sec.seal_reply(
+                                            od_device::control::BoardCrypto::aes_engine(
+                                                persistence.board_crypto(),
+                                            ),
+                                            reply_protection,
+                                            &ota_reply[..n],
+                                            Instant::now().as_millis(),
+                                            &mut sealed_ota,
+                                        )
+                                        .map(|s| s.as_bytes())
                                     } else {
                                         Some(&ota_reply[..n])
                                     };
@@ -2203,9 +2202,7 @@ where
                             if !seal_and_notify_or_teardown(
                                 command,
                                 connection,
-                                &mut auth,
-                                #[cfg(feature = "sec2-ecdh")]
-                                &mut sec2,
+                                &mut sec,
                                 reply_protection,
                                 payload,
                                 deadline,
@@ -2258,9 +2255,7 @@ where
                                 if !seal_and_notify_or_teardown(
                                     command,
                                     connection,
-                                    &mut auth,
-                                    #[cfg(feature = "sec2-ecdh")]
-                                    &mut sec2,
+                                    &mut sec,
                                     reply_protection,
                                     &ctrl_plain[..len],
                                     deadline,
@@ -2503,9 +2498,7 @@ where
                     && !seal_and_notify_or_teardown(
                         command,
                         connection,
-                        &mut auth,
-                        #[cfg(feature = "sec2-ecdh")]
-                        &mut sec2,
+                        &mut sec,
                         reply_protection,
                         &response[..response_len],
                         deadline,
@@ -2786,9 +2779,7 @@ where
                         if !seal_and_notify_or_teardown(
                             command,
                             connection,
-                            &mut auth,
-                            #[cfg(feature = "sec2-ecdh")]
-                            &mut sec2,
+                            &mut sec,
                             reply_protection,
                             refresh_reply.response(),
                             deadline,
@@ -2856,8 +2847,7 @@ where
     // Safety net: even if a future branch exits via a bare `break`, always
     // abort any active upload/panel rail and flush timings before returning
     // to `drain_disconnect`. Idempotent when `teardown_session` already ran.
-    #[cfg(feature = "sec2-ecdh")]
-    sec2.on_disconnect();
+    sec.on_disconnect();
     ota_rx.abort_if_active(ota_sink).await;
     teardown_session(
         &mut client,
