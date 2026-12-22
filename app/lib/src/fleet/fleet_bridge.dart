@@ -47,6 +47,22 @@ abstract class FleetVaultBridge {
     required int nowMs,
   });
 
+  /// Explicit user-initiated Home Assistant interop export (returns lowercase
+  /// 32-char hex string; never cached or logged).
+  Future<String> exportDeviceKeyHex({
+    required String hardwareId,
+    int slot = 0,
+  });
+
+  /// Explicit user-initiated Home Assistant / CLI hex key import into the
+  /// protected SQLite vault; returns only the redacted [FleetVaultDevice].
+  Future<FleetVaultDevice> importDeviceKeyHex({
+    required String hardwareId,
+    int slot = 0,
+    required String keyHex,
+    String? displayName,
+  });
+
   FleetTelemetryState recordTelemetry({
     required String deviceKey,
     required int timestampMs,
@@ -208,6 +224,36 @@ class RustFleetVaultBridge implements FleetVaultBridge {
       nowMs: BigInt.from(nowMs),
     );
     return _mapClaimOutcome(raw);
+  }
+
+  @override
+  Future<String> exportDeviceKeyHex({
+    required String hardwareId,
+    int slot = 0,
+  }) async {
+    if (!isAvailable) {
+      throw StateError('Native Rust vault bridge is not initialized.');
+    }
+    return frb.fleetExportDeviceKeyHex(hardwareId: hardwareId, slot: slot);
+  }
+
+  @override
+  Future<FleetVaultDevice> importDeviceKeyHex({
+    required String hardwareId,
+    int slot = 0,
+    required String keyHex,
+    String? displayName,
+  }) async {
+    if (!isAvailable) {
+      throw StateError('Native Rust vault bridge is not initialized.');
+    }
+    final raw = await frb.fleetImportDeviceKeyHex(
+      hardwareId: hardwareId,
+      slot: slot,
+      keyHex: keyHex,
+      displayName: displayName,
+    );
+    return _mapVaultDevice(raw);
   }
 
   @override

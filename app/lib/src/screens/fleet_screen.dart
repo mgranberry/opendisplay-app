@@ -125,10 +125,7 @@ class _FleetScreenState extends State<FleetScreen> {
           compatibility: compat,
           telemetry: telemetry,
           vaultDevice: vaultDev,
-          lanEndpoint: () {
-            final ep = widget.ble.reachableLanEndpointFor(tag.deviceKey);
-            return ep == null ? null : '${ep.host}:${ep.port}';
-          }(),
+          lanEndpoint: widget.ble.reachableLanEndpointFor(tag.deviceKey),
         ),
       );
     }
@@ -681,7 +678,10 @@ class _FleetTagCard extends StatelessWidget {
       entry.connected ? 'Active' : 'Offline',
       batteryLabel,
       ?tempLabel,
-      if (entry.lanReachable) 'LAN' else if (entry.bleReachable) 'BLE',
+      if (entry.lanReachable)
+        entry.lanTransportLabel
+      else if (entry.bleReachable)
+        'BLE',
     ];
 
     return Card(
@@ -783,11 +783,16 @@ class _FleetTagCard extends StatelessWidget {
               ],
             ),
             const SizedBox(height: 10),
-            // Per-device compatibility & stale telemetry badges
+            // Per-device transport, compatibility & stale telemetry badges
             Wrap(
               spacing: 6,
               runSpacing: 4,
               children: [
+                if (entry.lanReachable)
+                  _LanTransportBadge(
+                    key: ValueKey('transport_badge_${entry.hardwareKey}'),
+                    endpoint: entry.lanEndpoint,
+                  ),
                 if (telemetry.isStale)
                   _TagBadge(
                     key: ValueKey('stale_badge_${entry.hardwareKey}'),
@@ -874,7 +879,11 @@ class _DesktopFleetSidebar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final bleCount = entries.where((e) => e.bleReachable).length;
-    final lanCount = entries.where((e) => e.lanReachable).length;
+    final threadCount = entries.where((e) => e.isThreadLink).length;
+    final wifiCount = entries.where((e) => e.isWifiLink).length;
+    final legacyLanCount = entries
+        .where((e) => e.lanReachable && !e.isThreadLink && !e.isWifiLink)
+        .length;
     final uploading = entries.where((e) => e.isUploading || e.isProbing).toList();
 
     return ColoredBox(
@@ -917,14 +926,15 @@ class _DesktopFleetSidebar extends StatelessWidget {
                   ),
                 ),
                 subtitle: Text(
-                  item.isUploading ? 'Uploading frame…' : 'Probing config…',
+                  '${item.isUploading ? 'Uploading frame…' : 'Probing config…'}'
+                  ' · ${item.lanReachable ? item.lanTransportLabel : 'BLE'}',
                   style: const TextStyle(fontSize: 11.5),
                 ),
               ),
             ],
           const Divider(height: 24),
           const Text(
-            'BLE / Wi-Fi / Vault Status',
+            'BLE / Thread / Wi-Fi / Vault',
             style: TextStyle(
               fontSize: 13.5,
               fontWeight: FontWeight.w700,
@@ -939,10 +949,24 @@ class _DesktopFleetSidebar extends StatelessWidget {
           ),
           const SizedBox(height: 6),
           _SidebarStatusRow(
-            icon: Icons.lan_outlined,
-            label: 'LAN / Thread',
-            value: '$lanCount',
+            icon: Icons.hub_outlined,
+            label: 'Thread',
+            value: '$threadCount',
           ),
+          const SizedBox(height: 6),
+          _SidebarStatusRow(
+            icon: Icons.wifi,
+            label: 'Wi-Fi',
+            value: '$wifiCount',
+          ),
+          if (legacyLanCount > 0) ...[
+            const SizedBox(height: 6),
+            _SidebarStatusRow(
+              icon: Icons.lan,
+              label: 'LAN',
+              value: '$legacyLanCount',
+            ),
+          ],
           const SizedBox(height: 6),
           _SidebarStatusRow(
             icon: Icons.verified_user_outlined,
@@ -1054,6 +1078,44 @@ class _ClaimPill extends StatelessWidget {
           fontWeight: FontWeight.w600,
           color: color,
         ),
+      ),
+    );
+  }
+}
+
+class _LanTransportBadge extends StatelessWidget {
+  const _LanTransportBadge({super.key, required this.endpoint});
+
+  final LanEndpoint? endpoint;
+
+  @override
+  Widget build(BuildContext context) {
+    final (IconData icon, String label) = switch (endpoint) {
+      final e? when e.isThreadLink => (Icons.hub_outlined, 'Thread'),
+      final e? when e.linkClass == LanLinkClass.wifi => (Icons.wifi, 'Wi-Fi'),
+      _ => (Icons.lan, 'LAN'),
+    };
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2.5),
+      decoration: BoxDecoration(
+        color: StudioColors.pillSurface,
+        borderRadius: BorderRadius.circular(StudioRadii.pill),
+        border: Border.all(color: StudioColors.hairline),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(icon, size: 11, color: StudioColors.charcoal),
+          const SizedBox(width: 3),
+          Text(
+            label,
+            style: const TextStyle(
+              fontSize: 10.5,
+              fontWeight: FontWeight.w700,
+              color: StudioColors.charcoal,
+            ),
+          ),
+        ],
       ),
     );
   }

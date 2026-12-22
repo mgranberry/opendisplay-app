@@ -298,6 +298,42 @@ class FleetController extends ChangeNotifier {
     return outcome;
   }
 
+  /// Explicitly exports the 32-char lowercase hex key for [deviceKey] in [slot]
+  /// for user-initiated Home Assistant copy-paste. Never cached or logged.
+  Future<String> exportDeviceKeyHex(String deviceKey, {int slot = 0}) {
+    final hw = canonicalizeFleetHardwareKey(deviceKey);
+    return _bridge.exportDeviceKeyHex(hardwareId: hw, slot: slot);
+  }
+
+  /// Explicitly imports a 32-char hex key from Home Assistant or `od` CLI into
+  /// the protected SQLite vault and refreshes the redacted device summary.
+  Future<FleetVaultDevice> importDeviceKeyHex({
+    required String deviceKey,
+    int slot = 0,
+    required String keyHex,
+    String? displayName,
+  }) async {
+    final validationError = validateDeviceKeyHexInput(keyHex);
+    if (validationError != null) {
+      throw FormatException(validationError);
+    }
+    final hw = canonicalizeFleetHardwareKey(deviceKey);
+    if (hw.isEmpty) {
+      throw const FormatException('Hardware ID must not be empty.');
+    }
+    final device = await _bridge.importDeviceKeyHex(
+      hardwareId: hw,
+      slot: slot,
+      keyHex: keyHex,
+      displayName: displayName,
+    );
+    if (!_disposed) {
+      _upsertVaultDevice(device);
+      _safeNotify();
+    }
+    return device;
+  }
+
   void _applyVaultSnapshot(FleetVaultSnapshot snapshot) {
     _vault = snapshot;
     _vaultByHardwareKey

@@ -2,6 +2,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:opendisplay_studio/src/ble/universal_ble_adapter.dart';
 import 'package:opendisplay_studio/src/fleet/claim_tag_sheet.dart';
@@ -20,6 +21,7 @@ class _FakeFleetVaultBridge implements FleetVaultBridge {
   int _nextJobId = 1;
   final Set<BigInt> _cancelledJobs = {};
   final Map<String, FleetVaultDevice> _devices = {};
+  final Map<String, Map<int, String>> _secretKeys = {};
   final Map<String, List<FleetTelemetryPoint>> _telemetry = {};
 
   /// Optional completer to hold a claim in-flight so widget tests can exercise
@@ -45,8 +47,12 @@ class _FakeFleetVaultBridge implements FleetVaultBridge {
     _cancelledJobs.remove(jobId);
   }
 
-  void seedDevice(FleetVaultDevice device) {
+  void seedDevice(FleetVaultDevice device, {String? slot0HexKey}) {
     _devices[device.hardwareKey] = device;
+    if (slot0HexKey != null) {
+      _secretKeys.putIfAbsent(device.hardwareKey, () => {})[0] =
+          slot0HexKey.toLowerCase();
+    }
   }
 
   @override
@@ -329,6 +335,76 @@ class _FakeFleetVaultBridge implements FleetVaultBridge {
       message: 'Device marked locked; identity preserved for reconnect.',
       device: locked,
     );
+  }
+
+  @override
+  Future<String> exportDeviceKeyHex({
+    required String hardwareId,
+    int slot = 0,
+  }) async {
+    final hw = canonicalizeFleetHardwareKey(hardwareId);
+    final hex = _secretKeys[hw]?[slot];
+    if (hex == null) {
+      throw StateError('No key stored for $hw in slot $slot.');
+    }
+    return hex;
+  }
+
+  @override
+  Future<FleetVaultDevice> importDeviceKeyHex({
+    required String hardwareId,
+    int slot = 0,
+    required String keyHex,
+    String? displayName,
+  }) async {
+    final err = validateDeviceKeyHexInput(keyHex);
+    if (err != null) {
+      throw FormatException(err);
+    }
+    var cleaned = keyHex.trim();
+    if (cleaned.startsWith('0x') || cleaned.startsWith('0X')) {
+      cleaned = cleaned.substring(2);
+    }
+    final normalizedHex = cleaned
+        .replaceAll(RegExp(r'[\s:]'), '')
+        .toLowerCase();
+    final hw = canonicalizeFleetHardwareKey(hardwareId);
+    final existing = _devices[hw];
+    _secretKeys.putIfAbsent(hw, () => {})[slot] = normalizedHex;
+
+    final nowMs = DateTime.utc(2026, 12, 22, 12, 0, 0).millisecondsSinceEpoch;
+    final existingSlots = existing?.keySlots ?? const <FleetVaultSlot>[];
+    final prevSlot = existingSlots.where((s) => s.slot == slot).firstOrNull;
+    final nextGen = (prevSlot?.generation ?? 0) + 1;
+    final updatedSlots = <FleetVaultSlot>[
+      ...existingSlots.where((s) => s.slot != slot),
+      FleetVaultSlot(
+        slot: slot,
+        kind: slot == 2 ? 'sec2_backup' : 'sec2_master',
+        generation: nextGen,
+        createdAtMs: prevSlot?.createdAtMs ?? nowMs,
+        rotatedAtMs: prevSlot == null ? null : nowMs,
+      ),
+    ];
+    final updated = FleetVaultDevice(
+      hardwareKey: hw,
+      displayName: (displayName != null && displayName.trim().isNotEmpty)
+          ? displayName.trim()
+          : existing?.displayName,
+      firmwareVersion: existing?.firmwareVersion,
+      claimState: FleetClaimState.claimed,
+      authProtocol: FleetAuthProtocol.sec2Ecdh,
+      sessionTtlMs: existing?.sessionTtlMs,
+      updatedAtMs: nowMs,
+      aliases: existing?.aliases ?? const [],
+      keySlots: updatedSlots,
+      hasCachedConfig: existing?.hasCachedConfig ?? false,
+      configRevision: existing?.configRevision,
+      needsRebootAfterWrite: existing?.needsRebootAfterWrite ?? false,
+      compatibility: existing?.compatibility ?? const FleetCompatibility(),
+    );
+    _devices[hw] = updated;
+    return updated;
   }
 
   @override
@@ -846,6 +922,273 @@ void main() {
         expect(find.text('Tag Dispatch Queue'), findsOneWidget);
         expect(find.text('Battery Health'), findsOneWidget);
         expect(find.byType(BatteryHealthBar), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'My Tags surfaces Thread, Wi-Fi, and legacy LAN badges distinctly on mobile and desktop',
+      (tester) async {
+        tester.view.physicalSize = const Size(390, 900);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(() {
+          tester.view.resetPhysicalSize();
+          tester.view.resetDevicePixelRatio();
+        });
+
+        final clock = DateTime.utc(2026, 12, 22, 12, 0, 0);
+        final bridge = _FakeFleetVaultBridge();
+        final fleet = FleetController(bridge: bridge, clock: () => clock);
+        final ble = BleBridgeController(driver: UniversalBlePlatformDriver());
+        final intake = ImageIntakeController(
+          driver: AndroidImageIntakeDriver(),
+        );
+        addTearDown(() {
+          fleet.dispose();
+          ble.dispose();
+          intake.dispose();
+        });
+
+        final lanGen = ble.registry.beginLanDiscovery();
+        ble.registry.recordLanObservation(
+          lanGeneration: lanGen,
+          deviceKey: 'lan:AA:BB:CC:DD:EE:01',
+          hardwareId: 'AA:BB:CC:DD:EE:01',
+          localName: 'Thread Desk Tag',
+          endpoint: LanEndpoint.tryParse(
+            'fd00:db8::1',
+            2446,
+            supportsUdp: true,
+            linkClass: LanLinkClass.thread,
+          )!,
+        );
+        ble.registry.recordLanObservation(
+          lanGeneration: lanGen,
+          deviceKey: 'lan:AA:BB:CC:DD:EE:02',
+          hardwareId: 'AA:BB:CC:DD:EE:02',
+          localName: 'WiFi Office Tag',
+          endpoint: LanEndpoint.tryParse(
+            '192.168.1.42',
+            2446,
+            linkClass: LanLinkClass.wifi,
+          )!,
+        );
+        ble.registry.recordLanObservation(
+          lanGeneration: lanGen,
+          deviceKey: 'lan:AA:BB:CC:DD:EE:03',
+          hardwareId: 'AA:BB:CC:DD:EE:03',
+          localName: 'Legacy LAN Tag',
+          endpoint: LanEndpoint.tryParse('192.168.1.99', 2446)!,
+        );
+
+        await tester.pumpWidget(
+          _wrapFleetScreen(ble: ble, fleet: fleet, intake: intake),
+        );
+        await tester.pumpAndSettle();
+
+        final threadBadge = find.byKey(
+          const ValueKey('transport_badge_aa:bb:cc:dd:ee:01'),
+        );
+        expect(threadBadge, findsOneWidget);
+        expect(
+          find.descendant(
+            of: threadBadge,
+            matching: find.byIcon(Icons.hub_outlined),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(of: threadBadge, matching: find.text('Thread')),
+          findsOneWidget,
+        );
+
+        final wifiBadge = find.byKey(
+          const ValueKey('transport_badge_aa:bb:cc:dd:ee:02'),
+        );
+        expect(wifiBadge, findsOneWidget);
+        expect(
+          find.descendant(of: wifiBadge, matching: find.byIcon(Icons.wifi)),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(of: wifiBadge, matching: find.text('Wi-Fi')),
+          findsOneWidget,
+        );
+
+        final legacyBadge = find.byKey(
+          const ValueKey('transport_badge_aa:bb:cc:dd:ee:03'),
+        );
+        expect(legacyBadge, findsOneWidget);
+        expect(
+          find.descendant(of: legacyBadge, matching: find.byIcon(Icons.lan)),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(of: legacyBadge, matching: find.text('LAN')),
+          findsOneWidget,
+        );
+
+        // Verify desktop sidebar also distinguishes Thread, Wi-Fi, and legacy LAN.
+        tester.view.physicalSize = const Size(1280, 900);
+        await tester.pumpAndSettle();
+        expect(find.text('Thread'), findsAtLeastNWidgets(2));
+        expect(find.text('Wi-Fi'), findsAtLeastNWidgets(2));
+        expect(find.text('LAN'), findsAtLeastNWidgets(2));
+      },
+    );
+
+    testWidgets(
+      'Copy Key (HA) copies 32-char hex key to clipboard with SnackBar and Import Key (Hex) validates & persists',
+      (tester) async {
+        tester.view.physicalSize = const Size(390, 844);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(() {
+          tester.view.resetPhysicalSize();
+          tester.view.resetDevicePixelRatio();
+        });
+
+        String? copiedClipboardText;
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(SystemChannels.platform, (call) async {
+              if (call.method == 'Clipboard.setData') {
+                final args = call.arguments as Map<dynamic, dynamic>;
+                copiedClipboardText = args['text'] as String?;
+              }
+              return null;
+            });
+        addTearDown(() {
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+              .setMockMethodCallHandler(SystemChannels.platform, null);
+        });
+
+        final clock = DateTime.utc(2026, 12, 22, 12, 0, 0);
+        final bridge = _FakeFleetVaultBridge();
+        const seededHex = '0123456789abcdef0011223344556677';
+        bridge.seedDevice(
+          FleetVaultDevice(
+            hardwareKey: 'aa:bb:cc:dd:ee:55',
+            displayName: 'HA Desk Tag',
+            firmwareVersion: '3.0.4',
+            claimState: FleetClaimState.claimed,
+            authProtocol: FleetAuthProtocol.sec2Ecdh,
+            updatedAtMs: clock.millisecondsSinceEpoch,
+            keySlots: [
+              FleetVaultSlot(
+                slot: 0,
+                kind: 'sec2_master',
+                generation: 1,
+                createdAtMs: clock.millisecondsSinceEpoch,
+              ),
+            ],
+          ),
+          slot0HexKey: seededHex,
+        );
+
+        final fleet = FleetController(bridge: bridge, clock: () => clock);
+        final ble = BleBridgeController(driver: UniversalBlePlatformDriver());
+        final intake = ImageIntakeController(
+          driver: AndroidImageIntakeDriver(),
+        );
+        addTearDown(() {
+          fleet.dispose();
+          ble.dispose();
+          intake.dispose();
+        });
+        await fleet.refresh();
+
+        await tester.pumpWidget(
+          _wrapFleetScreen(ble: ble, fleet: fleet, intake: intake),
+        );
+        await tester.pumpAndSettle();
+
+        // 1) Open vault detail sheet on claimed tag & tap "Copy Key (HA)".
+        await tester.tap(
+          find.byKey(
+            const ValueKey('telemetry_vault_button_aa:bb:cc:dd:ee:55'),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final copyButton = find.byKey(
+          const ValueKey('vault_copy_key_button_aa:bb:cc:dd:ee:55'),
+        );
+        await tester.scrollUntilVisible(
+          copyButton,
+          200,
+          scrollable: find.byType(Scrollable).last,
+        );
+        await tester.tap(copyButton);
+        await tester.pumpAndSettle();
+
+        expect(copiedClipboardText, seededHex);
+        expect(find.text('Device key copied for Home Assistant'), findsOneWidget);
+        // Close detail sheet.
+        await tester.tap(find.byTooltip('Close'));
+        await tester.pumpAndSettle();
+
+        // 2) Open Add & Claim New Tag -> switch to "Import Key (Hex)" tab.
+        await tester.tap(find.byKey(const ValueKey('add_claim_new_tag_card')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Import Key (Hex)'));
+        await tester.pumpAndSettle();
+
+        // Reject bad length.
+        await tester.enterText(
+          find.byKey(const ValueKey('import_key_hardware_id_field')),
+          'AA:BB:CC:DD:EE:66',
+        );
+        await tester.enterText(
+          find.byKey(const ValueKey('import_key_hex_field')),
+          'deadbeef',
+        );
+        await tester.tap(
+          find.byKey(const ValueKey('import_key_submit_button')),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('import_key_error_text')),
+          findsOneWidget,
+        );
+        expect(find.textContaining('32 hex characters'), findsOneWidget);
+
+        // Reject non-hex characters.
+        await tester.enterText(
+          find.byKey(const ValueKey('import_key_hex_field')),
+          'zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz',
+        );
+        await tester.tap(
+          find.byKey(const ValueKey('import_key_submit_button')),
+        );
+        await tester.pumpAndSettle();
+        expect(find.textContaining('Invalid hex character'), findsOneWidget);
+
+        // Accept valid 32-char hex with 0x prefix, colons, and spaces.
+        const importedHex = 'fedcba9876543210ffeeddccbbaa9988';
+        await tester.enterText(
+          find.byKey(const ValueKey('import_key_display_name_field')),
+          'Imported HA Tag',
+        );
+        await tester.enterText(
+          find.byKey(const ValueKey('import_key_hex_field')),
+          '0xFE:DC:BA:98:76:54:32:10 ffeeddccbbaa9988',
+        );
+        await tester.tap(
+          find.byKey(const ValueKey('import_key_submit_button')),
+        );
+        await tester.pumpAndSettle();
+
+        expect(
+          find.byKey(const ValueKey('import_key_success_text')),
+          findsOneWidget,
+        );
+        final persisted = fleet.vaultDeviceFor('aa:bb:cc:dd:ee:66');
+        expect(persisted, isNotNull);
+        expect(persisted!.claimState, FleetClaimState.claimed);
+        expect(persisted.displayName, 'Imported HA Tag');
+        expect(persisted.keySlots, hasLength(1));
+
+        // Export matches imported bytes.
+        final exported = await fleet.exportDeviceKeyHex('aa:bb:cc:dd:ee:66');
+        expect(exported, importedHex);
       },
     );
   });

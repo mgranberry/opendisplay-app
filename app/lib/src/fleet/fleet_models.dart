@@ -4,6 +4,44 @@
 // hex strings. Only redacted slot metadata (slot index, kind, generation,
 // timestamps) crosses the Rust <-> Flutter boundary.
 
+import '../ble/device_registry_models.dart' show LanEndpoint, LanLinkClass;
+
+/// Validates a user-supplied 32-char hex device key (ignoring optional
+/// whitespace, colons, and leading `0x`). Returns `null` if valid, or a
+/// human-readable validation error.
+String? validateDeviceKeyHexInput(String raw) {
+  var cleaned = raw.trim();
+  if (cleaned.isEmpty) {
+    return 'Enter a 32-character hex key (16 bytes).';
+  }
+  if (cleaned.startsWith('0x') || cleaned.startsWith('0X')) {
+    cleaned = cleaned.substring(2);
+  }
+  final buf = StringBuffer();
+  for (var i = 0; i < cleaned.length; i++) {
+    final code = cleaned.codeUnitAt(i);
+    // Ignore ASCII whitespace and colons.
+    if (code == 0x20 ||
+        code == 0x09 ||
+        code == 0x0A ||
+        code == 0x0D ||
+        code == 0x3A) {
+      continue;
+    }
+    final isDigit = code >= 0x30 && code <= 0x39;
+    final isUpperHex = code >= 0x41 && code <= 0x46;
+    final isLowerHex = code >= 0x61 && code <= 0x66;
+    if (!isDigit && !isUpperHex && !isLowerHex) {
+      return 'Invalid hex character (use 0–9, a–f, optional colons or spaces).';
+    }
+    buf.writeCharCode(code);
+  }
+  if (buf.length != 32) {
+    return 'Key must be 32 hex characters (16 bytes), got ${buf.length}.';
+  }
+  return null;
+}
+
 /// Default staleness threshold for device telemetry observations.
 const Duration kDefaultTelemetryStaleThreshold = Duration(minutes: 15);
 
@@ -366,6 +404,24 @@ class FleetTagEntry {
   final FleetCompatibility compatibility;
   final FleetTelemetryState telemetry;
   final FleetVaultDevice? vaultDevice;
-  final String? lanEndpoint;
+  final LanEndpoint? lanEndpoint;
   final String? lastStatusText;
+
+  /// True when the reachable LAN endpoint is a Thread 6LoWPAN link.
+  bool get isThreadLink => lanReachable && (lanEndpoint?.isThreadLink ?? false);
+
+  /// True when the reachable LAN endpoint is explicitly advertised as Wi-Fi.
+  bool get isWifiLink =>
+      lanReachable &&
+      !isThreadLink &&
+      lanEndpoint?.linkClass == LanLinkClass.wifi;
+
+  /// Human-readable label for the reachable LAN transport (`Thread`, `Wi-Fi`,
+  /// or legacy/unknown `LAN`), matching `DisplayStudioCard`.
+  String get lanTransportLabel {
+    final ep = lanEndpoint;
+    if (ep != null && ep.isThreadLink) return 'Thread';
+    if (ep != null && ep.linkClass == LanLinkClass.wifi) return 'Wi-Fi';
+    return 'LAN';
+  }
 }

@@ -4,9 +4,13 @@
 //! ## Secret Isolation Contract
 //! - Secret 16-byte keys are generated and wrapped strictly inside Rust using
 //!   OS CSPRNG and [`od_host::vault::KeyMaterial`] (zeroized on drop).
-//! - Every type returned to Flutter (`FleetVaultSummary`, `FleetVaultDeviceSummary`,
-//!   `FleetKeySlotInfo`, `FleetClaimActionResult`, `DeviceTelemetrySnapshot`)
-//!   contains **only redacted metadata** and **never** secret key bytes.
+//! - Every ordinary DTO returned to Flutter (`FleetVaultSummary`,
+//!   `FleetVaultDeviceSummary`, `FleetKeySlotInfo`, `FleetClaimActionResult`,
+//!   `DeviceTelemetrySnapshot`) and all logs/`Debug` outputs contain **only
+//!   redacted metadata** and **never** secret key bytes.
+//! - Explicit user-initiated Home Assistant interop (`fleet_export_device_key_hex`
+//!   and `fleet_import_device_key_hex`) is the sole narrow boundary for
+//!   copy/paste hex key transfer and never logs key material.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Mutex, OnceLock};
@@ -730,6 +734,185 @@ pub fn fleet_rotate_device_key(
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn encode_key_hex_lower(bytes: &[u8; CRYPTO_KEY_LEN]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(CRYPTO_KEY_LEN * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn parse_device_key_hex(raw: &str) -> Result<KeyMaterial, String> {
+    let trimmed = raw.trim();
+    let without_prefix = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+
+    let mut nibbles = [0u8; CRYPTO_KEY_LEN * 2];
+    let mut count = 0usize;
+    for ch in without_prefix.chars() {
+        if ch.is_ascii_whitespace() || ch == ':' {
+            continue;
+        }
+        let val = match ch {
+            '0'..='9' => (ch as u8) - b'0',
+            'a'..='f' => (ch as u8) - b'a' + 10,
+            'A'..='F' => (ch as u8) - b'A' + 10,
+            _ => {
+                return Err(
+                    "Invalid hex character in device key (expected 0-9, a-f, optional colons/spaces)."
+                        .to_owned(),
+                );
+            }
+        };
+        if count >= nibbles.len() {
+            return Err(format!(
+                "Device key must be exactly {} hex characters (16 bytes), got more.",
+                CRYPTO_KEY_LEN * 2
+            ));
+        }
+        nibbles[count] = val;
+        count += 1;
+    }
+
+    if count != CRYPTO_KEY_LEN * 2 {
+        return Err(format!(
+            "Device key must be exactly {} hex characters (16 bytes), got {count}.",
+            CRYPTO_KEY_LEN * 2
+        ));
+    }
+
+    let mut bytes = [0u8; CRYPTO_KEY_LEN];
+    for i in 0..CRYPTO_KEY_LEN {
+        bytes[i] = (nibbles[i * 2] << 4) | nibbles[i * 2 + 1];
+    }
+    nibbles.fill(0);
+    let mat = KeyMaterial::from_bytes(bytes);
+    bytes.fill(0);
+    Ok(mat)
+}
+
+/// Explicitly exports a stored 16-byte device key as a lowercase 32-char hex
+/// string for user-initiated copy-paste into Home Assistant.
+///
+/// Never logs secret key bytes.
+pub fn fleet_export_device_key_hex(hardware_id: String, slot: u8) -> Result<String, String> {
+    let hw = canonical_hardware_key(&hardware_id);
+    if hw.is_empty() {
+        return Err("hardware_id must not be empty".to_owned());
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = slot;
+        return Err("SQLite device vault is unavailable on wasm32".to_owned());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let vault = require_bridge_vault()?;
+        let key_opt = vault.with_vault(|v| -> Result<Option<KeyMaterial>, String> {
+            let resolved = v
+                .resolve_hardware_key(&hardware_id)
+                .map_err(|e| e.to_string())?
+                .unwrap_or_else(|| hw.clone());
+            let found = v
+                .get_key(&resolved, KeySlot(slot))
+                .map_err(|e| e.to_string())?;
+            Ok(found.map(|(_kind, mat, _gen)| mat))
+        })?;
+        let Some(key) = key_opt else {
+            return Err(format!("No key stored for {hw} in slot {slot}."));
+        };
+        let hex = encode_key_hex_lower(key.expose_bytes());
+        drop(key);
+        Ok(hex)
+    }
+}
+
+/// Imports a user-supplied 32-char hex device key (ignoring optional whitespace,
+/// colons, and leading `0x`), wraps it into the `OD-33` SQLite vault via
+/// `AeadKeyProtector`, marks the device claimed/keyed, and returns the strictly
+/// redacted [`FleetVaultDeviceSummary`].
+///
+/// Never logs secret key bytes.
+pub fn fleet_import_device_key_hex(
+    hardware_id: String,
+    slot: u8,
+    key_hex: String,
+    display_name: Option<String>,
+) -> Result<FleetVaultDeviceSummary, String> {
+    let hw = canonical_hardware_key(&hardware_id);
+    if hw.is_empty() {
+        return Err("hardware_id must not be empty".to_owned());
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (slot, key_hex, display_name);
+        return Err("SQLite device vault is unavailable on wasm32".to_owned());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let key = parse_device_key_hex(&key_hex)?;
+        let vault = require_bridge_vault()?;
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let key_slot = KeySlot(slot);
+        let key_kind = if key_slot == KeySlot::RECOVERY {
+            KeyKind::Sec2Backup
+        } else {
+            KeyKind::Sec2Master
+        };
+        let cleaned_name = display_name
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+
+        let resolved_hw = vault.with_vault(|v| -> Result<String, String> {
+            let resolved = v
+                .resolve_hardware_key(&hardware_id)
+                .map_err(|e| e.to_string())?
+                .unwrap_or_else(|| hw.clone());
+            let existing = v.get_device(&resolved).map_err(|e| e.to_string())?;
+            let record = DeviceRecord {
+                hardware_key: resolved.clone(),
+                display_name: cleaned_name
+                    .clone()
+                    .or_else(|| existing.as_ref().and_then(|r| r.display_name.clone())),
+                firmware_version: existing.as_ref().and_then(|r| r.firmware_version.clone()),
+                claim_state: ClaimState::Claimed,
+                auth_protocol: AuthProtocol::Sec2Ecdh,
+                session_ttl_ms: existing.as_ref().and_then(|r| r.session_ttl_ms),
+                updated_at_ms: now_ms,
+            };
+            v.upsert_device(&record).map_err(|e| e.to_string())?;
+            v.record_claim(
+                &resolved,
+                AuthProtocol::Sec2Ecdh,
+                key_slot,
+                key_kind,
+                &key,
+                record.session_ttl_ms,
+                now_ms,
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(resolved)
+        })?;
+        drop(key);
+
+        read_device_summary_from(&vault, &resolved_hw)?
+            .ok_or_else(|| format!("Failed to read imported device summary for {resolved_hw}"))
+    }
+}
+
 /// Exports redacted vault metadata JSON (strictly zero secret key bytes).
 pub fn fleet_export_redacted_vault_json() -> Result<String, String> {
     #[cfg(target_arch = "wasm32")]
@@ -1022,5 +1205,114 @@ mod tests {
             snap.samples.first().unwrap().timestamp_ms,
             1_000 + 10 * 60_000
         );
+    }
+
+    #[test]
+    fn import_export_device_key_hex_roundtrips_and_keeps_summary_redacted() {
+        let _guard = vault_test_lock();
+        let store_path = unique_test_store_path("import_export_hex");
+        let _ = fleet_vault_init(store_path).unwrap();
+
+        let raw_hex = "0123456789abcdef0011223344556677";
+        let formatted_hex = " 0x01:23:45:67:89:AB:CD:EF 0011223344556677 ";
+
+        // Import formatted hex (with 0x prefix, colons, uppercase, whitespace).
+        let summary = fleet_import_device_key_hex(
+            "ble:AA:BB:CC:DD:EE:99".to_owned(),
+            0,
+            formatted_hex.to_owned(),
+            Some("HA Imported Tag".to_owned()),
+        )
+        .unwrap();
+        assert_eq!(summary.hardware_key, "aa:bb:cc:dd:ee:99");
+        assert_eq!(summary.display_name.as_deref(), Some("HA Imported Tag"));
+        assert_eq!(summary.claim_state, "claimed");
+        assert_eq!(summary.auth_protocol, "sec2_ecdh");
+        assert_eq!(summary.key_slots.len(), 1);
+        assert_eq!(summary.key_slots[0].slot, 0);
+        assert_eq!(summary.key_slots[0].kind, "sec2_master");
+
+        // Debug representation of redacted summary & JSON export must never contain secret key hex.
+        let debug_str = format!("{summary:?}").to_ascii_lowercase();
+        assert!(!debug_str.contains(raw_hex));
+        assert!(!debug_str.contains("0123456789abcdef"));
+        let redacted_json = fleet_export_redacted_vault_json()
+            .unwrap()
+            .to_ascii_lowercase();
+        assert!(!redacted_json.contains(raw_hex));
+        assert!(!redacted_json.contains("0123456789abcdef"));
+
+        // Explicit export returns exact lowercase 32-char hex string.
+        let exported = fleet_export_device_key_hex("aa:bb:cc:dd:ee:99".to_owned(), 0).unwrap();
+        assert_eq!(exported, raw_hex);
+
+        // Plain 32-char lowercase hex without colons also imports cleanly into slot 2 (recovery).
+        let backup_hex = "fedcba9876543210ffeeddccbbaa9988";
+        let backup_summary = fleet_import_device_key_hex(
+            "aa:bb:cc:dd:ee:99".to_owned(),
+            2,
+            backup_hex.to_owned(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            backup_summary.display_name.as_deref(),
+            Some("HA Imported Tag")
+        );
+        assert_eq!(backup_summary.key_slots.len(), 2);
+        let exported_backup =
+            fleet_export_device_key_hex("lan:AA:BB:CC:DD:EE:99".to_owned(), 2).unwrap();
+        assert_eq!(exported_backup, backup_hex);
+    }
+
+    #[test]
+    fn import_export_device_key_hex_rejects_invalid_inputs() {
+        let _guard = vault_test_lock();
+        let store_path = unique_test_store_path("import_export_invalid");
+        let _ = fleet_vault_init(store_path).unwrap();
+
+        // Empty hardware ID.
+        assert!(fleet_import_device_key_hex(
+            "   ".to_owned(),
+            0,
+            "0123456789abcdef0011223344556677".to_owned(),
+            None,
+        )
+        .is_err());
+        assert!(fleet_export_device_key_hex("".to_owned(), 0).is_err());
+
+        // Too short.
+        let short_err = fleet_import_device_key_hex(
+            "aa:bb:cc:dd:ee:88".to_owned(),
+            0,
+            "0123456789abcdef".to_owned(),
+            None,
+        )
+        .unwrap_err();
+        assert!(short_err.contains("32 hex characters"));
+
+        // Too long.
+        let long_err = fleet_import_device_key_hex(
+            "aa:bb:cc:dd:ee:88".to_owned(),
+            0,
+            "0123456789abcdef001122334455667700".to_owned(),
+            None,
+        )
+        .unwrap_err();
+        assert!(long_err.contains("32 hex characters"));
+
+        // Non-hex characters.
+        let bad_hex = fleet_import_device_key_hex(
+            "aa:bb:cc:dd:ee:88".to_owned(),
+            0,
+            "0123456789abcdef00112233445566zz".to_owned(),
+            None,
+        )
+        .unwrap_err();
+        assert!(bad_hex.contains("Invalid hex character"));
+
+        // Missing slot export.
+        let missing = fleet_export_device_key_hex("aa:bb:cc:dd:ee:88".to_owned(), 0).unwrap_err();
+        assert!(missing.contains("No key stored"));
     }
 }

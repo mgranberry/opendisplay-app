@@ -992,6 +992,25 @@ pub fn fleet_export_redacted_vault_json() -> Result<String, String> {
     crate::fleet::fleet_export_redacted_vault_json()
 }
 
+/// Explicitly exports a stored 16-byte device key as a lowercase 32-char hex
+/// string for user-initiated copy-paste into Home Assistant. Never logged.
+pub fn fleet_export_device_key_hex(hardware_id: String, slot: u8) -> Result<String, String> {
+    crate::fleet::fleet_export_device_key_hex(hardware_id, slot)
+}
+
+/// Imports a user-supplied 32-char hex device key (ignoring optional whitespace,
+/// colons, and leading `0x`) into the `OD-33` SQLite vault via
+/// `AeadKeyProtector`, marks the device claimed/keyed, and returns the redacted
+/// [`FleetVaultDeviceSummary`]. Never logged.
+pub fn fleet_import_device_key_hex(
+    hardware_id: String,
+    slot: u8,
+    key_hex: String,
+    display_name: Option<String>,
+) -> Result<FleetVaultDeviceSummary, String> {
+    crate::fleet::fleet_import_device_key_hex(hardware_id, slot, key_hex, display_name)
+}
+
 /// Records a telemetry observation for `device_key` into the bounded per-device
 /// ring buffer and returns the updated telemetry snapshot.
 #[flutter_rust_bridge::frb(sync)]
