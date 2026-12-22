@@ -14,11 +14,6 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
-import android.os.PowerManager
-import io.flutter.FlutterInjector
-import io.flutter.embedding.engine.FlutterEngine
-import io.flutter.embedding.engine.dart.DartExecutor
-import io.flutter.plugin.common.MethodChannel
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -209,7 +204,6 @@ class MirrorBackgroundService : Service() {
 
         private const val CHANNEL_ID = "od_bg_mirror"
         private const val NOTIFICATION_ID = 0x4F4410
-        private const val BG_CHANNEL = "org.opendisplay.studio/bg_mirror"
         private const val SAFETY_TIMEOUT_MS = 85_000L
         private const val WAKELOCK_TIMEOUT_MS = 95_000L
         private const val IMMEDIATE_TRIGGER_DEBOUNCE_MS = 1_500L
@@ -332,28 +326,19 @@ class MirrorBackgroundService : Service() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val ioExecutor = Executors.newSingleThreadExecutor()
-    private var flutterEngine: FlutterEngine? = null
-    private var bgChannel: MethodChannel? = null
-    private var channelRegistration: StudioChannelRegistration? = null
-    private var widgetMirrorHost: AppWidgetMirrorHost? = null
-    private var wakeLock: PowerManager.WakeLock? = null
-    private var runActive = false
-    private var runGeneration: Long = 0L
+    private var activeSession: HeadlessMirrorRunSession? = null
+    private var nextRunGeneration: Long = 0L
     private var pendingRerun = false
     private var persistentMode = false
     private var scheduledDelayedAtMs = 0L
     private var lastIdleStatusText = "Auto-mirror active · Watching for updates"
 
+    private val hasActiveRun: Boolean
+        get() = activeSession?.isClosed == false
+
     private val delayedRunRunnable = Runnable {
         scheduledDelayedAtMs = 0L
         beginRunIfAllowed(ACTION_RUN_IMMEDIATE)
-    }
-
-    private val timeoutRunnable = Runnable {
-        val gen = runGeneration
-        val msg = "Headless mirror run timed out after ${SAFETY_TIMEOUT_MS / 1000}s"
-        MirrorJobScheduler.recordStatus(applicationContext, "timeout", msg)
-        finishActiveRun(gen, "timeout", msg)
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -365,7 +350,7 @@ class MirrorBackgroundService : Service() {
         persistentMode = shouldPersist
 
         val action = intent?.action ?: ACTION_ENSURE_PERSISTENT
-        val initialText = if (runActive) {
+        val initialText = if (hasActiveRun) {
             "Syncing auto-mirror rules to e-paper tags…"
         } else {
             lastIdleStatusText
@@ -385,7 +370,7 @@ class MirrorBackgroundService : Service() {
             return START_NOT_STICKY
         }
 
-        if (!persistentMode && action == ACTION_ENSURE_PERSISTENT && !runActive) {
+        if (!persistentMode && action == ACTION_ENSURE_PERSISTENT && !hasActiveRun) {
             // Never leave an idle dataSync fallback service running, while
             // protecting an already-active headless transfer (`M4`).
             stopServiceCompletely()
@@ -434,7 +419,7 @@ class MirrorBackgroundService : Service() {
         when (
             HeadlessRunLifecyclePolicy.onTrigger(
                 hasEnabledRules = MirrorJobScheduler.hasEnabledRules(applicationContext),
-                runActive = runActive,
+                runActive = hasActiveRun,
                 isInForeground = MainActivity.isInForeground,
                 persistentMode = persistentMode,
             )
@@ -470,27 +455,32 @@ class MirrorBackgroundService : Service() {
         mainHandler.removeCallbacks(delayedRunRunnable)
         scheduledDelayedAtMs = 0L
         MirrorJobScheduler.cancelImmediate(applicationContext)
-        runActive = true
-        val myGen = ++runGeneration
-        isRunning = true
         pendingRerun = false
 
+        val myGen = ++nextRunGeneration
+        val session = HeadlessMirrorRunSession(
+            generation = myGen,
+            resources = AndroidHeadlessRunResources(
+                appContext = applicationContext,
+                mainHandler = mainHandler,
+                ioExecutor = ioExecutor,
+            ),
+            safetyTimeoutMs = SAFETY_TIMEOUT_MS,
+            onStatusRecorded = { status, summary ->
+                MirrorJobScheduler.recordStatus(applicationContext, status, summary)
+            },
+            onCompleted = { outcome -> onSessionCompleted(outcome) },
+        )
+        activeSession = session
+        isRunning = true
+
         updateNotification("Syncing auto-mirror rules to e-paper tags…")
-        acquireWakeLock()
         MirrorJobScheduler.recordStatus(
             applicationContext,
             "running",
             if (action == ACTION_RUN_IMMEDIATE) "Running notification trigger" else "Running scheduled mirror",
         )
-        mainHandler.postDelayed(timeoutRunnable, SAFETY_TIMEOUT_MS)
-
-        try {
-            launchHeadlessEngine(myGen)
-        } catch (err: Exception) {
-            val msg = err.message ?: "Failed to start headless Flutter engine"
-            MirrorJobScheduler.recordStatus(applicationContext, "error", msg)
-            finishActiveRun(myGen, "error", msg)
-        }
+        session.start(WAKELOCK_TIMEOUT_MS)
     }
 
     private fun buildNotification(text: String): Notification {
@@ -572,131 +562,23 @@ class MirrorBackgroundService : Service() {
         }
     }
 
-    private fun launchHeadlessEngine(myGen: Long) {
-        val loader = FlutterInjector.instance().flutterLoader()
-        if (!loader.initialized()) {
-            loader.startInitialization(applicationContext)
-        }
-        loader.ensureInitializationComplete(applicationContext, null)
-
-        val host = AppWidgetMirrorHost(applicationContext).also {
-            it.startListening()
-            widgetMirrorHost = it
-        }
-
-        val engine = FlutterEngine(applicationContext)
-        flutterEngine = engine
-        val messenger = engine.dartExecutor.binaryMessenger
-
-        bgChannel = MethodChannel(messenger, BG_CHANNEL).also { ch ->
-            ch.setMethodCallHandler { call, result ->
-                when (call.method) {
-                    "finishRun" -> {
-                        if (!runActive || runGeneration != myGen) {
-                            result.success(false)
-                            return@setMethodCallHandler
-                        }
-                        val status = call.argument<String>("status") ?: "ok"
-                        val summary = call.argument<String>("summary") ?: ""
-                        val nextDelayMs = (call.argument<Number>("nextDelayMs"))?.toLong()
-                        MirrorJobScheduler.recordStatus(applicationContext, status, summary)
-                        result.success(true)
-                        mainHandler.post { finishActiveRun(myGen, status, summary, nextDelayMs) }
-                    }
-                    else -> result.notImplemented()
-                }
-            }
-        }
-
-        channelRegistration = StudioPlatformChannels.attach(
-            context = applicationContext,
-            messenger = messenger,
-            capabilities = StudioChannelCapabilities.HEADLESS,
-            widgetMirrorHost = host,
-            mainHandler = mainHandler,
-            ioExecutor = ioExecutor,
-            multicastTag = "od_bg_mdns",
-            ownWidgetHostLifecycle = true,
-            isOwnerAlive = { runActive && runGeneration == myGen },
-        )
-
-        val entrypoint = DartExecutor.DartEntrypoint(
-            loader.findAppBundlePath(),
-            "package:opendisplay_studio/main.dart",
-            "backgroundMirrorEntrypoint",
-        )
-        engine.dartExecutor.executeDartEntrypoint(entrypoint)
-    }
-
-    private fun acquireWakeLock() {
-        try {
-            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
-            val lock = wakeLock ?: pm.newWakeLock(
-                PowerManager.PARTIAL_WAKE_LOCK,
-                "opendisplay:bg_mirror",
-            ).also {
-                it.setReferenceCounted(false)
-                wakeLock = it
-            }
-            if (!lock.isHeld) {
-                lock.acquire(WAKELOCK_TIMEOUT_MS)
-            }
-        } catch (_: Exception) {
-        }
-    }
-
-    private fun releaseWakeLock() {
-        try {
-            wakeLock?.let { if (it.isHeld) it.release() }
-        } catch (_: Exception) {
-        }
-    }
-
-    private fun teardownActiveEngine() {
-        mainHandler.removeCallbacks(timeoutRunnable)
-        runActive = false
+    private fun closeActiveSession() {
+        val session = activeSession
+        activeSession = null
         isRunning = false
-        try {
-            bgChannel?.setMethodCallHandler(null)
-        } catch (_: Exception) {
-        }
-        bgChannel = null
-        // Invalidate and close channel registration BEFORE destroying the engine
-        // so late async replies are fenced and multicast + widget listening are
-        // released exactly once.
-        val reg = channelRegistration
-        channelRegistration = null
-        if (reg != null) {
-            reg.close()
-        } else {
-            try {
-                widgetMirrorHost?.stopListening()
-            } catch (_: Exception) {
-            }
-        }
-        widgetMirrorHost = null
-        try {
-            flutterEngine?.destroy()
-        } catch (_: Exception) {
-        }
-        flutterEngine = null
-        releaseWakeLock()
+        session?.close()
     }
 
-    private fun finishActiveRun(
-        expectedGen: Long,
-        status: String,
-        summary: String,
-        nextDelayMs: Long? = null,
-    ) {
-        if (!runActive || runGeneration != expectedGen) return
+    private fun onSessionCompleted(outcome: HeadlessRunOutcome) {
+        if (activeSession?.generation != outcome.generation) return
+        activeSession = null
+        isRunning = false
         val shouldRerun = pendingRerun
         pendingRerun = false
-        teardownActiveEngine()
 
         val timeStr = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
-        lastIdleStatusText = if (status == "ok" && summary.isNotBlank()) {
-            "Auto-mirror active · $summary ($timeStr)"
+        lastIdleStatusText = if (outcome.status == "ok" && outcome.summary.isNotBlank()) {
+            "Auto-mirror active · ${outcome.summary} ($timeStr)"
         } else {
             "Auto-mirror active · Watching for updates ($timeStr)"
         }
@@ -764,7 +646,7 @@ class MirrorBackgroundService : Service() {
         mainHandler.removeCallbacks(delayedRunRunnable)
         scheduledDelayedAtMs = 0L
         pendingRerun = false
-        teardownActiveEngine()
+        closeActiveSession()
         isPersistentAlive = false
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             stopForeground(STOP_FOREGROUND_REMOVE)
@@ -777,7 +659,7 @@ class MirrorBackgroundService : Service() {
 
     override fun onDestroy() {
         mainHandler.removeCallbacks(delayedRunRunnable)
-        teardownActiveEngine()
+        closeActiveSession()
         isPersistentAlive = false
         ioExecutor.shutdownNow()
         super.onDestroy()
