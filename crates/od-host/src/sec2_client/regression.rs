@@ -142,3 +142,161 @@ fn od29_a16_failed_seal_in_batch_suppresses_trailing_frames_and_queues_terminal_
     ));
     assert!(matches!(ev2, Some(CoordinatorEvent::Disconnected { .. })));
 }
+
+#[test]
+fn astra_disconnect_echo() {
+    #[derive(Default)]
+    struct Echo(Option<CoordinatorEvent>);
+    impl AsyncTransport for Echo {
+        async fn dispatch(&mut self, effects: Vec<CoordinatorEffect>, _: u64) {
+            for e in effects {
+                if let CoordinatorEffect::Disconnect {
+                    device_id,
+                    handle,
+                    generation,
+                } = e
+                {
+                    self.0 = Some(CoordinatorEvent::Disconnected {
+                        device_id,
+                        handle,
+                        generation,
+                    });
+                }
+            }
+        }
+        async fn next_event(&mut self) -> Option<CoordinatorEvent> {
+            self.0.take()
+        }
+    }
+    futures::executor::block_on(async {
+        let mut t = Sec2AsyncTransport::new(Echo::default(), Some([0; 16]), 100);
+        let mut s = Sec2ClientSession::new([0; 16], [0; 16]);
+        s.tx_counter = u32::MAX - 1;
+        t.session = Some(s);
+        t.dispatch(
+            vec![CoordinatorEffect::Transmit {
+                device_id: DeviceId(1),
+                handle: ConnectionHandle(1),
+                generation: ConnectionGeneration(1),
+                write_id: WriteId(1),
+                frame: vec![0, 0x40],
+            }],
+            0,
+        )
+        .await;
+        assert!(matches!(
+            t.next_event().await,
+            Some(CoordinatorEvent::WriteFailed { .. })
+        ));
+        assert!(matches!(
+            t.next_event().await,
+            Some(CoordinatorEvent::Disconnected { .. })
+        ));
+        assert!(
+            !matches!(
+                t.next_event().await,
+                Some(CoordinatorEvent::Disconnected { .. })
+            ),
+            "duplicate disconnect"
+        );
+    })
+}
+
+#[test]
+fn od29_a19_delayed_echo_after_reconnect_and_receive_error_echo_suppressed() {
+    use crate::coordinator::types::RouteId;
+
+    struct Scripted(VecDeque<CoordinatorEvent>);
+    impl AsyncTransport for Scripted {
+        async fn dispatch(&mut self, effects: Vec<CoordinatorEffect>, _: u64) {
+            for e in effects {
+                if let CoordinatorEffect::Disconnect {
+                    device_id,
+                    handle,
+                    generation,
+                } = e
+                {
+                    self.0.push_back(CoordinatorEvent::Disconnected {
+                        device_id,
+                        handle,
+                        generation,
+                    });
+                }
+            }
+        }
+        async fn next_event(&mut self) -> Option<CoordinatorEvent> {
+            self.0.pop_front()
+        }
+    }
+
+    // 1. Receive error (truncated sealed frame) emits Disconnected once and suppresses backend echo.
+    futures::executor::block_on(async {
+        let mut q = VecDeque::new();
+        q.push_back(CoordinatorEvent::Notification {
+            device_id: DeviceId(1),
+            handle: ConnectionHandle(1),
+            generation: ConnectionGeneration(1),
+            frame: vec![0xE5, 0x01, 0x00],
+        });
+        let mut t = Sec2AsyncTransport::new(Scripted(q), Some([0; 16]), 100);
+        t.session = Some(Sec2ClientSession::new([0; 16], [0; 16]));
+        t.fence
+            .on_connected((DeviceId(1), ConnectionHandle(1), ConnectionGeneration(1)));
+        assert!(matches!(
+            t.next_event().await,
+            Some(CoordinatorEvent::Disconnected {
+                generation: ConnectionGeneration(1),
+                ..
+            })
+        ));
+        assert!(t.next_event().await.is_none(), "echo must be suppressed");
+    });
+
+    // 2. Delayed close echo arriving AFTER reconnect to generation 2 is suppressed
+    //    without clearing generation 2's active session.
+    futures::executor::block_on(async {
+        let mut q = VecDeque::new();
+        // New plaintext connection (key = None) on generation 2, followed by delayed echo of gen 1.
+        q.push_back(CoordinatorEvent::Connected {
+            device_id: DeviceId(1),
+            route_id: RouteId(1),
+            handle: ConnectionHandle(2),
+            generation: ConnectionGeneration(2),
+        });
+        q.push_back(CoordinatorEvent::Disconnected {
+            device_id: DeviceId(1),
+            handle: ConnectionHandle(1),
+            generation: ConnectionGeneration(1),
+        });
+        q.push_back(CoordinatorEvent::Notification {
+            device_id: DeviceId(1),
+            handle: ConnectionHandle(2),
+            generation: ConnectionGeneration(2),
+            frame: vec![0x00, 0x43, 3, 0],
+        });
+        let mut t = Sec2AsyncTransport::new(Scripted(q), None, 100);
+        t.fence
+            .retire_terminal((DeviceId(1), ConnectionHandle(1), ConnectionGeneration(1)));
+        assert!(matches!(
+            t.next_event().await,
+            Some(CoordinatorEvent::Connected {
+                generation: ConnectionGeneration(2),
+                ..
+            })
+        ));
+        // Install an active session on generation 2 and confirm delayed gen-1 echo is suppressed
+        // and does NOT clear gen-2's session.
+        t.session = Some(Sec2ClientSession::new([0; 16], [0; 16]));
+        assert!(matches!(
+            t.next_event().await,
+            Some(CoordinatorEvent::Notification {
+                generation: ConnectionGeneration(2),
+                ..
+            })
+        ));
+        assert!(
+            t.session.is_some(),
+            "delayed close echo from gen 1 must not clear gen 2 session"
+        );
+    });
+}

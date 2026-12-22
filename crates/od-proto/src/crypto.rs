@@ -271,3 +271,124 @@ pub fn open_sec2_record<B: CryptoBackend>(
         Err(CryptoOpenError::Backend(error)) => Err(Sec2RecordError::Backend(error)),
     }
 }
+
+/// Single-source-of-truth allow-list of opcodes that always travel in plaintext
+/// even on a locked device or inside an active v1/SEC2 session
+/// (`SECURITY_V2.md § 6`).
+#[inline]
+pub const fn is_always_plaintext_opcode(opcode: u16) -> bool {
+    use crate::generated::wire_constants as wire;
+    matches!(
+        opcode as u32,
+        wire::CMD_READ_IDENT
+            | wire::CMD_READ_MSD
+            | wire::CMD_FIRMWARE_VERSION
+            | wire::CMD_AUTHENTICATE
+            | wire::CMD_SEC_STATUS
+            | wire::CMD_SEC_CLAIM
+            | wire::CMD_SEC_AUTH
+    )
+}
+
+/// Wire classification of an incoming D->H frame inside an active SEC2 session
+/// (`SECURITY_V2.md § 9.5`, `OD-29` / `A17`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sec2D2hFrameClass {
+    /// Complete `0xE5`-prefixed sealed record (`>= 17 B`).
+    Sealed { counter: u32, payload_len: usize },
+    /// Truncated `0xE5`-prefixed sealed envelope (`< 17 B`); must be rejected.
+    TruncatedSealed,
+    /// Explicitly permitted plaintext frame (`[0x00, cmd_lo, 0xFE]` or plaintext-set opcode).
+    AllowedPlaintext,
+    /// Unexpected unsealed frame (or empty/1-byte garbage); must be rejected.
+    UnexpectedUnsealed,
+}
+
+/// Classifies an incoming D->H frame inside an active SEC2 session (`A17`).
+pub fn classify_sec2_d2h_frame(frame: &[u8]) -> Sec2D2hFrameClass {
+    use crate::generated::wire_constants as wire;
+    if frame.is_empty() {
+        return Sec2D2hFrameClass::UnexpectedUnsealed;
+    }
+    if frame[0] == wire::OD_SEC2_SEALED_STATUS as u8 {
+        let overhead = wire::OD_SEC2_SEALED_OVERHEAD_D2H as usize;
+        if frame.len() < overhead {
+            return Sec2D2hFrameClass::TruncatedSealed;
+        }
+        let counter = u32::from_le_bytes([frame[1], frame[2], frame[3], frame[4]]);
+        return Sec2D2hFrameClass::Sealed {
+            counter,
+            payload_len: frame.len() - overhead,
+        };
+    }
+    if frame.len() == 3
+        && frame[0] == wire::RESP_ACK as u8
+        && frame[2] == wire::RESP_AUTH_REQUIRED as u8
+    {
+        return Sec2D2hFrameClass::AllowedPlaintext;
+    }
+    if frame.len() >= 2
+        && (frame[0] == wire::RESP_ACK as u8 || frame[0] == wire::RESP_NACK as u8)
+        && is_always_plaintext_opcode(u16::from(frame[1]))
+    {
+        return Sec2D2hFrameClass::AllowedPlaintext;
+    }
+    Sec2D2hFrameClass::UnexpectedUnsealed
+}
+
+#[cfg(kani)]
+mod kani_sec2_classify_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn proof_od29_a17_classify_sec2_d2h_frame() {
+        let buf: [u8; 20] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let frame = &buf[..len];
+        let class = classify_sec2_d2h_frame(frame);
+
+        if len == 0 {
+            assert!(class == Sec2D2hFrameClass::UnexpectedUnsealed);
+        } else if buf[0] == 0xE5 {
+            if len < 17 {
+                assert!(class == Sec2D2hFrameClass::TruncatedSealed);
+            } else {
+                let expected_ctr = u32::from_le_bytes([buf[1], buf[2], buf[3], buf[4]]);
+                assert!(
+                    class
+                        == Sec2D2hFrameClass::Sealed {
+                            counter: expected_ctr,
+                            payload_len: len - 17,
+                        }
+                );
+            }
+        } else {
+            let is_session_gone = len == 3 && buf[0] == 0x00 && buf[2] == 0xFE;
+            let is_plain_op = len >= 2
+                && (buf[0] == 0x00 || buf[0] == 0xFF)
+                && matches!(buf[1], 0x43 | 0x44 | 0x46 | 0x50 | 0x54 | 0x55 | 0x56);
+            if is_session_gone || is_plain_op {
+                assert!(class == Sec2D2hFrameClass::AllowedPlaintext);
+            } else {
+                assert!(class == Sec2D2hFrameClass::UnexpectedUnsealed);
+            }
+        }
+        kani::cover!(
+            class == Sec2D2hFrameClass::TruncatedSealed,
+            "truncated 0xE5"
+        );
+        kani::cover!(
+            matches!(class, Sec2D2hFrameClass::Sealed { .. }),
+            "complete 0xE5"
+        );
+        kani::cover!(
+            class == Sec2D2hFrameClass::AllowedPlaintext,
+            "allowed plain"
+        );
+        kani::cover!(
+            class == Sec2D2hFrameClass::UnexpectedUnsealed,
+            "rejected plain"
+        );
+    }
+}

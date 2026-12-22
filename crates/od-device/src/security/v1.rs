@@ -185,21 +185,7 @@ pub struct DeviceAuthSession {
     rate_limit_until_ms: u64,
 }
 
-/// Opcodes that are always permitted in plaintext on a locked device
-/// (discovery, version probe, telemetry, and authentication/claiming).
-#[inline]
-pub const fn is_always_plaintext_opcode(opcode: u16) -> bool {
-    matches!(
-        opcode as u32,
-        wire::CMD_READ_IDENT
-            | wire::CMD_READ_MSD
-            | wire::CMD_FIRMWARE_VERSION
-            | wire::CMD_AUTHENTICATE
-            | wire::CMD_SEC_STATUS
-            | wire::CMD_SEC_CLAIM
-            | wire::CMD_SEC_AUTH
-    )
-}
+pub use od_proto::crypto::is_always_plaintext_opcode;
 
 impl DeviceAuthSession {
     /// Creates a new unauthenticated session bound to `config`.

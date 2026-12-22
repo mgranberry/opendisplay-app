@@ -13,14 +13,50 @@ use od_crypto_rust::handshake::{
 use od_crypto_rust::sec2::ecdh::EphemeralKeyPair;
 use od_crypto_rust::sec2::UID_LEN;
 use od_crypto_rust::{ccm_open_in_place, ccm_seal_in_place, RandomSource, SoftwareAes128};
-use od_proto::crypto::{sec2_nonce, CRYPTO_KEY_LEN, CRYPTO_TAG_LEN};
+pub use od_proto::crypto::is_always_plaintext_opcode;
+use od_proto::crypto::{
+    classify_sec2_d2h_frame, sec2_nonce, Sec2D2hFrameClass, CRYPTO_KEY_LEN, CRYPTO_TAG_LEN,
+};
 use od_proto::generated::wire_constants as wire;
 
-use crate::coordinator::types::{ConnectFailureKind, CoordinatorEffect, CoordinatorEvent, WriteId};
+use crate::coordinator::types::{
+    ConnectFailureKind, ConnectionGeneration, ConnectionHandle, CoordinatorEffect,
+    CoordinatorEvent, DeviceId, WriteId,
+};
 use crate::update::AsyncTransport;
 
 /// Per-frame H->D SEC2 sealing overhead (`2B opcode + 4B ctr + 12B tag`).
 pub const SEC2_H2D_OVERHEAD: usize = wire::OD_SEC2_SEALED_OVERHEAD_H2D as usize;
+
+/// Pure ASCII-hex byte-array decoder (`A18`, panic-free and Kani-provable).
+pub(crate) fn decode_hex_key_bytes(bytes: &[u8]) -> Result<[u8; CRYPTO_KEY_LEN], usize> {
+    let mut i = 0;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_hexdigit() {
+            return Err(i);
+        }
+        i += 1;
+    }
+    if bytes.len() != CRYPTO_KEY_LEN * 2 {
+        return Err(bytes.len());
+    }
+    let hex_val = |b: u8| -> u8 {
+        match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            b'A'..=b'F' => b - b'A' + 10,
+            _ => unreachable!("validated ascii hexdigit"),
+        }
+    };
+    let mut key = [0u8; CRYPTO_KEY_LEN];
+    let (pairs, _) = bytes.as_chunks::<2>();
+    let mut j = 0;
+    while j < CRYPTO_KEY_LEN {
+        key[j] = (hex_val(pairs[j][0]) << 4) | hex_val(pairs[j][1]);
+        j += 1;
+    }
+    Ok(key)
+}
 
 /// Parses a 32-hex-character (16-byte) encryption key, allowing optional `0x` prefix.
 ///
@@ -33,47 +69,17 @@ pub fn parse_encryption_key_hex(input: &str) -> Result<[u8; CRYPTO_KEY_LEN], Str
         .or_else(|| trimmed.strip_prefix("0X"))
         .unwrap_or(trimmed);
     let bytes = hex.as_bytes();
-    if let Some(pos) = bytes.iter().position(|b| !b.is_ascii_hexdigit()) {
-        return Err(format!(
-            "invalid non-hex character at byte offset {pos} in encryption key"
-        ));
-    }
-    if bytes.len() != CRYPTO_KEY_LEN * 2 {
-        return Err(format!(
-            "encryption key must be {} hex characters (16 bytes), got {}",
-            CRYPTO_KEY_LEN * 2,
-            bytes.len()
-        ));
-    }
-    let hex_val = |b: u8| -> u8 {
-        match b {
-            b'0'..=b'9' => b - b'0',
-            b'a'..=b'f' => b - b'a' + 10,
-            b'A'..=b'F' => b - b'A' + 10,
-            _ => unreachable!("validated ascii hexdigit"),
+    decode_hex_key_bytes(bytes).map_err(|pos| {
+        if pos < bytes.len() {
+            format!("invalid non-hex character at byte offset {pos} in encryption key")
+        } else {
+            format!(
+                "encryption key must be {} hex characters (16 bytes), got {}",
+                CRYPTO_KEY_LEN * 2,
+                bytes.len()
+            )
         }
-    };
-    let mut key = [0u8; CRYPTO_KEY_LEN];
-    let (pairs, _) = bytes.as_chunks::<2>();
-    for (slot, pair) in key.iter_mut().zip(pairs) {
-        *slot = (hex_val(pair[0]) << 4) | hex_val(pair[1]);
-    }
-    Ok(key)
-}
-
-/// Returns `true` for opcodes that always travel in plaintext even inside a SEC2 session.
-#[inline]
-pub fn is_always_plaintext_opcode(opcode: u16) -> bool {
-    matches!(
-        u32::from(opcode),
-        wire::CMD_FIRMWARE_VERSION
-            | wire::CMD_READ_MSD
-            | wire::CMD_READ_IDENT
-            | wire::CMD_AUTHENTICATE
-            | wire::CMD_SEC_STATUS
-            | wire::CMD_SEC_CLAIM
-            | wire::CMD_SEC_AUTH
-    )
+    })
 }
 
 /// OS CSPRNG backed by `/dev/urandom` (fails closed if unreadable).
@@ -155,71 +161,42 @@ impl Sec2ClientSession {
         Ok(out)
     }
 
-    /// Returns `true` when an unsealed D->H frame is explicitly permitted inside
-    /// an active SEC2 session (`SECURITY_V2.md § 9.5`, `A17`):
-    /// - 3-byte session-gone `[0x00, cmd_lo, 0xFE]`
-    /// - plaintext ACK/NACK for an always-plaintext opcode (`0x0043/44/46/50/54/55/56`)
-    fn allows_unsealed_d2h(frame: &[u8]) -> bool {
-        if frame.len() < 2 {
-            return false;
-        }
-        if frame.len() == 3
-            && frame[0] == wire::RESP_ACK as u8
-            && frame[2] == wire::RESP_AUTH_REQUIRED as u8
-        {
-            return true;
-        }
-        (frame[0] == wire::RESP_ACK as u8 || frame[0] == wire::RESP_NACK as u8)
-            && is_always_plaintext_opcode(u16::from(frame[1]))
-    }
-
-    /// Opens an incoming D->H frame inside an active SEC2 session (`A17`):
-    /// - `0xE5`-prefixed frames MUST be complete sealed records (`>= 17 B`) with
-    ///   strictly increasing counter and valid AES-CCM tag; truncated `0xE5`
-    ///   envelopes are rejected.
-    /// - Unsealed frames are accepted ONLY if [`Self::allows_unsealed_d2h`] holds;
-    ///   unexpected plaintext application replies are rejected.
+    /// Opens an incoming D->H frame inside an active SEC2 session (`A17`) using
+    /// `od_proto::crypto::classify_sec2_d2h_frame` as the single source of truth.
     pub fn open_d2h(&mut self, frame: &[u8]) -> Result<Vec<u8>, String> {
-        if frame.is_empty() {
-            return Err("empty D->H frame inside active SEC2 session".into());
-        }
-        let overhead = wire::OD_SEC2_SEALED_OVERHEAD_D2H as usize;
-        if frame[0] == wire::OD_SEC2_SEALED_STATUS as u8 {
-            if frame.len() < overhead {
-                return Err(format!(
-                    "truncated SEC2 sealed frame ({} B < {overhead} B)",
-                    frame.len()
-                ));
+        match classify_sec2_d2h_frame(frame) {
+            Sec2D2hFrameClass::Sealed { counter, .. } => {
+                if counter == 0 || counter == u32::MAX || counter <= self.rx_counter {
+                    return Err(format!(
+                        "SEC2 replay/invalid counter {counter} (last={})",
+                        self.rx_counter
+                    ));
+                }
+                let mut plain = frame[5..frame.len() - CRYPTO_TAG_LEN].to_vec();
+                let tag: [u8; CRYPTO_TAG_LEN] = frame[frame.len() - CRYPTO_TAG_LEN..]
+                    .try_into()
+                    .expect("12-byte tag");
+                let nonce = sec2_nonce(true, counter);
+                let aad = [
+                    wire::OD_SEC2_VERSION as u8,
+                    wire::OD_SEC2_SEALED_STATUS as u8,
+                ];
+                ccm_open_in_place(&SoftwareAes128, &self.k_d2h, &nonce, &aad, &mut plain, &tag)
+                    .map_err(|_| "SEC2 D->H integrity verification failed".to_string())?;
+                self.rx_counter = counter;
+                Ok(plain)
             }
-            let ctr = u32::from_le_bytes([frame[1], frame[2], frame[3], frame[4]]);
-            if ctr == 0 || ctr == u32::MAX || ctr <= self.rx_counter {
-                return Err(format!(
-                    "SEC2 replay/invalid counter {ctr} (last={})",
-                    self.rx_counter
-                ));
-            }
-            let mut plain = frame[5..frame.len() - CRYPTO_TAG_LEN].to_vec();
-            let tag: [u8; CRYPTO_TAG_LEN] = frame[frame.len() - CRYPTO_TAG_LEN..]
-                .try_into()
-                .expect("12-byte tag");
-            let nonce = sec2_nonce(true, ctr);
-            let aad = [
-                wire::OD_SEC2_VERSION as u8,
-                wire::OD_SEC2_SEALED_STATUS as u8,
-            ];
-            ccm_open_in_place(&SoftwareAes128, &self.k_d2h, &nonce, &aad, &mut plain, &tag)
-                .map_err(|_| "SEC2 D->H integrity verification failed".to_string())?;
-            self.rx_counter = ctr;
-            return Ok(plain);
+            Sec2D2hFrameClass::TruncatedSealed => Err(format!(
+                "truncated SEC2 sealed frame ({} B < {} B)",
+                frame.len(),
+                wire::OD_SEC2_SEALED_OVERHEAD_D2H
+            )),
+            Sec2D2hFrameClass::AllowedPlaintext => Ok(frame.to_vec()),
+            Sec2D2hFrameClass::UnexpectedUnsealed => Err(format!(
+                "unexpected unsealed D->H frame ({} B) inside active SEC2 session",
+                frame.len()
+            )),
         }
-        if Self::allows_unsealed_d2h(frame) {
-            return Ok(frame.to_vec());
-        }
-        Err(format!(
-            "unexpected unsealed D->H frame ({} B, prefix 0x{:02x}) inside active SEC2 session",
-            frame.len(),
-            frame[0]
-        ))
     }
 }
 
@@ -347,6 +324,83 @@ async fn recv_sec2_message<L: Sec2FrameLink>(
     }
 }
 
+/// Single-owner connection identity + retirement fence (`A19`).
+///
+/// Tracks the active connection `(device_id, handle, generation)` and any
+/// connection retired synthetically on a terminal SEC2 error so that:
+/// - the underlying backend's asynchronous close echo for a retired connection
+///   is suppressed (exactly one `Disconnected` reaches the coordinator),
+/// - stale notifications/completions for a retired connection are dropped, and
+/// - a delayed close echo arriving after a reconnect never clears the new session.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Sec2ConnectionFence {
+    active: Option<(DeviceId, ConnectionHandle, ConnectionGeneration)>,
+    retired: Option<(DeviceId, ConnectionHandle, ConnectionGeneration)>,
+}
+
+/// Decision produced by [`Sec2ConnectionFence::on_backend_disconnect`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DisconnectAction {
+    /// Duplicate close echo for a synthetically retired connection; suppress it.
+    Suppress,
+    /// Forward `Disconnected`; `clear_session` is `true` iff this matched the active connection.
+    Forward { clear_session: bool },
+}
+
+impl Sec2ConnectionFence {
+    pub(crate) const fn new() -> Self {
+        Self {
+            active: None,
+            retired: None,
+        }
+    }
+
+    pub(crate) fn on_connected(
+        &mut self,
+        conn: (DeviceId, ConnectionHandle, ConnectionGeneration),
+    ) {
+        self.active = Some(conn);
+        if self.retired == Some(conn) {
+            self.retired = None;
+        }
+    }
+
+    /// Marks `conn` as synthetically retired (caller emits `Disconnected` once).
+    pub(crate) fn retire_terminal(
+        &mut self,
+        conn: (DeviceId, ConnectionHandle, ConnectionGeneration),
+    ) {
+        if self.active == Some(conn) {
+            self.active = None;
+        }
+        self.retired = Some(conn);
+    }
+
+    /// Returns `true` when an event for `conn` belongs to the retired connection.
+    pub(crate) fn is_retired(
+        &self,
+        conn: (DeviceId, ConnectionHandle, ConnectionGeneration),
+    ) -> bool {
+        self.retired == Some(conn)
+    }
+
+    /// Classifies an incoming backend `Disconnected` event for `conn`.
+    pub(crate) fn on_backend_disconnect(
+        &mut self,
+        conn: (DeviceId, ConnectionHandle, ConnectionGeneration),
+    ) -> DisconnectAction {
+        if self.retired == Some(conn) {
+            self.retired = None;
+            return DisconnectAction::Suppress;
+        }
+        let clear_session = self.active.is_none() || self.active == Some(conn);
+        if clear_session {
+            self.active = None;
+        }
+        DisconnectAction::Forward { clear_session }
+    }
+}
+
 /// Transparent [`AsyncTransport`] decorator that performs SEC2 authentication on
 /// `Connected` and seals/opens application frames when an encryption key is configured.
 pub struct Sec2AsyncTransport<T> {
@@ -354,6 +408,7 @@ pub struct Sec2AsyncTransport<T> {
     key: Option<[u8; CRYPTO_KEY_LEN]>,
     frag_max: usize,
     session: Option<Sec2ClientSession>,
+    fence: Sec2ConnectionFence,
     pending_events: VecDeque<CoordinatorEvent>,
     next_internal_write_id: u64,
 }
@@ -365,6 +420,7 @@ impl<T> Sec2AsyncTransport<T> {
             key,
             frag_max,
             session: None,
+            fence: Sec2ConnectionFence::new(),
             pending_events: VecDeque::new(),
             next_internal_write_id: u64::MAX,
         }
@@ -409,9 +465,11 @@ impl<T: AsyncTransport> AsyncTransport for Sec2AsyncTransport<T> {
                             frame: sealed,
                         }),
                         Err(reason) => {
-                            // Fail closed (A16): never transmit unsealed plaintext or any
-                            // remaining unsent batch frames; retire session and disconnect.
+                            // Fail closed (A16 + A19): never transmit unsealed plaintext or any
+                            // remaining unsent batch frames; retire this connection generation
+                            // once and suppress the backend's subsequent close echo.
                             self.session = None;
+                            self.fence.retire_terminal((device_id, handle, generation));
                             self.pending_events
                                 .push_back(CoordinatorEvent::WriteFailed {
                                     device_id,
@@ -447,148 +505,143 @@ impl<T: AsyncTransport> AsyncTransport for Sec2AsyncTransport<T> {
     }
 
     async fn next_event(&mut self) -> Option<CoordinatorEvent> {
-        if let Some(ev) = self.pending_events.pop_front() {
-            return Some(ev);
-        }
-        let ev = self.inner.next_event().await?;
-        match ev {
-            CoordinatorEvent::Connected {
-                device_id,
-                route_id,
-                handle,
-                generation,
-            } => {
-                self.session = None;
-                let Some(key) = self.key else {
-                    return Some(CoordinatorEvent::Connected {
-                        device_id,
-                        route_id,
-                        handle,
-                        generation,
-                    });
-                };
+        loop {
+            if let Some(ev) = self.pending_events.pop_front() {
+                return Some(ev);
+            }
+            let ev = self.inner.next_event().await?;
+            match ev {
+                CoordinatorEvent::Connected {
+                    device_id,
+                    route_id,
+                    handle,
+                    generation,
+                } => {
+                    self.session = None;
+                    self.fence.on_connected((device_id, handle, generation));
+                    let Some(key) = self.key else {
+                        return Some(CoordinatorEvent::Connected {
+                            device_id,
+                            route_id,
+                            handle,
+                            generation,
+                        });
+                    };
 
-                struct HandshakeLink<'a, T> {
-                    inner: &'a mut T,
-                    device_id: crate::coordinator::types::DeviceId,
-                    handle: crate::coordinator::types::ConnectionHandle,
-                    generation: crate::coordinator::types::ConnectionGeneration,
-                    next_wid: WriteId,
-                    internal_wids: Vec<WriteId>,
-                    deferred: VecDeque<CoordinatorEvent>,
-                }
-
-                impl<T: AsyncTransport> Sec2FrameLink for HandshakeLink<'_, T> {
-                    async fn send_frame(&mut self, frag: &[u8]) -> Result<(), String> {
-                        let wid = self.next_wid;
-                        self.next_wid = WriteId(self.next_wid.0.saturating_sub(1));
-                        self.internal_wids.push(wid);
-                        self.inner
-                            .dispatch(
-                                vec![CoordinatorEffect::Transmit {
-                                    device_id: self.device_id,
-                                    handle: self.handle,
-                                    generation: self.generation,
-                                    write_id: wid,
-                                    frame: frag.to_vec(),
-                                }],
-                                0,
-                            )
-                            .await;
-                        Ok(())
+                    struct HandshakeLink<'a, T> {
+                        inner: &'a mut T,
+                        device_id: DeviceId,
+                        handle: ConnectionHandle,
+                        generation: ConnectionGeneration,
+                        fence: &'a mut Sec2ConnectionFence,
+                        next_wid: WriteId,
+                        internal_wids: Vec<WriteId>,
+                        deferred: VecDeque<CoordinatorEvent>,
                     }
 
-                    async fn recv_frame(&mut self) -> Result<Vec<u8>, String> {
-                        loop {
-                            match self.inner.next_event().await {
-                                Some(CoordinatorEvent::Notification { frame, .. }) => {
-                                    return Ok(frame);
-                                }
-                                Some(CoordinatorEvent::WriteCompleted { write_id, .. })
-                                    if self.internal_wids.contains(&write_id) =>
-                                {
-                                    continue;
-                                }
-                                Some(CoordinatorEvent::WriteFailed {
-                                    write_id, reason, ..
-                                }) if self.internal_wids.contains(&write_id) => {
-                                    return Err(format!("SEC2 write failed: {reason}"));
-                                }
-                                Some(CoordinatorEvent::Disconnected { .. }) => {
-                                    return Err("disconnected during SEC2 handshake".into());
-                                }
-                                Some(other) => self.deferred.push_back(other),
-                                None => {
-                                    return Err("transport closed during SEC2 handshake".into());
+                    impl<T: AsyncTransport> Sec2FrameLink for HandshakeLink<'_, T> {
+                        async fn send_frame(&mut self, frag: &[u8]) -> Result<(), String> {
+                            let wid = self.next_wid;
+                            self.next_wid = WriteId(self.next_wid.0.saturating_sub(1));
+                            self.internal_wids.push(wid);
+                            self.inner
+                                .dispatch(
+                                    vec![CoordinatorEffect::Transmit {
+                                        device_id: self.device_id,
+                                        handle: self.handle,
+                                        generation: self.generation,
+                                        write_id: wid,
+                                        frame: frag.to_vec(),
+                                    }],
+                                    0,
+                                )
+                                .await;
+                            Ok(())
+                        }
+
+                        async fn recv_frame(&mut self) -> Result<Vec<u8>, String> {
+                            loop {
+                                match self.inner.next_event().await {
+                                    Some(CoordinatorEvent::Disconnected {
+                                        device_id,
+                                        handle,
+                                        generation,
+                                    }) if self
+                                        .fence
+                                        .is_retired((device_id, handle, generation)) =>
+                                    {
+                                        let _ = self
+                                            .fence
+                                            .on_backend_disconnect((device_id, handle, generation));
+                                        continue;
+                                    }
+                                    Some(CoordinatorEvent::Notification {
+                                        device_id,
+                                        handle,
+                                        generation,
+                                        ..
+                                    }) if self
+                                        .fence
+                                        .is_retired((device_id, handle, generation)) =>
+                                    {
+                                        continue;
+                                    }
+                                    Some(CoordinatorEvent::Notification { frame, .. }) => {
+                                        return Ok(frame);
+                                    }
+                                    Some(CoordinatorEvent::WriteCompleted { write_id, .. })
+                                        if self.internal_wids.contains(&write_id) =>
+                                    {
+                                        continue;
+                                    }
+                                    Some(CoordinatorEvent::WriteFailed {
+                                        write_id,
+                                        reason,
+                                        ..
+                                    }) if self.internal_wids.contains(&write_id) => {
+                                        return Err(format!("SEC2 write failed: {reason}"));
+                                    }
+                                    Some(CoordinatorEvent::Disconnected { .. }) => {
+                                        return Err("disconnected during SEC2 handshake".into());
+                                    }
+                                    Some(other) => self.deferred.push_back(other),
+                                    None => {
+                                        return Err("transport closed during SEC2 handshake".into());
+                                    }
                                 }
                             }
                         }
                     }
-                }
 
-                let next_wid = self.alloc_internal_write_id();
-                let frag_max = self.frag_max;
-                let mut hlink = HandshakeLink {
-                    inner: &mut self.inner,
-                    device_id,
-                    handle,
-                    generation,
-                    next_wid,
-                    internal_wids: Vec::new(),
-                    deferred: VecDeque::new(),
-                };
-                let auth_res = sec2_authenticate_async(&key, frag_max, &mut hlink).await;
-                let next_wid_after = hlink.next_wid.0;
-                let deferred = hlink.deferred;
-                self.next_internal_write_id = next_wid_after;
-                match auth_res {
-                    Ok(maybe_sess) => {
-                        self.session = maybe_sess;
-                        self.pending_events.extend(deferred);
-                        Some(CoordinatorEvent::Connected {
-                            device_id,
-                            route_id,
-                            handle,
-                            generation,
-                        })
-                    }
-                    Err(reason) => {
-                        self.inner
-                            .dispatch(
-                                vec![CoordinatorEffect::Disconnect {
-                                    device_id,
-                                    handle,
-                                    generation,
-                                }],
-                                0,
-                            )
-                            .await;
-                        Some(CoordinatorEvent::ConnectFailed {
-                            device_id,
-                            route_id,
-                            generation,
-                            kind: ConnectFailureKind::AuthFailed,
-                            reason,
-                        })
-                    }
-                }
-            }
-            CoordinatorEvent::Notification {
-                device_id,
-                handle,
-                generation,
-                frame,
-            } => {
-                if let Some(sess) = self.session.as_mut() {
-                    match sess.open_d2h(&frame) {
-                        Ok(plain) => Some(CoordinatorEvent::Notification {
-                            device_id,
-                            handle,
-                            generation,
-                            frame: plain,
-                        }),
-                        Err(_) => {
-                            self.session = None;
+                    let next_wid = self.alloc_internal_write_id();
+                    let frag_max = self.frag_max;
+                    let mut hlink = HandshakeLink {
+                        inner: &mut self.inner,
+                        device_id,
+                        handle,
+                        generation,
+                        fence: &mut self.fence,
+                        next_wid,
+                        internal_wids: Vec::new(),
+                        deferred: VecDeque::new(),
+                    };
+                    let auth_res = sec2_authenticate_async(&key, frag_max, &mut hlink).await;
+                    let next_wid_after = hlink.next_wid.0;
+                    let deferred = hlink.deferred;
+                    self.next_internal_write_id = next_wid_after;
+                    match auth_res {
+                        Ok(maybe_sess) => {
+                            self.session = maybe_sess;
+                            self.pending_events.extend(deferred);
+                            return Some(CoordinatorEvent::Connected {
+                                device_id,
+                                route_id,
+                                handle,
+                                generation,
+                            });
+                        }
+                        Err(reason) => {
+                            self.fence.retire_terminal((device_id, handle, generation));
                             self.inner
                                 .dispatch(
                                     vec![CoordinatorEffect::Disconnect {
@@ -599,38 +652,193 @@ impl<T: AsyncTransport> AsyncTransport for Sec2AsyncTransport<T> {
                                     0,
                                 )
                                 .await;
-                            Some(CoordinatorEvent::Disconnected {
+                            return Some(CoordinatorEvent::ConnectFailed {
                                 device_id,
-                                handle,
+                                route_id,
                                 generation,
-                            })
+                                kind: ConnectFailureKind::AuthFailed,
+                                reason,
+                            });
                         }
                     }
-                } else {
-                    Some(CoordinatorEvent::Notification {
-                        device_id,
-                        handle,
-                        generation,
-                        frame,
-                    })
                 }
-            }
-            CoordinatorEvent::Disconnected {
-                device_id,
-                handle,
-                generation,
-            } => {
-                self.session = None;
-                Some(CoordinatorEvent::Disconnected {
+                CoordinatorEvent::Notification {
                     device_id,
                     handle,
                     generation,
-                })
+                    frame,
+                } => {
+                    if self.fence.is_retired((device_id, handle, generation)) {
+                        continue;
+                    }
+                    if let Some(sess) = self.session.as_mut() {
+                        match sess.open_d2h(&frame) {
+                            Ok(plain) => {
+                                return Some(CoordinatorEvent::Notification {
+                                    device_id,
+                                    handle,
+                                    generation,
+                                    frame: plain,
+                                });
+                            }
+                            Err(_) => {
+                                self.session = None;
+                                self.fence.retire_terminal((device_id, handle, generation));
+                                self.inner
+                                    .dispatch(
+                                        vec![CoordinatorEffect::Disconnect {
+                                            device_id,
+                                            handle,
+                                            generation,
+                                        }],
+                                        0,
+                                    )
+                                    .await;
+                                return Some(CoordinatorEvent::Disconnected {
+                                    device_id,
+                                    handle,
+                                    generation,
+                                });
+                            }
+                        }
+                    } else {
+                        return Some(CoordinatorEvent::Notification {
+                            device_id,
+                            handle,
+                            generation,
+                            frame,
+                        });
+                    }
+                }
+                CoordinatorEvent::WriteCompleted {
+                    device_id,
+                    handle,
+                    generation,
+                    ..
+                }
+                | CoordinatorEvent::WriteFailed {
+                    device_id,
+                    handle,
+                    generation,
+                    ..
+                } if self.fence.is_retired((device_id, handle, generation)) => {
+                    continue;
+                }
+                CoordinatorEvent::Disconnected {
+                    device_id,
+                    handle,
+                    generation,
+                } => match self
+                    .fence
+                    .on_backend_disconnect((device_id, handle, generation))
+                {
+                    DisconnectAction::Suppress => continue,
+                    DisconnectAction::Forward { clear_session } => {
+                        if clear_session {
+                            self.session = None;
+                        }
+                        return Some(CoordinatorEvent::Disconnected {
+                            device_id,
+                            handle,
+                            generation,
+                        });
+                    }
+                },
+                other => return Some(other),
             }
-            other => Some(other),
         }
     }
 }
 
 #[cfg(test)]
 mod regression;
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    fn any_conn() -> (DeviceId, ConnectionHandle, ConnectionGeneration) {
+        (
+            DeviceId(kani::any()),
+            ConnectionHandle(kani::any()),
+            ConnectionGeneration(kani::any()),
+        )
+    }
+
+    #[kani::proof]
+    fn proof_od29_a19_retired_disconnect_echo_suppressed_exactly_once() {
+        let mut fence = Sec2ConnectionFence::new();
+        let c1 = any_conn();
+        fence.on_connected(c1);
+        fence.retire_terminal(c1);
+        assert!(fence.is_retired(c1));
+        assert!(fence.on_backend_disconnect(c1) == DisconnectAction::Suppress);
+        assert!(!fence.is_retired(c1));
+    }
+
+    #[kani::proof]
+    fn proof_od29_a19_delayed_echo_after_reconnect_preserves_new_session() {
+        let mut fence = Sec2ConnectionFence::new();
+        let c1 = any_conn();
+        let c2 = any_conn();
+        kani::assume(c1 != c2);
+        fence.on_connected(c1);
+        fence.retire_terminal(c1);
+        fence.on_connected(c2);
+        assert!(fence.is_retired(c1));
+        assert!(!fence.is_retired(c2));
+        // Delayed echo for c1 is suppressed and does NOT disturb c2.
+        assert!(fence.on_backend_disconnect(c1) == DisconnectAction::Suppress);
+        // Normal disconnect for c2 clears c2's session and forwards once.
+        assert!(
+            fence.on_backend_disconnect(c2)
+                == DisconnectAction::Forward {
+                    clear_session: true
+                }
+        );
+    }
+
+    fn check_decode_fixed<const N: usize>() {
+        let buf: [u8; N] = kani::any();
+        let res = decode_hex_key_bytes(&buf);
+        let mut all_hex = true;
+        let mut i = 0;
+        while i < N {
+            if !buf[i].is_ascii_hexdigit() {
+                all_hex = false;
+            }
+            i += 1;
+        }
+        assert!(res.is_ok() == (N == 32 && all_hex));
+    }
+
+    #[kani::proof]
+    fn proof_od29_a18_decode_hex_key_bytes_total_and_exact() {
+        check_decode_fixed::<32>();
+        check_decode_fixed::<31>();
+        check_decode_fixed::<33>();
+        check_decode_fixed::<0>();
+    }
+
+    #[kani::proof]
+    fn proof_od29_a19_stale_unretired_disconnect_does_not_clear_active_session() {
+        let mut fence = Sec2ConnectionFence::new();
+        let c1 = any_conn();
+        let c2 = any_conn();
+        kani::assume(c1 != c2);
+        fence.on_connected(c2);
+        assert!(
+            fence.on_backend_disconnect(c1)
+                == DisconnectAction::Forward {
+                    clear_session: false
+                }
+        );
+        // c2 remains active.
+        assert!(
+            fence.on_backend_disconnect(c2)
+                == DisconnectAction::Forward {
+                    clear_session: true
+                }
+        );
+    }
+}
