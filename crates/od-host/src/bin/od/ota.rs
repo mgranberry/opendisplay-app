@@ -6,6 +6,10 @@ use std::net::{IpAddr, Shutdown, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
 use od_host::lan::{encode_lan_frame, LAN_HEADER_LEN, LAN_MAX_PAYLOAD};
+use od_host::sec2_client::{
+    parse_encryption_key_hex, sec2_authenticate_async, Sec2ClientSession, Sec2FrameLink,
+    SEC2_H2D_OVERHEAD,
+};
 use od_host::zlib::ZlibRsEncoder;
 use od_ota::sha256::Sha256;
 use od_ota::wire::{
@@ -14,7 +18,7 @@ use od_ota::wire::{
 };
 use od_proto::compress::{EncodeStatus, ZlibEncoder};
 
-use super::{EXIT_OK, EXIT_RUNTIME, EXIT_USAGE};
+use super::{resolve_encryption_key, EXIT_OK, EXIT_RUNTIME, EXIT_USAGE};
 
 #[cfg(feature = "ble-btleplug")]
 const DEFAULT_OTA_TIMEOUT_MS: u64 = 60_000;
@@ -24,7 +28,7 @@ const TCP_ACK_TIMEOUT_MS: u64 = 10_000;
 const OTA_MAX_RETRIES: u32 = 8;
 
 pub(super) fn usage() -> &'static str {
-    "  od ota --device <MAC|HOST[:PORT]> --target nrf52840|esp32c3 <IMAGE.bin> [--transport ble|tcp] [--no-compress] [--adapter <ID>] [--timeout-ms <N>]"
+    "  od ota --device <MAC|HOST[:PORT]> --target nrf52840|esp32c3 <IMAGE.bin> [--transport ble|tcp] [--no-compress] [--adapter <ID>] [--timeout-ms <N>] [--encryption-key <HEX32>]"
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,6 +46,7 @@ struct OtaArgs {
     #[cfg_attr(not(feature = "ble-btleplug"), allow(dead_code))]
     adapter: Option<String>,
     timeout_ms: u64,
+    encryption_key: Option<[u8; 16]>,
 }
 
 fn parse_target(val: &str) -> Result<OtaTarget, String> {
@@ -73,6 +78,7 @@ fn parse_args(args: &[String]) -> Result<OtaArgs, String> {
     let mut compress = true;
     let mut adapter: Option<String> = None;
     let mut timeout_ms = 60_000u64;
+    let mut encryption_key: Option<[u8; 16]> = None;
     let mut i = 0;
     while i < args.len() {
         let flag = args[i].as_str();
@@ -95,6 +101,7 @@ fn parse_args(args: &[String]) -> Result<OtaArgs, String> {
                     .filter(|ms| *ms > 0)
                     .ok_or_else(|| format!("invalid --timeout-ms '{v}'"))?;
             }
+            "--encryption-key" => encryption_key = Some(parse_encryption_key_hex(&next_val()?)?),
             "--no-compress" => compress = false,
             other if other.starts_with("--") => return Err(format!("unknown option '{other}'")),
             other => {
@@ -113,6 +120,9 @@ fn parse_args(args: &[String]) -> Result<OtaArgs, String> {
     if image_path.is_empty() {
         return Err("<IMAGE.bin> path is required".into());
     }
+    if encryption_key.is_none() {
+        encryption_key = resolve_encryption_key(None)?;
+    }
     Ok(OtaArgs {
         device,
         transport,
@@ -121,6 +131,7 @@ fn parse_args(args: &[String]) -> Result<OtaArgs, String> {
         compress,
         adapter,
         timeout_ms,
+        encryption_key,
     })
 }
 
@@ -165,9 +176,98 @@ impl From<OtaReadError> for String {
 #[allow(async_fn_in_trait)]
 trait OtaLink {
     fn ack_timeout_ms(&self) -> u64;
+    fn frame_overhead(&self) -> usize {
+        0
+    }
     async fn write_frame(&mut self, frame: &[u8], reliable: bool) -> Result<(), String>;
+    async fn read_raw_frame(&mut self, timeout_ms: u64) -> Result<Vec<u8>, OtaReadError>;
     async fn read_reply(&mut self, timeout_ms: u64) -> Result<OtaReply, OtaReadError>;
     async fn close(&mut self);
+}
+
+/// Optional SEC2 wrapper over any [`OtaLink`] (authenticates once on connect,
+/// then seals outgoing OTA commands and opens sealed D->H OTA replies).
+struct Sec2OtaLink<L> {
+    inner: L,
+    session: Option<Sec2ClientSession>,
+}
+
+impl<L: OtaLink> Sec2OtaLink<L> {
+    async fn connect(mut inner: L, key: Option<[u8; 16]>, frag_max: usize) -> Result<Self, String> {
+        struct OtaFrameLink<'a, L>(&'a mut L);
+        impl<L: OtaLink> Sec2FrameLink for OtaFrameLink<'_, L> {
+            async fn send_frame(&mut self, frame: &[u8]) -> Result<(), String> {
+                self.0.write_frame(frame, true).await
+            }
+            async fn recv_frame(&mut self) -> Result<Vec<u8>, String> {
+                self.0.read_raw_frame(10_000).await.map_err(String::from)
+            }
+        }
+        let session = if let Some(k) = key {
+            let mut adapter = OtaFrameLink(&mut inner);
+            sec2_authenticate_async(&k, frag_max, &mut adapter).await?
+        } else {
+            None
+        };
+        Ok(Self { inner, session })
+    }
+}
+
+impl<L: OtaLink> OtaLink for Sec2OtaLink<L> {
+    fn ack_timeout_ms(&self) -> u64 {
+        self.inner.ack_timeout_ms()
+    }
+
+    fn frame_overhead(&self) -> usize {
+        if self.session.is_some() {
+            SEC2_H2D_OVERHEAD
+        } else {
+            0
+        }
+    }
+
+    async fn write_frame(&mut self, frame: &[u8], reliable: bool) -> Result<(), String> {
+        if let Some(sess) = self.session.as_mut() {
+            let sealed = sess.seal_h2d(frame)?;
+            self.inner.write_frame(&sealed, reliable).await
+        } else {
+            self.inner.write_frame(frame, reliable).await
+        }
+    }
+
+    async fn read_raw_frame(&mut self, timeout_ms: u64) -> Result<Vec<u8>, OtaReadError> {
+        let raw = self.inner.read_raw_frame(timeout_ms).await?;
+        if let Some(sess) = self.session.as_mut() {
+            sess.open_d2h(&raw).map_err(OtaReadError::Terminal)
+        } else {
+            Ok(raw)
+        }
+    }
+
+    async fn read_reply(&mut self, timeout_ms: u64) -> Result<OtaReply, OtaReadError> {
+        if self.session.is_none() {
+            return self.inner.read_reply(timeout_ms).await;
+        }
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        loop {
+            let rem = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis() as u64;
+            if rem == 0 {
+                return Err(OtaReadError::Timeout);
+            }
+            let plain = self.read_raw_frame(rem).await?;
+            if is_ota_reply_frame(&plain) {
+                return decode_reply(&plain).map_err(|e| {
+                    OtaReadError::Terminal(format!("invalid OTA reply {plain:02x?}: {e:?}"))
+                });
+            }
+        }
+    }
+
+    async fn close(&mut self) {
+        self.inner.close().await;
+    }
 }
 
 /// Single-source-of-truth OTA uploader state machine shared across BLE and TCP.
@@ -195,7 +295,9 @@ async fn run_ota_session<L: OtaLink>(
         }
     };
 
-    let chunk_len = usize::from(ready.max_frame).clamp(20, 240);
+    let chunk_len = usize::from(ready.max_frame)
+        .saturating_sub(link.frame_overhead())
+        .clamp(20, 240);
     let ack_every = usize::from(ready.max_ack_every).max(1);
     let ack_timeout_ms = link.ack_timeout_ms();
     let chunks: Vec<&[u8]> = payload.chunks(chunk_len).collect();
@@ -462,48 +564,59 @@ impl OtaLink for TcpOtaLink {
             .map_err(|e| format!("TCP write: {e}"))
     }
 
+    async fn read_raw_frame(&mut self, timeout_ms: u64) -> Result<Vec<u8>, OtaReadError> {
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        while self.hdr_pos < LAN_HEADER_LEN {
+            let n = Self::read_some_until(
+                &mut self.stream,
+                &mut self.hdr_buf[self.hdr_pos..],
+                deadline,
+                "header",
+            )?;
+            self.hdr_pos += n;
+        }
+        let expected_len = match self.body_len {
+            Some(len) => len,
+            None => {
+                let len = usize::from(u16::from_le_bytes(self.hdr_buf));
+                if len == 0 || len > LAN_MAX_PAYLOAD {
+                    return Err(OtaReadError::Terminal(format!(
+                        "invalid LAN reply length {len}"
+                    )));
+                }
+                self.body_buf.resize(len, 0);
+                self.body_pos = 0;
+                self.body_len = Some(len);
+                len
+            }
+        };
+        while self.body_pos < expected_len {
+            let n = Self::read_some_until(
+                &mut self.stream,
+                &mut self.body_buf[self.body_pos..expected_len],
+                deadline,
+                "payload",
+            )?;
+            self.body_pos += n;
+        }
+        self.hdr_pos = 0;
+        self.body_len = None;
+        self.body_pos = 0;
+        Ok(self.body_buf[..expected_len].to_vec())
+    }
+
     async fn read_reply(&mut self, timeout_ms: u64) -> Result<OtaReply, OtaReadError> {
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         loop {
-            while self.hdr_pos < LAN_HEADER_LEN {
-                let n = Self::read_some_until(
-                    &mut self.stream,
-                    &mut self.hdr_buf[self.hdr_pos..],
-                    deadline,
-                    "header",
-                )?;
-                self.hdr_pos += n;
+            let rem = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis() as u64;
+            if rem == 0 {
+                return Err(OtaReadError::Timeout);
             }
-            let expected_len = match self.body_len {
-                Some(len) => len,
-                None => {
-                    let len = usize::from(u16::from_le_bytes(self.hdr_buf));
-                    if len == 0 || len > LAN_MAX_PAYLOAD {
-                        return Err(OtaReadError::Terminal(format!(
-                            "invalid LAN reply length {len}"
-                        )));
-                    }
-                    self.body_buf.resize(len, 0);
-                    self.body_pos = 0;
-                    self.body_len = Some(len);
-                    len
-                }
-            };
-            while self.body_pos < expected_len {
-                let n = Self::read_some_until(
-                    &mut self.stream,
-                    &mut self.body_buf[self.body_pos..expected_len],
-                    deadline,
-                    "payload",
-                )?;
-                self.body_pos += n;
-            }
-            self.hdr_pos = 0;
-            self.body_len = None;
-            self.body_pos = 0;
-            let raw = &self.body_buf[..expected_len];
-            if is_ota_reply_frame(raw) {
-                return decode_reply(raw).map_err(|e| {
+            let raw = self.read_raw_frame(rem).await?;
+            if is_ota_reply_frame(&raw) {
+                return decode_reply(&raw).map_err(|e| {
                     OtaReadError::Terminal(format!("invalid OTA reply {raw:02x?}: {e:?}"))
                 });
             }
@@ -547,8 +660,11 @@ fn run_tcp_ota(args: &OtaArgs, req: &OtaStartRequest, payload: &[u8]) -> Result<
     })?;
     let _ = stream.set_nodelay(true);
     let _ = stream.set_write_timeout(Some(Duration::from_millis(args.timeout_ms)));
-    let mut link = TcpOtaLink::new(stream);
-    super::block_on_single(run_ota_session(&mut link, req, payload))
+    let raw_link = TcpOtaLink::new(stream);
+    super::block_on_single(async move {
+        let mut link = Sec2OtaLink::connect(raw_link, args.encryption_key, 100).await?;
+        run_ota_session(&mut link, req, payload).await
+    })
 }
 
 #[cfg(not(feature = "ble-btleplug"))]
@@ -587,13 +703,29 @@ fn run_ble_ota(args: &OtaArgs, req: &OtaStartRequest, payload: &[u8]) -> Result<
                 .map_err(|e| format!("BLE write: {e}"))
         }
 
-        async fn read_reply(&mut self, timeout_ms: u64) -> Result<OtaReply, OtaReadError> {
-            let raw = tokio::time::timeout(Duration::from_millis(timeout_ms), self.rx.recv())
+        async fn read_raw_frame(&mut self, timeout_ms: u64) -> Result<Vec<u8>, OtaReadError> {
+            tokio::time::timeout(Duration::from_millis(timeout_ms), self.rx.recv())
                 .await
                 .map_err(|_| OtaReadError::Timeout)?
-                .ok_or_else(|| OtaReadError::Terminal("BLE notification stream closed".into()))?;
-            decode_reply(&raw)
-                .map_err(|e| OtaReadError::Terminal(format!("invalid OTA reply {raw:02x?}: {e:?}")))
+                .ok_or_else(|| OtaReadError::Terminal("BLE notification stream closed".into()))
+        }
+
+        async fn read_reply(&mut self, timeout_ms: u64) -> Result<OtaReply, OtaReadError> {
+            let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+            loop {
+                let rem = deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis() as u64;
+                if rem == 0 {
+                    return Err(OtaReadError::Timeout);
+                }
+                let raw = self.read_raw_frame(rem).await?;
+                if is_ota_reply_frame(&raw) {
+                    return decode_reply(&raw).map_err(|e| {
+                        OtaReadError::Terminal(format!("invalid OTA reply {raw:02x?}: {e:?}"))
+                    });
+                }
+            }
         }
 
         async fn close(&mut self) {
@@ -701,13 +833,14 @@ fn run_ble_ota(args: &OtaArgs, req: &OtaStartRequest, payload: &[u8]) -> Result<
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
         tokio::spawn(async move {
             while let Some(n) = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
-                if is_ota_reply_frame(&n.value) && tx.send(n.value).is_err() {
+                if tx.send(n.value).is_err() {
                     break;
                 }
             }
         });
 
-        let mut link = BleOtaLink { peripheral, ch, rx };
+        let raw_link = BleOtaLink { peripheral, ch, rx };
+        let mut link = Sec2OtaLink::connect(raw_link, args.encryption_key, 100).await?;
         run_ota_session(&mut link, req, payload).await
     })
 }
@@ -733,6 +866,10 @@ mod tests {
                 self.sent_data_seqs.push(frame[2]);
             }
             Ok(())
+        }
+
+        async fn read_raw_frame(&mut self, _timeout_ms: u64) -> Result<Vec<u8>, OtaReadError> {
+            Err(OtaReadError::Terminal("unused in scripted test".into()))
         }
 
         async fn read_reply(&mut self, _timeout_ms: u64) -> Result<OtaReply, OtaReadError> {

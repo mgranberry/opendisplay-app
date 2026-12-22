@@ -9,6 +9,7 @@ pub mod mirror_kernel;
 pub mod raw_deflate;
 pub mod report;
 pub mod scripted;
+pub mod sec2_client;
 pub mod shadow;
 pub mod target_lease;
 pub mod update;

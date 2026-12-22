@@ -33,6 +33,7 @@ use od_host::scripted::{
     build_scripted_display, drive_with_clock, find_scripted_device, load_named_fixture,
     scripted_devices, ScriptedDeviceProfile,
 };
+use od_host::sec2_client::{parse_encryption_key_hex, Sec2AsyncTransport, SEC2_H2D_OVERHEAD};
 use od_host::update::{
     AsyncClock, AsyncTransport, CompressionPolicy, Diff, Display, IndexedFrame, PartialRect,
     Region, Regions, UpdateError, UpdateKind, UpdateOptions, UpdateOutcome,
@@ -59,9 +60,9 @@ fn main() -> ExitCode {
             eprintln!(
                 "usage:\n  \
                  od scan [--transport scripted|ble|tcp] [--timeout-ms <N>] [--adapter <ID>] [--jsonl]\n  \
-                 od info --device <ID> [--transport scripted|ble|tcp] [--timeout-ms <N>] [--adapter <ID>] [--mtu <N>] [--jsonl]\n  \
+                 od info --device <ID> [--transport scripted|ble|tcp] [--timeout-ms <N>] [--adapter <ID>] [--mtu <N>] [--encryption-key <HEX32>] [--jsonl]\n  \
                  od upload --device <ID> <FIXTURE|IMAGE_PATH|pattern:checker|pattern:stripes|pattern:bars|pattern:solid|pattern:orientation> \
-                  [--transport scripted|ble|tcp] [--adapter <ID>] [--mtu <N>] \
+                  [--transport scripted|ble|tcp] [--adapter <ID>] [--mtu <N>] [--encryption-key <HEX32>] \
                   [--refresh-mode full|fast|partial] [--before <FIXTURE>] [--region x,y,w,h]... \
                   [--seed <FIXTURE>] [--establish-baseline] [--compression auto|prefer|none] \
                   [--dither <MODE>] [--palette <PATH|NAME>] [--fit cover|contain|stretch] [--refine] \
@@ -77,6 +78,16 @@ fn main() -> ExitCode {
         }
     };
     ExitCode::from(code)
+}
+
+pub(crate) fn resolve_encryption_key(cli_hex: Option<&str>) -> Result<Option<[u8; 16]>, String> {
+    if let Some(hex) = cli_hex {
+        return parse_encryption_key_hex(hex).map(Some);
+    }
+    match env::var("OD_ENCRYPTION_KEY") {
+        Ok(val) if !val.trim().is_empty() => parse_encryption_key_hex(&val).map(Some),
+        _ => Ok(None),
+    }
 }
 
 fn parse_transport(val: &str) -> Result<TransportBackend, String> {
@@ -262,6 +273,7 @@ fn run_info(args: &[String]) -> u8 {
     let mut timeout_ms: Option<u64> = None;
     let mut adapter: Option<String> = None;
     let mut mtu: Option<usize> = None;
+    let mut encryption_key_arg: Option<String> = None;
     let mut jsonl = false;
     let mut i = 0;
     while i < args.len() {
@@ -332,6 +344,14 @@ fn run_info(args: &[String]) -> u8 {
                 }
                 i += 2;
             }
+            "--encryption-key" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("error: --encryption-key requires a 32-hex-char value");
+                    return EXIT_USAGE;
+                };
+                encryption_key_arg = Some(val.clone());
+                i += 2;
+            }
             "--jsonl" => {
                 jsonl = true;
                 i += 1;
@@ -350,6 +370,16 @@ fn run_info(args: &[String]) -> u8 {
             emit_cli_json_error("invalid_device", msg);
         }
         return EXIT_USAGE;
+    };
+    let encryption_key = match resolve_encryption_key(encryption_key_arg.as_deref()) {
+        Ok(k) => k,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            if jsonl {
+                emit_cli_json_error("invalid_encryption_key", &msg);
+            }
+            return EXIT_USAGE;
+        }
     };
 
     match transport {
@@ -386,6 +416,11 @@ fn run_info(args: &[String]) -> u8 {
             Ok((host, port)) => {
                 let ep = format!("{host}:{port}");
                 let max_payload = mtu.unwrap_or(LAN_MAX_PAYLOAD).min(LAN_MAX_PAYLOAD);
+                let effective_payload = if encryption_key.is_some() {
+                    max_payload.saturating_sub(SEC2_H2D_OVERHEAD).max(20)
+                } else {
+                    max_payload
+                };
                 let probe_ms = timeout_ms.unwrap_or(5_000);
                 let cfg = CoordinatorConfig {
                     connect_timeout_ms: probe_ms,
@@ -402,8 +437,8 @@ fn run_info(args: &[String]) -> u8 {
                                 port,
                             },
                             route_caps: RouteCapabilities {
-                                max_payload,
-                                supports_encryption: false,
+                                max_payload: effective_payload,
+                                supports_encryption: encryption_key.is_some(),
                                 ..RouteCapabilities::default()
                             },
                             display_name: Some(ep.clone()),
@@ -415,7 +450,9 @@ fn run_info(args: &[String]) -> u8 {
                     )
                     .expect("tcp discovery");
                 let mut clock = SystemAsyncClock::new();
-                let mut transport = TcpTransport::new(ep.clone(), clock.clone());
+                let raw_transport = TcpTransport::new(ep.clone(), clock.clone());
+                let mut transport =
+                    Sec2AsyncTransport::new(raw_transport, encryption_key, max_payload);
                 let mut auth = FakeAuthenticator::always_succeed(None);
                 match block_on_single(probe_device(
                     &mut coord,
@@ -451,6 +488,7 @@ fn run_info(args: &[String]) -> u8 {
             timeout_ms.unwrap_or(15_000),
             adapter.as_deref(),
             mtu.unwrap_or(244),
+            encryption_key,
             jsonl,
         ),
     }
@@ -480,6 +518,7 @@ struct UploadArgs {
     fixture: Option<String>,
     adapter: Option<String>,
     mtu: Option<usize>,
+    encryption_key: Option<[u8; 16]>,
     refresh_mode: UpdateKind,
     before: Option<String>,
     regions: Vec<PartialRect>,
@@ -509,6 +548,7 @@ fn parse_upload_args(args: &[String]) -> Result<UploadArgs, (u8, String)> {
         fixture: None,
         adapter: None,
         mtu: None,
+        encryption_key: None,
         refresh_mode: UpdateKind::Full,
         before: None,
         regions: Vec::new(),
@@ -566,6 +606,14 @@ fn parse_upload_args(args: &[String]) -> Result<UploadArgs, (u8, String)> {
                     return Err((EXIT_USAGE, "--mtu must be >= 20".into()));
                 }
                 parsed.mtu = Some(m);
+                i += 2;
+            }
+            "--encryption-key" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| (EXIT_USAGE, "--encryption-key requires a value".into()))?;
+                let key = parse_encryption_key_hex(val).map_err(|e| (EXIT_USAGE, e))?;
+                parsed.encryption_key = Some(key);
                 i += 2;
             }
             "--refresh-mode" => {
@@ -743,6 +791,9 @@ fn parse_upload_args(args: &[String]) -> Result<UploadArgs, (u8, String)> {
             EXIT_USAGE,
             "--before and --region are mutually exclusive".into(),
         ));
+    }
+    if parsed.encryption_key.is_none() {
+        parsed.encryption_key = resolve_encryption_key(None).map_err(|e| (EXIT_USAGE, e))?;
     }
     Ok(parsed)
 }
@@ -1038,6 +1089,11 @@ fn run_upload(args: &[String]) -> u8 {
             };
             let ep = format!("{host}:{port}");
             let max_payload = opts.mtu.unwrap_or(LAN_MAX_PAYLOAD).min(LAN_MAX_PAYLOAD);
+            let effective_payload = if opts.encryption_key.is_some() {
+                max_payload.saturating_sub(SEC2_H2D_OVERHEAD).max(20)
+            } else {
+                max_payload
+            };
             let cfg = CoordinatorConfig {
                 refresh_timeout_ms: opts.timeout_ms.unwrap_or(10_000),
                 upload_inactivity_timeout_ms: opts.timeout_ms.unwrap_or(10_000),
@@ -1056,8 +1112,8 @@ fn run_upload(args: &[String]) -> u8 {
                             port,
                         },
                         route_caps: RouteCapabilities {
-                            max_payload,
-                            supports_encryption: false,
+                            max_payload: effective_payload,
+                            supports_encryption: opts.encryption_key.is_some(),
                             ..RouteCapabilities::default()
                         },
                         display_name: Some(ep.clone()),
@@ -1069,7 +1125,9 @@ fn run_upload(args: &[String]) -> u8 {
                 )
                 .expect("tcp discovery");
             let mut clock = SystemAsyncClock::new();
-            let mut transport = TcpTransport::new(ep, clock.clone());
+            let raw_transport = TcpTransport::new(ep, clock.clone());
+            let mut transport =
+                Sec2AsyncTransport::new(raw_transport.clone(), opts.encryption_key, max_payload);
             let mut auth = FakeAuthenticator::always_succeed(None);
             let snap = match block_on_single(probe_device(
                 &mut coord,
@@ -1124,14 +1182,14 @@ fn run_upload(args: &[String]) -> u8 {
                 CallerId::new("od-cli"),
                 coord,
                 FakeAuthenticator::always_succeed(None),
-                transport.clone(),
+                transport,
                 clock,
             );
             block_on_pair(driver.run(), async {
                 run_upload_session(
                     &display,
-                    || transport.metrics_snapshot(),
-                    || transport.reset_attempt_metrics(),
+                    || raw_transport.metrics_snapshot(),
+                    || raw_transport.reset_attempt_metrics(),
                     clock_kind,
                     &opts,
                     &device_id,
@@ -2011,10 +2069,11 @@ fn run_info_ble(
     timeout_ms: u64,
     adapter: Option<&str>,
     max_payload: usize,
+    encryption_key: Option<[u8; 16]>,
     jsonl: bool,
 ) -> u8 {
     let mut clock = SystemAsyncClock::new();
-    let mut transport = match od_host::ble::btleplug_backend::BtleplugTransport::new(
+    let raw_transport = match od_host::ble::btleplug_backend::BtleplugTransport::new(
         device_id,
         adapter.map(str::to_string),
         timeout_ms,
@@ -2030,8 +2089,14 @@ fn run_info_ble(
             return EXIT_RUNTIME;
         }
     };
-    let _ble_guard = BleDisconnectGuard(transport.clone());
-    let effective_payload = transport.max_payload();
+    let _ble_guard = BleDisconnectGuard(raw_transport.clone());
+    let raw_payload = raw_transport.max_payload();
+    let effective_payload = if encryption_key.is_some() {
+        raw_payload.saturating_sub(SEC2_H2D_OVERHEAD).max(20)
+    } else {
+        raw_payload
+    };
+    let mut transport = Sec2AsyncTransport::new(raw_transport.clone(), encryption_key, raw_payload);
     let cfg = CoordinatorConfig {
         connect_timeout_ms: timeout_ms,
         write_timeout_ms: timeout_ms.min(10_000),
@@ -2069,12 +2134,12 @@ fn run_info_ble(
         true,
     )) {
         Ok(snap) => {
-            transport.disconnect_blocking();
+            raw_transport.disconnect_blocking();
             emit_snapshot_info("ble", device_id, effective_payload, &snap, jsonl);
             EXIT_OK
         }
         Err(msg) => {
-            transport.disconnect_blocking();
+            raw_transport.disconnect_blocking();
             eprintln!("error: {msg}");
             if jsonl {
                 emit_cli_json_error("probe_failed", &msg);
@@ -2090,6 +2155,7 @@ fn run_info_ble(
     _timeout_ms: u64,
     _adapter: Option<&str>,
     _max_payload: usize,
+    _encryption_key: Option<[u8; 16]>,
     jsonl: bool,
 ) -> u8 {
     let msg = "BLE transport requires building od with --features ble-btleplug";
@@ -2112,7 +2178,7 @@ fn run_upload_ble(
     let mut clock = SystemAsyncClock::new();
     let timeout_ms = opts.timeout_ms.unwrap_or(30_000);
     let max_payload = opts.mtu.unwrap_or(244);
-    let mut transport = match od_host::ble::btleplug_backend::BtleplugTransport::new(
+    let raw_transport = match od_host::ble::btleplug_backend::BtleplugTransport::new(
         device_id,
         opts.adapter.clone(),
         timeout_ms,
@@ -2138,8 +2204,15 @@ fn run_upload_ble(
             return EXIT_RUNTIME;
         }
     };
-    let _ble_guard = BleDisconnectGuard(transport.clone());
-    let effective_payload = transport.max_payload();
+    let _ble_guard = BleDisconnectGuard(raw_transport.clone());
+    let raw_payload = raw_transport.max_payload();
+    let effective_payload = if opts.encryption_key.is_some() {
+        raw_payload.saturating_sub(SEC2_H2D_OVERHEAD).max(20)
+    } else {
+        raw_payload
+    };
+    let mut transport =
+        Sec2AsyncTransport::new(raw_transport.clone(), opts.encryption_key, raw_payload);
     let cfg = CoordinatorConfig {
         connect_timeout_ms: timeout_ms,
         refresh_timeout_ms: timeout_ms,
@@ -2183,7 +2256,7 @@ fn run_upload_ble(
     )) {
         Ok(s) => s,
         Err(msg) => {
-            transport.disconnect_blocking();
+            raw_transport.disconnect_blocking();
             eprintln!("error: {msg}");
             if opts.jsonl {
                 let r = UploadAttemptReport::from_pre_error(
@@ -2205,7 +2278,7 @@ fn run_upload_ble(
         match resolve_upload_frame(fixture_name, named_frame, &snap, opts) {
             Ok(f) => f,
             Err(msg) => {
-                transport.disconnect_blocking();
+                raw_transport.disconnect_blocking();
                 eprintln!("error: {msg}");
                 if opts.jsonl {
                     let r = UploadAttemptReport::from_pre_error(
@@ -2224,20 +2297,20 @@ fn run_upload_ble(
             }
         };
 
-    transport.reset_attempt_metrics();
+    raw_transport.reset_attempt_metrics();
     let (display, driver) = Display::new(
         dev,
         CallerId::new("od-cli"),
         coord,
         FakeAuthenticator::always_succeed(None),
-        transport.clone(),
+        transport,
         clock,
     );
     let code = block_on_pair(driver.run(), async {
         run_upload_session(
             &display,
-            || transport.metrics_snapshot(),
-            || transport.reset_attempt_metrics(),
+            || raw_transport.metrics_snapshot(),
+            || raw_transport.reset_attempt_metrics(),
             ClockKind::Hardware,
             opts,
             device_id,
@@ -2249,7 +2322,7 @@ fn run_upload_ble(
         )
         .await
     });
-    transport.disconnect_blocking();
+    raw_transport.disconnect_blocking();
     code
 }
 

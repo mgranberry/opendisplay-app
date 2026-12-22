@@ -17,6 +17,7 @@ use od_host::coordinator::types::{
 use od_host::coordinator::Coordinator;
 use od_host::lan::{SystemAsyncClock, TcpTransport, LAN_MAX_PAYLOAD};
 use od_host::report::TransportBackend;
+use od_host::sec2_client::{parse_encryption_key_hex, Sec2AsyncTransport, SEC2_H2D_OVERHEAD};
 use od_host::update::{AsyncClock, AsyncTransport};
 use od_proto::config::{config_crc, ConfigWriter, FlexEnvelope, PacketReader};
 use od_proto::generated::tlv_schema::{ConfigField, CONFIG_FIELDS};
@@ -25,8 +26,8 @@ use od_proto::generated::tlv_schema::{ConfigField, CONFIG_FIELDS};
 mod config_json;
 
 use super::{
-    block_on_single, parse_tcp_endpoint, parse_transport, select2, Select2, EXIT_OK, EXIT_RUNTIME,
-    EXIT_USAGE,
+    block_on_single, parse_tcp_endpoint, parse_transport, resolve_encryption_key, select2, Select2,
+    EXIT_OK, EXIT_RUNTIME, EXIT_USAGE,
 };
 
 const DEFAULT_CONFIG_TIMEOUT_MS: u64 = 60_000;
@@ -39,7 +40,7 @@ pub(super) fn usage() -> &'static str {
     "  od config read  --device <ID> [--json] [--out <FILE>]\n  \
      od config set   --device <ID> [--yes] [--backup <FILE>] <packet[N].field=value>...\n  \
      od config write --device <ID> [--yes] [--backup <FILE>] <FILE.bin|FILE.json>\n  \
-     (config options: [--transport ble|tcp] [--timeout-ms <N>] [--adapter <ID>] [--mtu <N>])"
+     (config options: [--transport ble|tcp] [--timeout-ms <N>] [--adapter <ID>] [--mtu <N>] [--encryption-key <HEX32>])"
 }
 
 struct ConfigArgs {
@@ -48,6 +49,7 @@ struct ConfigArgs {
     timeout_ms: u64,
     adapter: Option<String>,
     mtu: Option<usize>,
+    encryption_key: Option<[u8; 16]>,
     out: Option<String>,
     backup: Option<String>,
     yes: bool,
@@ -62,6 +64,7 @@ fn parse_args(args: &[String]) -> Result<ConfigArgs, String> {
         timeout_ms: DEFAULT_CONFIG_TIMEOUT_MS,
         adapter: None,
         mtu: None,
+        encryption_key: None,
         out: None,
         backup: None,
         yes: false,
@@ -98,6 +101,9 @@ fn parse_args(args: &[String]) -> Result<ConfigArgs, String> {
                         .ok_or_else(|| format!("invalid --mtu '{v}'"))?,
                 );
             }
+            "--encryption-key" => {
+                parsed.encryption_key = Some(parse_encryption_key_hex(&value()?)?)
+            }
             "--out" => parsed.out = Some(value()?),
             "--backup" => parsed.backup = Some(value()?),
             "--yes" => parsed.yes = true,
@@ -109,6 +115,9 @@ fn parse_args(args: &[String]) -> Result<ConfigArgs, String> {
     }
     if parsed.device.is_empty() {
         return Err("--device <ID> is required".into());
+    }
+    if parsed.encryption_key.is_none() {
+        parsed.encryption_key = resolve_encryption_key(None)?;
     }
     Ok(parsed)
 }
@@ -502,16 +511,22 @@ fn run_job_tcp(args: &ConfigArgs, spec: JobSpec) -> Result<JobResult, (u8, Strin
     let (host, port) = parse_tcp_endpoint(&args.device).map_err(usage_err)?;
     let ep = format!("{host}:{port}");
     let max_payload = args.mtu.unwrap_or(LAN_MAX_PAYLOAD).min(LAN_MAX_PAYLOAD);
+    let effective_payload = if args.encryption_key.is_some() {
+        max_payload.saturating_sub(SEC2_H2D_OVERHEAD).max(20)
+    } else {
+        max_payload
+    };
     let mut coord = new_coordinator(args.timeout_ms);
     let dev = ingest(
         &mut coord,
         RouteKind::Lan { host, port },
-        max_payload,
-        false,
+        effective_payload,
+        args.encryption_key.is_some(),
         &ep,
     )?;
     let mut clock = SystemAsyncClock::new();
-    let mut transport = TcpTransport::new(ep, clock.clone());
+    let raw_transport = TcpTransport::new(ep, clock.clone());
+    let mut transport = Sec2AsyncTransport::new(raw_transport, args.encryption_key, max_payload);
     block_on_single(drive_job(&mut coord, dev, &mut transport, &mut clock, spec)).map_err(runtime)
 }
 
@@ -519,7 +534,7 @@ fn run_job_tcp(args: &ConfigArgs, spec: JobSpec) -> Result<JobResult, (u8, Strin
 fn run_job_ble(args: &ConfigArgs, spec: JobSpec) -> Result<JobResult, (u8, String)> {
     use od_host::ble::btleplug_backend::BtleplugTransport;
     let mut clock = SystemAsyncClock::new();
-    let mut transport = BtleplugTransport::new(
+    let raw_transport = BtleplugTransport::new(
         &args.device,
         args.adapter.clone(),
         args.timeout_ms,
@@ -527,7 +542,15 @@ fn run_job_ble(args: &ConfigArgs, spec: JobSpec) -> Result<JobResult, (u8, Strin
         clock.clone(),
     )
     .map_err(runtime)?;
-    let _guard = super::BleDisconnectGuard(transport.clone());
+    let _guard = super::BleDisconnectGuard(raw_transport.clone());
+    let raw_payload = raw_transport.max_payload();
+    let effective_payload = if args.encryption_key.is_some() {
+        raw_payload.saturating_sub(SEC2_H2D_OVERHEAD).max(20)
+    } else {
+        raw_payload
+    };
+    let mut transport =
+        Sec2AsyncTransport::new(raw_transport.clone(), args.encryption_key, raw_payload);
     let mut coord = new_coordinator(args.timeout_ms);
     let dev = ingest(
         &mut coord,
@@ -535,12 +558,12 @@ fn run_job_ble(args: &ConfigArgs, spec: JobSpec) -> Result<JobResult, (u8, Strin
             peripheral_id: args.device.clone(),
             address: None,
         },
-        transport.max_payload(),
+        effective_payload,
         true,
         &args.device,
     )?;
     let out = block_on_single(drive_job(&mut coord, dev, &mut transport, &mut clock, spec));
-    transport.disconnect_blocking();
+    raw_transport.disconnect_blocking();
     out.map_err(runtime)
 }
 
