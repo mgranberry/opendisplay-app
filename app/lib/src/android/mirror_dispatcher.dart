@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import '../ble/universal_ble_adapter.dart';
 import '../mock/studio_mocks.dart';
 import 'mirror_rules.dart';
+import 'mirror_source_renderer.dart';
 import 'notification_mirror_bridge.dart';
 import 'widget_layout_composer.dart';
 
@@ -302,97 +303,25 @@ class MirrorDispatcher {
             liveRule.privacyFilter,
           );
 
-          Uint8List? png;
-          var layoutIncludedNotifications = false;
-
+          final SourceRenderOutcome renderOutcome;
           if (liveRule.kind == MirrorRuleKind.notification &&
               policyAtStart.notificationsEnabled) {
-            final match = CapturedNotification.selectBestForPackage(
-              capturedNotifs,
-              liveRule.sourceId,
-            );
-            if (match == null) {
-              skipped++;
-              final c = activeClaim;
-              activeClaim = null;
-              await resolveNoSend(liveRule.id, c);
-              continue;
-            }
-            // Never fall back to a mismatched picture-only card when a custom
-            // RemoteViews (e.g., Dexcom G7) temporarily failed to inflate.
-            if (effectivePrivacy == MirrorPrivacyFilter.full &&
-                match.expectsRemoteView &&
-                !match.hasRemoteView) {
-              if (match.remoteViewRecaptureExhausted) {
-                debugPrint(
-                  '[mirror] rule=${liveRule.id} target=$targetKey skipped: RemoteViews recapture exhausted',
-                );
-                final c = activeClaim;
-                activeClaim = null;
-                await resolveNoSend(liveRule.id, c);
-              } else {
-                debugPrint(
-                  '[mirror] rule=${liveRule.id} target=$targetKey deferred: waiting for RemoteViews',
-                );
-                if (activeClaim != null) {
-                  await ruleStore.completeClaimDeferred(
-                    activeClaim.attemptId,
-                    retryDelayMs: 5000,
-                  );
-                  activeClaim = null;
-                }
-                invalidFrameDeferred = true;
-              }
-              skipped++;
-              continue;
-            }
-            NotificationAssets? assets;
-            if (effectivePrivacy == MirrorPrivacyFilter.full &&
-                (match.hasVisuals || match.hasLargeIcon)) {
-              assets = await getNotificationAssets(match.key);
-              // Capture-race guard: if metadata promised a RemoteView but the
-              // asset disappeared/replaced before lookup, defer rather than
-              // silently sending a text fallback.
-              if (match.hasRemoteView &&
-                  (assets == null || assets.remoteViewPng == null)) {
-                debugPrint(
-                  '[mirror] rule=${liveRule.id} target=$targetKey deferred: remoteView asset missing on lookup',
-                );
-                if (activeClaim != null) {
-                  await ruleStore.completeClaimDeferred(
-                    activeClaim.attemptId,
-                    retryDelayMs: 5000,
-                  );
-                  activeClaim = null;
-                }
-                invalidFrameDeferred = true;
-                skipped++;
-                continue;
-              }
-            }
-            png = await renderNotificationCardPng(
-              match,
+            renderOutcome = await renderNotificationRuleSource(
+              rule: liveRule,
+              capturedNotifs: capturedNotifs,
+              effectivePrivacy: effectivePrivacy,
               width: width,
               height: height,
-              privacyFilter: effectivePrivacy,
-              assets: assets,
+              getNotificationAssets: getNotificationAssets,
             );
           } else if (liveRule.kind == MirrorRuleKind.widget &&
               policyAtStart.widgetsEnabled) {
-            final appWidgetId = int.tryParse(liveRule.sourceId);
-            if (appWidgetId == null) {
-              skipped++;
-              final c = activeClaim;
-              activeClaim = null;
-              await resolveNoSend(liveRule.id, c);
-              continue;
-            }
-            png = await captureWidgetSnapshot(
-              appWidgetId: appWidgetId,
+            renderOutcome = await renderWidgetRuleSource(
+              rule: liveRule,
               width: width,
               height: height,
-              scaleFactor: 1.0,
               targetDensity: metrics.effectiveDensity,
+              captureWidgetSnapshot: captureWidgetSnapshot,
             );
           } else if (liveRule.kind == MirrorRuleKind.layout &&
               policyAtStart.widgetsEnabled) {
@@ -403,120 +332,63 @@ class MirrorDispatcher {
                       ? WidgetLayoutBoard.fromJson(activeClaim.boardJson!)
                       : null)
                 : layoutStore.boardForId(liveRule.sourceId);
-            if (board == null || board.items.isEmpty) {
-              // Never fall back to another board if the configured one is missing.
+            renderOutcome = await renderLayoutRuleSource(
+              board: board,
+              policyAtStart: policyAtStart,
+              capturedNotifs: capturedNotifs,
+              width: width,
+              height: height,
+              targetDensity: metrics.effectiveDensity,
+              combinePrivacy: mostRestrictivePrivacy,
+              getNotificationAssets: getNotificationAssets,
+              captureWidgetSnapshot: captureWidgetSnapshot,
+            );
+          } else {
+            renderOutcome = const SourceRenderUnchanged(
+              reason: 'source disabled by policy',
+            );
+          }
+
+          final Uint8List png;
+          final bool layoutIncludedNotifications;
+          switch (renderOutcome) {
+            case SourceRenderReady(
+              png: final renderedPng,
+              :final includedNotifications,
+            ):
+              png = renderedPng;
+              layoutIncludedNotifications =
+                  liveRule.kind == MirrorRuleKind.layout &&
+                  includedNotifications;
+            case SourceRenderUnchanged():
               skipped++;
               final c = activeClaim;
               activeClaim = null;
               await resolveNoSend(liveRule.id, c);
               continue;
-            }
-            final itemPngs = <String, Uint8List>{};
-            var transientLayoutTileFailure = false;
-            var exhaustedLayoutTileFailure = false;
-            for (final item in board.items) {
-              final rect = item.pixelRect(width, height);
-              if (item.kind == LayoutItemKind.widget) {
-                final wid = int.tryParse(item.sourceId);
-                if (wid == null) continue;
-                final snap = await captureWidgetSnapshot(
-                  appWidgetId: wid,
-                  width: rect.width,
-                  height: rect.height,
-                  scaleFactor: item.scaleFactor,
-                  targetDensity: metrics.effectiveDensity,
-                );
-                if (snap != null && snap.isNotEmpty) {
-                  itemPngs[item.id] = snap;
-                } else {
-                  transientLayoutTileFailure = true;
-                }
-              } else if (policyAtStart.notificationsEnabled) {
-                final match = CapturedNotification.selectBestForPackage(
-                  capturedNotifs,
-                  item.sourceId,
-                );
-                if (match == null) continue;
-                final itemPrivacy = mostRestrictivePrivacy(
-                  policyAtStart.privacyFilter,
-                  item.privacyFilter,
-                );
-                if (itemPrivacy == MirrorPrivacyFilter.full &&
-                    match.expectsRemoteView &&
-                    !match.hasRemoteView) {
-                  if (match.remoteViewRecaptureExhausted) {
-                    exhaustedLayoutTileFailure = true;
-                  } else {
-                    transientLayoutTileFailure = true;
-                  }
-                  continue;
-                }
-                NotificationAssets? assets;
-                if (itemPrivacy == MirrorPrivacyFilter.full &&
-                    (match.hasVisuals || match.hasLargeIcon)) {
-                  assets = await getNotificationAssets(match.key);
-                  if (match.hasRemoteView &&
-                      (assets == null || assets.remoteViewPng == null)) {
-                    transientLayoutTileFailure = true;
-                    continue;
-                  }
-                }
-                itemPngs[item.id] = await renderNotificationCardPng(
-                  match,
-                  width: rect.width,
-                  height: rect.height,
-                  privacyFilter: itemPrivacy,
-                  assets: assets,
-                );
-                layoutIncludedNotifications = true;
-              }
-            }
-            if (exhaustedLayoutTileFailure) {
+            case SourceRenderExhausted(:final reason):
               debugPrint(
-                '[mirror] rule=${liveRule.id} target=$targetKey skipped: layout tile RemoteViews recapture exhausted',
+                '[mirror] rule=${liveRule.id} target=$targetKey skipped: $reason',
               );
               final c = activeClaim;
               activeClaim = null;
               await resolveNoSend(liveRule.id, c);
               skipped++;
               continue;
-            }
-            if (transientLayoutTileFailure) {
+            case SourceRenderTemporarilyUnavailable(:final reason, :final retryDelayMs):
               debugPrint(
-                '[mirror] rule=${liveRule.id} target=$targetKey deferred: layout tile asset unavailable',
+                '[mirror] rule=${liveRule.id} target=$targetKey deferred: $reason',
               );
               if (activeClaim != null) {
                 await ruleStore.completeClaimDeferred(
                   activeClaim.attemptId,
-                  retryDelayMs: 5000,
+                  retryDelayMs: retryDelayMs,
                 );
                 activeClaim = null;
               }
               invalidFrameDeferred = true;
               skipped++;
               continue;
-            }
-            if (itemPngs.isEmpty) {
-              skipped++;
-              final c = activeClaim;
-              activeClaim = null;
-              await resolveNoSend(liveRule.id, c);
-              continue;
-            }
-            png = await composeLayoutPng(
-              board,
-              width: width,
-              height: height,
-              itemPngs: itemPngs,
-            );
-          }
-
-          if (png == null || png.isEmpty) {
-            skipped++;
-            final c = activeClaim;
-            activeClaim = null;
-            await resolveNoSend(liveRule.id, c);
-            continue;
           }
 
           final effectiveRefreshMode = liveRule.effectiveRefreshModeFor(
