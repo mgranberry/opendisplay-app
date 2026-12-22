@@ -40,6 +40,7 @@ class BleDiscoveryScanner {
       VerifiedRouteBinding? route,
     })?
     onVerifiedAliasDiscovered,
+    void Function(LanEndpoint endpoint)? onLanEndpointDiscovered,
   }) : _driver = driver,
        _registry = registry,
        _clock = clock,
@@ -54,7 +55,8 @@ class BleDiscoveryScanner {
        _probeTagByKey = probeTagByKey,
        _onStatusChanged = onStatusChanged,
        _onObservationsChanged = onObservationsChanged,
-       _onVerifiedAliasDiscovered = onVerifiedAliasDiscovered;
+       _onVerifiedAliasDiscovered = onVerifiedAliasDiscovered,
+       _onLanEndpointDiscovered = onLanEndpointDiscovered;
 
   static const int maxScansPer30s = 5;
 
@@ -80,6 +82,7 @@ class BleDiscoveryScanner {
     VerifiedRouteBinding? route,
   })?
   _onVerifiedAliasDiscovered;
+  final void Function(LanEndpoint endpoint)? _onLanEndpointDiscovered;
 
   BigInt? _scanGeneration;
   final List<DateTime> _recentScanStarts = [];
@@ -234,8 +237,10 @@ class BleDiscoveryScanner {
           item.host,
           item.port,
           supportsUdp: item.supportsUdp,
+          linkClass: parseLanLinkClass(item.linkClass),
         );
         if (endpoint == null) continue;
+        _onLanEndpointDiscovered?.call(endpoint);
         final hardwareId = normalizeHardwareMac(item.mac);
         final recorded = _registry.recordLanObservation(
           lanGeneration: lanGen,

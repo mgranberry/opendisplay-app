@@ -10,8 +10,8 @@ pub mod udp;
 #[cfg(not(target_arch = "wasm32"))]
 pub use discovery::{discover_mdns_once, discover_mdns_udp_once};
 pub use discovery::{
-    parse_lan_service_record, validate_lan_records, LanDiscoveryError, LanServiceRecord,
-    MDNS_SERVICE_FQDN, MDNS_UDP_SERVICE_FQDN, OD_LAN_UDP_SERVICE,
+    parse_lan_service_record, validate_lan_records, LanDiscoveryError, LanLinkClass,
+    LanServiceRecord, MDNS_SERVICE_FQDN, MDNS_UDP_SERVICE_FQDN, OD_LAN_UDP_SERVICE,
 };
 pub use framing::{
     encode_lan_frame, LanFrameDecoder, LanFrameError, LAN_HEADER_LEN, LAN_MAX_FRAME,

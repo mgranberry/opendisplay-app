@@ -81,7 +81,7 @@ class DisplayCardViewCallbacks {
       isSelected: isSelected,
       isClaimed: ble.isClaimed(tag.deviceKey),
       isHeard: ble.isHeard(tag.deviceKey),
-      isLan: ble.isLanDevice(tag.deviceKey),
+      isLan: ble.isLanReachable(tag.deviceKey),
       isProbing: isProbingThis,
       isUploadingThis: isUploadingThis,
       anyUploading: isUploadingThis,

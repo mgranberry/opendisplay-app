@@ -4,6 +4,7 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 
 import '../android/companion_device_bridge.dart';
+import '../ble/discovery_observation_table.dart';
 
 /// Immutable snapshot of Android CompanionDeviceManager association state for
 /// one BLE display target (`OD-161` Item 10).
@@ -67,9 +68,18 @@ class CompanionAssociationController extends ChangeNotifier {
 
   CompanionAssociationState get state => _state;
 
-  String get _normalizedBleMac => _deviceKey
-      .replaceFirst(RegExp(r'^ble:', caseSensitive: false), '')
-      .toUpperCase();
+  String get _normalizedBleMac =>
+      normalizeHardwareMac(_deviceKey) ??
+      _deviceKey
+          .replaceFirst(RegExp(r'^(ble|lan):', caseSensitive: false), '')
+          .toUpperCase();
+
+  /// Returns `true` when this target has BLE capability suitable for Android
+  /// CompanionDeviceManager management (`OD-183`): always true for BLE targets
+  /// and for dual-route LAN targets carrying a hardware MAC (`lan:<MAC>`),
+  /// while excluding IP-only manual LAN endpoints (`lan:<ip>:<port>`).
+  bool get _supportsBleCompanion =>
+      !_isLan || normalizeHardwareMac(_deviceKey) != null;
 
   void updateTarget({required String deviceKey, required bool isLan}) {
     if (_disposed) return;
@@ -77,7 +87,7 @@ class CompanionAssociationController extends ChangeNotifier {
     _deviceKey = deviceKey;
     _isLan = isLan;
     _generation += 1;
-    if (isLan) {
+    if (!_supportsBleCompanion) {
       _state = const CompanionAssociationState();
       notifyListeners();
       return;
@@ -90,7 +100,7 @@ class CompanionAssociationController extends ChangeNotifier {
   }
 
   Future<void> refresh() async {
-    if (_disposed || _isLan) return;
+    if (_disposed || !_supportsBleCompanion) return;
     final gen = ++_generation;
     final mac = _normalizedBleMac;
     final supported = await _isSupported();
@@ -109,7 +119,12 @@ class CompanionAssociationController extends ChangeNotifier {
   }
 
   Future<void> toggle() async {
-    if (_disposed || _state.busy || !_state.supported || _isLan) return;
+    if (_disposed ||
+        _state.busy ||
+        !_state.supported ||
+        !_supportsBleCompanion) {
+      return;
+    }
     final mac = _normalizedBleMac;
     final wasAssociated = _state.associated;
     _state = CompanionAssociationState(

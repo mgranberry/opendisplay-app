@@ -109,7 +109,10 @@ class TransportTargetBinding {
     required this.profileRevision,
     required this.bindingRevision,
     this.bleAddress,
+    this.bleReachable = false,
+    this.bleRssi,
     this.lanEndpoint,
+    this.lanReachable = false,
     this.conflictReason,
   });
 
@@ -120,7 +123,10 @@ class TransportTargetBinding {
   final int profileRevision;
   final int bindingRevision;
   final String? bleAddress;
+  final bool bleReachable;
+  final int? bleRssi;
   final LanEndpoint? lanEndpoint;
+  final bool lanReachable;
   final String? conflictReason;
 
   bool get isBlockedByIdentity =>
@@ -158,7 +164,7 @@ class TransportAttempt {
   final BigInt attemptId;
   final String requestedKey;
   final String canonicalTargetId;
-  final String routeKind;
+  String routeKind;
   final bool isProbe;
   final String? bleAddress;
   final LanEndpoint? lanEndpoint;
@@ -214,6 +220,7 @@ class TransportRunner {
     LanTransportAdapter lanAdapter = const RustLanTransportAdapter(),
     TransportOwnerFencingChannel? ownerFencingChannel,
     Duration? disconnectTimeoutOverride,
+    DateTime Function()? clock,
   }) : _driver = driver,
        _registry = registry,
        _simulated = simulated,
@@ -226,7 +233,16 @@ class TransportRunner {
        _lanAdapter = lanAdapter,
        _ownerFencingChannel =
            ownerFencingChannel ?? defaultTransportOwnerFencingChannel(),
-       _disconnectTimeoutOverride = disconnectTimeoutOverride;
+       _disconnectTimeoutOverride = disconnectTimeoutOverride,
+       _clock = clock ?? DateTime.now;
+
+  /// Strong-RSSI BLE threshold (`OD-183`): BLE at `>= -75 dBm` (~20–31 KB/s)
+  /// outranks Thread 6LoWPAN LAN (~2.6–5 KB/s), while Wi-Fi LAN outranks BLE.
+  static const int strongBleRssiThresholdDbm = -75;
+
+  /// Short in-memory cooldown applied after a pre-transfer LAN connect failure,
+  /// cleared immediately on the next mDNS LAN discovery (`OD-183`).
+  static const Duration lanFailureCooldown = Duration(seconds: 60);
 
   final BlePlatformDriver _driver;
   final DeviceRegistry _registry;
@@ -240,6 +256,8 @@ class TransportRunner {
   final LanTransportAdapter _lanAdapter;
   final TransportOwnerFencingChannel _ownerFencingChannel;
   final Duration? _disconnectTimeoutOverride;
+  final DateTime Function() _clock;
+  final Map<String, DateTime> _failedLanCooldowns = {};
 
   bool _bound = false;
   bool _closing = false;
@@ -358,28 +376,86 @@ class TransportRunner {
     _bound = true;
   }
 
+  static String _lanCooldownKey(LanEndpoint endpoint) =>
+      '${endpoint.host}:${endpoint.port}';
+
+  void markLanEndpointFailed(LanEndpoint endpoint) {
+    _failedLanCooldowns[_lanCooldownKey(endpoint)] = _clock().add(
+      lanFailureCooldown,
+    );
+  }
+
+  void clearLanCooldown(LanEndpoint endpoint) {
+    _failedLanCooldowns.remove(_lanCooldownKey(endpoint));
+  }
+
+  void clearAllLanCooldowns() {
+    _failedLanCooldowns.clear();
+  }
+
+  bool isLanEndpointInCooldown(LanEndpoint? endpoint) {
+    if (endpoint == null) return false;
+    final key = _lanCooldownKey(endpoint);
+    final until = _failedLanCooldowns[key];
+    if (until == null) return false;
+    if (!_clock().isBefore(until)) {
+      _failedLanCooldowns.remove(key);
+      return false;
+    }
+    return true;
+  }
+
   /// Resolves [keyOrTargetId] via OD-148 [DeviceRegistry] into a canonical target
-  /// binding with verified routes and revisions.
+  /// binding with verified routes, live reachability, and revisions (`OD-183`).
   TransportTargetBinding resolveBinding(String keyOrTargetId) {
     final resolution = _registry.resolveTarget(keyOrTargetId);
     final canonical = resolution.targetId ?? keyOrTargetId;
 
     String? bleAddress;
-    LanEndpoint? lanEndpoint = _pendingLanEndpointFor(keyOrTargetId);
+    var bleReachable = false;
+    int? bleRssi;
+
+    final pendingLan = _pendingLanEndpointFor(keyOrTargetId);
+    LanEndpoint? lanEndpoint = pendingLan;
+    var lanReachable = pendingLan != null;
 
     for (final route in resolution.routes) {
-      if (route.kind == RegistryRouteKind.ble && bleAddress == null) {
-        bleAddress = route.address;
+      if (route.kind == RegistryRouteKind.ble) {
+        if (bleAddress == null || (route.reachable && !bleReachable)) {
+          bleAddress = route.address;
+          bleReachable = route.reachable;
+          bleRssi = route.rssi ?? bleRssi;
+        } else if (route.reachable &&
+            route.rssi != null &&
+            (bleRssi == null || route.rssi! > bleRssi)) {
+          bleRssi = route.rssi;
+        }
       } else if ((route.kind == RegistryRouteKind.lan ||
               route.kind == RegistryRouteKind.manualLan) &&
-          lanEndpoint == null) {
-        lanEndpoint = route.lanEndpoint;
+          route.lanEndpoint != null) {
+        if (lanEndpoint == null || (route.reachable && !lanReachable)) {
+          lanEndpoint = route.lanEndpoint;
+          lanReachable = route.reachable;
+        } else if (route.reachable &&
+            lanReachable &&
+            lanEndpoint.isThreadLink &&
+            !route.lanEndpoint!.isThreadLink) {
+          // Prefer Wi-Fi LAN over Thread LAN when both are live.
+          lanEndpoint = route.lanEndpoint;
+        }
       }
     }
 
-    // Fallback for provisional/transient BLE keys not yet carrying verified routes.
-    if (bleAddress == null && !keyOrTargetId.startsWith('lan:')) {
-      bleAddress = keyOrTargetId;
+    // Fallback BLE address for provisional/transient BLE keys or `lan:<MAC>`
+    // dual-route keys carrying a verified hardware MAC (`OD-183`).
+    if (bleAddress == null) {
+      if (!keyOrTargetId.startsWith('lan:')) {
+        bleAddress = keyOrTargetId;
+      } else {
+        bleAddress = normalizeHardwareMac(
+          resolution.hardwareId ?? keyOrTargetId,
+        );
+      }
     }
 
     return TransportTargetBinding(
@@ -390,7 +466,10 @@ class TransportRunner {
       profileRevision: resolution.profileRevision,
       bindingRevision: resolution.bindingRevision,
       bleAddress: bleAddress,
+      bleReachable: bleReachable,
+      bleRssi: bleRssi,
       lanEndpoint: lanEndpoint,
+      lanReachable: lanReachable,
       conflictReason: resolution.conflictReason,
     );
   }
@@ -430,14 +509,23 @@ class TransportRunner {
   }
 
   /// Selects the concrete route kind (`'ble'` or `'lan'`) or returns a typed
-  /// error message if a forced route is unavailable.
+  /// error message if a forced route is unavailable (`OD-183`).
+  ///
+  /// Under [TransportRoutePreference.auto], reachable routes follow exact
+  /// priority:
+  ///   1. Wi-Fi LAN (`!isThreadLink`, not in failure cooldown)
+  ///   2. BLE with strong RSSI (`>= -75 dBm`)
+  ///   3. Thread LAN (`isThreadLink`, not in failure cooldown)
+  ///   4. BLE with weak/unknown RSSI
   ({String? routeKind, String? error}) _selectRoute(
     TransportTargetBinding binding,
     TransportRoutePreference preference,
   ) {
+    final hasBle = binding.bleAddress != null && binding.bleAddress!.isNotEmpty;
+    final hasLan = binding.lanEndpoint != null;
     switch (preference) {
       case TransportRoutePreference.ble:
-        if (binding.bleAddress == null || binding.bleAddress!.isEmpty) {
+        if (!hasBle) {
           return (
             routeKind: null,
             error:
@@ -446,7 +534,7 @@ class TransportRunner {
         }
         return (routeKind: 'ble', error: null);
       case TransportRoutePreference.lan:
-        if (binding.lanEndpoint == null) {
+        if (!hasLan) {
           return (
             routeKind: null,
             error:
@@ -455,17 +543,76 @@ class TransportRunner {
         }
         return (routeKind: 'lan', error: null);
       case TransportRoutePreference.auto:
-        if (binding.lanEndpoint != null) {
+        final lanCoolingDown = isLanEndpointInCooldown(binding.lanEndpoint);
+        final lanReachable = hasLan && binding.lanReachable && !lanCoolingDown;
+        final bleReachable = hasBle && binding.bleReachable;
+        final lanIsThread = hasLan && binding.lanEndpoint!.isThreadLink;
+        final bleStrong =
+            bleReachable &&
+            binding.bleRssi != null &&
+            binding.bleRssi! >= strongBleRssiThresholdDbm;
+
+        // 1. Reachable Wi-Fi LAN
+        if (lanReachable && !lanIsThread) {
           return (routeKind: 'lan', error: null);
         }
-        if (binding.bleAddress != null && binding.bleAddress!.isNotEmpty) {
+        // 2. Reachable BLE (good signal, >= -75 dBm)
+        if (bleStrong) {
           return (routeKind: 'ble', error: null);
+        }
+        // 3. Reachable Thread LAN
+        if (lanReachable && lanIsThread) {
+          return (routeKind: 'lan', error: null);
+        }
+        // 4. Reachable BLE (weak or unknown signal)
+        if (bleReachable) {
+          return (routeKind: 'ble', error: null);
+        }
+
+        // Neither route is currently heard (cold-launch / remembered offline):
+        // prefer non-cooled-down LAN if configured (with auto BLE fallback on
+        // connect failure), otherwise BLE, otherwise LAN even if cooled down.
+        if (hasLan && !lanCoolingDown) {
+          return (routeKind: 'lan', error: null);
+        }
+        if (hasBle) {
+          return (routeKind: 'ble', error: null);
+        }
+        if (hasLan) {
+          return (routeKind: 'lan', error: null);
         }
         return (
           routeKind: null,
           error: 'no reachable route for ${binding.canonicalTargetId}',
         );
     }
+  }
+
+  bool _canAutoFallbackFromLan(
+    TransportAttempt attempt,
+    TransportTargetBinding binding,
+    TransportRoutePreference preference, {
+    required bool lanTransferStarted,
+    String? errorMessage,
+  }) {
+    if (preference != TransportRoutePreference.auto) return false;
+    if (attempt.routeKind != 'lan') return false;
+    if (lanTransferStarted) return false;
+    if (_closing || attempt.cancelled || attempt.isRetiringOrRetired) {
+      return false;
+    }
+    if (binding.bleAddress == null || binding.bleAddress!.isEmpty) {
+      return false;
+    }
+    if (errorMessage != null) {
+      final lower = errorMessage.toLowerCase();
+      if (lower.contains('cancelled') ||
+          lower.contains('busy') ||
+          lower.contains('target_recovering')) {
+        return false;
+      }
+    }
+    return true;
   }
 
   /// Executes a single probe attempt under the unified target lease and
@@ -560,14 +707,48 @@ class TransportRunner {
 
       _acquireLeaseOrThrow(attempt, jobId);
 
-      final cfg = routeKind == 'lan'
-          ? await _runLanProbe(attempt, jobId)
-          : await _runWithBleLink(
-              attempt,
-              jobId,
-              binding,
-              (link) => link.probe(jobId: jobId),
-            );
+      final frb_ble.ProbedDisplayConfig cfg;
+      if (routeKind == 'lan') {
+        frb_ble.ProbedDisplayConfig? lanCfg;
+        Object? lanErr;
+        try {
+          lanCfg = await _runLanProbe(attempt, jobId);
+        } catch (err) {
+          lanErr = err;
+        }
+        if (lanCfg != null) {
+          cfg = lanCfg;
+        } else if (_canAutoFallbackFromLan(
+          attempt,
+          binding,
+          routePreference,
+          lanTransferStarted: false,
+          errorMessage: lanErr?.toString(),
+        )) {
+          if (binding.lanEndpoint != null) {
+            markLanEndpointFailed(binding.lanEndpoint!);
+          }
+          _checkAttemptAlive(attempt);
+          attempt.routeKind = 'ble';
+          await _stopScanBeforeBle();
+          _checkAttemptAlive(attempt);
+          cfg = await _runWithBleLink(
+            attempt,
+            jobId,
+            binding,
+            (link) => link.probe(jobId: jobId),
+          );
+        } else {
+          throw lanErr ?? StateError('LAN probe failed');
+        }
+      } else {
+        cfg = await _runWithBleLink(
+          attempt,
+          jobId,
+          binding,
+          (link) => link.probe(jobId: jobId),
+        );
+      }
 
       if (_closing || attempt.cancelled) return null;
       if (cfg.panelWidth > 0 && cfg.panelHeight > 0) {
@@ -836,34 +1017,10 @@ class TransportRunner {
           ? colorSchemeWire
           : knownScheme;
 
-      final frb_ble.TransferSessionReport report;
-      if (routeKind == 'lan') {
-        report = await _runLanUpload(
-          attempt,
-          binding,
-          frb_lan.LanUploadRequest(
-            jobId: jobId,
-            host: binding.lanEndpoint!.host,
-            port: binding.lanEndpoint!.port,
-            deviceKey: binding.canonicalTargetId,
-            encodedImage: encodedImage ?? Uint8List(0),
-            width: knownWidth,
-            height: knownHeight,
-            colorSchemeWire: effectiveWire,
-            driveMode: driveMode,
-            rotationDeg: rotationDeg,
-            fitMode: fitMode,
-            contrast: contrast,
-            autoContrast: autoContrast,
-            algorithm: algorithm,
-            refreshMode: refreshMode,
-            useUdp: binding.lanEndpoint!.supportsUdp,
-          ),
-        );
-      } else {
+      Future<frb_ble.TransferSessionReport> runBleUploadFallbackOrPrimary() async {
         final bleReq = frb_ble.BleUploadSessionRequest(
           jobId: jobId,
-          deviceKey: deviceKey,
+          deviceKey: binding.bleAddress ?? deviceKey,
           simulated: _simulated,
           fixtureName: null,
           width: knownWidth,
@@ -889,12 +1046,83 @@ class TransportRunner {
           }
           _checkAttemptAlive(attempt);
         }
-        report = await _runWithBleLink(
+        return _runWithBleLink(
           attempt,
           jobId,
           binding,
           (link) => link.runUpload(req: bleReq),
         );
+      }
+
+      final frb_ble.TransferSessionReport report;
+      if (routeKind == 'lan') {
+        final allowFallback = _canAutoFallbackFromLan(
+          attempt,
+          binding,
+          routePreference,
+          lanTransferStarted: false,
+        );
+        final lanOutcome = await _runLanUpload(
+          attempt,
+          binding,
+          frb_lan.LanUploadRequest(
+            jobId: jobId,
+            host: binding.lanEndpoint!.host,
+            port: binding.lanEndpoint!.port,
+            deviceKey: binding.canonicalTargetId,
+            encodedImage: encodedImage ?? Uint8List(0),
+            width: knownWidth,
+            height: knownHeight,
+            colorSchemeWire: effectiveWire,
+            driveMode: driveMode,
+            rotationDeg: rotationDeg,
+            fitMode: fitMode,
+            contrast: contrast,
+            autoContrast: autoContrast,
+            algorithm: algorithm,
+            refreshMode: refreshMode,
+            useUdp: binding.lanEndpoint!.supportsUdp,
+          ),
+          suppressPreTransferErrorProgress: allowFallback,
+        );
+        final lanFailedPreTransfer =
+            !lanOutcome.transferStarted &&
+            (lanOutcome.error != null ||
+                (lanOutcome.report != null &&
+                    lanOutcome.report!.outcome == 'error'));
+        if (lanFailedPreTransfer &&
+            _canAutoFallbackFromLan(
+              attempt,
+              binding,
+              routePreference,
+              lanTransferStarted: lanOutcome.transferStarted,
+              errorMessage:
+                  lanOutcome.error?.toString() ?? lanOutcome.report?.error,
+            )) {
+          markLanEndpointFailed(binding.lanEndpoint!);
+          _checkAttemptAlive(attempt);
+          attempt.routeKind = 'ble';
+          _lastUploadTransport = 'ble';
+          _emitSyntheticProgress(
+            attempt,
+            binding,
+            jobId: jobId,
+            stage: 'connecting',
+            fraction: 0.08,
+            panelWidth: knownWidth,
+            panelHeight: knownHeight,
+            colorSchemeWire: effectiveWire,
+          );
+          await _stopScanBeforeBle();
+          _checkAttemptAlive(attempt);
+          report = await runBleUploadFallbackOrPrimary();
+        } else if (lanOutcome.error != null) {
+          throw lanOutcome.error!;
+        } else {
+          report = lanOutcome.report!;
+        }
+      } else {
+        report = await runBleUploadFallbackOrPrimary();
       }
 
       if (_closing) return null;
@@ -959,7 +1187,7 @@ class TransportRunner {
       }
       _lastError = report.error;
       debugPrint(
-        '${routeKind.toUpperCase()} upload ${report.outcome} ($deviceKey): '
+        '${attempt.routeKind.toUpperCase()} upload ${report.outcome} ($deviceKey): '
         'writes=${report.writes} retx=${report.retransmissions} '
         'transfer=${report.transferUs ~/ BigInt.from(1000)}ms '
         'refresh=${report.refreshUs ~/ BigInt.from(1000)}ms '
@@ -1131,20 +1359,28 @@ class TransportRunner {
     );
   }
 
-  Future<frb_ble.TransferSessionReport> _runLanUpload(
+  Future<
+    ({
+      frb_ble.TransferSessionReport? report,
+      Object? error,
+      bool transferStarted,
+    })
+  >
+  _runLanUpload(
     TransportAttempt attempt,
     TransportTargetBinding binding,
-    frb_lan.LanUploadRequest req,
-  ) async {
+    frb_lan.LanUploadRequest req, {
+    bool suppressPreTransferErrorProgress = false,
+  }) async {
     final startedAt = DateTime.now();
-    attempt.state = TransportAttemptState.transferring;
-    final needsProbe = req.width <= 0 || req.height <= 0;
+    attempt.state = TransportAttemptState.connecting;
+    var transferStarted = false;
     _emitSyntheticProgress(
       attempt,
       binding,
       jobId: req.jobId,
-      stage: needsProbe ? 'probing' : 'uploading',
-      fraction: needsProbe ? 0.15 : 0.25,
+      stage: 'connecting',
+      fraction: 0.08,
       panelWidth: req.width,
       panelHeight: req.height,
       colorSchemeWire: req.colorSchemeWire,
@@ -1153,40 +1389,84 @@ class TransportRunner {
       if (_closing || attempt.isRetiringOrRetired || ev.jobId != req.jobId) {
         return;
       }
+      if (ev.stage == 'uploading' ||
+          ev.stage == 'refreshing' ||
+          ev.stage == 'completed' ||
+          ev.bytesSent > BigInt.zero ||
+          ev.writes > BigInt.zero) {
+        attempt.state = TransportAttemptState.transferring;
+        if (ev.bytesSent > BigInt.zero ||
+            ev.writes > BigInt.zero ||
+            ev.stage == 'refreshing' ||
+            ev.stage == 'completed') {
+          transferStarted = true;
+        }
+      }
+      if (suppressPreTransferErrorProgress &&
+          !transferStarted &&
+          ev.stage == 'error') {
+        return;
+      }
       _recordProgress(attempt, binding, ev);
     });
-    final frb_ble.TransferSessionReport report;
+    frb_ble.TransferSessionReport? report;
+    Object? error;
     try {
       report = await _lanAdapter.runUploadSession(req: req);
+      if (report.writes > BigInt.zero ||
+          report.outcome == 'completed' ||
+          report.outcome == 'uncertain') {
+        transferStarted = true;
+      }
+    } catch (err) {
+      error = err;
     } finally {
       unawaited(progressSub.cancel().catchError((_) {}));
     }
+    if (error != null) {
+      return (report: null, error: error, transferStarted: transferStarted);
+    }
+    final resolvedReport = report!;
     final elapsedMs = BigInt.from(
       DateTime.now().difference(startedAt).inMilliseconds,
     );
-    final terminalStage = switch (report.outcome) {
+    final terminalStage = switch (resolvedReport.outcome) {
       'completed' => 'completed',
       'cancelled' => 'cancelled',
       _ => 'error',
     };
-    _emitSyntheticProgress(
-      attempt,
-      binding,
-      jobId: req.jobId,
-      stage: terminalStage,
-      fraction: terminalStage == 'completed' ? 1.0 : 0.25,
-      panelWidth: report.panelWidth > 0 ? report.panelWidth : req.width,
-      panelHeight: report.panelHeight > 0 ? report.panelHeight : req.height,
-      colorSchemeWire: report.colorSchemeWire != 0xFF
-          ? report.colorSchemeWire
-          : req.colorSchemeWire,
-      bytesTotal: report.rawBytes,
-      bytesSent: report.rawBytes,
-      bytesAcked: terminalStage == 'completed' ? report.rawBytes : BigInt.zero,
-      writes: report.writes,
-      elapsedMs: elapsedMs,
+    if (!(suppressPreTransferErrorProgress &&
+        !transferStarted &&
+        terminalStage == 'error')) {
+      _emitSyntheticProgress(
+        attempt,
+        binding,
+        jobId: req.jobId,
+        stage: terminalStage,
+        fraction: terminalStage == 'completed' ? 1.0 : 0.25,
+        panelWidth: resolvedReport.panelWidth > 0
+            ? resolvedReport.panelWidth
+            : req.width,
+        panelHeight: resolvedReport.panelHeight > 0
+            ? resolvedReport.panelHeight
+            : req.height,
+        colorSchemeWire: resolvedReport.colorSchemeWire != 0xFF
+            ? resolvedReport.colorSchemeWire
+            : req.colorSchemeWire,
+        bytesTotal: resolvedReport.rawBytes,
+        bytesSent: resolvedReport.rawBytes,
+        bytesAcked: terminalStage == 'completed'
+            ? resolvedReport.rawBytes
+            : BigInt.zero,
+        writes: resolvedReport.writes,
+        elapsedMs: elapsedMs,
+      );
+    }
+    return (
+      report: resolvedReport,
+      error: null,
+      transferStarted: transferStarted,
     );
-    return report;
   }
 
   Future<T> _runWithBleLink<T>(

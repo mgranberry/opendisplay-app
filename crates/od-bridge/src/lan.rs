@@ -75,6 +75,8 @@ pub struct LanDiscoveredTag {
     pub battery_mv: Option<u16>,
     pub temperature_c: Option<i8>,
     pub supports_udp: bool,
+    /// Optional `net=` DNS-SD/SRP TXT link class (`"wifi"` or `"thread"`, `OD-183`).
+    pub link_class: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -98,17 +100,37 @@ pub struct LanUploadRequest {
 }
 
 #[derive(Clone)]
-enum LanTransport {
+enum LanTransportInner {
     Tcp(TcpTransport),
     Udp(UdpTransport),
 }
 
+#[derive(Clone)]
+struct LanTransport {
+    inner: LanTransportInner,
+    connected_observed: Arc<AtomicBool>,
+}
+
 impl LanTransport {
     fn new(endpoint: &str, clock: SystemAsyncClock, use_udp: bool) -> Self {
-        if use_udp {
-            Self::Udp(UdpTransport::new(endpoint, clock))
+        let inner = if use_udp {
+            LanTransportInner::Udp(UdpTransport::new(endpoint, clock))
         } else {
-            Self::Tcp(TcpTransport::new(endpoint, clock))
+            LanTransportInner::Tcp(TcpTransport::new(endpoint, clock))
+        };
+        Self {
+            inner,
+            connected_observed: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn connected_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.connected_observed)
+    }
+
+    fn cancel_pending_connect(&self) {
+        if let LanTransportInner::Tcp(t) = &self.inner {
+            t.cancel_pending_connect();
         }
     }
 }
@@ -119,17 +141,24 @@ impl AsyncTransport for LanTransport {
         effects: Vec<od_host::coordinator::types::CoordinatorEffect>,
         now_ms: u64,
     ) {
-        match self {
-            Self::Tcp(t) => t.dispatch(effects, now_ms).await,
-            Self::Udp(u) => u.dispatch(effects, now_ms).await,
+        match &mut self.inner {
+            LanTransportInner::Tcp(t) => t.dispatch(effects, now_ms).await,
+            LanTransportInner::Udp(u) => u.dispatch(effects, now_ms).await,
         }
     }
 
     async fn next_event(&mut self) -> Option<od_host::coordinator::types::CoordinatorEvent> {
-        match self {
-            Self::Tcp(t) => t.next_event().await,
-            Self::Udp(u) => u.next_event().await,
+        let ev = match &mut self.inner {
+            LanTransportInner::Tcp(t) => t.next_event().await,
+            LanTransportInner::Udp(u) => u.next_event().await,
+        };
+        if matches!(
+            ev,
+            Some(od_host::coordinator::types::CoordinatorEvent::Connected { .. })
+        ) {
+            self.connected_observed.store(true, Ordering::Release);
         }
+        ev
     }
 }
 
@@ -197,6 +226,7 @@ pub fn lan_discover_tags(timeout_ms: u64) -> Result<Vec<LanDiscoveredTag>, Strin
                 battery_mv,
                 temperature_c,
                 supports_udp,
+                link_class: rec.link_class.map(|c| c.as_str().to_owned()),
             }
         })
         .collect())
@@ -331,6 +361,7 @@ async fn run_lan_probe_phase(
     let mut pending_event: Option<od_host::coordinator::CoordinatorEvent> = None;
     loop {
         if cancel_flag.load(Ordering::SeqCst) {
+            transport.cancel_pending_connect();
             return Err("cancelled".to_owned());
         }
         let now_ms = clock.now_ms();
@@ -603,6 +634,8 @@ pub fn lan_run_upload_session(
     }
 
     let caller = CallerId::new(format!("lan-upload-{}", req.job_id));
+    let connected_observed = session.transport.connected_flag();
+    let transport_cancel = session.transport.clone();
 
     let (display, mut driver) = Display::new(
         session.dev,
@@ -619,7 +652,13 @@ pub fn lan_run_upload_session(
         driver.seed_verified_baseline(etag, before.clone());
     }
 
-    progress.emit("uploading", UPLOAD_PROGRESS_START, 0, 0, raw_bytes);
+    // Keep progress honestly in `connecting` until TCP `Connected` is observed (`OD-183`).
+    let mut uploading_emitted = connected_observed.load(Ordering::Acquire);
+    if uploading_emitted {
+        progress.emit("uploading", UPLOAD_PROGRESS_START, 0, 0, raw_bytes);
+    } else {
+        progress.emit("connecting", 0.12, 0, 0, raw_bytes);
+    }
     let mut refreshed_emitted = false;
     let out = match block_on_pair(
         driver.run(),
@@ -690,6 +729,10 @@ pub fn lan_run_upload_session(
         },
         &cancel_flag,
         || {
+            if !uploading_emitted && connected_observed.load(Ordering::Acquire) {
+                uploading_emitted = true;
+                progress.emit("uploading", UPLOAD_PROGRESS_START, 0, 0, raw_bytes);
+            }
             for ev in display.drain_events() {
                 if let UpdateEventKind::Progress {
                     units: od_host::update::UpdateProgressUnits::Bytes,
@@ -698,6 +741,10 @@ pub fn lan_run_upload_session(
                     total,
                 } = ev.kind
                 {
+                    if !connected_observed.load(Ordering::Acquire) && sent == 0 && completed == 0 {
+                        continue;
+                    }
+                    uploading_emitted = true;
                     let (stage, frac, s, a, denom) =
                         upload_progress_phase(sent, completed, total.unwrap_or(raw_bytes));
                     if stage == "refreshing" && !refreshed_emitted {
@@ -712,6 +759,7 @@ pub fn lan_run_upload_session(
     ) {
         Ok(Ok(out)) => out,
         Ok(Err(e)) => {
+            transport_cancel.cancel_pending_connect();
             let stage = if matches!(e, UpdateError::Cancelled) {
                 "cancelled"
             } else {
@@ -727,6 +775,7 @@ pub fn lan_run_upload_session(
             return Err(format!("LAN upload failed: {e:?}"));
         }
         Err(e) => {
+            transport_cancel.cancel_pending_connect();
             let stage = if e == "cancelled" {
                 "cancelled"
             } else {
@@ -1201,5 +1250,72 @@ mod tests {
         assert!(report.config_read_ok);
         assert_eq!(report.panel_width, 24);
         assert_eq!(report.panel_height, 8);
+    }
+
+    #[test]
+    fn lan_upload_cancel_during_blackholed_connect_returns_promptly_and_stays_in_connecting() {
+        let job_id = 104;
+        let stages = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let stages_cb = Arc::clone(&stages);
+        crate::progress::register_test_progress_sink(job_id, move |ev| {
+            stages_cb.lock().unwrap().push(ev.stage);
+        });
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        let trigger = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(60));
+            cancel_bg.store(true, Ordering::SeqCst);
+        });
+
+        let tiny_png = vec![
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08,
+            0xD7, 0x63, 0xF8, 0xFF, 0xFF, 0x3F, 0x00, 0x05, 0xFE, 0x02, 0xFE, 0xDC, 0xCC, 0x59,
+            0xE7, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+
+        let started = Instant::now();
+        let err = lan_run_upload_session(
+            LanUploadRequest {
+                job_id,
+                host: "192.0.2.1".to_owned(),
+                port: 2446,
+                device_key: "lan:BLACKHOLE_CANCEL".to_owned(),
+                encoded_image: tiny_png,
+                width: 24,
+                height: 8,
+                color_scheme_wire: 0,
+                drive_mode: None,
+                rotation_deg: 0,
+                fit_mode: "cover".to_owned(),
+                contrast: 1.0,
+                auto_contrast: false,
+                algorithm: "burkes".to_owned(),
+                refresh_mode: "full".to_owned(),
+                use_udp: false,
+            },
+            cancel,
+        )
+        .expect_err("blackholed connect must cancel");
+        let elapsed = started.elapsed();
+        trigger.join().expect("cancel trigger");
+
+        assert_eq!(err, "cancelled");
+        assert!(
+            elapsed < Duration::from_millis(600),
+            "blackholed LAN connect cancel took too long: {elapsed:?}"
+        );
+        let seen = stages.lock().unwrap().clone();
+        assert!(
+            seen.iter().any(|s| s == "connecting"),
+            "expected connecting stage, got {seen:?}"
+        );
+        assert!(
+            !seen.iter().any(|s| s == "uploading"),
+            "must not emit uploading before TCP Connected, got {seen:?}"
+        );
+        assert_eq!(seen.last().map(String::as_str), Some("cancelled"));
     }
 }

@@ -1973,8 +1973,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   LanDiscoveredTag dco_decode_lan_discovered_tag(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 10)
-      throw Exception('unexpected arr length: expect 10 but see ${arr.length}');
+    if (arr.length != 11)
+      throw Exception('unexpected arr length: expect 11 but see ${arr.length}');
     return LanDiscoveredTag(
       deviceKey: dco_decode_String(arr[0]),
       instanceName: dco_decode_String(arr[1]),
@@ -1986,6 +1986,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       batteryMv: dco_decode_opt_box_autoadd_u_16(arr[7]),
       temperatureC: dco_decode_opt_box_autoadd_i_8(arr[8]),
       supportsUdp: dco_decode_bool(arr[9]),
+      linkClass: dco_decode_opt_String(arr[10]),
     );
   }
 
@@ -2790,6 +2791,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_batteryMv = sse_decode_opt_box_autoadd_u_16(deserializer);
     var var_temperatureC = sse_decode_opt_box_autoadd_i_8(deserializer);
     var var_supportsUdp = sse_decode_bool(deserializer);
+    var var_linkClass = sse_decode_opt_String(deserializer);
     return LanDiscoveredTag(
       deviceKey: var_deviceKey,
       instanceName: var_instanceName,
@@ -2801,6 +2803,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       batteryMv: var_batteryMv,
       temperatureC: var_temperatureC,
       supportsUdp: var_supportsUdp,
+      linkClass: var_linkClass,
     );
   }
 
@@ -3775,6 +3778,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_opt_box_autoadd_u_16(self.batteryMv, serializer);
     sse_encode_opt_box_autoadd_i_8(self.temperatureC, serializer);
     sse_encode_bool(self.supportsUdp, serializer);
+    sse_encode_opt_String(self.linkClass, serializer);
   }
 
   @protected

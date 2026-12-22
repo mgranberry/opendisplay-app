@@ -31,6 +31,33 @@ impl core::fmt::Display for LanDiscoveryError {
 
 impl std::error::Error for LanDiscoveryError {}
 
+/// Physical IP link class advertised by optional DNS-SD / SRP TXT `net=` (`OD-183`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LanLinkClass {
+    Wifi,
+    Thread,
+}
+
+impl LanLinkClass {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Wifi => "wifi",
+            Self::Thread => "thread",
+        }
+    }
+
+    /// Parses an optional `net=` TXT value, ignoring unknown values per RFC 6763.
+    pub fn parse(value: &str) -> Option<Self> {
+        if value.eq_ignore_ascii_case("wifi") {
+            Some(Self::Wifi)
+        } else if value.eq_ignore_ascii_case("thread") {
+            Some(Self::Thread)
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LanServiceRecord {
     pub instance_name: String,
@@ -41,6 +68,7 @@ pub struct LanServiceRecord {
     pub msd_hex: Option<String>,
     pub msd: Option<ManufacturerData>,
     pub supports_udp: bool,
+    pub link_class: Option<LanLinkClass>,
 }
 
 impl LanServiceRecord {
@@ -96,6 +124,7 @@ pub fn parse_lan_service_record(
     let mut tls = false;
     let mut msd_hex: Option<String> = None;
     let mut msd: Option<ManufacturerData> = None;
+    let mut link_class: Option<LanLinkClass> = None;
 
     for &(k, v) in txt_entries {
         match k {
@@ -126,6 +155,9 @@ pub fn parse_lan_service_record(
                 msd_hex = Some(v.to_string());
                 msd = Some(decoded);
             }
+            "net" => {
+                link_class = LanLinkClass::parse(v);
+            }
             _ => {}
         }
     }
@@ -140,6 +172,7 @@ pub fn parse_lan_service_record(
         msd_hex,
         msd,
         supports_udp: false,
+        link_class,
     })
 }
 
@@ -383,4 +416,48 @@ fn read_dns_name(pkt: &[u8], mut off: usize) -> Option<(String, usize)> {
         off += l;
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_lan_service_record_extracts_net_link_class_and_ignores_unknown_values() {
+        let wifi = parse_lan_service_record(
+            "OD-010203",
+            "192.168.1.50",
+            Some(2446),
+            &[("mac", "aa:bb:cc:01:02:03"), ("net", "wifi")],
+        )
+        .expect("wifi record");
+        assert_eq!(wifi.link_class, Some(LanLinkClass::Wifi));
+
+        let thread = parse_lan_service_record(
+            "OD-010203",
+            "fd12:3456::1",
+            Some(2446),
+            &[("mac", "aa:bb:cc:01:02:03"), ("net", "Thread")],
+        )
+        .expect("thread record");
+        assert_eq!(thread.link_class, Some(LanLinkClass::Thread));
+
+        let unknown = parse_lan_service_record(
+            "OD-010203",
+            "192.168.1.51",
+            Some(2446),
+            &[("mac", "aa:bb:cc:01:02:03"), ("net", "ethernet")],
+        )
+        .expect("unknown net value ignored per RFC 6763");
+        assert_eq!(unknown.link_class, None);
+
+        let absent = parse_lan_service_record(
+            "OD-010203",
+            "192.168.1.52",
+            Some(2446),
+            &[("mac", "aa:bb:cc:01:02:03")],
+        )
+        .expect("absent net key");
+        assert_eq!(absent.link_class, None);
+    }
 }

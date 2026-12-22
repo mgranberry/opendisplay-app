@@ -2,24 +2,72 @@ import 'dart:convert';
 
 import '../rust/ble.dart' as frb_ble;
 
+/// Physical IP link class advertised by optional DNS-SD/SRP TXT `net=` (`OD-183`).
+enum LanLinkClass { wifi, thread }
+
+/// Parses an optional `net=` DNS-SD/SRP TXT value, ignoring unknown values per RFC 6763.
+LanLinkClass? parseLanLinkClass(String? raw) {
+  if (raw == null) return null;
+  final lower = raw.trim().toLowerCase();
+  if (lower == 'wifi') return LanLinkClass.wifi;
+  if (lower == 'thread') return LanLinkClass.thread;
+  return null;
+}
+
+final RegExp _ipv6ThreadUlaPattern = RegExp(r'^fd[0-9a-f]{2}:');
+final RegExp _ipv6LinkLocalPattern = RegExp(r'^fe[89ab][0-9a-f]:');
+
+/// Fallback heuristic for older firmware without `net=` TXT metadata (`OD-183`):
+/// treats IPv6 ULA (`fd00::/8`) and link-local (`fe80::/10`) hosts as Thread links.
+bool isIpv6ThreadHeuristic(String host) {
+  var lower = host.trim().toLowerCase();
+  if (lower.startsWith('[') && lower.endsWith(']') && lower.length > 2) {
+    lower = lower.substring(1, lower.length - 1);
+  }
+  return _ipv6ThreadUlaPattern.hasMatch(lower) ||
+      _ipv6LinkLocalPattern.hasMatch(lower);
+}
+
 /// Validated LAN display endpoint (`host` non-empty, `port` in `1..65535`).
 class LanEndpoint {
   final String host;
   final int port;
   final bool supportsUdp;
+  final LanLinkClass? linkClass;
 
-  const LanEndpoint._(this.host, this.port, {this.supportsUdp = false});
+  const LanEndpoint._(
+    this.host,
+    this.port, {
+    this.supportsUdp = false,
+    this.linkClass,
+  });
 
   static LanEndpoint? tryParse(
     String rawHost,
     int port, {
     bool supportsUdp = false,
+    LanLinkClass? linkClass,
   }) {
     final trimmed = rawHost.trim();
     if (trimmed.isEmpty || port < 1 || port > 65535) {
       return null;
     }
-    return LanEndpoint._(trimmed, port, supportsUdp: supportsUdp);
+    return LanEndpoint._(
+      trimmed,
+      port,
+      supportsUdp: supportsUdp,
+      linkClass: linkClass,
+    );
+  }
+
+  /// Classifies whether this LAN endpoint is a Thread 6LoWPAN link (`OD-183`).
+  ///
+  /// Uses explicit `net=thread` / `net=wifi` TXT metadata first, falling back
+  /// to IPv6 ULA (`fd00::/8`) / link-local (`fe80::/10`) only when `net=` is absent.
+  bool get isThreadLink {
+    if (linkClass == LanLinkClass.thread) return true;
+    if (linkClass == LanLinkClass.wifi) return false;
+    return isIpv6ThreadHeuristic(host);
   }
 
   @override
@@ -28,10 +76,11 @@ class LanEndpoint {
       other is LanEndpoint &&
           host == other.host &&
           port == other.port &&
-          supportsUdp == other.supportsUdp;
+          supportsUdp == other.supportsUdp &&
+          linkClass == other.linkClass;
 
   @override
-  int get hashCode => Object.hash(host, port, supportsUdp);
+  int get hashCode => Object.hash(host, port, supportsUdp, linkClass);
 
   @override
   String toString() => supportsUdp ? '$host:$port (udp)' : '$host:$port';
@@ -171,6 +220,9 @@ class VerifiedRouteBinding {
     if (lanEndpoint != null) ...{
       'lanHost': lanEndpoint!.host,
       'lanPort': lanEndpoint!.port,
+      if (lanEndpoint!.supportsUdp) 'lanSupportsUdp': true,
+      if (lanEndpoint!.linkClass != null)
+        'lanLinkClass': lanEndpoint!.linkClass!.name,
     },
   };
 
@@ -185,7 +237,12 @@ class VerifiedRouteBinding {
     final host = raw['lanHost'] as String?;
     final port = (raw['lanPort'] as num?)?.toInt();
     if (host != null && port != null) {
-      endpoint = LanEndpoint.tryParse(host, port);
+      endpoint = LanEndpoint.tryParse(
+        host,
+        port,
+        supportsUdp: raw['lanSupportsUdp'] == true,
+        linkClass: parseLanLinkClass(raw['lanLinkClass'] as String?),
+      );
     }
     return VerifiedRouteBinding(
       kind: kind,
@@ -216,6 +273,7 @@ class RouteCandidate {
     required this.reachable,
     this.lanEndpoint,
     this.lastSeenAt,
+    this.rssi,
   });
 
   final RegistryRouteKind kind;
@@ -224,6 +282,7 @@ class RouteCandidate {
   final bool reachable;
   final LanEndpoint? lanEndpoint;
   final DateTime? lastSeenAt;
+  final int? rssi;
 
   @override
   bool operator ==(Object other) =>
@@ -234,11 +293,19 @@ class RouteCandidate {
           verified == other.verified &&
           reachable == other.reachable &&
           lanEndpoint == other.lanEndpoint &&
-          lastSeenAt == other.lastSeenAt;
+          lastSeenAt == other.lastSeenAt &&
+          rssi == other.rssi;
 
   @override
-  int get hashCode =>
-      Object.hash(kind, address, verified, reachable, lanEndpoint, lastSeenAt);
+  int get hashCode => Object.hash(
+    kind,
+    address,
+    verified,
+    reachable,
+    lanEndpoint,
+    lastSeenAt,
+    rssi,
+  );
 }
 
 /// Resolution outcome for a logical target lookup (used by OD-149 and mirror rules).

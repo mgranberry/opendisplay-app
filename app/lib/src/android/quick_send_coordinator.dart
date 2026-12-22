@@ -80,7 +80,7 @@ class QuickSendCoordinator {
         ? 'uploading'
         : (selected == null
               ? 'no_device'
-              : ((!ble.isLanDevice(selected.deviceKey) &&
+              : ((!ble.isLanReachable(selected.deviceKey) &&
                         ble.status == BleAdapterStatus.permissionDenied)
                     ? 'permission_denied'
                     : 'idle'));
@@ -100,7 +100,7 @@ class QuickSendCoordinator {
     if (ble.hasUncertainUpload(selected.deviceKey)) {
       return _QuickSendAdmission.uncertainUpload;
     }
-    if (!ble.isLanDevice(selected.deviceKey) &&
+    if (!ble.isLanReachable(selected.deviceKey) &&
         ble.status == BleAdapterStatus.permissionDenied) {
       return _QuickSendAdmission.permissionDenied;
     }

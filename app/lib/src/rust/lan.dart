@@ -19,6 +19,9 @@ class LanDiscoveredTag {
   final int? temperatureC;
   final bool supportsUdp;
 
+  /// Optional `net=` DNS-SD/SRP TXT link class (`"wifi"` or `"thread"`, `OD-183`).
+  final String? linkClass;
+
   const LanDiscoveredTag({
     required this.deviceKey,
     required this.instanceName,
@@ -30,6 +33,7 @@ class LanDiscoveredTag {
     this.batteryMv,
     this.temperatureC,
     required this.supportsUdp,
+    this.linkClass,
   });
 
   @override
@@ -43,7 +47,8 @@ class LanDiscoveredTag {
       hasMsd.hashCode ^
       batteryMv.hashCode ^
       temperatureC.hashCode ^
-      supportsUdp.hashCode;
+      supportsUdp.hashCode ^
+      linkClass.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -59,7 +64,8 @@ class LanDiscoveredTag {
           hasMsd == other.hasMsd &&
           batteryMv == other.batteryMv &&
           temperatureC == other.temperatureC &&
-          supportsUdp == other.supportsUdp;
+          supportsUdp == other.supportsUdp &&
+          linkClass == other.linkClass;
 }
 
 class LanUploadRequest {

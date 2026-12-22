@@ -152,6 +152,7 @@ fn dns_sd_srp_txt_encodes_compact_records() {
         supports_pipe: true,
         msd: Some([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x82, 0x98, 0x01]),
         battery_mv: Some(3120),
+        net: None,
     };
     let mut out = [0u8; 200];
     let len = encode_dns_sd_txt(&meta, &mut out).unwrap();

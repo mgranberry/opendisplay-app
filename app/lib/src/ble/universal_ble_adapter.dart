@@ -338,6 +338,7 @@ class BleBridgeController extends ChangeNotifier {
       lanAdapter: lanAdapter,
       ownerFencingChannel: ownerFencingChannel,
       disconnectTimeoutOverride: disconnectTimeoutOverride,
+      clock: _clock,
     );
     _scanner = BleDiscoveryScanner(
       driver: _driver,
@@ -381,6 +382,7 @@ class BleBridgeController extends ChangeNotifier {
           route: route,
         );
       },
+      onLanEndpointDiscovered: _runner.clearLanCooldown,
     );
   }
 
@@ -492,6 +494,10 @@ class BleBridgeController extends ChangeNotifier {
   bool isLanDevice(String deviceKey) =>
       _pendingLanEndpoints.containsKey(deviceKey) ||
       _registry.isLanDevice(deviceKey);
+  bool isLanReachable(String deviceKey) =>
+      _pendingLanEndpoints.containsKey(deviceKey) ||
+      _registry.isLanReachable(deviceKey);
+  bool hasReachableLanRoute(String deviceKey) => isLanReachable(deviceKey);
   LanEndpoint? lanEndpointFor(String deviceKey) =>
       _pendingLanEndpoints[deviceKey] ?? _registry.lanEndpointFor(deviceKey);
   String? userLabelFor(String deviceKey) => _registry.userLabelFor(deviceKey);

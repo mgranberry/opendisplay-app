@@ -19,6 +19,7 @@ Upstream protocol bugs, ambiguities, and cross-implementation inconsistencies ar
 | IP Pipe Frame Ceiling | `PIPE_MAX_FRAME_IP = 600` (`0x0080`/`0x0081`) | LAN TCP, Thread TCP/UDP | Negotiated via `CMD_PIPE_WRITE_START` `client_max_frame` | [od-proto/src/pipe.rs](../../crates/od-proto/src/pipe.rs#L13) | Backward-compatible negotiation (`<= 244 B` on BLE) |
 | Drive-Mode (`0x0085`) Pipelined & Partial Semantics | `0x0085` + `DRIVE_WRITE_FLAG_PIPELINED`/`RECT`/`ETAG` | BLE, LAN TCP, Thread | Advertised via FlexTLV drive modes; Direct fallback on `OD_ERR_DRIVE_UNSUPPORTED` | [od-proto/src/image_upload.rs](../../crates/od-proto/src/image_upload.rs), [od-device/src/lib.rs](../../crates/od-device/src/lib.rs#L931-L1035) | Extends upstream FW 3.x `0x0085` |
 | Full-Frame Partial Policy | `PartialUpdateSupport::FullFrame (2)` on `0x0076`/`0x0080`/`0x0085` | BLE, LAN TCP, Thread | Declared in `DisplayConfig.partial_update_support` | [od-proto/src/upload_policy.rs](../../crates/od-proto/src/upload_policy.rs), [od-device/src/lib.rs](../../crates/od-device/src/lib.rs#L153-L162) | Clarifies upstream `FullFrame` enum value |
+| DNS-SD/SRP `net=` Link-Class TXT Key | Optional TXT key `net=wifi` / `net=thread` on `_opendisplay._tcp` / `_opendisplay._udp` | Wi-Fi mDNS & Thread 1.3 SRP | Optional TXT key (RFC 6763 unknown-key ignore) | [od-device-net/src/discovery.rs](../../crates/od-device-net/src/discovery.rs), [od-host/src/lan/discovery.rs](../../crates/od-host/src/lan/discovery.rs) | Backward-compatible RFC 6763 extension (ignored by upstream/HA) |
 | On-Device Flash Formats | `ODCF` / `ODB1` / `ODBN` / `ODB2` / `OTST` | Internal NVMC / QSPI NOR (non-wire) | Board storage drivers | [od-device/src/storage.rs](../../crates/od-device/src/storage.rs), [od-device-ble/src/bond.rs](../../crates/od-device-ble/src/bond.rs), [xiao-nrf52/src/ota.rs](../../devices/xiao-nrf52/src/ota.rs) | Local firmware storage |
 
 ---
@@ -73,7 +74,8 @@ Upstream protocol bugs, ambiguities, and cross-implementation inconsistencies ar
   - **Event ACK** (`Subscriber -> Device`, 4 bytes): `[0x00, 0xA5, seq: u16 LE]`. Device retries with exponential backoff up to `max_attempts = 3` and clears its timer on matching ACK or exhaustion to preserve SED deep sleep.
 - **DNS-SD / Thread SRP TXT Keys**:
   - Canonical hostname `od-<last6hex>.local`, instance `OD-<LAST6HEX>`, port `2446`.
-  - TXT keys: `mac`, `tls`, `fw`, `pv`, `cm`, `msd` (14-byte hex MSD payload), `id`, `w`, `h`, `cs`, `pipe`, `batt`.
+  - TXT keys: `mac`, `tls`, `fw`, `pv`, `cm`, `msd` (14-byte hex MSD payload), `id`, `w`, `h`, `cs`, `pipe`, `batt`, and optional `net` (`wifi` or `thread`, `OD-183`).
+  - **`net=` Link-Class Hint (`OD-183`)**: Optional key advertising the physical IP link class (`net=wifi` for Wi-Fi LAN, `net=thread` for 802.15.4 / Thread 6LoWPAN). Clients that recognize `net=` use it to rank reachable routes (`Wi-Fi LAN` > strong-RSSI `BLE` > `Thread LAN` > weak-RSSI `BLE`), falling back to IPv6 ULA (`fd00::/8`) / link-local (`fe80::/10`) heuristics only when `net=` is absent on older firmware. Per RFC 6763 Sections 6.4–6.5, unknown TXT keys and unrecognized `net=` values are silently ignored by upstream `py-opendisplay`, Home Assistant (`ha-opendisplay`), and older clients.
   - Refresh cadence: `DISCOVERY_REFRESH_SECS = 240 s` periodic, `DISCOVERY_MIN_REPUBLISH_MS = 2 s` event-driven debounce.
 
 ---

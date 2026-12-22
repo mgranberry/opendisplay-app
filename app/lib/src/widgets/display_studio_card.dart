@@ -489,7 +489,8 @@ class _DisplayStudioCardState extends State<DisplayStudioCard> {
                       ),
                     ),
                     const SizedBox(width: 6),
-                  ] else if (_companion.state.supported) ...[
+                  ],
+                  if (_companion.state.supported) ...[
                     InkWell(
                       onTap: _companion.state.busy
                           ? null

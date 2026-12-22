@@ -1935,6 +1935,7 @@ impl SseDecode for crate::lan::LanDiscoveredTag {
         let mut var_batteryMv = <Option<u16>>::sse_decode(deserializer);
         let mut var_temperatureC = <Option<i8>>::sse_decode(deserializer);
         let mut var_supportsUdp = <bool>::sse_decode(deserializer);
+        let mut var_linkClass = <Option<String>>::sse_decode(deserializer);
         return crate::lan::LanDiscoveredTag {
             device_key: var_deviceKey,
             instance_name: var_instanceName,
@@ -1946,6 +1947,7 @@ impl SseDecode for crate::lan::LanDiscoveredTag {
             battery_mv: var_batteryMv,
             temperature_c: var_temperatureC,
             supports_udp: var_supportsUdp,
+            link_class: var_linkClass,
         };
     }
 }
@@ -2837,6 +2839,7 @@ impl flutter_rust_bridge::IntoDart for crate::lan::LanDiscoveredTag {
             self.battery_mv.into_into_dart().into_dart(),
             self.temperature_c.into_into_dart().into_dart(),
             self.supports_udp.into_into_dart().into_dart(),
+            self.link_class.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -3396,6 +3399,7 @@ impl SseEncode for crate::lan::LanDiscoveredTag {
         <Option<u16>>::sse_encode(self.battery_mv, serializer);
         <Option<i8>>::sse_encode(self.temperature_c, serializer);
         <bool>::sse_encode(self.supports_udp, serializer);
+        <Option<String>>::sse_encode(self.link_class, serializer);
     }
 }
 

@@ -61,6 +61,17 @@ pub fn open_job_progress_stream(job_id: u64, sink: StreamSink<TransferProgressEv
         .insert(job_id, sink_fn);
 }
 
+#[cfg(test)]
+pub(crate) fn register_test_progress_sink(
+    job_id: u64,
+    sink: impl Fn(TransferProgressEvent) + Send + Sync + 'static,
+) {
+    job_progress_sinks()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(job_id, Arc::new(sink));
+}
+
 /// RAII progress emitter for a single transport job. Removes the registered
 /// stream sink automatically when dropped so completed, failed, or cancelled
 /// jobs never leak sinks.

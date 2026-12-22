@@ -34,10 +34,31 @@ pub const DEFAULT_TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// `accept()`, or Thread/WiFi idle poll turnover) succeed without premature
 /// race failures.
 pub fn connect_tcp_with_retry(addr: SocketAddr, timeout: Duration) -> std::io::Result<TcpStream> {
+    let never_cancel = AtomicBool::new(false);
+    connect_tcp_with_retry_cancellable(addr, timeout, &never_cancel)
+}
+
+/// Cancellable variant of [`connect_tcp_with_retry`] (`OD-183`).
+///
+/// Checks `cancel` before connecting and in short slices during
+/// `ConnectionRefused` backoff so cancelling an in-flight connect returns
+/// promptly without waiting for the full retry budget.
+pub fn connect_tcp_with_retry_cancellable(
+    addr: SocketAddr,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> std::io::Result<TcpStream> {
     const RETRY_DELAYS_MS: [u64; 5] = [50, 100, 150, 200, 250];
+    const CANCEL_POLL_STEP: Duration = Duration::from_millis(20);
     let deadline = Instant::now() + timeout;
     let mut attempt = 0usize;
     loop {
+        if cancel.load(Ordering::Acquire) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "TCP connect cancelled",
+            ));
+        }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(std::io::Error::new(
@@ -46,14 +67,37 @@ pub fn connect_tcp_with_retry(addr: SocketAddr, timeout: Duration) -> std::io::R
             ));
         }
         match TcpStream::connect_timeout(&addr, remaining) {
-            Ok(stream) => return Ok(stream),
+            Ok(stream) => {
+                if cancel.load(Ordering::Acquire) {
+                    let _ = stream.shutdown(Shutdown::Both);
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "TCP connect cancelled",
+                    ));
+                }
+                return Ok(stream);
+            }
             Err(err) if err.kind() == std::io::ErrorKind::ConnectionRefused => {
                 let rem = deadline.saturating_duration_since(Instant::now());
                 if rem.is_zero() {
                     return Err(err);
                 }
                 let delay_ms = RETRY_DELAYS_MS[attempt.min(RETRY_DELAYS_MS.len() - 1)];
-                thread::sleep(Duration::from_millis(delay_ms).min(rem));
+                let sleep_until = Instant::now() + Duration::from_millis(delay_ms).min(rem);
+                while Instant::now() < sleep_until {
+                    if cancel.load(Ordering::Acquire) {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::Interrupted,
+                            "TCP connect cancelled",
+                        ));
+                    }
+                    let step = sleep_until
+                        .saturating_duration_since(Instant::now())
+                        .min(CANCEL_POLL_STEP);
+                    if !step.is_zero() {
+                        thread::sleep(step);
+                    }
+                }
                 attempt = attempt.saturating_add(1);
             }
             Err(err) => return Err(err),
@@ -146,6 +190,12 @@ impl Drop for ActiveTcpLink {
     }
 }
 
+struct PendingTcpConnect {
+    device_id: DeviceId,
+    generation: crate::coordinator::types::ConnectionGeneration,
+    cancel: Arc<AtomicBool>,
+}
+
 /// Framed TCP [`AsyncTransport`] connecting to a `<host>:<port>` OpenDisplay endpoint.
 #[derive(Clone)]
 pub struct TcpTransport {
@@ -153,6 +203,7 @@ pub struct TcpTransport {
     connect_timeout: Duration,
     queue: Arc<Mutex<TcpEventQueue>>,
     link: Arc<Mutex<Option<ActiveTcpLink>>>,
+    pending_connect: Arc<Mutex<Option<PendingTcpConnect>>>,
     next_handle: Arc<Mutex<u64>>,
     clock: SystemAsyncClock,
     trace_origin_us: u64,
@@ -172,11 +223,20 @@ impl TcpTransport {
                 closed: false,
             })),
             link: Arc::new(Mutex::new(None)),
+            pending_connect: Arc::new(Mutex::new(None)),
             next_handle: Arc::new(Mutex::new(1)),
             clock,
             trace_origin_us,
             attempt_origin_us: Arc::new(Mutex::new(trace_origin_us)),
             metrics: Arc::new(Mutex::new(TransportMetrics::default())),
+        }
+    }
+
+    /// Cancels any in-flight background TCP connect attempt so stale sockets
+    /// are closed and dropped instead of emitting `Connected` (`OD-183`).
+    pub fn cancel_pending_connect(&self) {
+        if let Some(pending) = self.pending_connect.lock().unwrap().take() {
+            pending.cancel.store(true, Ordering::Release);
         }
     }
 
@@ -282,68 +342,127 @@ impl AsyncTransport for TcpTransport {
                     generation,
                     ..
                 } => {
-                    let addr_res: Result<SocketAddr, String> = self
-                        .endpoint
-                        .to_socket_addrs()
-                        .map_err(|e| e.to_string())
-                        .and_then(|mut it| it.next().ok_or_else(|| "no resolved address".into()));
-                    match addr_res.and_then(|a| {
-                        connect_tcp_with_retry(a, self.connect_timeout).map_err(|e| e.to_string())
-                    }) {
-                        Ok(stream) => {
-                            let _ = stream.set_nodelay(true);
-                            let reader_stream = match stream.try_clone() {
-                                Ok(s) => s,
-                                Err(_) => {
-                                    self.queue.lock().unwrap().push(
+                    // Run TCP connect off `dispatch()` on a background thread (`OD-183`)
+                    // so `CancelConnect` / external cancellation never stalls behind
+                    // a 10 s blackholed SYN timeout.
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    {
+                        let mut slot = self.pending_connect.lock().unwrap();
+                        if let Some(prev) = slot.replace(PendingTcpConnect {
+                            device_id,
+                            generation,
+                            cancel: Arc::clone(&cancel),
+                        }) {
+                            prev.cancel.store(true, Ordering::Release);
+                        }
+                    }
+                    let transport = self.clone();
+                    let endpoint = self.endpoint.clone();
+                    let connect_timeout = self.connect_timeout;
+                    thread::spawn(move || {
+                        if cancel.load(Ordering::Acquire) {
+                            return;
+                        }
+                        let addr_res: Result<SocketAddr, String> = endpoint
+                            .to_socket_addrs()
+                            .map_err(|e| e.to_string())
+                            .and_then(|mut it| {
+                                it.next().ok_or_else(|| "no resolved address".into())
+                            });
+                        let connect_res = addr_res.and_then(|a| {
+                            connect_tcp_with_retry_cancellable(a, connect_timeout, &cancel)
+                                .map_err(|e| e.to_string())
+                        });
+                        match connect_res {
+                            Ok(stream) => {
+                                let still_active = {
+                                    let mut slot = transport.pending_connect.lock().unwrap();
+                                    let matches = slot.as_ref().is_some_and(|p| {
+                                        p.device_id == device_id
+                                            && p.generation == generation
+                                            && Arc::ptr_eq(&p.cancel, &cancel)
+                                            && !cancel.load(Ordering::Acquire)
+                                    });
+                                    if matches {
+                                        *slot = None;
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                };
+                                if !still_active {
+                                    let _ = stream.shutdown(Shutdown::Both);
+                                    return;
+                                }
+                                let _ = stream.set_nodelay(true);
+                                let reader_stream = match stream.try_clone() {
+                                    Ok(s) => s,
+                                    Err(_) => {
+                                        transport.queue.lock().unwrap().push(
+                                            CoordinatorEvent::ConnectFailed {
+                                                device_id,
+                                                route_id,
+                                                generation,
+                                                kind: ConnectFailureKind::Transport,
+                                                reason: "tcp try_clone failed".into(),
+                                            },
+                                        );
+                                        return;
+                                    }
+                                };
+                                let h = {
+                                    let mut nh = transport.next_handle.lock().unwrap();
+                                    let id = ConnectionHandle(*nh);
+                                    *nh += 1;
+                                    id
+                                };
+                                let reader =
+                                    transport.spawn_reader(reader_stream, device_id, h, generation);
+                                *transport.link.lock().unwrap() = Some(ActiveTcpLink {
+                                    device_id,
+                                    handle: h,
+                                    generation,
+                                    stream,
+                                    reader: Some(reader),
+                                });
+                                transport
+                                    .queue
+                                    .lock()
+                                    .unwrap()
+                                    .push(CoordinatorEvent::Connected {
+                                        device_id,
+                                        route_id,
+                                        handle: h,
+                                        generation,
+                                    });
+                            }
+                            Err(reason) => {
+                                let should_emit = {
+                                    let mut slot = transport.pending_connect.lock().unwrap();
+                                    let matches = slot.as_ref().is_some_and(|p| {
+                                        p.device_id == device_id
+                                            && p.generation == generation
+                                            && Arc::ptr_eq(&p.cancel, &cancel)
+                                    });
+                                    if matches {
+                                        *slot = None;
+                                    }
+                                    matches && !cancel.load(Ordering::Acquire)
+                                };
+                                if should_emit {
+                                    transport.queue.lock().unwrap().push(
                                         CoordinatorEvent::ConnectFailed {
                                             device_id,
                                             route_id,
                                             generation,
                                             kind: ConnectFailureKind::Transport,
-                                            reason: "tcp try_clone failed".into(),
+                                            reason,
                                         },
                                     );
-                                    continue;
                                 }
-                            };
-                            let h = {
-                                let mut nh = self.next_handle.lock().unwrap();
-                                let id = ConnectionHandle(*nh);
-                                *nh += 1;
-                                id
-                            };
-                            let reader = self.spawn_reader(reader_stream, device_id, h, generation);
-                            *self.link.lock().unwrap() = Some(ActiveTcpLink {
-                                device_id,
-                                handle: h,
-                                generation,
-                                stream,
-                                reader: Some(reader),
-                            });
-                            self.queue
-                                .lock()
-                                .unwrap()
-                                .push(CoordinatorEvent::Connected {
-                                    device_id,
-                                    route_id,
-                                    handle: h,
-                                    generation,
-                                });
+                            }
                         }
-                        Err(reason) => {
-                            self.queue
-                                .lock()
-                                .unwrap()
-                                .push(CoordinatorEvent::ConnectFailed {
-                                    device_id,
-                                    route_id,
-                                    generation,
-                                    kind: ConnectFailureKind::Transport,
-                                    reason,
-                                });
-                        }
-                    }
+                    });
                 }
                 CoordinatorEffect::Disconnect {
                     device_id,
@@ -355,12 +474,20 @@ impl AsyncTransport for TcpTransport {
                     generation,
                     ..
                 } => {
+                    {
+                        let mut slot = self.pending_connect.lock().unwrap();
+                        if let Some(pending) = slot.as_ref() {
+                            if pending.device_id == device_id && pending.generation == generation {
+                                pending.cancel.store(true, Ordering::Release);
+                                *slot = None;
+                            }
+                        }
+                    }
                     if let Some(mut active) = self.link.lock().unwrap().take() {
                         let _ = active.stream.shutdown(Shutdown::Both);
                         if let Some(jh) = active.reader.take() {
                             let _ = jh.join();
                         }
-                        let _ = (device_id, generation);
                     }
                 }
                 CoordinatorEffect::Transmit {
@@ -830,5 +957,91 @@ mod tests {
             .expect("retry should keep polling until budget expires");
         drop(stream);
         server.join().expect("server thread");
+    }
+
+    #[test]
+    fn connect_tcp_with_retry_cancellable_aborts_promptly_when_cancelled() {
+        let probe = TcpListener::bind("127.0.0.1:0").expect("bind probe");
+        let addr = probe.local_addr().expect("probe addr");
+        drop(probe);
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        let trigger = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(40));
+            cancel_bg.store(true, Ordering::Release);
+        });
+
+        let started = Instant::now();
+        let err = connect_tcp_with_retry_cancellable(addr, Duration::from_secs(10), &cancel)
+            .expect_err("cancelled connect must return error");
+        let elapsed = started.elapsed();
+        trigger.join().expect("trigger thread");
+        assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "cancellable connect took too long: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn dispatch_connect_runs_off_dispatch_and_cancel_connect_returns_promptly() {
+        use std::future::Future;
+
+        use crate::coordinator::types::{ConnectionGeneration, RouteId, RouteKind};
+
+        // 192.0.2.1 (RFC 5737 TEST-NET-1) simulates a blackholed LAN endpoint.
+        let mut transport = TcpTransport::new("192.0.2.1:2446", SystemAsyncClock::new())
+            .with_connect_timeout(Duration::from_secs(10));
+        let dev = DeviceId(1);
+        let route_id = RouteId(1);
+        let generation = ConnectionGeneration(1);
+
+        let started = Instant::now();
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        {
+            let fut = transport.dispatch(
+                vec![CoordinatorEffect::Connect {
+                    device_id: dev,
+                    route_id,
+                    route_kind: RouteKind::Lan {
+                        host: "192.0.2.1".into(),
+                        port: 2446,
+                    },
+                    generation,
+                }],
+                0,
+            );
+            // Poll synchronously with noop waker; dispatch must return immediately.
+            let mut pinned = Box::pin(fut);
+            assert!(matches!(pinned.as_mut().poll(&mut cx), Poll::Ready(())));
+        }
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "dispatch(Connect) blocked for {:?}",
+            started.elapsed()
+        );
+
+        let cancel_started = Instant::now();
+        {
+            let cancel_fut = transport.dispatch(
+                vec![CoordinatorEffect::CancelConnect {
+                    device_id: dev,
+                    generation,
+                }],
+                10,
+            );
+            let mut pinned_cancel = Box::pin(cancel_fut);
+            assert!(matches!(
+                pinned_cancel.as_mut().poll(&mut cx),
+                Poll::Ready(())
+            ));
+        }
+        assert!(
+            cancel_started.elapsed() < Duration::from_millis(200),
+            "dispatch(CancelConnect) blocked for {:?}",
+            cancel_started.elapsed()
+        );
+        assert!(transport.pending_connect.lock().unwrap().is_none());
     }
 }

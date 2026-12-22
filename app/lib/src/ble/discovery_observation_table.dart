@@ -258,43 +258,77 @@ TargetResolution resolveTargetFromSnapshot({
 
     final routes = <RouteCandidate>[];
     final seenAddresses = <String>{};
+    final effectiveHwId = t.hardwareId ?? normalizeHardwareMac(t.legacyDeviceKey);
 
     for (final vr in t.verifiedRoutes) {
-      final obs = observations.observationAt(vr.address, now);
+      var obs = observations.observationAt(vr.address, now);
+      if (obs == null && effectiveHwId != null) {
+        for (final candidate in observations.activeObservationsAt(now)) {
+          if (candidate.source != vr.kind) continue;
+          final candHw =
+              candidate.hardwareId ?? normalizeHardwareMac(candidate.deviceKey);
+          if (candHw == effectiveHwId) {
+            obs = candidate;
+            break;
+          }
+        }
+      }
       seenAddresses.add('${vr.kind.name}:${vr.address}');
+      if (obs != null) {
+        seenAddresses.add('${obs.source.name}:${obs.deviceKey}');
+      }
       routes.add(
         RouteCandidate(
           kind: vr.kind,
           address: vr.address,
           verified: true,
           reachable: obs != null,
-          lanEndpoint: vr.lanEndpoint ?? obs?.lanEndpoint,
+          lanEndpoint: obs?.lanEndpoint ?? vr.lanEndpoint,
           lastSeenAt: obs?.observedAt,
+          rssi: obs?.rssi,
+        ),
+      );
+    }
+
+    void addObserved(DiscoveryObservation obs) {
+      final sig = '${obs.source.name}:${obs.deviceKey}';
+      if (seenAddresses.contains(sig)) return;
+      seenAddresses.add(sig);
+      final obsHw = obs.hardwareId ?? normalizeHardwareMac(obs.deviceKey);
+      routes.add(
+        RouteCandidate(
+          kind: obs.source,
+          address: obs.deviceKey,
+          verified: effectiveHwId != null && obsHw == effectiveHwId,
+          reachable: true,
+          lanEndpoint: obs.lanEndpoint,
+          lastSeenAt: obs.observedAt,
+          rssi: obs.rssi,
         ),
       );
     }
 
     void addObservedIfPresent(String k) {
       final obs = observations.observationAt(k, now);
-      if (obs == null) return;
-      final sig = '${obs.source.name}:${obs.deviceKey}';
-      if (seenAddresses.contains(sig)) return;
-      seenAddresses.add(sig);
-      routes.add(
-        RouteCandidate(
-          kind: obs.source,
-          address: obs.deviceKey,
-          verified: t.hardwareId != null && obs.hardwareId == t.hardwareId,
-          reachable: true,
-          lanEndpoint: obs.lanEndpoint,
-          lastSeenAt: obs.observedAt,
-        ),
-      );
+      if (obs != null) {
+        addObserved(obs);
+      }
     }
 
     addObservedIfPresent(t.legacyDeviceKey);
     for (final alias in t.verifiedAliases) {
       addObservedIfPresent(alias);
+    }
+
+    // Fold active BLE and LAN observations matched by hardwareId so remembered
+    // `lan:<MAC>` targets resolve live BLE routes and vice versa (`OD-183`).
+    if (effectiveHwId != null) {
+      for (final obs in observations.activeObservationsAt(now)) {
+        final obsHw = obs.hardwareId ?? normalizeHardwareMac(obs.deviceKey);
+        if (obsHw == effectiveHwId) {
+          addObserved(obs);
+        }
+      }
     }
 
     if (t.manualLanEndpoint != null) {
@@ -322,7 +356,7 @@ TargetResolution resolveTargetFromSnapshot({
       membershipGeneration: t.membershipGeneration,
       profileRevision: t.profileRevision,
       bindingRevision: t.bindingRevision,
-      hardwareId: t.hardwareId,
+      hardwareId: effectiveHwId,
       routes: List.unmodifiable(routes),
       cachedConfig: t.cachedConfig,
     );
@@ -330,20 +364,45 @@ TargetResolution resolveTargetFromSnapshot({
 
   final obs = observations.observationAt(keyOrTargetId, now);
   if (obs != null) {
+    final effectiveHwId = obs.hardwareId ?? normalizeHardwareMac(obs.deviceKey);
+    final routes = <RouteCandidate>[
+      RouteCandidate(
+        kind: obs.source,
+        address: obs.deviceKey,
+        verified: false,
+        reachable: true,
+        lanEndpoint: obs.lanEndpoint,
+        lastSeenAt: obs.observedAt,
+        rssi: obs.rssi,
+      ),
+    ];
+    final seen = <String>{'${obs.source.name}:${obs.deviceKey}'};
+    if (effectiveHwId != null) {
+      for (final sibling in observations.activeObservationsAt(now)) {
+        final sibHw =
+            sibling.hardwareId ?? normalizeHardwareMac(sibling.deviceKey);
+        if (sibHw != effectiveHwId) continue;
+        final sig = '${sibling.source.name}:${sibling.deviceKey}';
+        if (!seen.add(sig)) continue;
+        routes.add(
+          RouteCandidate(
+            kind: sibling.source,
+            address: sibling.deviceKey,
+            verified: false,
+            reachable: true,
+            lanEndpoint: sibling.lanEndpoint,
+            lastSeenAt: sibling.observedAt,
+            rssi: sibling.rssi,
+          ),
+        );
+      }
+    }
     return TargetResolution(
       status: TargetResolutionStatus.transientOnly,
       requestedKey: keyOrTargetId,
       targetId: obs.deviceKey,
-      routes: List.unmodifiable([
-        RouteCandidate(
-          kind: obs.source,
-          address: obs.deviceKey,
-          verified: false,
-          reachable: true,
-          lanEndpoint: obs.lanEndpoint,
-          lastSeenAt: obs.observedAt,
-        ),
-      ]),
+      hardwareId: effectiveHwId,
+      routes: List.unmodifiable(routes),
     );
   }
 

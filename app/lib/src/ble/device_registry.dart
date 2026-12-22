@@ -330,7 +330,19 @@ class DeviceRegistry {
     final now = _clock();
     if (_observationTable.isKeyHeardAt(key, now)) return true;
     final target = findRememberedTarget(key);
-    if (target == null) return false;
+    if (target == null) {
+      final hwId = normalizeHardwareMac(key);
+      if (hwId != null) {
+        for (final obs in _observationTable.activeObservationsAt(now)) {
+          final obsHw = obs.hardwareId ?? normalizeHardwareMac(obs.deviceKey);
+          if (obsHw == hwId &&
+              _observationTable.isKeyHeardAt(obs.deviceKey, now)) {
+            return true;
+          }
+        }
+      }
+      return false;
+    }
     if (_observationTable.isKeyHeardAt(target.legacyDeviceKey, now)) {
       return true;
     }
@@ -339,6 +351,17 @@ class DeviceRegistry {
     }
     for (final route in target.verifiedRoutes) {
       if (_observationTable.isKeyHeardAt(route.address, now)) return true;
+    }
+    final effectiveHwId =
+        target.hardwareId ?? normalizeHardwareMac(target.legacyDeviceKey);
+    if (effectiveHwId != null) {
+      for (final obs in _observationTable.activeObservationsAt(now)) {
+        final obsHw = obs.hardwareId ?? normalizeHardwareMac(obs.deviceKey);
+        if (obsHw == effectiveHwId &&
+            _observationTable.isKeyHeardAt(obs.deviceKey, now)) {
+          return true;
+        }
+      }
     }
     return false;
   }
@@ -381,6 +404,22 @@ class DeviceRegistry {
 
   bool isLanDevice(String key) => lanEndpointFor(key) != null;
 
+  /// Returns `true` iff [key] currently has a live, non-expired LAN route
+  /// observed via mDNS/SRP discovery (`OD-183`).
+  bool hasReachableLanRoute(String key) {
+    final res = resolveTarget(key);
+    return res.routes.any(
+      (r) =>
+          (r.kind == RegistryRouteKind.lan ||
+              r.kind == RegistryRouteKind.manualLan) &&
+          r.reachable &&
+          r.lanEndpoint != null,
+    );
+  }
+
+  /// Reachability-aware alias for [hasReachableLanRoute] (`OD-183`).
+  bool isLanReachable(String key) => hasReachableLanRoute(key);
+
   frb_ble.ProbedDisplayConfig? cachedConfigFor(String key) =>
       findRememberedTarget(key)?.cachedConfig;
 
@@ -394,13 +433,22 @@ class DeviceRegistry {
 
     for (final t in _snapshot.targets) {
       DiscoveryObservation? bestObs;
+      int? bestRssi;
+      void considerObs(DiscoveryObservation obs) {
+        coveredObsKeys.add(obs.deviceKey);
+        if (obs.rssi != null && (bestRssi == null || obs.rssi! > bestRssi!)) {
+          bestRssi = obs.rssi;
+        }
+        if (bestObs == null || obs.observedAt.isAfter(bestObs!.observedAt)) {
+          bestObs = obs;
+        }
+      }
+
       void consider(String k) {
         coveredObsKeys.add(k);
         final obs = _observationTable.observationAt(k, now);
         if (obs != null) {
-          if (bestObs == null || obs.observedAt.isAfter(bestObs!.observedAt)) {
-            bestObs = obs;
-          }
+          considerObs(obs);
         }
       }
 
@@ -412,6 +460,16 @@ class DeviceRegistry {
       for (final r in t.verifiedRoutes) {
         consider(r.address);
       }
+      final effectiveHw =
+          t.hardwareId ?? normalizeHardwareMac(t.legacyDeviceKey);
+      if (effectiveHw != null) {
+        for (final obs in _observationTable.activeObservationsAt(now)) {
+          final obsHw = obs.hardwareId ?? normalizeHardwareMac(obs.deviceKey);
+          if (obsHw == effectiveHw) {
+            considerObs(obs);
+          }
+        }
+      }
 
       final heard = isHeard(t.legacyDeviceKey);
       out.add(
@@ -419,7 +477,7 @@ class DeviceRegistry {
           deviceKey: t.legacyDeviceKey,
           scanGeneration: bestObs?.scanGeneration ?? BigInt.zero,
           localName: t.effectiveName ?? bestObs?.localName,
-          rssi: heard ? bestObs?.rssi : null,
+          rssi: heard ? (bestRssi ?? bestObs?.rssi) : null,
           hasMsd: bestObs?.hasMsd ?? t.hasMsd,
           batteryMv: bestObs?.batteryMv ?? t.batteryMv,
           temperatureC: bestObs?.temperatureC ?? t.temperatureC,

@@ -181,6 +181,7 @@ mod tests {
             supports_pipe: true,
             msd: Some([0x11; 14]),
             battery_mv: None,
+            net: None,
         };
         let mut out = [0u8; 512];
         let n = encode_mdns_service_announcement(
