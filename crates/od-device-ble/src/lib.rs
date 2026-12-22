@@ -15,8 +15,8 @@ pub use persistence::{
 };
 
 use gatt_reply::{
-    notify_or_teardown, seal_and_notify_or_teardown, stream_protected_config_read,
-    teardown_session, try_notify_bounded,
+    notify_or_teardown, seal_and_notify_or_teardown, stream_config_read, teardown_session,
+    try_notify_bounded,
 };
 use od_device::security::{ConnectionSecurity, ReplyProtection};
 
@@ -1901,13 +1901,10 @@ where
                 if let Some(pkt) = &packet {
                     let bytes = pkt.as_slice();
                     if bytes.len() >= 2 && bytes[0] == 0 {
-                        // Stream encrypted multi-chunk CMD_CONFIG_READ replies chunk-by-chunk
-                        // before clearing the reboot flag (A9).
-                        if reply_protection.is_protected()
-                            && bytes.len() == 2
-                            && u32::from(bytes[1]) == wire::CMD_CONFIG_READ
-                        {
-                            if !stream_protected_config_read(
+                        // Stream all multi-chunk CMD_CONFIG_READ replies (Plain, V1, Sec2)
+                        // with ATT MTU preflight before clearing the reboot flag (`OD-169` / `A9` / `A10`).
+                        if bytes.len() == 2 && u32::from(bytes[1]) == wire::CMD_CONFIG_READ {
+                            if !stream_config_read(
                                 command,
                                 connection,
                                 &mut sec,
@@ -1956,7 +1953,9 @@ where
                                         connection,
                                         &mut sec,
                                         reply_protection,
-                                        &ota_reply[..n],
+                                        od_device::command_dispatch::PreparedReply::new(
+                                            &ota_reply[..n],
+                                        ),
                                         deadline,
                                         &mut client,
                                         sink,
@@ -2053,7 +2052,7 @@ where
                                 connection,
                                 &mut sec,
                                 reply_protection,
-                                payload,
+                                od_device::command_dispatch::PreparedReply::new(payload),
                                 deadline,
                                 &mut client,
                                 sink,
@@ -2075,12 +2074,14 @@ where
                         };
                         let mut ctrl_plain = [0u8; 64];
                         let mut ctrl_plain_len: Option<usize> = None;
+                        let mut scratch =
+                            od_device::command_dispatch::TransferScratch::new(session_scratch);
                         let outcome = od_device::control::dispatch_control_frame(
                             bytes,
                             client.is_upload_active() || ota_rx.is_active(),
                             &mut adapter,
                             &mut config_writer,
-                            session_scratch,
+                            &mut scratch,
                             async |reply| {
                                 if reply_protection.is_protected() {
                                     if reply.len() > ctrl_plain.len() {
@@ -2106,7 +2107,9 @@ where
                                     connection,
                                     &mut sec,
                                     reply_protection,
-                                    &ctrl_plain[..len],
+                                    od_device::command_dispatch::PreparedReply::new(
+                                        &ctrl_plain[..len],
+                                    ),
                                     deadline,
                                     &mut client,
                                     sink,
@@ -2357,7 +2360,7 @@ where
                         connection,
                         &mut sec,
                         reply_protection,
-                        &response[..response_len],
+                        od_device::command_dispatch::PreparedReply::new(&response[..response_len]),
                         deadline,
                         &mut client,
                         sink,
@@ -2638,7 +2641,9 @@ where
                             connection,
                             &mut sec,
                             reply_protection,
-                            refresh_reply.response(),
+                            od_device::command_dispatch::PreparedReply::new(
+                                refresh_reply.response(),
+                            ),
                             deadline,
                             &mut client,
                             sink,

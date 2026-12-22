@@ -237,6 +237,9 @@ impl OtaSink for RecordingOtaSink {
 struct MockTcpPipe {
     rx: VecDeque<u8>,
     tx: Vec<u8>,
+    fail_on_frame_write: Option<usize>,
+    frames_written: usize,
+    frame_remaining: usize,
 }
 
 impl MockTcpPipe {
@@ -246,7 +249,18 @@ impl MockTcpPipe {
             rx.extend((f.len() as u16).to_le_bytes());
             rx.extend(*f);
         }
-        Self { rx, tx: Vec::new() }
+        Self {
+            rx,
+            tx: Vec::new(),
+            fail_on_frame_write: None,
+            frames_written: 0,
+            frame_remaining: 0,
+        }
+    }
+
+    fn with_fail_on_frame_write(mut self, frame_index: usize) -> Self {
+        self.fail_on_frame_write = Some(frame_index);
+        self
     }
 
     fn decode_tx_frames(&self) -> Vec<Vec<u8>> {
@@ -298,6 +312,17 @@ impl Read for MockTcpPipe {
 
 impl Write for MockTcpPipe {
     async fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
+        if self.frame_remaining == 0 && buf.len() == 2 {
+            if self.fail_on_frame_write == Some(self.frames_written) {
+                return Err(MockIoErr);
+            }
+            self.frame_remaining = u16::from_le_bytes([buf[0], buf[1]]) as usize;
+        } else {
+            self.frame_remaining = self.frame_remaining.saturating_sub(buf.len());
+            if self.frame_remaining == 0 {
+                self.frames_written += 1;
+            }
+        }
         self.tx.extend_from_slice(buf);
         Ok(buf.len())
     }
@@ -441,7 +466,7 @@ fn run_ble_decision_step(
             device.is_upload_active() || ota_rx.is_active(),
             control,
             cfg_writer,
-            scratch.as_mut_slice(),
+            scratch,
             async |r| {
                 if !subscribed || r.len() > att_cap || fail_on_send_index == Some(sends) {
                     return Err("ble-notify-failed");
@@ -703,6 +728,33 @@ fn failed_second_config_chunk_stops_before_chunk_three_and_preserves_reboot_flag
         "UDP must NOT clear reboot_flag on failed chunk 2"
     );
     assert_eq!(udp_replies, ble_replies);
+
+    // 3. Real TCP (`serve_tcp_connection`): fail on chunk 2 (frame index 1)
+    let mut tcp_pipe = MockTcpPipe::from_frames(&[&cfg_req]).with_fail_on_frame_write(1);
+    let mut tcp_dev = SharedDevice::<64>::new(TEST_DISPLAY).unwrap();
+    let mut tcp_sink = RecordingSink::new();
+    let mut tcp_ctrl = ParityControl::new(three_chunk_config_blob());
+    let mut tcp_ota_sink = RecordingOtaSink::new(65536);
+    let mut tcp_cadence = RadioCadence::new(RadioCadenceConfig::default());
+    let mut rx_buf = [0u8; 4096];
+    let tcp_res = block_on(serve_tcp_connection(
+        &mut tcp_pipe,
+        &mut tcp_dev,
+        &mut tcp_sink,
+        &mut tcp_ctrl,
+        &mut tcp_ota_sink,
+        &mut tcp_cadence,
+        &mut rx_buf,
+        &mut chunk_buf,
+        &mut cfg_scratch,
+        || 100,
+    ));
+    assert!(tcp_res.is_err());
+    assert_eq!(tcp_pipe.decode_tx_frames(), ble_replies);
+    assert!(
+        tcp_ctrl.reboot_flag,
+        "TCP must NOT clear reboot_flag on failed chunk 2"
+    );
 }
 
 #[test]
@@ -810,7 +862,34 @@ fn busy_ota_rejects_drive_start_with_exact_nack_and_preserves_scratch_across_ble
     assert_eq!(udp_busy_replies, vec![expected_busy]);
     assert_eq!(cfg_scratch, udp_snap);
 
-    // 3. Expiry tears down active UDP OTA cleanly.
+    // 3. Real TCP (`serve_tcp_connection`): busy OTA rejects drive start identically & preserves scratch.
+    let mut tcp_pipe = MockTcpPipe::from_frames(&[&ota_start, &drive_start]);
+    let mut tcp_dev = SharedDevice::<64>::new(TEST_DISPLAY).unwrap();
+    let mut tcp_sink = RecordingSink::new();
+    let mut tcp_ctrl = ParityControl::new(vec![0xAA; 32]);
+    let mut tcp_ota_sink = RecordingOtaSink::new(65536);
+    let mut tcp_cadence = RadioCadence::new(RadioCadenceConfig::default());
+    let mut rx_buf = [0u8; 4096];
+    let mut tcp_scratch = [0xCDu8; 4096];
+    block_on(serve_tcp_connection(
+        &mut tcp_pipe,
+        &mut tcp_dev,
+        &mut tcp_sink,
+        &mut tcp_ctrl,
+        &mut tcp_ota_sink,
+        &mut tcp_cadence,
+        &mut rx_buf,
+        &mut chunk_buf,
+        &mut tcp_scratch,
+        || 100,
+    ))
+    .unwrap();
+    let tcp_tx = tcp_pipe.decode_tx_frames();
+    assert_eq!(tcp_tx.len(), 2);
+    assert_eq!(tcp_tx[1], udp_busy_replies[0]);
+    assert_eq!(tcp_ota_sink.aborted, 1, "TCP EOF must abort unfinished OTA");
+
+    // 4. Expiry tears down active UDP OTA cleanly.
     let expired = block_on(udp.poll_expire(
         16_000,
         &mut udp_dev,
@@ -934,6 +1013,38 @@ fn committed_ota_with_lost_final_reply_retains_reboot_obligation_on_ble_and_udp(
     ));
     assert!(udp_ota_sink.finished);
     assert_eq!(st_fin, UdpStep::Reboot);
+
+    // 3. Real TCP (`serve_tcp_connection`): drop final OTA ACK (frame write index 1:
+    //    START=write 0, DATA is silent, FINISH ACK=write 1); `control.reboot()` MUST still fire!
+    let mut tcp_pipe =
+        MockTcpPipe::from_frames(&[start_frame.as_slice(), data_frame.as_slice(), &finish_frame])
+            .with_fail_on_frame_write(1);
+    let mut tcp_dev = SharedDevice::<64>::new(TEST_DISPLAY).unwrap();
+    let mut tcp_sink = RecordingSink::new();
+    let mut tcp_ctrl = ParityControl::new(vec![0xAA; 32]);
+    let mut tcp_ota_sink = RecordingOtaSink::new(65536);
+    let mut tcp_cadence = RadioCadence::new(RadioCadenceConfig::default());
+    let mut rx_buf = [0u8; 4096];
+    let reboot_caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = block_on(serve_tcp_connection(
+            &mut tcp_pipe,
+            &mut tcp_dev,
+            &mut tcp_sink,
+            &mut tcp_ctrl,
+            &mut tcp_ota_sink,
+            &mut tcp_cadence,
+            &mut rx_buf,
+            &mut chunk_buf,
+            &mut cfg_scratch,
+            || 30,
+        ));
+    }));
+    assert!(tcp_ota_sink.finished);
+    assert_eq!(
+        tcp_ctrl.reboots, 1,
+        "TCP MUST still reboot even when final OTA reply fails"
+    );
+    assert!(reboot_caught.is_err());
 }
 
 #[test]
@@ -1023,4 +1134,94 @@ fn expired_auth_rejects_protected_command_identically_on_ble_and_ip() {
     assert_eq!(out, FrameOutcome::Continue);
     assert_eq!(ip_replies, ble_replies);
     assert!(ip_ctrl.reboot_flag);
+}
+
+#[test]
+fn cancelled_futures_at_suspended_handoffs_preserve_reboot_flag_and_release_scratch() {
+    use core::future::{poll_fn, Future};
+    use core::task::{Context, Poll, Waker};
+
+    let cfg_req = [0x00u8, wire::CMD_CONFIG_READ as u8];
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+
+    // 1. Cancel `try_stream_config_read` while suspended on chunk 2 send.
+    let mut ctrl = ParityControl::new(three_chunk_config_blob());
+    let mut sec = ConnectionSecurity::new(DeviceSecurityConfig::default());
+    let mut sent = Vec::new();
+    {
+        let mut fut = core::pin::pin!(sec.try_stream_config_read(
+            od_device::security::ReplyProtection::Plain,
+            244,
+            &cfg_req,
+            100,
+            &mut ctrl,
+            async |chunk| {
+                if sent.len() == 1 {
+                    poll_fn::<Result<(), ()>, _>(|_| Poll::Pending).await
+                } else {
+                    sent.push(chunk.to_vec());
+                    Ok(())
+                }
+            },
+        ));
+        assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+    }
+    assert_eq!(sent.len(), 1, "chunk 1 sent before suspension");
+    assert!(
+        ctrl.reboot_flag,
+        "cancellation mid-stream MUST NOT clear reboot_flag"
+    );
+
+    // Subsequent full CMD_CONFIG_READ recovers cleanly and clears reboot_flag.
+    let mut recovered = Vec::new();
+    let chunks = block_on(sec.try_stream_config_read(
+        od_device::security::ReplyProtection::Plain,
+        244,
+        &cfg_req,
+        200,
+        &mut ctrl,
+        async |chunk| {
+            recovered.push(chunk.to_vec());
+            Ok::<(), ()>(())
+        },
+    ))
+    .unwrap();
+    assert_eq!(chunks, Some(3));
+    assert_eq!(recovered.len(), 3);
+    assert!(!ctrl.reboot_flag);
+
+    // 2. Cancel `dispatch_control_frame` while suspended inside `send_reply` holding `TransferScratch`.
+    let mut cfg_writer = ConfigWriteReassembler::new();
+    let mut backing = [0xABu8; 4096];
+    let mut scratch = TransferScratch::new(&mut backing);
+    {
+        let ident_req = [0x00u8, wire::CMD_READ_IDENT as u8];
+        let mut fut = core::pin::pin!(dispatch_control_frame(
+            &ident_req,
+            false,
+            &mut ctrl,
+            &mut cfg_writer,
+            &mut scratch,
+            async |_| poll_fn::<Result<(), ()>, _>(|_| Poll::Pending).await,
+        ));
+        assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+    }
+    // Immediate exclusive re-borrow and subsequent command succeed after cancellation.
+    assert_eq!(scratch.as_slice()[0], 0xAB);
+    let mut post_replies = Vec::new();
+    let res = block_on(dispatch_control_frame(
+        &[0x00u8, wire::CMD_FIRMWARE_VERSION as u8],
+        false,
+        &mut ctrl,
+        &mut cfg_writer,
+        &mut scratch,
+        async |r| {
+            post_replies.push(r.to_vec());
+            Ok::<(), ()>(())
+        },
+    ))
+    .unwrap();
+    assert!(matches!(res, CommandOutcome::SingleReply { .. }));
+    assert_eq!(post_replies.len(), 1);
 }

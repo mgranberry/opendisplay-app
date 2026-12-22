@@ -7,6 +7,7 @@
 
 use embassy_futures::select::{select, Either};
 use embassy_time::{Instant, Timer};
+use od_device::command_dispatch::PreparedReply;
 use od_device::control::TransferTimings;
 use od_device::security::{ConnectionSecurity, ReplyProtection};
 use od_device::DisplaySink;
@@ -124,9 +125,9 @@ pub(crate) async fn notify_or_teardown<const FRAME: usize, S: DisplaySink, P: Co
     }
 }
 
-/// Seals `plain_reply` under `protection` when protected (failing closed
-/// with teardown instead of ever falling back to plaintext, `A8`), then sends
-/// via [`notify_or_teardown`].
+/// Seals `prepared` under `protection` via `ConnectionSecurity::seal_prepared_reply`
+/// (failing closed with teardown instead of ever falling back to plaintext, `A8`),
+/// then sends via [`notify_or_teardown`].
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn seal_and_notify_or_teardown<
@@ -138,7 +139,7 @@ pub(crate) async fn seal_and_notify_or_teardown<
     connection: &GattConnection<'_, '_, DefaultPacketPool>,
     sec: &mut ConnectionSecurity,
     protection: ReplyProtection,
-    plain_reply: &[u8],
+    prepared: PreparedReply<'_>,
     deadline: Instant,
     client: &mut Client<'_, FRAME>,
     sink: &mut S,
@@ -147,10 +148,10 @@ pub(crate) async fn seal_and_notify_or_teardown<
 ) -> bool {
     let mut sealed_buf = [0u8; 288];
     let tx_slice: &[u8] = if protection.is_protected() {
-        let Some(sealed) = sec.seal_reply(
+        let Some(sealed) = sec.seal_prepared_reply(
             od_device::control::BoardCrypto::aes_engine(persistence.board_crypto()),
             protection,
-            plain_reply,
+            prepared,
             Instant::now().as_millis(),
             &mut sealed_buf,
         ) else {
@@ -159,7 +160,7 @@ pub(crate) async fn seal_and_notify_or_teardown<
         };
         sealed.as_bytes()
     } else {
-        plain_reply
+        prepared.as_bytes()
     };
     notify_or_teardown(
         command,
@@ -174,16 +175,12 @@ pub(crate) async fn seal_and_notify_or_teardown<
     .await
 }
 
-/// Streams a protected multi-chunk `CMD_CONFIG_READ` reply chunk-by-chunk
-/// after preflighting subscription and sealed ATT capacity for every chunk
-/// (`A9` / `A10`). Clears the reboot flag only after every chunk is sent.
+/// Streams a multi-chunk `CMD_CONFIG_READ` reply (for `Plain`, `V1`, or `Sec2`)
+/// chunk-by-chunk after preflighting subscription and ATT capacity for every
+/// chunk (`OD-169` / `A9` / `A10`). Clears the reboot flag only after every chunk is sent.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn stream_protected_config_read<
-    const FRAME: usize,
-    S: DisplaySink,
-    P: ConfigPersistence,
->(
+pub(crate) async fn stream_config_read<const FRAME: usize, S: DisplaySink, P: ConfigPersistence>(
     command: &Characteristic<heapless::Vec<u8, CHARACTERISTIC_CAPACITY>>,
     connection: &GattConnection<'_, '_, DefaultPacketPool>,
     sec: &mut ConnectionSecurity,

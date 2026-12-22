@@ -115,6 +115,7 @@ impl<B: BoardCrypto + ?Sized> BoardCrypto for &mut B {
 
 use crate::command_dispatch::{
     finalize_config_commit, CommandOutcome, ConfigReadCursor, RebootObligation, RebootReason,
+    TransferScratch,
 };
 use crate::storage::{ConfigWriteReassembler, ConfigWriteStep};
 use crate::DisplayConfiguration;
@@ -434,7 +435,7 @@ pub async fn dispatch_control_frame<C, E, SendFn>(
     busy_for_config_write: bool,
     control: &mut C,
     config_writer: &mut ConfigWriteReassembler,
-    config_scratch: &mut [u8],
+    scratch: &mut TransferScratch<'_>,
     mut send_reply: SendFn,
 ) -> Result<CommandOutcome, E>
 where
@@ -527,7 +528,7 @@ where
             )
             .unwrap_or(0)
         } else {
-            match config_writer.push(frame, config_scratch) {
+            match config_writer.push(frame, scratch.as_mut_slice()) {
                 ConfigWriteStep::PendingAck => {
                     ResponseEncoder::encode_ack(op, &[], &mut status_buf).unwrap_or(0)
                 }

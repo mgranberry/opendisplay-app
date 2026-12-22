@@ -4,7 +4,9 @@
 //! [`od_device::SharedDevice`].
 
 use embedded_io_async::{Read, Write};
-use od_device::command_dispatch::{finalize_ota_action, guard_busy_upload_frame, CommandOutcome};
+use od_device::command_dispatch::{
+    finalize_ota_action, guard_busy_upload_frame, CommandOutcome, TransferScratch,
+};
 use od_device::control::{
     dispatch_control_frame, DeviceControl, TransferTimings, TransferTransport,
 };
@@ -402,12 +404,13 @@ where
     }
     let ctrl_outcome = {
         let mut validated_control = SinkValidatedControl { control, sink };
+        let mut scratch = TransferScratch::new(config_scratch);
         dispatch_control_frame(
             frame,
             device.is_upload_active() || ota_rx.is_active(),
             &mut validated_control,
             config_writer,
-            config_scratch,
+            &mut scratch,
             async |reply| stage_reply(reply, &mut staged, &mut send_reply).await,
         )
         .await?
