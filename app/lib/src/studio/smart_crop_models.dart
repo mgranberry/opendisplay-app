@@ -1,0 +1,317 @@
+import 'dart:async';
+
+import 'package:flutter/foundation.dart';
+
+/// Aspect-ratio preset for the Studio smart-crop toolbar (`OD-56`).
+enum SmartCropAspectPreset {
+  panel('Panel'),
+  ratio4x3('4:3'),
+  ratio16x9('16:9'),
+  ratio1x1('1:1'),
+  free('Free');
+
+  const SmartCropAspectPreset(this.label);
+
+  final String label;
+
+  /// Effective `width / height` ratio for [panelWidth] x [panelHeight], or
+  /// `null` when unlocked (`free`).
+  double? resolveRatio(int panelWidth, int panelHeight) {
+    return switch (this) {
+      SmartCropAspectPreset.panel =>
+        panelWidth > 0 && panelHeight > 0 ? panelWidth / panelHeight : null,
+      SmartCropAspectPreset.ratio4x3 => 4.0 / 3.0,
+      SmartCropAspectPreset.ratio16x9 => 16.0 / 9.0,
+      SmartCropAspectPreset.ratio1x1 => 1.0,
+      SmartCropAspectPreset.free => null,
+    };
+  }
+}
+
+/// Framing policy matching `od_photo::FitMode`.
+enum SmartCropFitMode {
+  cover('cover', 'Fill'),
+  contain('contain', 'Fit to Screen'),
+  stretch('stretch', 'Stretch');
+
+  const SmartCropFitMode(this.wireName, this.label);
+
+  final String wireName;
+  final String label;
+}
+
+/// Normalized `[0.0, 1.0]` crop rectangle in post-rotation source space.
+@immutable
+class SmartCropRect {
+  const SmartCropRect({
+    required this.x,
+    required this.y,
+    required this.width,
+    required this.height,
+  });
+
+  static const SmartCropRect full = SmartCropRect(
+    x: 0.0,
+    y: 0.0,
+    width: 1.0,
+    height: 1.0,
+  );
+
+  final double x;
+  final double y;
+  final double width;
+  final double height;
+
+  double get right => x + width;
+  double get bottom => y + height;
+  double get centerX => x + width * 0.5;
+  double get centerY => y + height * 0.5;
+
+  SmartCropRect clamped({double minExtent = 0.08}) {
+    final minE = minExtent.clamp(0.01, 1.0);
+    final w = width.isFinite ? width.clamp(minE, 1.0) : 1.0;
+    final h = height.isFinite ? height.clamp(minE, 1.0) : 1.0;
+    final cx = x.isFinite ? x.clamp(0.0, (1.0 - w).clamp(0.0, 1.0)) : 0.0;
+    final cy = y.isFinite ? y.clamp(0.0, (1.0 - h).clamp(0.0, 1.0)) : 0.0;
+    return SmartCropRect(x: cx, y: cy, width: w, height: h);
+  }
+
+  SmartCropRect copyWith({
+    double? x,
+    double? y,
+    double? width,
+    double? height,
+  }) {
+    return SmartCropRect(
+      x: x ?? this.x,
+      y: y ?? this.y,
+      width: width ?? this.width,
+      height: height ?? this.height,
+    );
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is SmartCropRect &&
+          runtimeType == other.runtimeType &&
+          (x - other.x).abs() < 1e-6 &&
+          (y - other.y).abs() < 1e-6 &&
+          (width - other.width).abs() < 1e-6 &&
+          (height - other.height).abs() < 1e-6;
+
+  @override
+  int get hashCode => Object.hash(
+    (x * 1e5).round(),
+    (y * 1e5).round(),
+    (width * 1e5).round(),
+    (height * 1e5).round(),
+  );
+}
+
+/// Active target panel geometry and Pipe capability.
+@immutable
+class SmartCropTargetDevice {
+  const SmartCropTargetDevice({
+    required this.deviceId,
+    required this.displayName,
+    required this.panelWidth,
+    required this.panelHeight,
+    required this.colorSchemeWire,
+    this.paletteName,
+    this.supportsPipe = true,
+    this.deviceRotationDeg = 0,
+  });
+
+  final String deviceId;
+  final String displayName;
+  final int panelWidth;
+  final int panelHeight;
+  final int colorSchemeWire;
+  final String? paletteName;
+  final bool supportsPipe;
+  final int deviceRotationDeg;
+
+  double get aspectRatio =>
+      panelWidth > 0 && panelHeight > 0 ? panelWidth / panelHeight : 4.0 / 3.0;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is SmartCropTargetDevice &&
+          runtimeType == other.runtimeType &&
+          deviceId == other.deviceId &&
+          displayName == other.displayName &&
+          panelWidth == other.panelWidth &&
+          panelHeight == other.panelHeight &&
+          colorSchemeWire == other.colorSchemeWire &&
+          paletteName == other.paletteName &&
+          supportsPipe == other.supportsPipe &&
+          deviceRotationDeg == other.deviceRotationDeg;
+
+  @override
+  int get hashCode => Object.hash(
+    deviceId,
+    displayName,
+    panelWidth,
+    panelHeight,
+    colorSchemeWire,
+    paletteName,
+    supportsPipe,
+    deviceRotationDeg,
+  );
+}
+
+/// Immutable framing and rotation settings owned by [SmartCropController].
+@immutable
+class SmartCropTransformState {
+  const SmartCropTransformState({
+    this.rotationDeg = 0.0,
+    this.flipHorizontal = false,
+    this.flipVertical = false,
+    this.fitMode = SmartCropFitMode.cover,
+    this.aspectPreset = SmartCropAspectPreset.panel,
+    this.cropRect = SmartCropRect.full,
+    this.saliencyEnabled = true,
+    this.isManualCrop = false,
+  });
+
+  static const double minRotationDeg = -180.0;
+  static const double maxRotationDeg = 180.0;
+
+  final double rotationDeg;
+  final bool flipHorizontal;
+  final bool flipVertical;
+  final SmartCropFitMode fitMode;
+  final SmartCropAspectPreset aspectPreset;
+  final SmartCropRect cropRect;
+  final bool saliencyEnabled;
+  final bool isManualCrop;
+
+  SmartCropTransformState copyWith({
+    double? rotationDeg,
+    bool? flipHorizontal,
+    bool? flipVertical,
+    SmartCropFitMode? fitMode,
+    SmartCropAspectPreset? aspectPreset,
+    SmartCropRect? cropRect,
+    bool? saliencyEnabled,
+    bool? isManualCrop,
+  }) {
+    return SmartCropTransformState(
+      rotationDeg: (rotationDeg ?? this.rotationDeg).clamp(
+        minRotationDeg,
+        maxRotationDeg,
+      ),
+      flipHorizontal: flipHorizontal ?? this.flipHorizontal,
+      flipVertical: flipVertical ?? this.flipVertical,
+      fitMode: fitMode ?? this.fitMode,
+      aspectPreset: aspectPreset ?? this.aspectPreset,
+      cropRect: cropRect ?? this.cropRect,
+      saliencyEnabled: saliencyEnabled ?? this.saliencyEnabled,
+      isManualCrop: isManualCrop ?? this.isManualCrop,
+    );
+  }
+}
+
+/// Visual saliency analysis output.
+@immutable
+class SaliencyResult {
+  const SaliencyResult({
+    required this.centerX,
+    required this.centerY,
+    required this.suggestedCrop,
+    required this.score,
+  });
+
+  final double centerX;
+  final double centerY;
+  final SmartCropRect suggestedCrop;
+  final double score;
+}
+
+/// Single source of truth for the exact panel-sized cropped + dithered frame.
+/// Both the live preview and the upload queue consume this exact object.
+@immutable
+class SmartCropRenderedFrame {
+  const SmartCropRenderedFrame({
+    required this.generation,
+    required this.deviceId,
+    required this.width,
+    required this.height,
+    required this.colorSchemeWire,
+    required this.croppedRgba,
+    required this.previewRgba,
+    required this.canonicalPixels,
+    required this.fingerprintHex,
+  });
+
+  final int generation;
+  final String deviceId;
+  final int width;
+  final int height;
+  final int colorSchemeWire;
+  final Uint8List croppedRgba;
+  final Uint8List previewRgba;
+  final Uint8List canonicalPixels;
+  final String fingerprintHex;
+}
+
+enum SmartCropTransferStage { idle, queued, sending, completed, error }
+
+/// Live progress update surfaced during upward flick-to-send.
+@immutable
+class SmartCropTransferProgress {
+  const SmartCropTransferProgress({
+    required this.stage,
+    required this.fraction,
+    this.message,
+    this.downgradedNotice,
+  });
+
+  final SmartCropTransferStage stage;
+  final double fraction;
+  final String? message;
+  final String? downgradedNotice;
+}
+
+/// Payload handed to the normal upload queue/callback when flick-to-send fires.
+@immutable
+class SmartCropUploadPayload {
+  const SmartCropUploadPayload({
+    required this.device,
+    required this.frame,
+    required this.preferPipe,
+    required this.refreshIntent,
+    this.downgradeReason,
+  });
+
+  final SmartCropTargetDevice device;
+  final SmartCropRenderedFrame frame;
+  final bool preferPipe;
+  final String refreshIntent;
+  final String? downgradeReason;
+}
+
+/// Final outcome returned by the upload queue callback.
+@immutable
+class SmartCropUploadOutcome {
+  const SmartCropUploadOutcome({
+    required this.usedPipe,
+    this.downgradedNotice,
+    this.summaryMessage,
+  });
+
+  final bool usedPipe;
+  final String? downgradedNotice;
+  final String? summaryMessage;
+}
+
+typedef SmartCropProgressSink =
+    void Function(SmartCropTransferProgress progress);
+
+typedef SmartCropSendHandler =
+    Future<SmartCropUploadOutcome> Function(
+      SmartCropUploadPayload payload,
+      SmartCropProgressSink onProgress,
+    );

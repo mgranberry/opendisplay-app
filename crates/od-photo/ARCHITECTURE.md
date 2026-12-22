@@ -13,6 +13,7 @@ Follows the [repository architecture and ownership registry rule](../../AGENTS.m
 | Perceptual OKLab tone adjustment | [src/lib.rs](src/lib.rs#L912-L1044) (`apply_tone_adjustments`, `linear_srgb_to_oklab`, `oklab_to_gamut_linear_srgb`) | Stateless pure functions | None | Invoked by `dither_rgb` when `auto_contrast` is enabled or `contrast != 1.0`; stretches 2%–98% OKLab `L` histogram and preserves hue via inward chroma gamut clamping |
 | RGB/RGBA dithering, preview generation & fingerprinting | [src/lib.rs](src/lib.rs#L753-L910), [src/lib.rs](src/lib.rs#L1046-L1086) (`dither_rgb`, `dither_rgba`, `RenderResult`, `compute_fingerprint`) | Stateless functions returning immutable `RenderResult` (`canonical_pixels`, `preview_rgb`, SHA-256 `fingerprint`) | None | Single source of truth ensuring displayed preview (`preview_rgb` / `preview_rgba`) and wire upload (`pack_with_layout` → `od_imaging::Framebuffer`) derive from the same `canonical_pixels` |
 | Bounded image decoding, EXIF orientation, alpha compositing & fitting (`decode` feature) | [src/lib.rs](src/lib.rs#L118-L270), [src/lib.rs](src/lib.rs#L1088-L1281) (`FitMode`, `Rotation`, `SourceTransform`, `DecodeLimits`, `NormalizedImage`, `decode_and_fit_bytes`, `decode_and_fit_image_with`, `decode_and_fit_image`, `dither_image_bytes`, `dither_image_file_with`, `dither_image_file`) | Stateless functions returning immutable `NormalizedImage` (`rgb`, SHA-256) | None (reads file paths for `*_image_file*` helpers) | Enforces `DecodeLimits` (`max_width`, `max_height`, `max_alloc_bytes`) on `image::ImageReader`; applies EXIF orientation, composites alpha over `background_rgb`, composes `device_rotation + user_rotation`, crops before resize in `Cover` |
+| Smart saliency framing, radial rotation, flip H/V & exact-size panel crop (`OD-56`) | [src/crop.rs](src/crop.rs) (`CropRect`, `AspectPreset`, `SaliencyFocus`, `SmartCropTransform`, `analyze_saliency_rgb`, `smart_crop_rgb`, `smart_crop_and_dither_rgb`, and `decode`-gated `decode_and_smart_crop_bytes`, `dither_smart_crop_bytes`) | Stateless geometry & saliency functions returning immutable `SaliencyFocus` / `NormalizedImage` / `(NormalizedImage, RenderResult)` | None | Computes downsampled Sobel + luminance/chroma saliency summed-area table for subject-centered `Cover` crops; applies EXIF orientation, device 90° steps, flip H/V, arbitrary `-180°..+180°` radial rotation, aspect/manual crop, and exact `target_width × target_height` resampling before `dither_rgb` |
 | Unified error boundary | [src/lib.rs](src/lib.rs#L1283-L1364) (`PhotoError`) | Stateless error enum | None | Converts `od_imaging::{FramebufferError, FrameLayoutError}` and wraps third-party palette/dither/decode errors as strings |
 
 ## Architecture Diagram
@@ -28,6 +29,7 @@ flowchart TD
 
     Palette["DisplayPalette (canonical ink map + provenance)"]
     Normalize["normalize_and_fit_dynamic (limits, EXIF, alpha, rotate, fit)"]
+    SmartCrop["crop.rs (saliency, flip H/V, radial -180..+180, exact panel crop)"]
     Tone["apply_tone_adjustments (OKLab auto_contrast + contrast)"]
     Dither["dither_rgb / dither_rgba -> RenderResult"]
 
@@ -37,7 +39,9 @@ flowchart TD
 
     Host -->|"bytes / file path"| ImgCrate
     ImgCrate --> Normalize
+    ImgCrate -->|"EXIF + alpha"| SmartCrop
     Normalize -->|"NormalizedImage (RGB24)"| Dither
+    SmartCrop -->|"NormalizedImage (exact panel RGB24)"| Dither
     Host -->|"raw RGB24 / RGBA8888"| Dither
     Dither --> Tone
     Tone --> CoreDither
@@ -62,6 +66,7 @@ flowchart TD
 | `0xB0` calibration panel codes map to canonical indices and adapt D50→D65 | `canonical_index_for_panel_code` + `relative_to_d65` | [src/lib.rs](src/lib.rs#L1709-L1774), [src/lib.rs](src/lib.rs#L1895-L1954) |
 | OKLab tone adjustments preserve neutral gray and chromatic hue | Perceptual OKLab `L`-only stretch + inward chroma clamping | [src/lib.rs](src/lib.rs#L1776-L1817) (`oklab_tone_adjustments_preserve_hue_and_neutral_gray`) |
 | Decompression-bomb limits, EXIF orientation, alpha compositing, and extreme-aspect `Cover` crop-before-resize | `build_image_limits`, `decode_oriented_image`, `normalize_and_fit_dynamic` (`feature = "decode"`) | [src/lib.rs](src/lib.rs#L1630-L1659), [src/lib.rs](src/lib.rs#L1819-L1893), [src/lib.rs](src/lib.rs#L1956-L2044) |
+| Smart saliency framing, radial rotation (`-180°..+180°`), flip H/V, and exact panel dimensions across portrait/wide/rotated/low-res inputs | `SmartCropTransform::validate`, `analyze_saliency_rgb`, `smart_crop_rgb`, `smart_crop_and_dither_rgb`, `dither_smart_crop_bytes` | [src/crop.rs](src/crop.rs) (`smart_crop_portrait_wide_rotated_and_low_res_return_exact_panel_dimensions`, `flip_and_manual_crop_produce_exact_expected_pixels`, `rejects_invalid_rotation_and_crop_bounds`, `decode_and_smart_crop_bytes_applies_exif_and_radial_rotation_before_dither`) |
 
 ### Known Gaps & Follow-Ups
 - **Feature-gated decode tests**: `decode` is not in `default` features in [Cargo.toml](Cargo.toml#L8-L10), so `cargo test -p od-photo` without `--features decode` does not run the decode/EXIF/OOM tests.

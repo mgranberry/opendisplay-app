@@ -5,6 +5,15 @@
 //! crates (`od-proto`, `od-imaging`). All public types belong to `od-photo` and
 //! `od-imaging`; third-party types are never exposed in the public API.
 
+pub mod crop;
+
+pub use crop::{
+    analyze_saliency_rgb, smart_crop_and_dither_rgb, smart_crop_rgb, AspectPreset, CropRect,
+    SaliencyFocus, SmartCropTransform,
+};
+#[cfg(feature = "decode")]
+pub use crop::{decode_and_smart_crop_bytes, dither_smart_crop_bytes};
+
 use std::fmt;
 #[cfg(feature = "decode")]
 use std::path::Path;
@@ -1963,6 +1972,7 @@ mod tests {
         assert!(preview[5][1] > preview[5][0] && preview[5][1] > preview[5][2]);
     }
 
+    #[cfg(feature = "decode")]
     #[test]
     fn decode_and_fit_bytes_applies_exif_orientation_rotate90() {
         // 4x2 image where top row is black and bottom row is white; with EXIF Orientation=6
@@ -2021,6 +2031,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "decode")]
     #[test]
     fn cover_extreme_aspect_ratio_does_not_oom() {
         let dyn_img = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
