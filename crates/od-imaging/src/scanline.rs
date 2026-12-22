@@ -279,6 +279,12 @@ impl<'a> ScanlinePacker<'a> {
         self.cursor == self.total_bytes
     }
 
+    /// Rewind the output byte cursor to `0` so a deterministic [`ScanlineSource`] can
+    /// replay raw packing from the start after Direct compression refusal (`OD-114`).
+    pub fn reset(&mut self) {
+        self.cursor = 0;
+    }
+
     /// Fill `output` with the next wire bytes. On error, `written` bytes are valid and the failing
     /// byte remains pending. Reuse the same source content if retrying that byte.
     pub fn write_next<S: ScanlineSource>(

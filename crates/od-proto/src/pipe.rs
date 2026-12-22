@@ -228,6 +228,7 @@ enum Phase {
 }
 
 /// Stateful Pipe transfer driver from START through DATA, END, and refresh result.
+#[derive(Debug)]
 pub struct PipeTransfer {
     phase: Phase,
     is_drive_pipelined: bool,
@@ -261,6 +262,11 @@ impl PipeTransfer {
 
     pub const fn committed_etag(&self) -> Option<u32> {
         self.committed_etag
+    }
+
+    /// Total uncompressed/encoded payload bytes queued across initial `DATA` frames so far.
+    pub const fn uncompressed_bytes_queued(&self) -> u32 {
+        self.uncompressed_bytes_queued
     }
 
     pub fn can_send_new(&self) -> bool {

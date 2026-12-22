@@ -31,6 +31,10 @@ pub const PIPE_DATA_HEADER_WIRE_LEN: usize = wire::PIPE_FRAME_OVERHEAD as usize;
 pub struct TxId(NonZeroU32);
 
 impl TxId {
+    pub(crate) const fn from_nonzero(nz: NonZeroU32) -> Self {
+        Self(nz)
+    }
+
     pub const fn raw(self) -> u32 {
         self.0.get()
     }
@@ -997,6 +1001,7 @@ enum SenderLifecycle {
 }
 
 /// Single-transfer, clockless, `no_std` pipelined Pipe sender composing [`PipeTransfer`].
+#[derive(Debug)]
 pub struct PipeSender {
     transfer: PipeTransfer,
     start_mode: Option<StartMode>,
@@ -1208,6 +1213,10 @@ impl PipeSender {
         self.pending_control_tx.is_some()
     }
 
+    pub(crate) const fn is_draining_complete(&self) -> bool {
+        self.deferred_complete.is_some()
+    }
+
     pub const fn is_aborted(&self) -> bool {
         matches!(self.lifecycle, SenderLifecycle::Aborted)
     }
@@ -1394,7 +1403,7 @@ impl PipeSender {
             PipeEvent::Complete { new_etag } => {
                 self.retries_queue.clear();
                 self.eligible_mask = 0;
-                if self.data_writes_in_flight() > 0 {
+                if self.in_flight_writes() > 0 {
                     self.deferred_complete = Some(new_etag);
                 } else {
                     self.lifecycle = SenderLifecycle::Completed { etag: new_etag };
@@ -1420,15 +1429,29 @@ impl PipeSender {
         if let Some((ctrl_id, kind)) = self.pending_control_tx {
             if ctrl_id == tx_id {
                 self.pending_control_tx = None;
-                let timer = match kind {
-                    ControlTxKind::Start => AckTimerEffect::Unchanged,
-                    ControlTxKind::End => AckTimerEffect::Cancel,
+                let completed = if self.in_flight_writes() == 0 {
+                    if let Some(etag) = self.deferred_complete.take() {
+                        self.lifecycle = SenderLifecycle::Completed { etag };
+                        Some(etag)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let timer = if completed.is_some() {
+                    AckTimerEffect::Cancel
+                } else {
+                    match kind {
+                        ControlTxKind::Start => AckTimerEffect::Unchanged,
+                        ControlTxKind::End => AckTimerEffect::Cancel,
+                    }
                 };
                 return TxCompletionResult {
                     matched: true,
                     timer,
                     release_below: None,
-                    completed: None,
+                    completed,
                 };
             }
         }
@@ -1450,7 +1473,7 @@ impl PipeSender {
         }
         let release_below = self.advance_reported_release_bound();
 
-        let completed = if self.data_writes_in_flight() == 0 {
+        let completed = if self.in_flight_writes() == 0 {
             if let Some(etag) = self.deferred_complete.take() {
                 self.lifecycle = SenderLifecycle::Completed { etag };
                 Some(etag)
@@ -1573,9 +1596,9 @@ impl PipeSender {
 
         self.flush_release_to_source(source);
 
-        // 0. Deferred completion waiting for local DATA writes to drain.
+        // 0. Deferred completion waiting for local writes (`DATA` and `END`) to drain.
         if let Some(done_etag) = self.deferred_complete {
-            if self.data_writes_in_flight() == 0 {
+            if self.in_flight_writes() == 0 {
                 self.deferred_complete = None;
                 self.lifecycle = SenderLifecycle::Completed { etag: done_etag };
                 return Ok(PipePoll {
@@ -1868,6 +1891,24 @@ impl PipeSender {
     #[cfg(test)]
     pub(crate) fn set_next_tx_id_for_test(&mut self, val: u32) {
         self.next_tx_id = val;
+    }
+
+    #[cfg(kani)]
+    pub(crate) fn kani_at_draining_complete(
+        pending_end_tx: Option<TxId>,
+        etag: Option<u32>,
+    ) -> Self {
+        let mut s = Self::new(2);
+        s.lifecycle = SenderLifecycle::Active;
+        s.end_sent = true;
+        s.input_finished = true;
+        if let Some(tx) = pending_end_tx {
+            s.pending_control_tx = Some((tx, ControlTxKind::End));
+            s.deferred_complete = Some(etag);
+        } else {
+            s.lifecycle = SenderLifecycle::Completed { etag };
+        }
+        s
     }
 }
 

@@ -283,6 +283,7 @@ pub struct SackUpdate {
 /// is indistinguishable from a current one once the sequence value is reused. The
 /// 32-frame negotiated cap lies within the modulo half-range, but does not add an
 /// epoch to the wire.
+#[derive(Debug)]
 pub struct SackWindow {
     window_base: u32,
     next_to_send: u32,

@@ -24,7 +24,7 @@ pub use scanline::{
 pub use scheme::ColorScheme;
 pub use stream::{
     CompressedFrameStream, CompressedStreamError, CompressedStreamInitError,
-    CompressedStreamProgress,
+    CompressedStreamProgress, NoZlibEncoder, ScanlineUploadGenerator,
 };
 pub use update::{
     diff_scanline_sources, ClippedStripeTarget, ComposedPatchSource, DiffResult, DisplayRect,
