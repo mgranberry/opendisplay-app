@@ -302,7 +302,11 @@ impl CoordTraceHarness {
             now_ms,
             label: label.into(),
         });
-        let effects = self.coord.handle_event(now_ms, event, &mut self.auth);
+        let effects = self
+            .coord
+            .step_turn(now_ms, Some(event), &mut self.auth)
+            .effects
+            .into_vec();
         self.record_effects(now_ms, &effects);
     }
 
@@ -318,7 +322,11 @@ impl CoordTraceHarness {
 
     pub fn poll_and_record(&mut self) -> Vec<CoordinatorEffect> {
         let now_ms = self.clock.now_ms();
-        let effects = self.coord.poll(now_ms, &mut self.auth);
+        let effects = self
+            .coord
+            .step_turn(now_ms, None, &mut self.auth)
+            .effects
+            .into_vec();
         self.record_effects(now_ms, &effects);
         effects
     }

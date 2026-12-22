@@ -16,7 +16,7 @@ use crate::coordinator::types::{
     JobId, JobProgress, JobSpec, RejectReason, ResultLookup, RouteSelection, StepResult,
     SubscriptionId, TerminalOutcome, UploadImageSpec, UploadRefreshMode,
 };
-use crate::coordinator::Coordinator;
+use crate::coordinator::{Coordinator, WakePlan};
 
 use super::{
     pack_two_plane_partial, patch_frame_rect, validate_matching_frame, IndexedFrame, UpdateError,
@@ -787,24 +787,33 @@ where
     /// Runs the coordinator/transport/timer loop until all [`Display`] handles are dropped
     /// and in-flight jobs finish, or the transport closes.
     pub async fn run(mut self) {
+        let mut pending_event: Option<CoordinatorEvent> = None;
         loop {
             let now_ms = self.clock.now_ms();
             self.pump_pending_submissions(now_ms);
-            let eff = self.coordinator.poll(now_ms, &mut self.auth);
+            let turn = self
+                .coordinator
+                .step_turn(now_ms, pending_event.take(), &mut self.auth);
+            let eff = turn.effects.into_vec();
             if !eff.is_empty() {
                 self.transport.dispatch(eff, now_ms).await;
             }
             self.drain_progress_and_completions(self.clock.now_ms());
+            let mut next_wake = turn.next_wake;
             if self.active_runs.is_empty() && !self.pending_submissions.is_empty() {
-                self.pump_pending_submissions(self.clock.now_ms());
-                let eff = self.coordinator.poll(self.clock.now_ms(), &mut self.auth);
-                if !eff.is_empty() {
-                    self.transport.dispatch(eff, self.clock.now_ms()).await;
+                let retry_ms = self.clock.now_ms();
+                self.pump_pending_submissions(retry_ms);
+                let turn2 = self.coordinator.step_turn(retry_ms, None, &mut self.auth);
+                let eff2 = turn2.effects.into_vec();
+                if !eff2.is_empty() {
+                    self.transport.dispatch(eff2, retry_ms).await;
                 }
                 self.drain_progress_and_completions(self.clock.now_ms());
+                next_wake = turn2.next_wake;
             }
             if self.cmd_rx.take_signal() {
                 self.drain_cancel_mailbox(self.clock.now_ms()).await;
+                next_wake = self.coordinator.wake_plan(self.clock.now_ms());
             }
             if self.cmd_rx.is_closed()
                 && self.active_runs.is_empty()
@@ -812,21 +821,15 @@ where
             {
                 break;
             }
-            let deadline = self.coordinator.next_deadline();
+            let sleep_fut = match next_wake {
+                WakePlan::Ready => continue,
+                WakePlan::WaitUntil(d) => Some(self.clock.sleep_until(d)),
+                WakePlan::Parked => None,
+            };
             let cmd_fut = (!self.cmd_rx.is_closed()).then(|| self.cmd_rx.recv_or_signal());
-            match select3(
-                self.transport.next_event(),
-                cmd_fut,
-                deadline.map(|d| self.clock.sleep_until(d)),
-            )
-            .await
-            {
+            match select3(self.transport.next_event(), cmd_fut, sleep_fut).await {
                 Select3::First(Some(ev)) => {
-                    let ev_ms = self.clock.now_ms();
-                    let more = self.coordinator.handle_event(ev_ms, ev, &mut self.auth);
-                    if !more.is_empty() {
-                        self.transport.dispatch(more, ev_ms).await;
-                    }
+                    pending_event = Some(ev);
                 }
                 Select3::First(None) => {
                     self.fail_all_pending("transport closed");

@@ -195,7 +195,7 @@ impl<S: Storage, A: Authenticator, C: Clock> AdapterCore<S, A, C> {
     }
 
     fn poll_driver(&mut self, now_ms: u64) -> (Vec<CoordinatorEffect>, WakeList) {
-        self.drive_coordinator(|coord, auth| coord.poll(now_ms, auth))
+        self.drive_coordinator(|coord, auth| coord.step_turn(now_ms, None, auth).effects.into_vec())
     }
 
     fn handle_event(
@@ -203,7 +203,12 @@ impl<S: Storage, A: Authenticator, C: Clock> AdapterCore<S, A, C> {
         now_ms: u64,
         event: CoordinatorEvent,
     ) -> (Vec<CoordinatorEffect>, WakeList) {
-        self.drive_coordinator(|coord, auth| coord.handle_event(now_ms, event, auth))
+        self.drive_coordinator(|coord, auth| {
+            coord
+                .step_turn(now_ms, Some(event), auth)
+                .effects
+                .into_vec()
+        })
     }
 
     fn cancel_job(

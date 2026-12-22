@@ -14,7 +14,7 @@ use od_host::coordinator::types::{
     JobSpec, ResultLookup, RouteCapabilities, RouteKind, RouteSelection, StepResult,
     TerminalOutcome,
 };
-use od_host::coordinator::Coordinator;
+use od_host::coordinator::{Coordinator, CoordinatorEvent, WakePlan};
 use od_host::lan::{SystemAsyncClock, TcpTransport, LAN_MAX_PAYLOAD};
 use od_host::report::TransportBackend;
 use od_host::sec2_client::{parse_encryption_key_hex, Sec2AsyncTransport};
@@ -626,9 +626,11 @@ async fn drive_job<T: AsyncTransport, C: AsyncClock>(
             spec,
         )
         .map_err(|e| format!("submit job failed: {e:?}"))?;
+    let mut pending_event: Option<CoordinatorEvent> = None;
     loop {
         let now_ms = clock.now_ms();
-        let effects: Vec<CoordinatorEffect> = coord.poll(now_ms, &mut auth);
+        let turn = coord.step_turn(now_ms, pending_event.take(), &mut auth);
+        let effects: Vec<CoordinatorEffect> = turn.effects.into_vec();
         if !effects.is_empty() {
             transport.dispatch(effects, now_ms).await;
         }
@@ -638,19 +640,14 @@ async fn drive_job<T: AsyncTransport, C: AsyncClock>(
                 other => Err(format!("job did not complete: {other:?}")),
             };
         }
-        let deadline = coord.next_deadline();
-        match select2(
-            transport.next_event(),
-            deadline.map(|d| clock.sleep_until(d)),
-        )
-        .await
-        {
+        let sleep_fut = match turn.next_wake {
+            WakePlan::Ready => continue,
+            WakePlan::WaitUntil(d) => Some(clock.sleep_until(d)),
+            WakePlan::Parked => None,
+        };
+        match select2(transport.next_event(), sleep_fut).await {
             Select2::First(Some(ev)) => {
-                let ev_ms = clock.now_ms();
-                let more = coord.handle_event(ev_ms, ev, &mut auth);
-                if !more.is_empty() {
-                    transport.dispatch(more, ev_ms).await;
-                }
+                pending_event = Some(ev);
             }
             Select2::First(None) => return Err("transport closed before job completed".into()),
             Select2::Second(()) => {}

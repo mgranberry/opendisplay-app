@@ -23,7 +23,7 @@ use od_host::coordinator::types::{
     DeviceId, DeviceSnapshot, FailureReason, JobSpec, ResultLookup, RouteCapabilities, RouteKind,
     RouteSelection, TerminalOutcome, TimeoutPhase,
 };
-use od_host::coordinator::Coordinator;
+use od_host::coordinator::{Coordinator, CoordinatorEvent, WakePlan};
 use od_host::lan::{discover_mdns_once, SystemAsyncClock, TcpTransport, LAN_MAX_PAYLOAD};
 use od_host::report::{
     json_escape, ClockKind, TransportBackend, TransportMetrics, UploadAttemptReport,
@@ -1503,9 +1503,11 @@ async fn probe_device<T: AsyncTransport, C: AsyncClock>(
     let mut ident_done: Option<TerminalOutcome> = None;
     let mut cfg_done: Option<TerminalOutcome> = None;
 
+    let mut pending_event: Option<CoordinatorEvent> = None;
     loop {
         let now_ms = clock.now_ms();
-        let eff = coord.poll(now_ms, auth);
+        let turn = coord.step_turn(now_ms, pending_event.take(), auth);
+        let eff = turn.effects.into_vec();
         if !eff.is_empty() {
             transport.dispatch(eff, now_ms).await;
         }
@@ -1567,19 +1569,14 @@ async fn probe_device<T: AsyncTransport, C: AsyncClock>(
             return Ok(snap);
         }
 
-        let deadline = coord.next_deadline();
-        match select2(
-            transport.next_event(),
-            deadline.map(|d| clock.sleep_until(d)),
-        )
-        .await
-        {
+        let sleep_fut = match turn.next_wake {
+            WakePlan::Ready => continue,
+            WakePlan::WaitUntil(d) => Some(clock.sleep_until(d)),
+            WakePlan::Parked => None,
+        };
+        match select2(transport.next_event(), sleep_fut).await {
             Select2::First(Some(ev)) => {
-                let ev_ms = clock.now_ms();
-                let more = coord.handle_event(ev_ms, ev, auth);
-                if !more.is_empty() {
-                    transport.dispatch(more, ev_ms).await;
-                }
+                pending_event = Some(ev);
             }
             Select2::First(None) => return Err("transport closed before probe completed".into()),
             Select2::Second(()) => {}
