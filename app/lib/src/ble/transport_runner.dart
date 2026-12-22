@@ -208,11 +208,8 @@ class TransportAttempt {
   bool get connectionObserved => closeTracker.connectionObserved;
   bool get isConnected => closeTracker.isConnected;
   bool get connectTerminal => closeTracker.connectTerminal;
-  set connectTerminal(bool v) => closeTracker.connectTerminal = v;
   bool get connectSucceeded => closeTracker.connectSucceeded;
-  set connectSucceeded(bool v) => closeTracker.connectSucceeded = v;
   bool get closeObserved => closeTracker.closeObserved;
-  set closeObserved(bool v) => closeTracker.closeObserved = v;
   int get connectSeq => closeTracker.connectSeq;
   bool get needsClose => closeTracker.needsClose;
   Future<void>? connectFuture;
@@ -1170,17 +1167,12 @@ class TransportRunner {
     });
 
     attempt.connectAttempted = true;
-    attempt.connectTerminal = false;
+    attempt.closeTracker.onConnectStarted();
     final connectFuture = _driver.connect(bleAddress);
     attempt.connectFuture = connectFuture;
     connectFuture.then(
-      (_) {
-        attempt.connectTerminal = true;
-        attempt.connectSucceeded = true;
-      },
-      onError: (_) {
-        attempt.connectTerminal = true;
-      },
+      (_) => attempt.closeTracker.onConnectSucceeded(),
+      onError: (_) => attempt.closeTracker.onConnectFailed(),
     );
     await connectFuture.timeout(_gattConnectTimeout);
     established = true;

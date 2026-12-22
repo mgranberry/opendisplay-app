@@ -1,46 +1,76 @@
 import 'dart:async';
 
-/// Pure connection/disconnection state tracker for a single BLE attempt (`B1`).
+/// Pure connection/disconnection state tracker for a single BLE attempt (`B1`, `OD-160`).
 ///
 /// Tracks ONLY connection sequence and closure invariants — zero I/O, zero
-/// timers, and zero knowledge of leases, jobs, or routes.
+/// timers, and zero knowledge of leases, jobs, or routes. All state mutations
+/// flow through explicit transition methods; fields are library-private.
 class BleCloseTracker {
-  bool connectTerminal = true;
-  bool connectSucceeded = false;
-  bool connectionObserved = false;
-  bool isConnected = false;
-  bool closeObserved = false;
-  int connectSeq = 0;
-  Completer<void>? teardownWake;
+  bool _connectTerminal = true;
+  bool _connectSucceeded = false;
+  bool _connectionObserved = false;
+  bool _isConnected = false;
+  bool _closeObserved = false;
+  int _connectSeq = 0;
+  Completer<void>? _teardownWake;
+
+  bool get connectTerminal => _connectTerminal;
+  bool get connectSucceeded => _connectSucceeded;
+  bool get connectionObserved => _connectionObserved;
+  bool get isConnected => _isConnected;
+  bool get closeObserved => _closeObserved;
+  int get connectSeq => _connectSeq;
 
   /// True while a live connection or a successful `connect()` has not yet been
   /// closed by a correlated `false` connection event (`B1`).
-  bool get needsClose => isConnected || (connectSucceeded && !closeObserved);
+  bool get needsClose => _isConnected || (_connectSucceeded && !_closeObserved);
+
+  /// Records that a platform `connect()` call has started and is in flight.
+  void onConnectStarted() {
+    _connectTerminal = false;
+  }
+
+  /// Records that the in-flight `connect()` future resolved successfully.
+  void onConnectSucceeded() {
+    _connectTerminal = true;
+    _connectSucceeded = true;
+    _wake();
+  }
+
+  /// Records that the in-flight `connect()` future failed or settled without connecting.
+  void onConnectFailed() {
+    _connectTerminal = true;
+    _wake();
+  }
 
   /// Records a platform `connectionStream` event (`true` = connected,
   /// `false` = disconnected) and wakes any active teardown waiters.
   void onConnectionEvent(bool connected) {
     if (connected) {
-      connectionObserved = true;
-      isConnected = true;
-      closeObserved = false;
-      connectSeq += 1;
+      _connectionObserved = true;
+      _isConnected = true;
+      _closeObserved = false;
+      _connectSeq += 1;
     } else {
-      isConnected = false;
-      if (connectionObserved || connectSucceeded) {
-        closeObserved = true;
+      _isConnected = false;
+      if (_connectionObserved || _connectSucceeded) {
+        _closeObserved = true;
       }
     }
-    final wake = teardownWake;
+    _wake();
+  }
+
+  void _wake() {
+    final wake = _teardownWake;
     if (wake != null && !wake.isCompleted) {
       wake.complete();
     }
   }
 
-  /// Arms a fresh `teardownWake` completer and returns its future.
-  Future<void> armWake() {
+  /// Arms a fresh library-private wake completer and returns its future.
+  Future<void> _armWake() {
     final wake = Completer<void>();
-    teardownWake = wake;
+    _teardownWake = wake;
     return wake.future;
   }
 }
@@ -62,8 +92,10 @@ class BleDisconnectRetrier {
     if (pendingConnect != null && !tracker.connectTerminal) {
       try {
         await pendingConnect;
-      } catch (_) {}
-      tracker.connectTerminal = true;
+        tracker.onConnectSucceeded();
+      } catch (_) {
+        tracker.onConnectFailed();
+      }
       await Future<void>.delayed(Duration.zero);
     }
     // Only wait for a hung initial disconnect if no transition already
@@ -72,13 +104,13 @@ class BleDisconnectRetrier {
         tracker.needsClose &&
         tracker.connectSeq <= lastDisconnectSeq) {
       try {
-        await Future.any<void>([initialDisconnect, tracker.armWake()]);
+        await Future.any<void>([initialDisconnect, tracker._armWake()]);
       } catch (_) {}
     }
     while (tracker.needsClose) {
       if (tracker.connectSeq > lastDisconnectSeq) {
         lastDisconnectSeq = tracker.connectSeq;
-        final wakeFuture = tracker.armWake();
+        final wakeFuture = tracker._armWake();
         final retryDisconnect = Future<void>.sync(disconnect);
         try {
           await retryDisconnect.timeout(timeout);
@@ -89,7 +121,7 @@ class BleDisconnectRetrier {
         await wakeFuture;
         continue;
       }
-      await tracker.armWake();
+      await tracker._armWake();
     }
   }
 }

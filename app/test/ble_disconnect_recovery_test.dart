@@ -4,11 +4,23 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:opendisplay_studio/src/ble/ble_disconnect_recovery.dart';
 
 void main() {
-  test('BleCloseTracker tracks connect/close sequence invariants', () {
+  test('BleCloseTracker enforces explicit connect/close sequence invariants', () {
     final t = BleCloseTracker();
     expect(t.needsClose, isFalse);
+    expect(t.connectTerminal, isTrue);
 
-    t.connectSucceeded = true;
+    // Stale `false` before any connect succeeds or `true` is observed does not
+    // pre-mark `closeObserved`.
+    t.onConnectionEvent(false);
+    expect(t.closeObserved, isFalse);
+    expect(t.needsClose, isFalse);
+
+    t.onConnectStarted();
+    expect(t.connectTerminal, isFalse);
+
+    t.onConnectSucceeded();
+    expect(t.connectTerminal, isTrue);
+    expect(t.connectSucceeded, isTrue);
     expect(t.needsClose, isTrue);
 
     t.onConnectionEvent(true);
@@ -26,8 +38,18 @@ void main() {
     expect(t.needsClose, isTrue);
   });
 
+  test('BleCloseTracker onConnectFailed settles terminal without requiring close', () {
+    final t = BleCloseTracker();
+    t.onConnectStarted();
+    expect(t.connectTerminal, isFalse);
+    t.onConnectFailed();
+    expect(t.connectTerminal, isTrue);
+    expect(t.connectSucceeded, isFalse);
+    expect(t.needsClose, isFalse);
+  });
+
   test('BleDisconnectRetrier recovers from hung initial disconnect on early true', () async {
-    final t = BleCloseTracker()..connectSucceeded = true;
+    final t = BleCloseTracker()..onConnectSucceeded();
     // Simulate early `true` arriving before drainUntilClosed starts.
     t.onConnectionEvent(true);
     var disconnects = 0;

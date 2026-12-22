@@ -18,10 +18,8 @@ use od_device::ota::OtaSink;
 use od_device::storage::ConfigWriteReassembler;
 use od_device::{DisplayConfiguration, DisplaySink, PipeLimits, SharedDevice};
 use od_device_net::cadence::{RadioCadence, RadioCadenceConfig};
-use od_device_net::discovery::{
-    FormattedTxt, NetDeviceIdentity, DISCOVERY_MIN_REPUBLISH_MS, DISCOVERY_REFRESH_SECS,
-    OPENDISPLAY_TCP_PORT,
-};
+use od_device_net::discovery::{FormattedTxt, NetDeviceIdentity, OPENDISPLAY_TCP_PORT};
+use od_device_net::discovery_state::{DiscoveryPolicy, DiscoveryPublisherState};
 use od_device_net::framing::StreamFrameError;
 use od_device_net::session::{
     serve_tcp_connection, UdpSession, UdpStep, DEFAULT_TCP_PIPE_LIMITS, UDP_PEER_TIMEOUT_MS,
@@ -84,9 +82,6 @@ const UDP_TX_BUF_LEN: usize = 512;
 const FRAME_RX_BUF_LEN: usize = wire::OD_LAN_MAX_PAYLOAD as usize;
 const CHUNK_BUF_LEN: usize = 256;
 const RAM_SETTINGS_LEN: usize = 512;
-const SRP_REFRESH_SECS: u64 = DISCOVERY_REFRESH_SECS;
-const SRP_MIN_REPUBLISH_MS: u64 = DISCOVERY_MIN_REPUBLISH_MS;
-
 /// Pipe negotiation ceilings tuned for Thread TCPv6 (`TCP_RX_BUF_LEN = 4096`).
 const THREAD_TCP_PIPE_LIMITS: PipeLimits = DEFAULT_TCP_PIPE_LIMITS;
 
@@ -231,16 +226,13 @@ pub async fn run_thread_server<
             slot.assume_init_mut()
         }
     };
-    let mut ram_settings =
-        RamSettings::new_with_signal_change(&mut sbufs.settings_buf, |change| {
-            let key = match change {
-                RamSettingsChange::Added { key, .. } | RamSettingsChange::Removed { key, .. } => {
-                    key
-                }
-                RamSettingsChange::Clear => return true,
-            };
-            should_persist_ot_key(key)
-        });
+    let mut ram_settings = RamSettings::new_with_signal_change(&mut sbufs.settings_buf, |change| {
+        let key = match change {
+            RamSettingsChange::Added { key, .. } | RamSettingsChange::Removed { key, .. } => key,
+            RamSettingsChange::Clear => return true,
+        };
+        should_persist_ot_key(key)
+    });
 
     // Reload persisted SRP ECDSA key & SLAAC IID secret so IPv6 + SRP survive reboots.
     let loaded_len = crate::ota::load_ot_settings(&mut sbufs.scratch).await;
@@ -328,8 +320,7 @@ pub async fn run_thread_server<
             defmt::warn!("thread: srp_set_conf failed: {:?}", err);
             return false;
         }
-        let meta =
-            identity.canonical_txt_metadata(cfg.display, crate::app::current_msd_bytes());
+        let meta = identity.canonical_txt_metadata(cfg.display, crate::app::current_msd_bytes());
         let formatted = FormattedTxt::from_metadata(&meta);
         let mut pairs = [("", &[][..]); 11];
         let count = formatted.entries(&mut pairs);
@@ -374,12 +365,8 @@ pub async fn run_thread_server<
     ]);
     static NET_RESOURCES: StaticCell<StackResources<4>> = StaticCell::new();
     let net_resources = NET_RESOURCES.init_with(StackResources::<4>::new);
-    let (stack, mut net_runner) = embassy_net::new(
-        enet_driver,
-        NetConfig::default(),
-        net_resources,
-        net_seed,
-    );
+    let (stack, mut net_runner) =
+        embassy_net::new(enet_driver, NetConfig::default(), net_resources, net_seed);
 
     crate::usb_println!(
         "thread: started SED host={} inst={} port={} idle={}ms active={}ms",
@@ -434,22 +421,10 @@ pub async fn run_thread_server<
     };
 
     let ot_addr_fut = async {
-        const SRP_RETRY_SECS: u64 = 30;
         let mut last_addr: Option<Ipv6Addr> = None;
         let mut last_role = None;
-        let mut last_srp_refresh = Instant::now();
-        let mut srp_retry_after: Option<Instant> = if initial_srp_ok {
-            None
-        } else {
-            Some(last_srp_refresh + Duration::from_secs(SRP_RETRY_SECS))
-        };
-        let mut next_srp_refresh = last_srp_refresh
-            + if initial_srp_ok {
-                Duration::from_secs(SRP_REFRESH_SECS)
-            } else {
-                Duration::from_secs(SRP_RETRY_SECS)
-            };
-        let mut srp_dirty = !initial_srp_ok;
+        let mut srp_sched = DiscoveryPublisherState::new(DiscoveryPolicy::thread_srp_default());
+        srp_sched.seed_initial_result(initial_srp_ok, Instant::now().as_millis());
         loop {
             let role = ot.device_role();
             let ml_prefix = ot.mesh_local_prefix();
@@ -473,6 +448,7 @@ pub async fn run_thread_server<
             });
             if let Some((addr, prefix)) = omr.or(mesh_local) {
                 if last_addr != Some(addr) {
+                    let addr_changed_while_up = last_addr.is_some();
                     last_addr = Some(addr);
                     last_role = Some(role);
                     stack.set_config_v6(ConfigV6::Static(StaticConfigV6 {
@@ -481,6 +457,10 @@ pub async fn run_thread_server<
                         dns_servers: heapless::Vec::new(),
                     }));
                     state_runner.set_link_state(EnetLinkState::Up);
+                    srp_sched.on_bind_state(true);
+                    if addr_changed_while_up {
+                        srp_sched.on_endpoint_changed();
+                    }
                     defmt::info!("thread: ipv6 up role={:?}", role);
                     crate::usb_println!(
                         "thread: ipv6={}/{} role={:?} omr={}",
@@ -496,6 +476,7 @@ pub async fn run_thread_server<
             } else {
                 if last_addr.take().is_some() {
                     state_runner.set_link_state(EnetLinkState::Down);
+                    srp_sched.on_bind_state(false);
                     crate::usb_println!("thread: ipv6 lost role={:?}", role);
                 }
                 if last_role != Some(role) {
@@ -503,20 +484,11 @@ pub async fn run_thread_server<
                     crate::usb_println!("thread: role={:?}", role);
                 }
             }
-            // Separate unsent telemetry (`srp_dirty`) from registration failure
-            // backoff (`srp_retry_after`) and avoid waking on a timer when no
-            // usable address exists (`T4`).
-            let next_deadline = compute_srp_deadline(
-                last_addr.is_some(),
-                last_srp_refresh,
-                next_srp_refresh,
-                srp_dirty,
-                srp_retry_after,
-                SRP_MIN_REPUBLISH_MS,
-            );
+            // Deadlines, 30s retry floor, and no-address sleep are owned by
+            // `DiscoveryPublisherState` (`OD-160`, `T4`).
             let srp_timer_fut = async {
-                match next_deadline {
-                    Some(deadline) => Timer::at(deadline).await,
+                match srp_sched.next_deadline_ms() {
+                    Some(due_ms) => Timer::at(Instant::from_millis(due_ms)).await,
                     None => core::future::pending().await,
                 }
             };
@@ -532,63 +504,43 @@ pub async fn run_thread_server<
             {
                 Either3::First(()) => {}
                 Either3::Second(()) => {
-                    let now = Instant::now();
-                    if last_addr.is_some() {
+                    if let Some(tok) = srp_sched.begin_publish() {
                         let ok = register_srp(true);
-                        last_srp_refresh = now;
-                        srp_dirty = !ok;
+                        let now_ms = Instant::now().as_millis();
                         if ok {
-                            srp_retry_after = None;
-                            next_srp_refresh = now + Duration::from_secs(SRP_REFRESH_SECS);
+                            srp_sched.on_publish_ok(tok, now_ms);
                         } else {
-                            let retry_at = now + Duration::from_secs(SRP_RETRY_SECS);
-                            srp_retry_after = Some(retry_at);
-                            next_srp_refresh = retry_at;
+                            srp_sched.on_publish_err(tok, now_ms);
                         }
                     }
                 }
                 Either3::Third(embassy_futures::select::Either::Second(())) => {
                     // UDP socket just became bound: republish SRP immediately so
                     // `_opendisplay._udp` does not lag until the 240s refresh (R5).
-                    let now = Instant::now();
-                    if last_addr.is_some() {
+                    srp_sched.on_endpoint_changed();
+                    if let Some(tok) = srp_sched.begin_publish() {
                         let ok = register_srp(true);
-                        last_srp_refresh = now;
-                        srp_dirty = !ok;
+                        let now_ms = Instant::now().as_millis();
                         if ok {
-                            srp_retry_after = None;
-                            next_srp_refresh = now + Duration::from_secs(SRP_REFRESH_SECS);
+                            srp_sched.on_publish_ok(tok, now_ms);
                         } else {
-                            let retry_at = now + Duration::from_secs(SRP_RETRY_SECS);
-                            srp_retry_after = Some(retry_at);
-                            next_srp_refresh = retry_at;
+                            srp_sched.on_publish_err(tok, now_ms);
                         }
-                    } else {
-                        srp_dirty = true;
                     }
                 }
                 Either3::Third(embassy_futures::select::Either::First(())) => {
-                    let now = Instant::now();
-                    let retry_elapsed = srp_retry_after.is_none_or(|t| now >= t);
-                    if last_addr.is_some()
-                        && retry_elapsed
-                        && now.saturating_duration_since(last_srp_refresh).as_millis()
-                            >= SRP_MIN_REPUBLISH_MS
-                    {
-                        let ok = register_srp(true);
-                        last_srp_refresh = now;
-                        srp_dirty = !ok;
-                        if ok {
-                            srp_retry_after = None;
-                            next_srp_refresh = now + Duration::from_secs(SRP_REFRESH_SECS);
-                        } else {
-                            let retry_at = now + Duration::from_secs(SRP_RETRY_SECS);
-                            srp_retry_after = Some(retry_at);
-                            next_srp_refresh = retry_at;
+                    srp_sched.mark_dirty();
+                    let now_ms = Instant::now().as_millis();
+                    if srp_sched.should_publish(now_ms) {
+                        if let Some(tok) = srp_sched.begin_publish() {
+                            let ok = register_srp(true);
+                            let done_ms = Instant::now().as_millis();
+                            if ok {
+                                srp_sched.on_publish_ok(tok, done_ms);
+                            } else {
+                                srp_sched.on_publish_err(tok, done_ms);
+                            }
                         }
-                    } else {
-                        // Preserve pending MSD update to publish once throttle/backoff elapses (`T4`).
-                        srp_dirty = true;
                     }
                 }
             }
@@ -682,13 +634,14 @@ pub async fn run_thread_server<
             // instead of confirming a broken TCP-only listener (`T7`).
             let event = {
                 let mut accept_fut = core::pin::pin!(tcp_sock.accept(OPENDISPLAY_TCP_PORT));
-                let immediate_accept = poll_fn(|cx| {
-                    match core::future::Future::poll(accept_fut.as_mut(), cx) {
-                        core::task::Poll::Ready(res) => core::task::Poll::Ready(Some(res)),
-                        core::task::Poll::Pending => core::task::Poll::Ready(None),
-                    }
-                })
-                .await;
+                let immediate_accept =
+                    poll_fn(
+                        |cx| match core::future::Future::poll(accept_fut.as_mut(), cx) {
+                            core::task::Poll::Ready(res) => core::task::Poll::Ready(Some(res)),
+                            core::task::Poll::Pending => core::task::Poll::Ready(None),
+                        },
+                    )
+                    .await;
                 if let Some(Err(err)) = immediate_accept {
                     if !ready_published && cfg.ready_flag.is_some() {
                         crate::usb_println!("thread: tcp listen failed: {:?}; rebooting", err);
@@ -856,25 +809,4 @@ pub async fn run_thread_server<
     )
     .await;
     unreachable!()
-}
-
-fn compute_srp_deadline(
-    has_addr: bool,
-    last_srp_refresh: Instant,
-    next_srp_refresh: Instant,
-    srp_dirty: bool,
-    srp_retry_after: Option<Instant>,
-    min_republish_ms: u64,
-) -> Option<Instant> {
-    if !has_addr {
-        return None;
-    }
-    if let Some(retry_at) = srp_retry_after {
-        return Some(retry_at);
-    }
-    if srp_dirty {
-        let earliest_msd = last_srp_refresh + Duration::from_millis(min_republish_ms);
-        return Some(earliest_msd.min(next_srp_refresh));
-    }
-    Some(next_srp_refresh)
 }

@@ -22,9 +22,8 @@ use od_device::ota::OtaSink;
 use od_device::storage::ConfigWriteReassembler;
 use od_device::{DisplayConfiguration, DisplaySink, SharedDevice};
 use od_device_net::cadence::{RadioCadence, RadioCadenceConfig};
-use od_device_net::discovery::{
-    NetDeviceIdentity, DISCOVERY_MIN_REPUBLISH_MS, DISCOVERY_REFRESH_SECS, OPENDISPLAY_TCP_PORT,
-};
+use od_device_net::discovery::{NetDeviceIdentity, OPENDISPLAY_TCP_PORT};
+use od_device_net::discovery_state::{DiscoveryPolicy, DiscoveryPublisherState};
 use od_device_net::framing::StreamFrameError;
 use od_device_net::mdns::{
     encode_mdns_service_announcement, is_relevant_mdns_query, MDNS_MULTICAST_V4, MDNS_PORT,
@@ -177,14 +176,19 @@ pub async fn run_wifi_server<
                             // ESP-IDF/esp-radio requires at least `Minimum` modem sleep
                             // so the coex arbiter can time-share the 2.4 GHz radio cleanly.
                             let ps = match want_state {
-                                WifiPowerState::HighPerformance
-                                | WifiPowerState::ModemSleepMin => PowerSaveMode::Minimum,
+                                WifiPowerState::HighPerformance | WifiPowerState::ModemSleepMin => {
+                                    PowerSaveMode::Minimum
+                                }
                                 WifiPowerState::ModemSleepMax | WifiPowerState::TwtSleep => {
                                     PowerSaveMode::Maximum
                                 }
                             };
                             if let Err(err) = controller.set_power_saving(ps) {
-                                esp_println::println!("wifi: set_power_saving({:?}) err={:?}", ps, err);
+                                esp_println::println!(
+                                    "wifi: set_power_saving({:?}) err={:?}",
+                                    ps,
+                                    err
+                                );
                             }
                             let final_state = apply_twt_state(
                                 &controller,
@@ -296,8 +300,7 @@ pub async fn run_wifi_server<
         let mdns_dest = IpEndpoint::new(Ipv4Addr::from(MDNS_MULTICAST_V4).into(), MDNS_PORT);
 
         let send_mdns = async |sock: &mut UdpSocket<'_>, pkt: &mut [u8], ip: Ipv4Addr| -> bool {
-            let meta =
-                identity.canonical_txt_metadata(display, crate::app::current_msd_bytes());
+            let meta = identity.canonical_txt_metadata(display, crate::app::current_msd_bytes());
             let protos: &[&str] = if udp_bound {
                 &["_tcp", "_udp"]
             } else {
@@ -337,10 +340,17 @@ pub async fn run_wifi_server<
             all_ok
         };
 
-        let mut mdns_dirty = false;
-        if mdns_bound {
-            if let Some(ip) = last_ip {
-                mdns_dirty = !send_mdns(&mut mdns_sock, &mut bufs.rx_buf[..MDNS_BUF_LEN], ip).await;
+        let mut mdns_sched = DiscoveryPublisherState::new(DiscoveryPolicy::mdns_default());
+        mdns_sched.on_bind_state(mdns_bound && last_ip.is_some());
+        if let Some(ip) = last_ip {
+            if let Some(tok) = mdns_sched.begin_publish() {
+                let ok = send_mdns(&mut mdns_sock, &mut bufs.rx_buf[..MDNS_BUF_LEN], ip).await;
+                let now_ms = Instant::now().as_millis();
+                if ok {
+                    mdns_sched.on_publish_ok(tok, now_ms);
+                } else {
+                    mdns_sched.on_publish_err(tok, now_ms);
+                }
             }
         }
 
@@ -350,8 +360,6 @@ pub async fn run_wifi_server<
         let mut udp_deadline: Option<Instant> = None;
         static UDP_CFG_WRITER: StaticCell<ConfigWriteReassembler> = StaticCell::new();
         let udp_cfg_writer = UDP_CFG_WRITER.init_with(ConfigWriteReassembler::new);
-        let mut last_mdns_tx = Instant::now();
-        let mut next_mdns_refresh = last_mdns_tx + Duration::from_secs(DISCOVERY_REFRESH_SECS);
 
         loop {
             if let Some(cfg) = stack.config_v4() {
@@ -359,18 +367,21 @@ pub async fn run_wifi_server<
                 if last_ip != Some(ip) {
                     last_ip = Some(ip);
                     esp_println::println!("wifi: ipv4={}", ip);
-                    if mdns_bound {
-                        if send_mdns(&mut mdns_sock, &mut bufs.rx_buf[..MDNS_BUF_LEN], ip).await {
-                            mdns_dirty = false;
+                    mdns_sched.on_bind_state(mdns_bound);
+                    mdns_sched.on_endpoint_changed();
+                    if let Some(tok) = mdns_sched.begin_publish() {
+                        let ok =
+                            send_mdns(&mut mdns_sock, &mut bufs.rx_buf[..MDNS_BUF_LEN], ip).await;
+                        let now_ms = Instant::now().as_millis();
+                        if ok {
+                            mdns_sched.on_publish_ok(tok, now_ms);
                         } else {
-                            // Keep pending telemetry/discovery dirty for prompt retry (R8).
-                            mdns_dirty = true;
+                            mdns_sched.on_publish_err(tok, now_ms);
                         }
-                        last_mdns_tx = Instant::now();
-                        next_mdns_refresh =
-                            last_mdns_tx + Duration::from_secs(DISCOVERY_REFRESH_SECS);
                     }
                 }
+            } else if last_ip.take().is_some() {
+                mdns_sched.on_bind_state(false);
             }
 
             let mut tcp_sock = TcpSocket::new(stack, &mut bufs.tcp_rx, &mut bufs.tcp_tx);
@@ -394,17 +405,10 @@ pub async fn run_wifi_server<
                     }
                 };
                 let mdns_timer_fut = async {
-                    // Disable refresh timer when mDNS is unavailable so a failed bind never
-                    // spins on an overdue deadline (R7). When telemetry changed inside the
-                    // throttle window, wake at the earliest allowed republish time (R8).
-                    if !mdns_bound || last_ip.is_none() {
-                        core::future::pending::<()>().await
-                    } else if mdns_dirty {
-                        let earliest =
-                            last_mdns_tx + Duration::from_millis(DISCOVERY_MIN_REPUBLISH_MS);
-                        Timer::at(earliest.min(next_mdns_refresh)).await
-                    } else {
-                        Timer::at(next_mdns_refresh).await
+                    // Deadlines are owned by `DiscoveryPublisherState` (`OD-160`, `R7`, `R8`).
+                    match mdns_sched.next_deadline_ms() {
+                        Some(due_ms) => Timer::at(Instant::from_millis(due_ms)).await,
+                        None => core::future::pending::<()>().await,
                     }
                 };
                 let udp_timeout_fut = async {
@@ -523,40 +527,43 @@ pub async fn run_wifi_server<
                 Either4::Third(Ok((len, _meta))) => {
                     if let Some(ip) = last_ip {
                         if is_relevant_mdns_query(&bufs.config_scratch[..len], identity.host()) {
-                            let _ =
-                                send_mdns(&mut mdns_sock, &mut bufs.rx_buf[..MDNS_BUF_LEN], ip)
-                                    .await;
+                            let _ = send_mdns(&mut mdns_sock, &mut bufs.rx_buf[..MDNS_BUF_LEN], ip)
+                                .await;
                         }
                     }
                 }
                 Either4::Third(Err(_)) => {}
                 Either4::Fourth(Either3::First(())) => {
-                    if mdns_bound {
-                        if let Some(ip) = last_ip {
-                            let now = Instant::now();
-                            if send_mdns(&mut mdns_sock, &mut bufs.rx_buf[..MDNS_BUF_LEN], ip).await
-                            {
-                                mdns_dirty = false;
+                    if let Some(ip) = last_ip {
+                        if let Some(tok) = mdns_sched.begin_publish() {
+                            let ok =
+                                send_mdns(&mut mdns_sock, &mut bufs.rx_buf[..MDNS_BUF_LEN], ip)
+                                    .await;
+                            let now_ms = Instant::now().as_millis();
+                            if ok {
+                                mdns_sched.on_publish_ok(tok, now_ms);
+                            } else {
+                                mdns_sched.on_publish_err(tok, now_ms);
                             }
-                            last_mdns_tx = now;
-                            next_mdns_refresh = now + Duration::from_secs(DISCOVERY_REFRESH_SECS);
                         }
                     }
                 }
                 Either4::Fourth(Either3::Second(())) => {
-                    mdns_dirty = true;
-                    let now = Instant::now();
-                    if mdns_bound
-                        && now.saturating_duration_since(last_mdns_tx).as_millis()
-                            >= DISCOVERY_MIN_REPUBLISH_MS
-                    {
+                    mdns_sched.mark_dirty();
+                    let now_ms = Instant::now().as_millis();
+                    if mdns_sched.should_publish(now_ms) {
                         if let Some(ip) = last_ip {
-                            if send_mdns(&mut mdns_sock, &mut bufs.rx_buf[..MDNS_BUF_LEN], ip).await
-                            {
-                                mdns_dirty = false;
+                            if let Some(tok) = mdns_sched.begin_publish() {
+                                let ok =
+                                    send_mdns(&mut mdns_sock, &mut bufs.rx_buf[..MDNS_BUF_LEN], ip)
+                                        .await;
+                                let done_ms = Instant::now().as_millis();
+                                if ok {
+                                    mdns_sched.on_publish_ok(tok, done_ms);
+                                } else {
+                                    mdns_sched.on_publish_err(tok, done_ms);
+                                }
                             }
-                            last_mdns_tx = now;
-                            next_mdns_refresh = now + Duration::from_secs(DISCOVERY_REFRESH_SECS);
                         }
                     }
                 }
@@ -593,8 +600,8 @@ async fn apply_twt_state(
     twt_active: &mut bool,
     policy: &mut WifiPowerPolicy,
 ) -> WifiPowerState {
-    use esp_radio::wifi::twt::{FlowTarget, FlowType, ITwtConfig, SetupCommand};
     use esp_hal::time::Duration as HalDuration;
+    use esp_radio::wifi::twt::{FlowTarget, FlowType, ITwtConfig, SetupCommand};
 
     match want_state {
         WifiPowerState::TwtSleep => {
