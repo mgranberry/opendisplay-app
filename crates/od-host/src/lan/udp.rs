@@ -28,12 +28,13 @@ use crate::update::{AsyncClock, AsyncTransport};
 
 use super::tcp::SystemAsyncClock;
 
-/// Default maximum raw OpenDisplay frame payload for Thread UDPv6 Pipe (`540 B`).
-/// Live Office head-to-head (48 KB random, 2 hops via `0xd400`, `(6,3,540,10 ms)`):
-/// `7,860 ms` / `5.96 KB/s` (0 retx), beating `244 B` UDP (`8,715 ms`), best TCP
-/// Direct (`9,429 ms`), and TCP Pipe (`12,535 ms`). Firmware negotiates down to
-/// `244 B` automatically for older displays that do not advertise `PIPE_MAX_FRAME_IP`.
-pub const UDP_THREAD_MAX_PAYLOAD: usize = 540;
+/// Default maximum raw OpenDisplay frame payload for Thread UDPv6 Pipe (`wire::PIPE_MAX_FRAME = 244`).
+///
+/// Older/stock firmware rejects `client_max_frame > 244` with `BadHeader` (`ff800100`) instead of
+/// clamping down during negotiation. Keep the default at `244 B` until the display advertises a
+/// higher `PIPE_MAX_FRAME_IP` capability (up to `540–600 B`, which measured `7,860 ms / 5.96 KB/s`
+/// on Office vs `8,715 ms / 5.38 KB/s` at `244 B`).
+pub const UDP_THREAD_MAX_PAYLOAD: usize = wire::PIPE_MAX_FRAME as usize;
 
 /// Inter-datagram pacing delay between consecutive `CMD_PIPE_WRITE_DATA` sends.
 /// Measured on Bedroom Mono (48 KB random, `(6,3,244)`): 10 ms reached 6.18 KB/s with
