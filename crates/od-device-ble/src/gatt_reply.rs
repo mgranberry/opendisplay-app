@@ -10,6 +10,8 @@ use embassy_time::{Instant, Timer};
 use od_device::control::TransferTimings;
 use od_device::security::{seal_v1_reply_session, DeviceAuthSession};
 use od_device::DisplaySink;
+#[cfg(feature = "sec2-ecdh")]
+use od_proto::generated::wire_constants as wire;
 use trouble_host::prelude::*;
 
 use crate::persistence::ConfigPersistence;
