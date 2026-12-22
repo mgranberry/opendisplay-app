@@ -1453,6 +1453,7 @@ dependencies = [
  "embassy-time",
  "embedded-io",
  "heapless",
+ "od-crypto-rust",
  "od-device",
  "od-ota",
  "od-proto",

@@ -1,20 +1,26 @@
-//! Centralized BLE GATT notification gating, v1 sealing, and session teardown
-//! (`A8`, `A10`, `A11`).
+//! Centralized BLE GATT notification gating, v1/SEC2 sealing, and session teardown
+//! (`A8`, `A10`, `A11`, `OD-178`).
 //!
 //! Every outbound GATT notification in `od-device-ble` routes through this
 //! module so CCCD subscription (`should_notify`), ATT MTU payload capacity,
-//! bounded send deadlines, and fail-closed v1 sealing cannot be bypassed.
+//! bounded send deadlines, and fail-closed v1/SEC2 sealing cannot be bypassed.
+//! Raw `try_notify_bounded` and `notify_raw` are strictly private to this module;
+//! every application reply must supply [`PreparedReply`] (or [`SealedReplyStaging`])
+//! paired with [`ReplyProtection`].
 
 use embassy_futures::select::{select, Either};
 use embassy_time::{Instant, Timer};
 use od_device::command_dispatch::PreparedReply;
-use od_device::control::TransferTimings;
-use od_device::security::{ConnectionSecurity, ReplyProtection};
+use od_device::control::{DeviceControl, TransferTimings};
+use od_device::security::{
+    ConnectionIngress, ConnectionSecurity, ReplyProtection, SealedReplyStaging,
+};
 use od_device::DisplaySink;
 use trouble_host::prelude::*;
 
 use crate::persistence::ConfigPersistence;
-use crate::{Client, CHARACTERISTIC_CAPACITY};
+use crate::session::Client;
+use crate::CHARACTERISTIC_CAPACITY;
 
 /// Pure ATT notification value capacity (`ATT_MTU - 3`) clamped to
 /// `CHARACTERISTIC_CAPACITY` (`OD-159` / `A10`).
@@ -58,9 +64,12 @@ pub(crate) fn can_send_notify(
     )
 }
 
-/// Sends a single GATT notification bounded by `deadline`, enforcing
+/// Private raw GATT notification sender bounded by `deadline`, enforcing
 /// [`can_send_notify`] before calling `trouble-host::notify_raw`.
-pub(crate) async fn try_notify_bounded(
+///
+/// Strictly private to `gatt_reply.rs` so no application handler or staging loop
+/// can emit an unsealed notification bypassing [`PreparedReply`] + [`ReplyProtection`].
+async fn try_notify_bounded(
     command: &Characteristic<heapless::Vec<u8, CHARACTERISTIC_CAPACITY>>,
     connection: &GattConnection<'_, '_, DefaultPacketPool>,
     payload: &[u8],
@@ -103,31 +112,78 @@ pub(crate) async fn teardown_session<const FRAME: usize, S: DisplaySink, P: Conf
     }
 }
 
-/// Sends a GATT notification bounded by `deadline`, running [`teardown_session`]
-/// and returning `false` if subscription/capacity fails, sending fails, or
-/// `deadline` expires.
+/// Routes an incoming BLE command frame through [`ConnectionSecurity::handle_ingress`],
+/// keeping raw handshake/auth fragment notifications confined to `gatt_reply.rs`.
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn notify_or_teardown<const FRAME: usize, S: DisplaySink, P: ConfigPersistence>(
+pub(crate) async fn handle_security_ingress<'a, C: DeviceControl>(
     command: &Characteristic<heapless::Vec<u8, CHARACTERISTIC_CAPACITY>>,
     connection: &GattConnection<'_, '_, DefaultPacketPool>,
-    payload: &[u8],
+    sec: &mut ConnectionSecurity,
+    bytes: &'a [u8],
+    now_ms: u64,
+    busy: bool,
+    control: &mut C,
+    session_scratch: &mut [u8],
+    plain_out: &'a mut [u8; 256],
     deadline: Instant,
-    client: &mut Client<'_, FRAME>,
-    sink: &mut S,
-    persistence: &mut P,
-    timings: &mut TransferTimings,
-) -> bool {
-    if try_notify_bounded(command, connection, payload, deadline).await {
-        true
-    } else {
-        teardown_session(client, sink, persistence, timings, connection, true).await;
-        false
-    }
+) -> Result<ConnectionIngress<'a>, ()> {
+    sec.handle_ingress(
+        bytes,
+        now_ms,
+        busy,
+        control,
+        session_scratch,
+        plain_out,
+        async |frag| {
+            if try_notify_bounded(command, connection, frag, deadline).await {
+                Ok(())
+            } else {
+                Err(())
+            }
+        },
+    )
+    .await
 }
 
-/// Seals `prepared` under `protection` via `ConnectionSecurity::seal_prepared_reply`
-/// (failing closed with teardown instead of ever falling back to plaintext, `A8`),
-/// then sends via [`notify_or_teardown`].
+/// Seals `prepared` under `protection` via [`ConnectionSecurity::seal_prepared_reply`]
+/// (failing closed instead of ever falling back to plaintext, `A8`) and sends it
+/// over GATT bounded by `deadline`.
+///
+/// Used when the caller cannot pass `&mut sink` for immediate teardown (e.g. while
+/// `DisplaySink::begin_frame()` holds `&mut sink`) and will break into the session's
+/// consolidated cleanup block on `false`.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn seal_and_notify<P: ConfigPersistence>(
+    command: &Characteristic<heapless::Vec<u8, CHARACTERISTIC_CAPACITY>>,
+    connection: &GattConnection<'_, '_, DefaultPacketPool>,
+    sec: &mut ConnectionSecurity,
+    protection: ReplyProtection,
+    prepared: PreparedReply<'_>,
+    deadline: Instant,
+    persistence: &P,
+) -> bool {
+    let mut sealed_buf = [0u8; 288];
+    let tx_slice: &[u8] = if protection.is_protected() {
+        let Some(sealed) = sec.seal_prepared_reply(
+            od_device::control::BoardCrypto::aes_engine(persistence.board_crypto()),
+            protection,
+            prepared,
+            Instant::now().as_millis(),
+            &mut sealed_buf,
+        ) else {
+            return false;
+        };
+        sealed.as_bytes()
+    } else {
+        prepared.as_bytes()
+    };
+    try_notify_bounded(command, connection, tx_slice, deadline).await
+}
+
+/// Seals `prepared` under `protection` via [`seal_and_notify`] (failing closed with
+/// teardown instead of ever falling back to plaintext, `A8`).
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn seal_and_notify_or_teardown<
@@ -146,33 +202,76 @@ pub(crate) async fn seal_and_notify_or_teardown<
     persistence: &mut P,
     timings: &mut TransferTimings,
 ) -> bool {
-    let mut sealed_buf = [0u8; 288];
-    let tx_slice: &[u8] = if protection.is_protected() {
-        let Some(sealed) = sec.seal_prepared_reply(
-            od_device::control::BoardCrypto::aes_engine(persistence.board_crypto()),
-            protection,
-            prepared,
-            Instant::now().as_millis(),
-            &mut sealed_buf,
-        ) else {
-            teardown_session(client, sink, persistence, timings, connection, true).await;
-            return false;
-        };
-        sealed.as_bytes()
-    } else {
-        prepared.as_bytes()
-    };
-    notify_or_teardown(
+    if seal_and_notify(
         command,
         connection,
-        tx_slice,
+        sec,
+        protection,
+        prepared,
         deadline,
-        client,
-        sink,
         persistence,
-        timings,
     )
     .await
+    {
+        true
+    } else {
+        teardown_session(client, sink, persistence, timings, connection, true).await;
+        false
+    }
+}
+
+/// Best-effort sealed notification used only when a durable reboot obligation
+/// (e.g. `OtaAction::RebootAfterReply`) must proceed even if final reply delivery fails.
+#[inline(never)]
+pub(crate) async fn seal_and_notify_best_effort<P: ConfigPersistence>(
+    command: &Characteristic<heapless::Vec<u8, CHARACTERISTIC_CAPACITY>>,
+    connection: &GattConnection<'_, '_, DefaultPacketPool>,
+    sec: &mut ConnectionSecurity,
+    protection: ReplyProtection,
+    prepared: PreparedReply<'_>,
+    deadline: Instant,
+    persistence: &P,
+) {
+    let _ = seal_and_notify(
+        command,
+        connection,
+        sec,
+        protection,
+        prepared,
+        deadline,
+        persistence,
+    )
+    .await;
+}
+
+/// Flushes all control replies staged in [`SealedReplyStaging`] under `protection`
+/// (`Plain`, `V1`, or `Sec2`), sealing and notifying each through `try_notify_bounded`.
+#[inline(never)]
+pub(crate) async fn flush_staged_replies<P: ConfigPersistence>(
+    command: &Characteristic<heapless::Vec<u8, CHARACTERISTIC_CAPACITY>>,
+    connection: &GattConnection<'_, '_, DefaultPacketPool>,
+    sec: &mut ConnectionSecurity,
+    protection: ReplyProtection,
+    staged: &SealedReplyStaging,
+    deadline: Instant,
+    persistence: &P,
+) -> bool {
+    staged
+        .flush_protected(
+            sec,
+            od_device::control::BoardCrypto::aes_engine(persistence.board_crypto()),
+            protection,
+            Instant::now().as_millis(),
+            async |wire_bytes| {
+                if try_notify_bounded(command, connection, wire_bytes, deadline).await {
+                    Ok(())
+                } else {
+                    Err(())
+                }
+            },
+        )
+        .await
+        .is_ok()
 }
 
 /// Streams a multi-chunk `CMD_CONFIG_READ` reply (for `Plain`, `V1`, or `Sec2`)

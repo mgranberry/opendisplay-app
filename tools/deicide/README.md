@@ -11,7 +11,7 @@ The checker accepts an optional repository path. It enforces ownership of the
 third-party raw GATT notification/indication API (`notify_raw`, `notify`,
 `indicate_raw`, `indicate`) in handwritten BLE source. Production session
 callers use `gatt_reply::seal_and_notify_or_teardown`,
-`gatt_reply::notify_or_teardown`, or `gatt_reply::try_notify_bounded`, which
+`gatt_reply::seal_and_notify`, or `gatt_reply::try_notify_bounded`, which
 enforce payload capacity, subscription, and a send deadline. The check requires
 all three named helpers to be top-level functions in the owner file and excludes
 test-only declarations.

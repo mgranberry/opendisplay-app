@@ -29,3 +29,4 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 critical-section = { version = "1.2", features = ["std"] }
 embassy-time = { version = "0.5", features = ["std", "generic-queue-8"] }
 embedded-io = "0.7"
+od-crypto-rust = { path = "../od-crypto-rust" }

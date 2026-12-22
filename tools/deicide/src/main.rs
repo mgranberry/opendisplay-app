@@ -13,7 +13,7 @@ const SOURCE: &str = "crates/od-device-ble/src";
 const OWNER: &str = "gatt_reply.rs";
 const OWNER_APIS: [&str; 3] = [
     "try_notify_bounded",
-    "notify_or_teardown",
+    "seal_and_notify",
     "seal_and_notify_or_teardown",
 ];
 const EXCEPTIONS_FILE: &str = "tools/deicide/exceptions.txt";
@@ -191,7 +191,7 @@ fn scan(root: &Path, dir: &Path, owner: &Path, findings: &mut Vec<Finding>) -> R
                     line,
                     column,
                     message: format!(
-                        "raw GATT notification belongs in {SOURCE}/{OWNER}. Use gatt_reply::seal_and_notify_or_teardown, notify_or_teardown, or try_notify_bounded."
+                        "raw GATT notification belongs in {SOURCE}/{OWNER}. Use gatt_reply::seal_and_notify_or_teardown, seal_and_notify, or try_notify_bounded."
                     ),
                 });
             }
@@ -334,7 +334,7 @@ mod tests {
     }
 
     const OWNER_FIXTURE: &str = "fn try_notify_bounded() { gatt.notify_raw(); }
-        fn notify_or_teardown() {}
+        fn seal_and_notify() {}
         fn seal_and_notify_or_teardown() {}";
 
     fn temp_repo(tag: &str) -> TempDir {
