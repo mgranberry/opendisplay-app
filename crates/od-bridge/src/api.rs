@@ -814,6 +814,31 @@ impl BleLink {
             .run_upload(req, Arc::clone(&guard.cancelled))
             .await
     }
+
+    /// Run a live FW 3.0 SEC2 P-256 ECDH claim (`0x0054`/`0x0055`) over this
+    /// connected BLE link and persist the device-committed 16-byte master key
+    /// into the `OD-33` SQLite vault only after the device confirms commit.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn claim_sec2(
+        &self,
+        display_name: Option<String>,
+        firmware_version: Option<String>,
+        session_ttl_ms: Option<u64>,
+        job_id: u64,
+        now_ms: u64,
+    ) -> Result<FleetClaimActionResult, String> {
+        let guard = JobGuard::register(job_id);
+        self.inner
+            .claim_sec2(
+                display_name,
+                firmware_version,
+                session_ttl_ms,
+                job_id,
+                now_ms,
+                Arc::clone(&guard.cancelled),
+            )
+            .await
+    }
 }
 
 /// Discover OpenDisplay LAN endpoints via mDNS (`_opendisplay._tcp.local.`).
@@ -843,6 +868,36 @@ pub fn open_job_progress_stream(job_id: u64, sink: StreamSink<TransferProgressEv
 pub fn lan_run_upload_session(req: LanUploadRequest) -> Result<TransferSessionReport, String> {
     let guard = JobGuard::register(req.job_id);
     crate::lan::lan_run_upload_session(req, Arc::clone(&guard.cancelled))
+}
+
+/// Connect to a LAN OpenDisplay endpoint over framed TCP, run the live FW 3.0
+/// SEC2 P-256 ECDH claim handshake (`0x0054`/`0x0055`), and persist the
+/// device-committed 16-byte master key into the `OD-33` SQLite vault.
+#[allow(clippy::too_many_arguments)]
+pub fn lan_claim_device_sec2(
+    job_id: u64,
+    host: String,
+    port: u16,
+    device_key: String,
+    display_name: Option<String>,
+    firmware_version: Option<String>,
+    route_kind: String,
+    session_ttl_ms: Option<u64>,
+    now_ms: u64,
+) -> Result<FleetClaimActionResult, String> {
+    let guard = JobGuard::register(job_id);
+    crate::lan::lan_claim_device_sec2(
+        job_id,
+        host,
+        port,
+        device_key,
+        display_name,
+        firmware_version,
+        route_kind,
+        session_ttl_ms,
+        now_ms,
+        Arc::clone(&guard.cancelled),
+    )
 }
 
 /// Lazily initializes the single-writer mirror state store at `store_path` off

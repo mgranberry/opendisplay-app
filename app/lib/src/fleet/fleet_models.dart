@@ -6,14 +6,61 @@
 
 import '../ble/device_registry_models.dart' show LanEndpoint, LanLinkClass;
 
-/// Validates a user-supplied 32-char hex device key (ignoring optional
-/// whitespace, colons, and leading `0x`). Returns `null` if valid, or a
-/// human-readable validation error.
+/// Validates a user-supplied device key in any supported format:
+/// - 32-char hex (ignoring optional whitespace, colons, and leading `0x`),
+/// - 16-byte standard or URL-safe base64 (22 unpadded or 24 padded chars), or
+/// - an `opendisplay.org/l/?...` boot QR / claim URL.
+///
+/// Returns `null` if valid, or a human-readable validation error.
 String? validateDeviceKeyHexInput(String raw) {
-  var cleaned = raw.trim();
-  if (cleaned.isEmpty) {
-    return 'Enter a 32-character hex key (16 bytes).';
+  final trimmed = raw.trim();
+  if (trimmed.isEmpty) {
+    return 'Enter a 32-character hex key, 16-byte base64 key, or opendisplay.org/l/?... URL.';
   }
+
+  // 1. opendisplay.org/l/?... URL.
+  if (trimmed.toLowerCase().contains('opendisplay.org/l/')) {
+    final qIdx = trimmed.indexOf('?');
+    if (qIdx < 0) {
+      return 'Invalid opendisplay.org/l/ URL: missing ? query payload.';
+    }
+    var query = trimmed.substring(qIdx + 1);
+    final hashIdx = query.indexOf('#');
+    if (hashIdx >= 0) {
+      query = query.substring(0, hashIdx);
+    }
+    query = query.trim();
+    if (query.isEmpty) {
+      return 'Invalid opendisplay.org/l/ URL: empty query payload.';
+    }
+    final parts = query.split('&');
+    if (parts.any((p) => p.toLowerCase().startsWith('f='))) {
+      return 'Setup URL (f=1) does not contain a device key; use Scan & Claim instead.';
+    }
+    return null;
+  }
+
+  // 2. Explicit hex markers (`0x` or colons) -> validate strictly as hex.
+  final explicitHex =
+      trimmed.startsWith('0x') ||
+      trimmed.startsWith('0X') ||
+      trimmed.contains(':');
+  if (!explicitHex) {
+    // 3. Check 16-byte standard/URL-safe base64 (22 unpadded or 24 padded chars).
+    final compact = trimmed.replaceAll(RegExp(r'\s+'), '');
+    if (compact.length == 22 ||
+        (compact.length == 24 && compact.endsWith('=='))) {
+      final body = compact.endsWith('==')
+          ? compact.substring(0, 22)
+          : compact;
+      if (RegExp(r'^[A-Za-z0-9+/_-]{22}$').hasMatch(body)) {
+        return null;
+      }
+    }
+  }
+
+  // 4. Validate 32-char hex.
+  var cleaned = trimmed;
   if (cleaned.startsWith('0x') || cleaned.startsWith('0X')) {
     cleaned = cleaned.substring(2);
   }
@@ -32,7 +79,7 @@ String? validateDeviceKeyHexInput(String raw) {
     final isUpperHex = code >= 0x41 && code <= 0x46;
     final isLowerHex = code >= 0x61 && code <= 0x66;
     if (!isDigit && !isUpperHex && !isLowerHex) {
-      return 'Invalid hex character (use 0–9, a–f, optional colons or spaces).';
+      return 'Invalid hex character (use 32-char hex, 16-byte base64, or opendisplay.org/l/?... URL).';
     }
     buf.writeCharCode(code);
   }

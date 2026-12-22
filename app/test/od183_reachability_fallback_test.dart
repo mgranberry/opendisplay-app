@@ -13,6 +13,7 @@ import 'package:opendisplay_studio/src/ble/remembered_device_store.dart';
 import 'package:opendisplay_studio/src/ble/universal_ble_adapter.dart';
 import 'package:opendisplay_studio/src/intake/image_intake.dart';
 import 'package:opendisplay_studio/src/rust/ble.dart' as frb_ble;
+import 'package:opendisplay_studio/src/rust/fleet.dart' as frb_fleet;
 import 'package:opendisplay_studio/src/rust/lan.dart' as frb_lan;
 import 'package:opendisplay_studio/src/widgets/companion_association_controller.dart';
 import 'package:opendisplay_studio/src/widgets/display_studio_card.dart';
@@ -185,6 +186,27 @@ class _FakeLanAdapter implements LanTransportAdapter {
   @override
   Stream<frb_ble.TransferProgressEvent> openProgressStream(BigInt jobId) =>
       const Stream.empty();
+
+  @override
+  Future<frb_fleet.FleetClaimActionResult> claimDeviceSec2({
+    required BigInt jobId,
+    required String host,
+    required int port,
+    required String deviceKey,
+    String? displayName,
+    String? firmwareVersion,
+    required String routeKind,
+    BigInt? sessionTtlMs,
+    required BigInt nowMs,
+  }) async {
+    return frb_fleet.FleetClaimActionResult(
+      hardwareKey: deviceKey.toLowerCase(),
+      outcome: 'error',
+      claimState: 'unclaimed',
+      needsRebootAfterWrite: false,
+      message: 'not implemented in fake LAN adapter',
+    );
+  }
 
   @override
   Future<frb_ble.ProbedDisplayConfig> probeTag({

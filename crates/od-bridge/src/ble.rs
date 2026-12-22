@@ -837,6 +837,80 @@ impl BleLinkHandle {
         )
     }
 
+    /// Runs a live FW 3.0 SEC2 claim (`0x0054`/`0x0055`) over this connected BLE
+    /// link and persists the device-committed 16-byte master key into the SQLite
+    /// vault only after the device confirms commit (`tag_d`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn claim_sec2(
+        &self,
+        display_name: Option<String>,
+        firmware_version: Option<String>,
+        session_ttl_ms: Option<u64>,
+        job_id: u64,
+        now_ms: u64,
+        cancel_flag: Arc<AtomicBool>,
+    ) -> Result<crate::fleet::FleetClaimActionResult, String> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (
+                display_name,
+                firmware_version,
+                session_ttl_ms,
+                job_id,
+                now_ms,
+                cancel_flag,
+            );
+            let device_key = self
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .device_key
+                .clone();
+            return Ok(crate::fleet::FleetClaimActionResult {
+                hardware_key: crate::cache::PhysicalTargetId::canonicalize(
+                    &crate::cache::RouteAlias::new(&device_key),
+                )
+                .as_str()
+                .to_owned(),
+                outcome: "error".to_owned(),
+                claim_state: "unclaimed".to_owned(),
+                key_slot: None,
+                key_generation: None,
+                needs_reboot_after_write: false,
+                message: "SQLite device vault is unavailable on wasm32".to_owned(),
+                summary: None,
+            });
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (device_key, frag_max) = {
+                let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                inner.job_id = job_id;
+                inner.start_instant = Instant::now();
+                let frag = inner
+                    .session
+                    .as_ref()
+                    .map(|s| s.limits().max_write_value)
+                    .unwrap_or(inner.limits.max_write_value);
+                (inner.device_key.clone(), frag)
+            };
+
+            let mut link = BleSec2FrameLink::new(self.clone(), cancel_flag);
+            crate::fleet::claim_device_sec2_over_link(
+                device_key,
+                display_name,
+                firmware_version,
+                "ble".to_owned(),
+                session_ttl_ms,
+                Some(job_id),
+                now_ms,
+                frag_max,
+                &mut link,
+            )
+            .await
+        }
+    }
+
     pub async fn run_upload(
         &self,
         req: BleUploadSessionRequest,
@@ -1259,6 +1333,163 @@ impl BleLinkHandle {
                     e2e_us,
                     error: Some(detail),
                 })
+            }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct BleSec2FrameLink {
+    transport: BleLinkTransport,
+    cancel_flag: Arc<AtomicBool>,
+    connected: bool,
+    device_id: DeviceId,
+    handle: ConnectionHandle,
+    generation: ConnectionGeneration,
+    next_write_id: u64,
+    rx_queue: VecDeque<Vec<u8>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl BleSec2FrameLink {
+    fn new(link: BleLinkHandle, cancel_flag: Arc<AtomicBool>) -> Self {
+        Self {
+            transport: BleLinkTransport { link },
+            cancel_flag,
+            connected: false,
+            device_id: DeviceId(1),
+            handle: ConnectionHandle(1),
+            generation: ConnectionGeneration(1),
+            next_write_id: 1,
+            rx_queue: VecDeque::new(),
+        }
+    }
+
+    async fn next_event_with_timeout(&mut self) -> Result<CoordinatorEvent, String> {
+        let timeout = Duration::from_millis(BLE_TIMEOUT_BUDGET.upload_inactivity_timeout_ms);
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if self.cancel_flag.load(Ordering::SeqCst) {
+                return Err("cancelled".to_owned());
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err("BLE SEC2 claim timed out waiting for tag response.".to_owned());
+            }
+            let step = remaining.min(Duration::from_millis(50));
+            match tokio::time::timeout(step, self.transport.next_event()).await {
+                Ok(Some(ev)) => return Ok(ev),
+                Ok(None) => return Err("BLE transport closed during SEC2 claim.".to_owned()),
+                Err(_) => continue,
+            }
+        }
+    }
+
+    async fn ensure_connected(&mut self) -> Result<(), String> {
+        if self.connected {
+            return Ok(());
+        }
+        if self.cancel_flag.load(Ordering::SeqCst) {
+            return Err("cancelled".to_owned());
+        }
+        self.transport
+            .dispatch(
+                vec![CoordinatorEffect::Connect {
+                    device_id: self.device_id,
+                    route_id: od_host::coordinator::types::RouteId(1),
+                    route_kind: RouteKind::Ble {
+                        peripheral_id: "ble-claim".to_owned(),
+                        address: None,
+                    },
+                    generation: self.generation,
+                }],
+                0,
+            )
+            .await;
+        loop {
+            match self.next_event_with_timeout().await? {
+                CoordinatorEvent::Connected {
+                    handle, generation, ..
+                } => {
+                    self.handle = handle;
+                    self.generation = generation;
+                    self.connected = true;
+                    return Ok(());
+                }
+                CoordinatorEvent::ConnectFailed { reason, .. } => {
+                    return Err(format!("BLE connect failed during SEC2 claim: {reason}"));
+                }
+                CoordinatorEvent::Disconnected { .. } => {
+                    return Err("BLE link disconnected before SEC2 claim.".to_owned());
+                }
+                CoordinatorEvent::Notification { frame, .. } => {
+                    self.rx_queue.push_back(frame);
+                }
+                _ => continue,
+            }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl od_host::sec2_client::Sec2FrameLink for BleSec2FrameLink {
+    async fn send_frame(&mut self, frame: &[u8]) -> Result<(), String> {
+        self.ensure_connected().await?;
+        if self.cancel_flag.load(Ordering::SeqCst) {
+            return Err("cancelled".to_owned());
+        }
+        let wid = WriteId(self.next_write_id);
+        self.next_write_id = self.next_write_id.wrapping_add(1).max(1);
+        self.transport
+            .dispatch(
+                vec![CoordinatorEffect::Transmit {
+                    device_id: self.device_id,
+                    handle: self.handle,
+                    generation: self.generation,
+                    write_id: wid,
+                    frame: frame.to_vec(),
+                }],
+                0,
+            )
+            .await;
+        // Wait for GATT WriteCompleted before transmitting the next fragment so
+        // BleAdapterSession's single in-flight write invariant is respected.
+        loop {
+            match self.next_event_with_timeout().await? {
+                CoordinatorEvent::WriteCompleted { write_id, .. } if write_id == wid => {
+                    return Ok(());
+                }
+                CoordinatorEvent::WriteFailed {
+                    write_id, reason, ..
+                } if write_id == wid => {
+                    return Err(format!("BLE write failed during SEC2 claim: {reason}"));
+                }
+                CoordinatorEvent::Notification { frame, .. } => {
+                    self.rx_queue.push_back(frame);
+                }
+                CoordinatorEvent::Disconnected { .. } => {
+                    return Err("BLE link disconnected during SEC2 claim.".to_owned());
+                }
+                _ => continue,
+            }
+        }
+    }
+
+    async fn recv_frame(&mut self) -> Result<Vec<u8>, String> {
+        if let Some(frame) = self.rx_queue.pop_front() {
+            return Ok(frame);
+        }
+        self.ensure_connected().await?;
+        loop {
+            match self.next_event_with_timeout().await? {
+                CoordinatorEvent::Notification { frame, .. } => return Ok(frame),
+                CoordinatorEvent::Disconnected { .. } => {
+                    return Err("BLE link disconnected during SEC2 claim.".to_owned());
+                }
+                CoordinatorEvent::WriteFailed { reason, .. } => {
+                    return Err(format!("BLE write failed during SEC2 claim: {reason}"));
+                }
+                _ => continue,
             }
         }
     }

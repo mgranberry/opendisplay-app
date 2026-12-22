@@ -8,6 +8,7 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import '../bridge/studio_bridge.dart';
 import '../rust/api.dart' as frb;
 import '../rust/ble.dart' as frb_ble;
+import '../rust/fleet.dart' as frb_fleet;
 import '../rust/lan.dart' as frb_lan;
 import 'universal_ble_adapter.dart';
 
@@ -617,6 +618,162 @@ class TransportRunner {
 
   /// Executes a single probe attempt under the unified target lease and
   /// retirement lifecycle.
+  /// Executes a live FW 3.0 SEC2 claim (`0x0054`/`0x0055`) over the tag's active
+  /// BLE or LAN transport under the canonical target lease.
+  Future<frb_fleet.FleetClaimActionResult> claimDeviceSec2({
+    required String deviceKey,
+    String? displayName,
+    String? firmwareVersion,
+    required String routeKind,
+    int? sessionTtlMs,
+    BigInt? jobId,
+    required int nowMs,
+    TransportRoutePreference routePreference = TransportRoutePreference.auto,
+  }) async {
+    final binding = resolveBinding(deviceKey);
+    final hw = binding.canonicalTargetId;
+    if (binding.isBlockedByIdentity) {
+      return frb_fleet.FleetClaimActionResult(
+        hardwareKey: hw,
+        outcome: 'error',
+        claimState: 'unclaimed',
+        needsRebootAfterWrite: false,
+        message:
+            binding.conflictReason ??
+            'Target $hw is ${binding.resolutionStatus.name}.',
+      );
+    }
+    final routeChoice = _selectRoute(binding, routePreference);
+    final selectedRoute = routeChoice.routeKind;
+    if (selectedRoute == null) {
+      return frb_fleet.FleetClaimActionResult(
+        hardwareKey: hw,
+        outcome: 'error',
+        claimState: 'unclaimed',
+        needsRebootAfterWrite: false,
+        message:
+            routeChoice.error ??
+            'Tag $hw is not reachable over BLE or LAN; scan nearby or verify network reachability.',
+      );
+    }
+
+    if (_probing) {
+      await cancelInFlightProbe();
+    }
+    if (_recoveringTargets.containsKey(hw) || _activeByCanonical.containsKey(hw)) {
+      return frb_fleet.FleetClaimActionResult(
+        hardwareKey: hw,
+        outcome: 'error',
+        claimState: 'unclaimed',
+        needsRebootAfterWrite: false,
+        message: 'Tag $hw is busy with another operation; try again shortly.',
+      );
+    }
+
+    final attempt = TransportAttempt(
+      attemptId: BigInt.from(_nextAttemptSeq++),
+      requestedKey: deviceKey,
+      canonicalTargetId: hw,
+      routeKind: selectedRoute,
+      isProbe: false,
+      bleAddress: binding.bleAddress,
+      lanEndpoint: binding.lanEndpoint,
+    );
+    _activeByCanonical[hw] = attempt;
+    _activeByKey[deviceKey] = attempt;
+    _onStateChanged();
+
+    try {
+      _checkAttemptAlive(attempt);
+      await bind();
+      _checkAttemptAlive(attempt);
+      if (selectedRoute == 'ble') {
+        await _stopScanBeforeBle();
+      }
+      _checkAttemptAlive(attempt);
+
+      final effectiveJobId = jobId ?? frb.allocateJobId();
+      attempt.jobId = effectiveJobId;
+      if (attempt.cancelled ||
+          _closing ||
+          frb.isJobCancelled(jobId: effectiveJobId)) {
+        frb.cancelUpload(jobId: effectiveJobId);
+        return frb_fleet.FleetClaimActionResult(
+          hardwareKey: hw,
+          outcome: 'cancelled',
+          claimState: 'unclaimed',
+          needsRebootAfterWrite: false,
+          message:
+              'Claim cancelled before key provisioning; device identity preserved.',
+        );
+      }
+
+      _acquireLeaseOrThrow(attempt, effectiveJobId);
+
+      if (selectedRoute == 'lan' && attempt.lanEndpoint != null) {
+        attempt.state = TransportAttemptState.transferring;
+        return await _lanAdapter.claimDeviceSec2(
+          jobId: effectiveJobId,
+          host: attempt.lanEndpoint!.host,
+          port: attempt.lanEndpoint!.port,
+          deviceKey: deviceKey,
+          displayName: displayName,
+          firmwareVersion: firmwareVersion,
+          routeKind: routeKind,
+          sessionTtlMs:
+              sessionTtlMs != null ? BigInt.from(sessionTtlMs) : null,
+          nowMs: BigInt.from(nowMs),
+        );
+      }
+
+      if (attempt.bleAddress == null) {
+        return frb_fleet.FleetClaimActionResult(
+          hardwareKey: hw,
+          outcome: 'error',
+          claimState: 'unclaimed',
+          needsRebootAfterWrite: false,
+          message: 'No BLE address available for $hw.',
+        );
+      }
+
+      return await _runWithBleLink(
+        attempt,
+        effectiveJobId,
+        binding,
+        (link) => link.claimSec2(
+          displayName: displayName,
+          firmwareVersion: firmwareVersion,
+          sessionTtlMs:
+              sessionTtlMs != null ? BigInt.from(sessionTtlMs) : null,
+          jobId: effectiveJobId,
+          nowMs: BigInt.from(nowMs),
+        ),
+      );
+    } on _CancelledTransportException {
+      return frb_fleet.FleetClaimActionResult(
+        hardwareKey: hw,
+        outcome: 'cancelled',
+        claimState: 'unclaimed',
+        needsRebootAfterWrite: false,
+        message:
+            'Claim cancelled before key provisioning; device identity preserved.',
+      );
+    } catch (e) {
+      return frb_fleet.FleetClaimActionResult(
+        hardwareKey: hw,
+        outcome: 'error',
+        claimState: 'unclaimed',
+        needsRebootAfterWrite: false,
+        message: 'Live SEC2 claim failed: $e',
+      );
+    } finally {
+      await retireAttempt(attempt, 'claim_complete');
+      _activeByCanonical.remove(hw);
+      _activeByKey.remove(deviceKey);
+      _onStateChanged();
+    }
+  }
+
   Future<frb_ble.ProbedDisplayConfig?> probeTag({
     required String deviceKey,
     required bool force,

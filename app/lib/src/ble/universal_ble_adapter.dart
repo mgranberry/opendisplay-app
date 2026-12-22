@@ -7,6 +7,7 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'package:universal_ble/universal_ble.dart' as uble;
 
 import '../rust/ble.dart' as frb_ble;
+import '../rust/fleet.dart' as frb_fleet;
 import 'ble_discovery_scanner.dart';
 import 'device_registry.dart';
 import 'device_registry_models.dart';
@@ -934,6 +935,39 @@ class BleBridgeController extends ChangeNotifier {
       force: force,
       isIgnored: _isEffectivelyIgnored(deviceKey),
       isSelected: _selectedTargetId == deviceKey,
+      routePreference: routePreference,
+    );
+  }
+
+  /// Runs a live FW 3.0 SEC2 P-256 ECDH claim (`0x0054`/`0x0055`) over the
+  /// tag's active BLE or LAN transport.
+  Future<frb_fleet.FleetClaimActionResult> claimDeviceSec2({
+    required String deviceKey,
+    String? displayName,
+    String? firmwareVersion,
+    required String routeKind,
+    int? sessionTtlMs,
+    BigInt? jobId,
+    required int nowMs,
+    TransportRoutePreference routePreference = TransportRoutePreference.auto,
+  }) async {
+    if (_disposed) {
+      return frb_fleet.FleetClaimActionResult(
+        hardwareKey: deviceKey.toLowerCase(),
+        outcome: 'error',
+        claimState: 'unclaimed',
+        needsRebootAfterWrite: false,
+        message: 'BLE controller has been disposed.',
+      );
+    }
+    return _runner.claimDeviceSec2(
+      deviceKey: deviceKey,
+      displayName: displayName,
+      firmwareVersion: firmwareVersion,
+      routeKind: routeKind,
+      sessionTtlMs: sessionTtlMs,
+      jobId: jobId,
+      nowMs: nowMs,
       routePreference: routePreference,
     );
   }

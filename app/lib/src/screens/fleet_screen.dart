@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import '../battery/battery_soc.dart';
 import '../ble/universal_ble_adapter.dart';
 import '../fleet/claim_tag_sheet.dart';
+import '../fleet/fleet_bridge.dart';
 import '../fleet/fleet_controller.dart';
 import '../fleet/fleet_models.dart';
 import '../fleet/telemetry_charts.dart';
@@ -51,7 +52,9 @@ class _FleetScreenState extends State<FleetScreen> {
   void initState() {
     super.initState();
     if (widget.fleetController == null) {
-      _ownedFleet = FleetController();
+      _ownedFleet = FleetController(
+        bridge: RustFleetVaultBridge(liveClaim: widget.ble.claimDeviceSec2),
+      );
       unawaited(_ownedFleet!.refresh());
     }
   }
@@ -70,7 +73,9 @@ class _FleetScreenState extends State<FleetScreen> {
       _ownedFleet = null;
     } else if (oldWidget.fleetController != null &&
         widget.fleetController == null) {
-      _ownedFleet = FleetController();
+      _ownedFleet = FleetController(
+        bridge: RustFleetVaultBridge(liveClaim: widget.ble.claimDeviceSec2),
+      );
       unawaited(_ownedFleet!.refresh());
     }
   }

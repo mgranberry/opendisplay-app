@@ -24,6 +24,12 @@ tokio = { version = "1", features = ["time"] }
 futures = "0.3"
 zlib-rs = "=0.6.9"
 
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+od-crypto-rust = { path = "../od-crypto-rust", features = ["ecdh"] }
+od-device = { path = "../od-device", features = ["epd", "bounded-inflate", "sec2-ecdh"] }
+od-device-net = { path = "../od-device-net", features = ["sec2-ecdh"] }
+embedded-io-async = "0.7"
+
 [target.'cfg(loom)'.dev-dependencies]
 loom = "0.7"
 

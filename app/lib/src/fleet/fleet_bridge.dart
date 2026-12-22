@@ -81,10 +81,25 @@ abstract class FleetVaultBridge {
   });
 }
 
+/// Callback that executes a live FW 3.0 SEC2 P-256 ECDH claim (`0x0054`/`0x0055`)
+/// over a physical tag's active BLE or LAN transport.
+typedef LiveSec2ClaimExecutor =
+    Future<frb_fleet.FleetClaimActionResult> Function({
+      required String deviceKey,
+      String? displayName,
+      String? firmwareVersion,
+      required String routeKind,
+      int? sessionTtlMs,
+      BigInt? jobId,
+      required int nowMs,
+    });
+
 /// Live `flutter_rust_bridge` v2 implementation backed by `od-bridge` + `OD-33`
 /// SQLite vault.
 class RustFleetVaultBridge implements FleetVaultBridge {
-  const RustFleetVaultBridge();
+  const RustFleetVaultBridge({this.liveClaim});
+
+  final LiveSec2ClaimExecutor? liveClaim;
 
   @override
   bool get isAvailable => RustLib.instance.initialized;
@@ -146,14 +161,24 @@ class RustFleetVaultBridge implements FleetVaultBridge {
         message: 'Native Rust vault bridge is not initialized.',
       );
     }
-    final raw = await frb.fleetClaimDeviceSec2(
+    final executor = liveClaim;
+    if (executor == null) {
+      return FleetClaimOutcome(
+        hardwareKey: canonicalizeFleetHardwareKey(deviceKey),
+        outcome: 'error',
+        claimState: FleetClaimState.unclaimed,
+        message:
+            'Live SEC2 claim requires an active BLE or LAN transport connection.',
+      );
+    }
+    final raw = await executor(
       deviceKey: deviceKey,
       displayName: displayName,
       firmwareVersion: firmwareVersion,
       routeKind: routeKind,
-      sessionTtlMs: sessionTtlMs != null ? BigInt.from(sessionTtlMs) : null,
+      sessionTtlMs: sessionTtlMs,
       jobId: jobId,
-      nowMs: BigInt.from(nowMs),
+      nowMs: nowMs,
     );
     return _mapClaimOutcome(raw);
   }

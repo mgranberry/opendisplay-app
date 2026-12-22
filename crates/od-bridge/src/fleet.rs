@@ -21,6 +21,8 @@ use crate::ble::DiscoveredDisplay;
 use crate::cache::{PhysicalTargetId, RouteAlias};
 
 #[cfg(not(target_arch = "wasm32"))]
+use od_host::sec2_client::{sec2_claim_async, Sec2ClaimError, Sec2FrameLink};
+#[cfg(not(target_arch = "wasm32"))]
 use od_host::vault::{
     AuthProtocol, ClaimState, DeviceAlias, DeviceRecord, DeviceVaultSummary, KeyKind, KeyMaterial,
     KeySlot, SharedDeviceVault,
@@ -351,14 +353,17 @@ pub fn fleet_device_vault_summary(
     }
 }
 
-/// Executes a protected FW 3.0 SEC2 claim in Rust using the `OD-33` SQLite vault.
+/// Live SEC2 claiming over an active BLE or LAN [`Sec2FrameLink`].
 ///
 /// - Always preserves device identity (`hardware_key` + route alias) even if
-///   cancelled or rejected so the tag remains identifiable after reconnect.
-/// - Generates the 16-byte SEC2 master key inside Rust and never returns raw
-///   key material to Flutter.
+///   cancelled, rejected, or unreachable so the tag remains identifiable.
+/// - Runs the real `od_host::sec2_client::sec2_claim_async` (`0x0054`/`0x0055`)
+///   P-256 ECDH claim handshake and persists the **actual** device-committed
+///   16-byte master key into the `OD-33` SQLite vault **only after** the device
+///   commits and proves possession via `tag_d`.
+#[cfg(not(target_arch = "wasm32"))]
 #[allow(clippy::too_many_arguments)]
-pub fn fleet_claim_device_sec2(
+pub(crate) async fn claim_device_sec2_over_link<L: Sec2FrameLink>(
     device_key: String,
     display_name: Option<String>,
     firmware_version: Option<String>,
@@ -366,137 +371,216 @@ pub fn fleet_claim_device_sec2(
     session_ttl_ms: Option<u64>,
     job_id: Option<u64>,
     now_ms: u64,
+    frag_max: usize,
+    link: &mut L,
 ) -> Result<FleetClaimActionResult, String> {
     let hw = canonical_hardware_key(&device_key);
     if hw.is_empty() {
         return Err("device_key must not be empty".to_owned());
     }
 
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _ = (
-            display_name,
-            firmware_version,
-            route_kind,
-            session_ttl_ms,
-            job_id,
-            now_ms,
-        );
+    let vault = require_bridge_vault()?;
+    let normalized_route = if route_kind.trim().is_empty() {
+        "ble".to_owned()
+    } else {
+        route_kind.trim().to_ascii_lowercase()
+    };
+
+    // 1. Ensure device identity + route alias are recorded before checking
+    //    cancellation/lockout so the tag stays identifiable after reconnect.
+    let existing_state = vault.with_vault(|v| -> Result<ClaimState, String> {
+        let existing = v.get_device(&hw).map_err(|e| e.to_string())?;
+        let state = existing
+            .as_ref()
+            .map(|r| r.claim_state)
+            .unwrap_or(ClaimState::Unclaimed);
+        let record = DeviceRecord {
+            hardware_key: hw.clone(),
+            display_name: display_name
+                .clone()
+                .or_else(|| existing.as_ref().and_then(|r| r.display_name.clone())),
+            firmware_version: firmware_version
+                .clone()
+                .or_else(|| existing.as_ref().and_then(|r| r.firmware_version.clone())),
+            claim_state: state,
+            auth_protocol: existing
+                .as_ref()
+                .map(|r| r.auth_protocol)
+                .unwrap_or(AuthProtocol::None),
+            session_ttl_ms: existing.as_ref().and_then(|r| r.session_ttl_ms),
+            updated_at_ms: now_ms,
+        };
+        v.upsert_device(&record).map_err(|e| e.to_string())?;
+        v.upsert_alias(&DeviceAlias {
+            route_key: device_key.clone(),
+            hardware_key: hw.clone(),
+            route_kind: normalized_route.clone(),
+            last_seen_ms: now_ms,
+        })
+        .map_err(|e| e.to_string())?;
+        Ok(state)
+    })?;
+
+    // 2. Check cancellation before touching the physical transport.
+    if job_id.is_some_and(crate::api::is_job_cancelled) {
+        let summary = read_device_summary_from(&vault, &hw)?;
         return Ok(FleetClaimActionResult {
             hardware_key: hw,
-            outcome: "error".to_owned(),
-            claim_state: "unclaimed".to_owned(),
+            outcome: "cancelled".to_owned(),
+            claim_state: existing_state.as_str().to_owned(),
             key_slot: None,
             key_generation: None,
             needs_reboot_after_write: false,
-            message: "SQLite device vault is unavailable on wasm32".to_owned(),
-            summary: None,
+            message: "Claim cancelled before key provisioning; device identity preserved."
+                .to_owned(),
+            summary,
         });
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let vault = require_bridge_vault()?;
-        let normalized_route = if route_kind.trim().is_empty() {
-            "ble".to_owned()
-        } else {
-            route_kind.trim().to_ascii_lowercase()
-        };
+    // 3. Reject if device is already marked locked out in the vault.
+    if existing_state == ClaimState::Locked {
+        let summary = read_device_summary_from(&vault, &hw)?;
+        return Ok(FleetClaimActionResult {
+            hardware_key: hw,
+            outcome: "rejected".to_owned(),
+            claim_state: ClaimState::Locked.as_str().to_owned(),
+            key_slot: None,
+            key_generation: None,
+            needs_reboot_after_write: false,
+            message: "Claim rejected: device is locked out; factory reset required.".to_owned(),
+            summary,
+        });
+    }
 
-        // 1. Ensure device identity + route alias are recorded before checking
-        //    cancellation/lockout so the tag stays identifiable after reconnect.
-        let existing_state = vault.with_vault(|v| -> Result<ClaimState, String> {
-            let existing = v.get_device(&hw).map_err(|e| e.to_string())?;
-            let state = existing
-                .as_ref()
-                .map(|r| r.claim_state)
-                .unwrap_or(ClaimState::Unclaimed);
-            let record = DeviceRecord {
-                hardware_key: hw.clone(),
-                display_name: display_name
-                    .clone()
-                    .or_else(|| existing.as_ref().and_then(|r| r.display_name.clone())),
-                firmware_version: firmware_version
-                    .clone()
-                    .or_else(|| existing.as_ref().and_then(|r| r.firmware_version.clone())),
-                claim_state: state,
-                auth_protocol: existing
-                    .as_ref()
-                    .map(|r| r.auth_protocol)
-                    .unwrap_or(AuthProtocol::None),
-                session_ttl_ms: existing.as_ref().and_then(|r| r.session_ttl_ms),
-                updated_at_ms: now_ms,
-            };
-            v.upsert_device(&record).map_err(|e| e.to_string())?;
-            v.upsert_alias(&DeviceAlias {
-                route_key: device_key.clone(),
-                hardware_key: hw.clone(),
-                route_kind: normalized_route.clone(),
-                last_seen_ms: now_ms,
-            })
-            .map_err(|e| e.to_string())?;
-            Ok(state)
-        })?;
-
-        // 2. Check cancellation before provisioning key material.
-        if job_id.is_some_and(crate::api::is_job_cancelled) {
-            let summary = read_device_summary_from(&vault, &hw)?;
-            return Ok(FleetClaimActionResult {
-                hardware_key: hw,
-                outcome: "cancelled".to_owned(),
-                claim_state: existing_state.as_str().to_owned(),
-                key_slot: None,
-                key_generation: None,
-                needs_reboot_after_write: false,
-                message: "Claim cancelled before key provisioning; device identity preserved."
-                    .to_owned(),
-                summary,
+    // 4. Execute live FW 3.0 SEC2 P-256 ECDH claim handshake (0x0054 / 0x0055).
+    match sec2_claim_async(frag_max, link).await {
+        Ok(mut claim_outcome) => {
+            let key = KeyMaterial::from_bytes(claim_outcome.k_new);
+            claim_outcome.k_new.fill(0);
+            let effective_ttl_ms = session_ttl_ms.or_else(|| {
+                (claim_outcome.session_timeout_s > 0)
+                    .then_some(u64::from(claim_outcome.session_timeout_s) * 1_000)
             });
-        }
+            let generation = vault.with_vault(|v| {
+                v.record_claim(
+                    &hw,
+                    AuthProtocol::Sec2Ecdh,
+                    KeySlot::PRIMARY,
+                    KeyKind::Sec2Master,
+                    &key,
+                    effective_ttl_ms,
+                    now_ms,
+                )
+                .map_err(|e| e.to_string())
+            })?;
+            drop(key);
 
-        // 3. Reject if device is locked out.
-        if existing_state == ClaimState::Locked {
             let summary = read_device_summary_from(&vault, &hw)?;
-            return Ok(FleetClaimActionResult {
+            Ok(FleetClaimActionResult {
+                hardware_key: hw,
+                outcome: "claimed".to_owned(),
+                claim_state: ClaimState::Claimed.as_str().to_owned(),
+                key_slot: Some(KeySlot::PRIMARY.as_u8()),
+                key_generation: Some(generation),
+                needs_reboot_after_write: false,
+                message: format!(
+                    "Claimed with FW 3.0 SEC2 (slot 0, gen #{generation}, code {:06}).",
+                    claim_outcome.verification_code
+                ),
+                summary,
+            })
+        }
+        Err(Sec2ClaimError::Locked) => {
+            let _ = fleet_mark_device_locked(
+                device_key,
+                display_name,
+                firmware_version,
+                normalized_route,
+                now_ms,
+            );
+            let summary = read_device_summary_from(&vault, &hw)?;
+            Ok(FleetClaimActionResult {
                 hardware_key: hw,
                 outcome: "rejected".to_owned(),
                 claim_state: ClaimState::Locked.as_str().to_owned(),
                 key_slot: None,
                 key_generation: None,
                 needs_reboot_after_write: false,
-                message: "Claim rejected: device is locked out; factory reset required.".to_owned(),
+                message: Sec2ClaimError::Locked.to_string(),
                 summary,
-            });
+            })
         }
-
-        // 4. Generate a fresh 16-byte SEC2 master key inside Rust and persist atomically.
-        let key = generate_os_random_key()?;
-        let generation = vault.with_vault(|v| {
-            v.record_claim(
-                &hw,
-                AuthProtocol::Sec2Ecdh,
-                KeySlot::PRIMARY,
-                KeyKind::Sec2Master,
-                &key,
-                session_ttl_ms,
-                now_ms,
-            )
-            .map_err(|e| e.to_string())
-        })?;
-        drop(key);
-
-        let summary = read_device_summary_from(&vault, &hw)?;
-        Ok(FleetClaimActionResult {
-            hardware_key: hw,
-            outcome: "claimed".to_owned(),
-            claim_state: ClaimState::Claimed.as_str().to_owned(),
-            key_slot: Some(KeySlot::PRIMARY.as_u8()),
-            key_generation: Some(generation),
-            needs_reboot_after_write: false,
-            message: format!("Claimed with FW 3.0 SEC2 (slot 0, gen #{generation})."),
-            summary,
-        })
+        Err(
+            err @ (Sec2ClaimError::AlreadyClaimed
+            | Sec2ClaimError::NotInClaimMode
+            | Sec2ClaimError::RateLimited
+            | Sec2ClaimError::Busy
+            | Sec2ClaimError::Rejected(_)),
+        ) => {
+            let summary = read_device_summary_from(&vault, &hw)?;
+            Ok(FleetClaimActionResult {
+                hardware_key: hw,
+                outcome: "rejected".to_owned(),
+                claim_state: existing_state.as_str().to_owned(),
+                key_slot: None,
+                key_generation: None,
+                needs_reboot_after_write: false,
+                message: err.to_string(),
+                summary,
+            })
+        }
+        Err(Sec2ClaimError::Transport(msg)) => {
+            let summary = read_device_summary_from(&vault, &hw)?;
+            if job_id.is_some_and(crate::api::is_job_cancelled) {
+                return Ok(FleetClaimActionResult {
+                    hardware_key: hw,
+                    outcome: "cancelled".to_owned(),
+                    claim_state: existing_state.as_str().to_owned(),
+                    key_slot: None,
+                    key_generation: None,
+                    needs_reboot_after_write: false,
+                    message: "Claim cancelled before key provisioning; device identity preserved."
+                        .to_owned(),
+                    summary,
+                });
+            }
+            Ok(FleetClaimActionResult {
+                hardware_key: hw,
+                outcome: "error".to_owned(),
+                claim_state: existing_state.as_str().to_owned(),
+                key_slot: None,
+                key_generation: None,
+                needs_reboot_after_write: false,
+                message: msg,
+                summary,
+            })
+        }
     }
+}
+
+/// Legacy transport-less SEC2 claim entrypoint — intentionally disabled.
+///
+/// Live SEC2 claiming MUST connect to the physical tag over BLE (`BleLink::claim_sec2`)
+/// or LAN TCP (`lan_claim_device_sec2`) and run the real `0x0054`/`0x0055` ECDH
+/// handshake. Never silently mints a local-only key.
+#[allow(clippy::too_many_arguments)]
+pub fn fleet_claim_device_sec2(
+    device_key: String,
+    _display_name: Option<String>,
+    _firmware_version: Option<String>,
+    _route_kind: String,
+    _session_ttl_ms: Option<u64>,
+    _job_id: Option<u64>,
+    _now_ms: u64,
+) -> Result<FleetClaimActionResult, String> {
+    let hw = canonical_hardware_key(&device_key);
+    if hw.is_empty() {
+        return Err("device_key must not be empty".to_owned());
+    }
+    Err(
+        "Live SEC2 claim requires an active BLE or LAN transport connection; cannot mint a local-only key."
+            .to_owned(),
+    )
 }
 
 /// Marks a device as locked out in the vault while preserving its identity and
@@ -746,7 +830,73 @@ fn encode_key_hex_lower(bytes: &[u8; CRYPTO_KEY_LEN]) -> String {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn parse_device_key_hex(raw: &str) -> Result<KeyMaterial, String> {
+fn decode_base64_flexible(input: &str) -> Result<Vec<u8>, String> {
+    let mut vals = Vec::with_capacity(input.len());
+    let mut saw_pad = false;
+    for ch in input.chars() {
+        if ch.is_ascii_whitespace() {
+            continue;
+        }
+        if ch == '=' {
+            saw_pad = true;
+            continue;
+        }
+        if saw_pad {
+            return Err("Invalid base64 padding in device key.".to_owned());
+        }
+        let v = match ch {
+            'A'..='Z' => (ch as u8) - b'A',
+            'a'..='z' => (ch as u8) - b'a' + 26,
+            '0'..='9' => (ch as u8) - b'0' + 52,
+            '+' | '-' => 62,
+            '/' | '_' => 63,
+            _ => return Err("Invalid base64 character in device key.".to_owned()),
+        };
+        vals.push(v);
+    }
+    if vals.len() % 4 == 1 {
+        return Err("Invalid base64 length in device key.".to_owned());
+    }
+    let mut out = Vec::with_capacity((vals.len() * 3) / 4);
+    let mut i = 0usize;
+    while i + 4 <= vals.len() {
+        let a = vals[i];
+        let b = vals[i + 1];
+        let c = vals[i + 2];
+        let d = vals[i + 3];
+        out.push((a << 2) | (b >> 4));
+        out.push((b << 4) | (c >> 2));
+        out.push((c << 6) | d);
+        i += 4;
+    }
+    match vals.len() - i {
+        0 => {}
+        2 => {
+            let a = vals[i];
+            let b = vals[i + 1];
+            if (b & 0x0F) != 0 {
+                return Err("Invalid base64 trailing bits in device key.".to_owned());
+            }
+            out.push((a << 2) | (b >> 4));
+        }
+        3 => {
+            let a = vals[i];
+            let b = vals[i + 1];
+            let c = vals[i + 2];
+            if (c & 0x03) != 0 {
+                return Err("Invalid base64 trailing bits in device key.".to_owned());
+            }
+            out.push((a << 2) | (b >> 4));
+            out.push((b << 4) | (c >> 2));
+        }
+        _ => unreachable!(),
+    }
+    vals.fill(0);
+    Ok(out)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn parse_device_key_hex_strict(raw: &str) -> Result<KeyMaterial, String> {
     let trimmed = raw.trim();
     let without_prefix = trimmed
         .strip_prefix("0x")
@@ -795,6 +945,110 @@ fn parse_device_key_hex(raw: &str) -> Result<KeyMaterial, String> {
     let mat = KeyMaterial::from_bytes(bytes);
     bytes.fill(0);
     Ok(mat)
+}
+
+/// Parses a user-supplied device key from any supported format:
+/// - 32-char hex (with optional `0x` prefix, colons, or whitespace),
+/// - 16-byte standard or URL-safe base64 (with or without `=` padding), or
+/// - an `opendisplay.org/l/?...` boot QR / claim URL (`SECURITY_V2.md` §7.8.1:
+///   23-byte base64url payload with 16-byte key at bytes `5..21`, rejecting
+///   all-zero unclaimed keys and `f=1` setup URLs).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn parse_device_key_input(raw: &str) -> Result<KeyMaterial, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(
+            "Enter a 32-char hex key, 16-byte base64 key, or opendisplay.org/l/?... URL."
+                .to_owned(),
+        );
+    }
+
+    // 1. Check for opendisplay.org/l/?... QR/claim URL.
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("opendisplay.org/l/") {
+        let Some(q_idx) = trimmed.find('?') else {
+            return Err("Invalid opendisplay.org/l/ URL: missing '?' query payload.".to_owned());
+        };
+        let query_full = &trimmed[q_idx + 1..];
+        let query = query_full.split('#').next().unwrap_or("").trim();
+        if query.is_empty() {
+            return Err("Invalid opendisplay.org/l/ URL: empty query payload.".to_owned());
+        }
+        // Reject format-1 setup/reset URLs (`?f=1&k=...&i=...`) which carry no encryption key.
+        if query.split('&').any(|part| {
+            part.eq_ignore_ascii_case("f=1") || part.to_ascii_lowercase().starts_with("f=")
+        }) {
+            return Err(
+                "Setup URL (f=1) does not contain a device encryption key; use Scan & Claim instead."
+                    .to_owned(),
+            );
+        }
+        // Support optional `?key=<hex_or_b64>` query parameter if present.
+        if let Some(key_val) = query.split('&').find_map(|part| {
+            let (k, v) = part.split_once('=')?;
+            k.eq_ignore_ascii_case("key").then_some(v.trim())
+        }) {
+            return parse_device_key_input(key_val);
+        }
+        // Standard 23-byte boot QR base64url payload (`tag_type(2) || id24(3) || key(16) || mfr(2)`),
+        // or raw 16-byte base64url payload.
+        let mut decoded = decode_base64_flexible(query).map_err(|_| {
+            "Invalid opendisplay.org/l/ URL payload (expected base64url boot QR payload)."
+                .to_owned()
+        })?;
+        let mut key_bytes = [0u8; CRYPTO_KEY_LEN];
+        match decoded.len() {
+            23 => key_bytes.copy_from_slice(&decoded[5..21]),
+            CRYPTO_KEY_LEN => key_bytes.copy_from_slice(&decoded[..CRYPTO_KEY_LEN]),
+            other => {
+                decoded.fill(0);
+                return Err(format!(
+                    "Invalid opendisplay.org/l/ URL payload length: expected 23-byte boot QR (or 16-byte key), got {other} bytes."
+                ));
+            }
+        }
+        decoded.fill(0);
+        if key_bytes.iter().all(|&b| b == 0) {
+            return Err(
+                "This opendisplay.org/l/ URL contains an all-zero key (unclaimed tag); use Scan & Claim instead."
+                    .to_owned(),
+            );
+        }
+        let mat = KeyMaterial::from_bytes(key_bytes);
+        key_bytes.fill(0);
+        return Ok(mat);
+    }
+
+    // 2. Explicit hex markers (`0x` or colons) -> parse strictly as hex.
+    let explicit_hex =
+        trimmed.starts_with("0x") || trimmed.starts_with("0X") || trimmed.contains(':');
+    if explicit_hex {
+        return parse_device_key_hex_strict(trimmed);
+    }
+
+    // 3. Try 32-char hex first (32 hex chars never collides with 22/24-char 16-byte base64).
+    if let Ok(mat) = parse_device_key_hex_strict(trimmed) {
+        return Ok(mat);
+    }
+
+    // 4. Try standard or URL-safe base64 decoding to 16 bytes (22 unpadded or 24 padded chars).
+    let compact_len = trimmed.chars().filter(|c| !c.is_ascii_whitespace()).count();
+    if matches!(compact_len, 22 | 24) {
+        if let Ok(mut decoded) = decode_base64_flexible(trimmed) {
+            if decoded.len() == CRYPTO_KEY_LEN {
+                let mut key_bytes = [0u8; CRYPTO_KEY_LEN];
+                key_bytes.copy_from_slice(&decoded);
+                decoded.fill(0);
+                let mat = KeyMaterial::from_bytes(key_bytes);
+                key_bytes.fill(0);
+                return Ok(mat);
+            }
+            decoded.fill(0);
+        }
+    }
+
+    // 5. Fall back to strict hex error message for clear feedback on bad hex lengths/chars.
+    parse_device_key_hex_strict(trimmed)
 }
 
 /// Explicitly exports a stored 16-byte device key as a lowercase 32-char hex
@@ -860,7 +1114,7 @@ pub fn fleet_import_device_key_hex(
 
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let key = parse_device_key_hex(&key_hex)?;
+        let key = parse_device_key_input(&key_hex)?;
         let vault = require_bridge_vault()?;
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1051,6 +1305,137 @@ mod tests {
             .into_owned()
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    struct InMemorySec2ClaimLink {
+        uid: [u8; 8],
+        state: u32,
+        claim_dev: od_crypto_rust::handshake::Sec2ClaimDevice,
+        reasm: od_crypto_rust::handshake::Sec2Reassembler,
+        k_new: [u8; CRYPTO_KEY_LEN],
+        rx_queue: VecDeque<Vec<u8>>,
+        frag_max: usize,
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    impl InMemorySec2ClaimLink {
+        fn new_unclaimed(uid: [u8; 8], k_new: [u8; CRYPTO_KEY_LEN], frag_max: usize) -> Self {
+            let mut claim_dev = od_crypto_rust::handshake::Sec2ClaimDevice::new(uid, 0, 120);
+            claim_dev.set_claim_mode(true);
+            Self {
+                uid,
+                state: od_proto::generated::wire_constants::OD_SEC2_STATE_UNCLAIMED,
+                claim_dev,
+                reasm: od_crypto_rust::handshake::Sec2Reassembler::new(),
+                k_new,
+                rx_queue: VecDeque::new(),
+                frag_max,
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    impl Sec2FrameLink for InMemorySec2ClaimLink {
+        async fn send_frame(&mut self, frame: &[u8]) -> Result<(), String> {
+            use od_crypto_rust::handshake::{encode_sec2_fragments, SEC2_MAX_BODY_LEN};
+            use od_crypto_rust::sec2::ecdh::EphemeralKeyPair;
+            use od_host::sec2_client::OsRandomSource;
+            use od_proto::generated::wire_constants as wire;
+
+            if frame == [0x00, wire::CMD_SEC_STATUS as u8] {
+                let mut reply = vec![0u8; wire::OD_SEC2_STATUS_LEN as usize];
+                reply[0] = wire::RESP_ACK as u8;
+                reply[1] = wire::CMD_SEC_STATUS as u8;
+                reply[2] = wire::OD_SEC2_VERSION as u8;
+                reply[3] = self.state as u8;
+                reply[4] = wire::OD_SEC2_SFLAG_CLAIM_MODE as u8;
+                reply[7..15].copy_from_slice(&self.uid);
+                self.rx_queue.push_back(reply);
+                return Ok(());
+            }
+            let Some(msg) = self.reasm.push(frame).map_err(|e| format!("{e:?}"))? else {
+                return Ok(());
+            };
+            let mut out_body = [0u8; SEC2_MAX_BODY_LEN];
+            let sub_op = msg.sub_op;
+            let len = match u32::from(sub_op) {
+                wire::OD_SEC2_CLAIM_BEGIN => {
+                    let mut rng = OsRandomSource;
+                    let kp = EphemeralKeyPair::generate(&mut rng).unwrap();
+                    let qd = kp.public_xy();
+                    let nd = [0x5Au8; 16];
+                    self.claim_dev
+                        .handle_begin(
+                            msg.body,
+                            qd,
+                            nd,
+                            self.k_new,
+                            |peer| kp.agree(peer),
+                            &mut out_body,
+                        )
+                        .map_err(|e| format!("{e:?}"))?
+                }
+                wire::OD_SEC2_CLAIM_NONCE => {
+                    let (n, _code) = self
+                        .claim_dev
+                        .handle_nonce::<()>(msg.body, &mut out_body)
+                        .map_err(|e| format!("{e:?}"))?;
+                    n
+                }
+                wire::OD_SEC2_CLAIM_CONFIRM => {
+                    let (n, _outcome) = self
+                        .claim_dev
+                        .handle_confirm::<()>(msg.body, &mut out_body)
+                        .map_err(|e| format!("{e:?}"))?;
+                    self.state = wire::OD_SEC2_STATE_CLAIMED;
+                    n
+                }
+                _ => return Err("unexpected sub_op".to_owned()),
+            };
+            let mut frags = Vec::new();
+            encode_sec2_fragments(
+                wire::CMD_SEC_CLAIM as u8,
+                sub_op,
+                &out_body[..len],
+                self.frag_max,
+                |f| {
+                    frags.push(f.to_vec());
+                    Ok::<(), ()>(())
+                },
+            )
+            .unwrap();
+            self.rx_queue.extend(frags);
+            Ok(())
+        }
+
+        async fn recv_frame(&mut self) -> Result<Vec<u8>, String> {
+            self.rx_queue
+                .pop_front()
+                .ok_or_else(|| "no reply frame queued".to_owned())
+        }
+    }
+
+    #[test]
+    fn transportless_fleet_claim_device_sec2_refuses_to_mint_fake_local_key() {
+        let _guard = vault_test_lock();
+        let store_path = unique_test_store_path("refuse_fake_local_key");
+        let _ = fleet_vault_init(store_path).unwrap();
+
+        let err = fleet_claim_device_sec2(
+            "ble:AA:BB:CC:DD:EE:00".to_owned(),
+            Some("Fake Tag".to_owned()),
+            Some("3.0.4".to_owned()),
+            "ble".to_owned(),
+            None,
+            None,
+            1_000,
+        )
+        .unwrap_err();
+        assert!(err.contains("active BLE or LAN transport"));
+        assert!(fleet_device_vault_summary("aa:bb:cc:dd:ee:00".to_owned())
+            .unwrap()
+            .is_none());
+    }
+
     #[test]
     fn claim_rotate_unclaim_preserves_identity_and_never_leaks_secret_bytes() {
         let _guard = vault_test_lock();
@@ -1059,7 +1444,12 @@ mod tests {
         assert!(init.vault_initialized);
 
         let dev_key = "ble:AA:BB:CC:DD:EE:01".to_owned();
-        let claimed = fleet_claim_device_sec2(
+        let device_key_bytes = [
+            0x10, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54,
+            0x32, 0x10,
+        ];
+        let mut link = InMemorySec2ClaimLink::new_unclaimed([0x11; 8], device_key_bytes, 20);
+        let claimed = futures::executor::block_on(claim_device_sec2_over_link(
             dev_key.clone(),
             Some("Living Room Desk".to_owned()),
             Some("3.0.4".to_owned()),
@@ -1067,7 +1457,9 @@ mod tests {
             Some(300_000),
             None,
             1_000,
-        )
+            20,
+            &mut link,
+        ))
         .unwrap();
         assert_eq!(claimed.outcome, "claimed");
         assert_eq!(claimed.claim_state, "claimed");
@@ -1081,6 +1473,10 @@ mod tests {
         assert_eq!(summary.key_slots[0].kind, "sec2_master");
         assert_eq!(summary.key_slots[0].generation, 1);
 
+        // Persisted key MUST match the actual device-committed k_new, not a local random key.
+        let exported_key = fleet_export_device_key_hex(dev_key.clone(), 0).unwrap();
+        assert_eq!(exported_key, "1023456789abcdeffedcba9876543210");
+
         // Rotate primary key -> gen #2 + needs_reboot_after_write.
         let rotated = fleet_rotate_device_key(dev_key.clone(), 0, 2_000).unwrap();
         assert_eq!(rotated.outcome, "rotated");
@@ -1093,6 +1489,7 @@ mod tests {
         // Redacted JSON export must never contain key bytes or key material fields.
         let exported = fleet_export_redacted_vault_json().unwrap();
         assert!(exported.contains("aa:bb:cc:dd:ee:01"));
+        assert!(!exported.contains("1023456789abcdef"));
         assert!(!exported.contains("wrapped_key"));
         assert!(!exported.contains("key_bytes"));
         assert!(!exported.contains("secret"));
@@ -1120,7 +1517,8 @@ mod tests {
         let job_id = crate::api::allocate_job_id();
         let _ = crate::api::cancel_upload(job_id);
 
-        let res = fleet_claim_device_sec2(
+        let mut link = InMemorySec2ClaimLink::new_unclaimed([0x22; 8], [0xAA; 16], 20);
+        let res = futures::executor::block_on(claim_device_sec2_over_link(
             "ble:AA:BB:CC:DD:EE:02".to_owned(),
             Some("Kitchen Fridge".to_owned()),
             Some("3.0.2".to_owned()),
@@ -1128,7 +1526,9 @@ mod tests {
             None,
             Some(job_id),
             10_000,
-        )
+            20,
+            &mut link,
+        ))
         .unwrap();
         crate::api::release_job_id(job_id);
 
@@ -1159,7 +1559,8 @@ mod tests {
         assert_eq!(locked.claim_state, "locked");
 
         // Reconnect over BLE alias -> still identifies the same locked device and rejects claim.
-        let rejected = fleet_claim_device_sec2(
+        let mut link = InMemorySec2ClaimLink::new_unclaimed([0x33; 8], [0xBB; 16], 20);
+        let rejected = futures::executor::block_on(claim_device_sec2_over_link(
             "ble:aa:bb:cc:dd:ee:03".to_owned(),
             None,
             None,
@@ -1167,7 +1568,9 @@ mod tests {
             None,
             None,
             21_000,
-        )
+            20,
+            &mut link,
+        ))
         .unwrap();
         assert_eq!(rejected.outcome, "rejected");
         assert_eq!(rejected.claim_state, "locked");
@@ -1314,5 +1717,85 @@ mod tests {
         // Missing slot export.
         let missing = fleet_export_device_key_hex("aa:bb:cc:dd:ee:88".to_owned(), 0).unwrap_err();
         assert!(missing.contains("No key stored"));
+    }
+
+    #[test]
+    fn import_device_key_accepts_opendisplay_landing_url_and_base64_and_rejects_zero_key() {
+        let _guard = vault_test_lock();
+        let store_path = unique_test_store_path("import_url_b64");
+        let _ = fleet_vault_init(store_path).unwrap();
+
+        // 1. Real test vector: opendisplay.org/l/?<31-char-b64url> (23-byte boot QR, key at bytes 5..21).
+        let summary = fleet_import_device_key_hex(
+            "16:63:93:F6:8F:A5".to_owned(),
+            0,
+            "https://opendisplay.org/l/?AAD2j6UQI0VniavN7_7cuph2VDIQAAA".to_owned(),
+            Some("OD-X4".to_owned()),
+        )
+        .unwrap();
+        assert_eq!(summary.hardware_key, "16:63:93:f6:8f:a5");
+        assert_eq!(summary.claim_state, "claimed");
+        let exported = fleet_export_device_key_hex("16:63:93:F6:8F:A5".to_owned(), 0).unwrap();
+        assert_eq!(exported, "1023456789abcdeffedcba9876543210");
+
+        // 2. Standard base64 (padded, 24 chars -> 16 bytes) for 0123456789abcdef0011223344556677.
+        let _ = fleet_import_device_key_hex(
+            "aa:bb:cc:dd:ee:71".to_owned(),
+            0,
+            "ASNFZ4mrze8AESIzRFVmdw==".to_owned(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            fleet_export_device_key_hex("aa:bb:cc:dd:ee:71".to_owned(), 0).unwrap(),
+            "0123456789abcdef0011223344556677"
+        );
+
+        // 3. URL-safe unpadded base64 (22 chars -> 16 bytes) for 1023456789abcdeffedcba9876543210.
+        let _ = fleet_import_device_key_hex(
+            "aa:bb:cc:dd:ee:72".to_owned(),
+            0,
+            "ECNFZ4mrze_-3LqYdlQyEA".to_owned(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            fleet_export_device_key_hex("aa:bb:cc:dd:ee:72".to_owned(), 0).unwrap(),
+            "1023456789abcdeffedcba9876543210"
+        );
+
+        // 4. Unclaimed boot QR URL with all-zero key bytes must be rejected!
+        let mut zero_url_buf = [0u8; 96];
+        let zero_url = od_device::boot_screen::format_boot_qr_url(
+            [0x16, 0x63, 0x93, 0xF6, 0x8F, 0xA5],
+            0,
+            0,
+            None,
+            &mut zero_url_buf,
+        );
+        let zero_err = fleet_import_device_key_hex(
+            "aa:bb:cc:dd:ee:73".to_owned(),
+            0,
+            zero_url.to_owned(),
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            zero_err.contains("all-zero"),
+            "expected all-zero key rejection, got: {zero_err}"
+        );
+
+        // 5. Setup URL (f=1) contains no encryption key and must be rejected.
+        let setup_err = fleet_import_device_key_hex(
+            "aa:bb:cc:dd:ee:74".to_owned(),
+            0,
+            "https://opendisplay.org/l/?f=1&k=1&i=1A2B3C&t=3&v=3.0.0".to_owned(),
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            setup_err.contains("Setup URL"),
+            "expected Setup URL rejection, got: {setup_err}"
+        );
     }
 }

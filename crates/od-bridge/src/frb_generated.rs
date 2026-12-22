@@ -40,7 +40,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -1061929964;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 980887899;
 
 // Section: executor
 
@@ -95,6 +95,74 @@ fn wire__crate__api__BleLink_bind_owner_job_impl(
                 })?;
                 std::result::Result::Ok(output_ok)
             })())
+        },
+    )
+}
+fn wire__crate__api__BleLink_claim_sec2_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "BleLink_claim_sec2",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_that = <RustOpaqueMoi<
+                flutter_rust_bridge::for_generated::RustAutoOpaqueInner<BleLink>,
+            >>::sse_decode(&mut deserializer);
+            let api_display_name = <Option<String>>::sse_decode(&mut deserializer);
+            let api_firmware_version = <Option<String>>::sse_decode(&mut deserializer);
+            let api_session_ttl_ms = <Option<u64>>::sse_decode(&mut deserializer);
+            let api_job_id = <u64>::sse_decode(&mut deserializer);
+            let api_now_ms = <u64>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, String>(
+                    (move || async move {
+                        let mut api_that_guard = None;
+                        let decode_indices_ =
+                            flutter_rust_bridge::for_generated::lockable_compute_decode_order(
+                                vec![flutter_rust_bridge::for_generated::LockableOrderInfo::new(
+                                    &api_that, 0, false,
+                                )],
+                            );
+                        for i in decode_indices_ {
+                            match i {
+                                0 => {
+                                    api_that_guard =
+                                        Some(api_that.lockable_decode_async_ref().await)
+                                }
+                                _ => unreachable!(),
+                            }
+                        }
+                        let api_that_guard = api_that_guard.unwrap();
+                        let output_ok = crate::api::BleLink::claim_sec2(
+                            &*api_that_guard,
+                            api_display_name,
+                            api_firmware_version,
+                            api_session_ttl_ms,
+                            api_job_id,
+                            api_now_ms,
+                        )
+                        .await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
         },
     )
 }
@@ -1484,6 +1552,57 @@ fn wire__crate__api__is_job_cancelled_impl(
                 let output_ok = Ok::<_, ()>(crate::api::is_job_cancelled(api_job_id))?;
                 std::result::Result::Ok(output_ok)
             })())
+        },
+    )
+}
+fn wire__crate__api__lan_claim_device_sec2_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "lan_claim_device_sec2",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_job_id = <u64>::sse_decode(&mut deserializer);
+            let api_host = <String>::sse_decode(&mut deserializer);
+            let api_port = <u16>::sse_decode(&mut deserializer);
+            let api_device_key = <String>::sse_decode(&mut deserializer);
+            let api_display_name = <Option<String>>::sse_decode(&mut deserializer);
+            let api_firmware_version = <Option<String>>::sse_decode(&mut deserializer);
+            let api_route_kind = <String>::sse_decode(&mut deserializer);
+            let api_session_ttl_ms = <Option<u64>>::sse_decode(&mut deserializer);
+            let api_now_ms = <u64>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, String>((move || {
+                    let output_ok = crate::api::lan_claim_device_sec2(
+                        api_job_id,
+                        api_host,
+                        api_port,
+                        api_device_key,
+                        api_display_name,
+                        api_firmware_version,
+                        api_route_kind,
+                        api_session_ttl_ms,
+                        api_now_ms,
+                    )?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
         },
     )
 }
@@ -3352,37 +3471,39 @@ fn pde_ffi_dispatcher_primary_impl(
 ) {
     // Codec=Pde (Serialization + dispatch), see doc to use other codecs
     match func_id {
-        6 => wire__crate__api__BleLink_open_progress_stream_impl(port, ptr, rust_vec_len, data_len),
-        7 => wire__crate__api__BleLink_open_tx_stream_impl(port, ptr, rust_vec_len, data_len),
-        8 => wire__crate__api__BleLink_probe_impl(port, ptr, rust_vec_len, data_len),
-        9 => wire__crate__api__BleLink_run_upload_impl(port, ptr, rust_vec_len, data_len),
-        17 => wire__crate__api__ble_prepare_upload_frame_impl(port, ptr, rust_vec_len, data_len),
-        25 => wire__crate__api__fleet_claim_device_sec2_impl(port, ptr, rust_vec_len, data_len),
-        26 => wire__crate__api__fleet_device_vault_summary_impl(port, ptr, rust_vec_len, data_len),
-        27 => wire__crate__api__fleet_export_device_key_hex_impl(port, ptr, rust_vec_len, data_len),
-        28 => wire__crate__api__fleet_export_redacted_vault_json_impl(
+        2 => wire__crate__api__BleLink_claim_sec2_impl(port, ptr, rust_vec_len, data_len),
+        7 => wire__crate__api__BleLink_open_progress_stream_impl(port, ptr, rust_vec_len, data_len),
+        8 => wire__crate__api__BleLink_open_tx_stream_impl(port, ptr, rust_vec_len, data_len),
+        9 => wire__crate__api__BleLink_probe_impl(port, ptr, rust_vec_len, data_len),
+        10 => wire__crate__api__BleLink_run_upload_impl(port, ptr, rust_vec_len, data_len),
+        18 => wire__crate__api__ble_prepare_upload_frame_impl(port, ptr, rust_vec_len, data_len),
+        26 => wire__crate__api__fleet_claim_device_sec2_impl(port, ptr, rust_vec_len, data_len),
+        27 => wire__crate__api__fleet_device_vault_summary_impl(port, ptr, rust_vec_len, data_len),
+        28 => wire__crate__api__fleet_export_device_key_hex_impl(port, ptr, rust_vec_len, data_len),
+        29 => wire__crate__api__fleet_export_redacted_vault_json_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        29 => wire__crate__api__fleet_import_device_key_hex_impl(port, ptr, rust_vec_len, data_len),
-        30 => wire__crate__api__fleet_mark_device_locked_impl(port, ptr, rust_vec_len, data_len),
-        32 => wire__crate__api__fleet_rotate_device_key_impl(port, ptr, rust_vec_len, data_len),
-        35 => wire__crate__api__fleet_unclaim_device_impl(port, ptr, rust_vec_len, data_len),
-        36 => wire__crate__api__fleet_vault_init_impl(port, ptr, rust_vec_len, data_len),
-        37 => wire__crate__api__fleet_vault_summary_impl(port, ptr, rust_vec_len, data_len),
-        39 => wire__crate__api__lan_discover_tags_impl(port, ptr, rust_vec_len, data_len),
-        40 => wire__crate__api__lan_probe_tag_impl(port, ptr, rust_vec_len, data_len),
-        41 => wire__crate__api__lan_run_upload_session_impl(port, ptr, rust_vec_len, data_len),
-        43 => wire__crate__api__mirror_store_init_impl(port, ptr, rust_vec_len, data_len),
-        44 => wire__crate__api__mirror_store_mutate_impl(port, ptr, rust_vec_len, data_len),
-        45 => wire__crate__api__mirror_store_snapshot_impl(port, ptr, rust_vec_len, data_len),
-        46 => wire__crate__api__open_job_progress_stream_impl(port, ptr, rust_vec_len, data_len),
-        48 => wire__crate__api__render_preview_encoded_impl(port, ptr, rust_vec_len, data_len),
-        49 => wire__crate__api__render_preview_rgba_impl(port, ptr, rust_vec_len, data_len),
-        50 => wire__crate__api__run_scripted_upload_impl(port, ptr, rust_vec_len, data_len),
-        51 => wire__crate__api__run_scripted_upload_once_impl(port, ptr, rust_vec_len, data_len),
+        30 => wire__crate__api__fleet_import_device_key_hex_impl(port, ptr, rust_vec_len, data_len),
+        31 => wire__crate__api__fleet_mark_device_locked_impl(port, ptr, rust_vec_len, data_len),
+        33 => wire__crate__api__fleet_rotate_device_key_impl(port, ptr, rust_vec_len, data_len),
+        36 => wire__crate__api__fleet_unclaim_device_impl(port, ptr, rust_vec_len, data_len),
+        37 => wire__crate__api__fleet_vault_init_impl(port, ptr, rust_vec_len, data_len),
+        38 => wire__crate__api__fleet_vault_summary_impl(port, ptr, rust_vec_len, data_len),
+        40 => wire__crate__api__lan_claim_device_sec2_impl(port, ptr, rust_vec_len, data_len),
+        41 => wire__crate__api__lan_discover_tags_impl(port, ptr, rust_vec_len, data_len),
+        42 => wire__crate__api__lan_probe_tag_impl(port, ptr, rust_vec_len, data_len),
+        43 => wire__crate__api__lan_run_upload_session_impl(port, ptr, rust_vec_len, data_len),
+        45 => wire__crate__api__mirror_store_init_impl(port, ptr, rust_vec_len, data_len),
+        46 => wire__crate__api__mirror_store_mutate_impl(port, ptr, rust_vec_len, data_len),
+        47 => wire__crate__api__mirror_store_snapshot_impl(port, ptr, rust_vec_len, data_len),
+        48 => wire__crate__api__open_job_progress_stream_impl(port, ptr, rust_vec_len, data_len),
+        50 => wire__crate__api__render_preview_encoded_impl(port, ptr, rust_vec_len, data_len),
+        51 => wire__crate__api__render_preview_rgba_impl(port, ptr, rust_vec_len, data_len),
+        52 => wire__crate__api__run_scripted_upload_impl(port, ptr, rust_vec_len, data_len),
+        53 => wire__crate__api__run_scripted_upload_once_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -3396,36 +3517,36 @@ fn pde_ffi_dispatcher_sync_impl(
     // Codec=Pde (Serialization + dispatch), see doc to use other codecs
     match func_id {
         1 => wire__crate__api__BleLink_bind_owner_job_impl(ptr, rust_vec_len, data_len),
-        2 => wire__crate__api__BleLink_create_impl(ptr, rust_vec_len, data_len),
-        3 => wire__crate__api__BleLink_on_disconnected_impl(ptr, rust_vec_len, data_len),
-        4 => wire__crate__api__BleLink_on_notification_impl(ptr, rust_vec_len, data_len),
-        5 => wire__crate__api__BleLink_on_write_complete_impl(ptr, rust_vec_len, data_len),
-        10 => wire__crate__api__allocate_job_id_impl(ptr, rust_vec_len, data_len),
-        11 => wire__crate__api__battery_min_safe_write_mv_impl(ptr, rust_vec_len, data_len),
-        12 => wire__crate__api__battery_soc_percent_impl(ptr, rust_vec_len, data_len),
-        13 => wire__crate__api__ble_allocate_owner_id_impl(ptr, rust_vec_len, data_len),
-        14 => wire__crate__api__ble_get_cached_tag_config_impl(ptr, rust_vec_len, data_len),
-        15 => wire__crate__api__ble_ingest_advertisement_impl(ptr, rust_vec_len, data_len),
-        16 => wire__crate__api__ble_list_discovered_tags_impl(ptr, rust_vec_len, data_len),
-        18 => wire__crate__api__ble_release_device_lease_impl(ptr, rust_vec_len, data_len),
-        19 => wire__crate__api__ble_release_owner_leases_impl(ptr, rust_vec_len, data_len),
-        20 => wire__crate__api__ble_scan_start_impl(ptr, rust_vec_len, data_len),
-        21 => wire__crate__api__ble_scan_stop_impl(ptr, rust_vec_len, data_len),
-        22 => wire__crate__api__ble_timeout_budget_impl(ptr, rust_vec_len, data_len),
-        23 => wire__crate__api__ble_try_acquire_device_lease_impl(ptr, rust_vec_len, data_len),
-        24 => wire__crate__api__cancel_upload_impl(ptr, rust_vec_len, data_len),
-        31 => wire__crate__api__fleet_record_telemetry_impl(ptr, rust_vec_len, data_len),
-        33 => wire__crate__api__fleet_telemetry_snapshot_impl(ptr, rust_vec_len, data_len),
-        34 => wire__crate__api__fleet_telemetry_snapshots_impl(ptr, rust_vec_len, data_len),
-        38 => wire__crate__api__is_job_cancelled_impl(ptr, rust_vec_len, data_len),
-        42 => wire__crate__api__list_scripted_devices_impl(ptr, rust_vec_len, data_len),
-        47 => wire__crate__api__release_job_id_impl(ptr, rust_vec_len, data_len),
-        52 => wire__crate__api__transport_active_lease_count_impl(ptr, rust_vec_len, data_len),
-        53 => wire__crate__api__transport_is_target_leased_impl(ptr, rust_vec_len, data_len),
-        54 => wire__crate__api__transport_mark_lease_retiring_impl(ptr, rust_vec_len, data_len),
-        55 => wire__crate__api__transport_release_target_lease_impl(ptr, rust_vec_len, data_len),
-        56 => wire__crate__api__transport_retire_owner_leases_impl(ptr, rust_vec_len, data_len),
-        57 => {
+        3 => wire__crate__api__BleLink_create_impl(ptr, rust_vec_len, data_len),
+        4 => wire__crate__api__BleLink_on_disconnected_impl(ptr, rust_vec_len, data_len),
+        5 => wire__crate__api__BleLink_on_notification_impl(ptr, rust_vec_len, data_len),
+        6 => wire__crate__api__BleLink_on_write_complete_impl(ptr, rust_vec_len, data_len),
+        11 => wire__crate__api__allocate_job_id_impl(ptr, rust_vec_len, data_len),
+        12 => wire__crate__api__battery_min_safe_write_mv_impl(ptr, rust_vec_len, data_len),
+        13 => wire__crate__api__battery_soc_percent_impl(ptr, rust_vec_len, data_len),
+        14 => wire__crate__api__ble_allocate_owner_id_impl(ptr, rust_vec_len, data_len),
+        15 => wire__crate__api__ble_get_cached_tag_config_impl(ptr, rust_vec_len, data_len),
+        16 => wire__crate__api__ble_ingest_advertisement_impl(ptr, rust_vec_len, data_len),
+        17 => wire__crate__api__ble_list_discovered_tags_impl(ptr, rust_vec_len, data_len),
+        19 => wire__crate__api__ble_release_device_lease_impl(ptr, rust_vec_len, data_len),
+        20 => wire__crate__api__ble_release_owner_leases_impl(ptr, rust_vec_len, data_len),
+        21 => wire__crate__api__ble_scan_start_impl(ptr, rust_vec_len, data_len),
+        22 => wire__crate__api__ble_scan_stop_impl(ptr, rust_vec_len, data_len),
+        23 => wire__crate__api__ble_timeout_budget_impl(ptr, rust_vec_len, data_len),
+        24 => wire__crate__api__ble_try_acquire_device_lease_impl(ptr, rust_vec_len, data_len),
+        25 => wire__crate__api__cancel_upload_impl(ptr, rust_vec_len, data_len),
+        32 => wire__crate__api__fleet_record_telemetry_impl(ptr, rust_vec_len, data_len),
+        34 => wire__crate__api__fleet_telemetry_snapshot_impl(ptr, rust_vec_len, data_len),
+        35 => wire__crate__api__fleet_telemetry_snapshots_impl(ptr, rust_vec_len, data_len),
+        39 => wire__crate__api__is_job_cancelled_impl(ptr, rust_vec_len, data_len),
+        44 => wire__crate__api__list_scripted_devices_impl(ptr, rust_vec_len, data_len),
+        49 => wire__crate__api__release_job_id_impl(ptr, rust_vec_len, data_len),
+        54 => wire__crate__api__transport_active_lease_count_impl(ptr, rust_vec_len, data_len),
+        55 => wire__crate__api__transport_is_target_leased_impl(ptr, rust_vec_len, data_len),
+        56 => wire__crate__api__transport_mark_lease_retiring_impl(ptr, rust_vec_len, data_len),
+        57 => wire__crate__api__transport_release_target_lease_impl(ptr, rust_vec_len, data_len),
+        58 => wire__crate__api__transport_retire_owner_leases_impl(ptr, rust_vec_len, data_len),
+        59 => {
             wire__crate__api__transport_try_acquire_target_lease_impl(ptr, rust_vec_len, data_len)
         }
         _ => unreachable!(),

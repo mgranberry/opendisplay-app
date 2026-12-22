@@ -1458,9 +1458,13 @@ dependencies = [
 name = "od-bridge"
 version = "0.1.0"
 dependencies = [
+ "embedded-io-async",
  "flutter_rust_bridge",
  "futures",
  "loom",
+ "od-crypto-rust",
+ "od-device",
+ "od-device-net",
  "od-host",
  "od-imaging",
  "od-photo",

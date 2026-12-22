@@ -207,6 +207,31 @@ Future<TransferSessionReport> lanRunUploadSession({
   required LanUploadRequest req,
 }) => RustLib.instance.api.crateApiLanRunUploadSession(req: req);
 
+/// Connect to a LAN OpenDisplay endpoint over framed TCP, run the live FW 3.0
+/// SEC2 P-256 ECDH claim handshake (`0x0054`/`0x0055`), and persist the
+/// device-committed 16-byte master key into the `OD-33` SQLite vault.
+Future<FleetClaimActionResult> lanClaimDeviceSec2({
+  required BigInt jobId,
+  required String host,
+  required int port,
+  required String deviceKey,
+  String? displayName,
+  String? firmwareVersion,
+  required String routeKind,
+  BigInt? sessionTtlMs,
+  required BigInt nowMs,
+}) => RustLib.instance.api.crateApiLanClaimDeviceSec2(
+  jobId: jobId,
+  host: host,
+  port: port,
+  deviceKey: deviceKey,
+  displayName: displayName,
+  firmwareVersion: firmwareVersion,
+  routeKind: routeKind,
+  sessionTtlMs: sessionTtlMs,
+  nowMs: nowMs,
+);
+
 /// Lazily initializes the single-writer mirror state store at `store_path` off
 /// the Flutter UI thread (`OD-145`). Safe under simultaneous startup.
 Future<String> mirrorStoreInit({
@@ -405,6 +430,17 @@ abstract class BleLink implements RustOpaqueInterface {
   /// Binds this link to `(owner_id, job_id)` so forced owner retirement can
   /// disconnect it even if the Dart isolate dies before cleanup (`OD-149`).
   void bindOwnerJob({required BigInt ownerId, required BigInt jobId});
+
+  /// Run a live FW 3.0 SEC2 P-256 ECDH claim (`0x0054`/`0x0055`) over this
+  /// connected BLE link and persist the device-committed 16-byte master key
+  /// into the `OD-33` SQLite vault only after the device confirms commit.
+  Future<FleetClaimActionResult> claimSec2({
+    String? displayName,
+    String? firmwareVersion,
+    BigInt? sessionTtlMs,
+    required BigInt jobId,
+    required BigInt nowMs,
+  });
 
   /// Creates a new per-connection BLE link after GATT discovery & notification
   /// subscription succeed on the platform driver.

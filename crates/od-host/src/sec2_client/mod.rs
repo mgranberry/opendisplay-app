@@ -13,7 +13,8 @@ mod regression;
 use std::io::Read as _;
 
 use od_crypto_rust::handshake::{
-    encode_sec2_fragments, Sec2AuthClient, Sec2Reassembler, SEC2_FRAG_HDR_LEN, SEC2_MAX_BODY_LEN,
+    encode_sec2_fragments, Sec2AuthClient, Sec2ClaimClient, Sec2Reassembler, SEC2_FRAG_HDR_LEN,
+    SEC2_MAX_BODY_LEN,
 };
 use od_crypto_rust::sec2::ecdh::EphemeralKeyPair;
 use od_crypto_rust::sec2::UID_LEN;
@@ -25,6 +26,7 @@ use od_proto::crypto::{
 };
 use od_proto::generated::wire_constants as wire;
 
+pub use od_crypto_rust::handshake::Sec2ClaimOutcome;
 pub use transport::Sec2AsyncTransport;
 
 #[cfg(test)]
@@ -307,6 +309,206 @@ pub async fn sec2_authenticate_async<L: Sec2FrameLink>(
         auth.session_keys.k_h2d,
         auth.session_keys.k_d2h,
     )))
+}
+
+/// Typed error returned by [`sec2_claim_async`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Sec2ClaimError {
+    /// Device reported `OD_SEC2_STATE_LOCKED` or NACKed with `LOCKED`/`ATTEMPTS_EXHAUSTED`.
+    Locked,
+    /// Device reported `OD_SEC2_STATE_CLAIMED` or NACKed with `ALREADY_CLAIMED`.
+    AlreadyClaimed,
+    /// Device NACKed with `OD_SEC_ERR_NOT_IN_CLAIM_MODE`.
+    NotInClaimMode,
+    /// Device NACKed with `OD_SEC_ERR_RATE_LIMITED`.
+    RateLimited,
+    /// Device NACKed with `OD_SEC_ERR_BAD_STATE` or `OD_SEC_ERR_BUSY`.
+    Busy,
+    /// Device rejected the claim handshake or returned an invalid protocol frame.
+    Rejected(String),
+    /// Transport I/O, disconnect, or timeout error before the device committed the key.
+    Transport(String),
+}
+
+impl std::fmt::Display for Sec2ClaimError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Locked => write!(f, "Device is locked out; factory reset required."),
+            Self::AlreadyClaimed => write!(
+                f,
+                "Device is already claimed. Import its existing key or factory-reset the tag to re-claim."
+            ),
+            Self::NotInClaimMode => write!(
+                f,
+                "Device is not in claim mode. Put the tag into claim mode and try again."
+            ),
+            Self::RateLimited => write!(f, "Device rate-limited claiming; wait briefly and retry."),
+            Self::Busy => write!(f, "Device is busy (active transfer or OTA); try again shortly."),
+            Self::Rejected(msg) => write!(f, "{msg}"),
+            Self::Transport(msg) => write!(f, "{msg}"),
+        }
+    }
+}
+
+impl std::error::Error for Sec2ClaimError {}
+
+fn map_claim_nack_code(code: u8) -> Sec2ClaimError {
+    match u32::from(code) {
+        wire::OD_SEC_ERR_LOCKED | wire::OD_SEC_ERR_ATTEMPTS_EXHAUSTED => Sec2ClaimError::Locked,
+        wire::OD_SEC_ERR_ALREADY_CLAIMED => Sec2ClaimError::AlreadyClaimed,
+        wire::OD_SEC_ERR_NOT_IN_CLAIM_MODE => Sec2ClaimError::NotInClaimMode,
+        wire::OD_SEC_ERR_RATE_LIMITED => Sec2ClaimError::RateLimited,
+        wire::OD_SEC_ERR_BAD_STATE | wire::OD_SEC_ERR_BUSY => Sec2ClaimError::Busy,
+        wire::OD_SEC_ERR_STORAGE_ERROR => {
+            Sec2ClaimError::Rejected("Device failed to commit claim key to flash storage.".into())
+        }
+        wire::OD_SEC_ERR_WRONG_TRANSPORT => Sec2ClaimError::Rejected(
+            "Device rejected claim on this transport (wrong transport).".into(),
+        ),
+        _ => Sec2ClaimError::Rejected(format!(
+            "Device rejected SEC2 claim (error code 0x{code:02x})."
+        )),
+    }
+}
+
+/// Runs a live FW 3.x SEC2 claim (`0x0054` `CMD_SEC_STATUS` + `0x0055`
+/// `CMD_SEC_CLAIM` BEGIN / NONCE / CONFIRM) over any [`Sec2FrameLink`].
+///
+/// Returns `Ok(Sec2ClaimOutcome)` **only after** the device commits `k_new` to
+/// persistent storage and returns a verified `tag_d` confirmation proof.
+pub async fn sec2_claim_async<L: Sec2FrameLink>(
+    frag_max: usize,
+    link: &mut L,
+) -> Result<Sec2ClaimOutcome, Sec2ClaimError> {
+    let frag_cap = frag_max.clamp(20, SEC2_FRAG_HDR_LEN + SEC2_MAX_BODY_LEN);
+
+    // 1. Query CMD_SEC_STATUS (0x0054) to verify claimable state and read 8-byte UID.
+    link.send_frame(&[0x00, wire::CMD_SEC_STATUS as u8])
+        .await
+        .map_err(Sec2ClaimError::Transport)?;
+    let status = link.recv_frame().await.map_err(Sec2ClaimError::Transport)?;
+    if status.len() >= 2 && status[0] == wire::RESP_NACK as u8 {
+        return Err(Sec2ClaimError::Rejected(
+            "Device does not support FW 3.0 SEC2 (CMD_SEC_STATUS NACK).".into(),
+        ));
+    }
+    if status.len() < wire::OD_SEC2_STATUS_LEN as usize
+        || status[0] != wire::RESP_ACK as u8
+        || status[1] != wire::CMD_SEC_STATUS as u8
+    {
+        return Err(Sec2ClaimError::Rejected(format!(
+            "Unexpected CMD_SEC_STATUS reply ({} B): {:02x?}",
+            status.len(),
+            &status[..status.len().min(8)]
+        )));
+    }
+    let state = u32::from(status[3]);
+    match state {
+        wire::OD_SEC2_STATE_LOCKED => return Err(Sec2ClaimError::Locked),
+        wire::OD_SEC2_STATE_CLAIMED => return Err(Sec2ClaimError::AlreadyClaimed),
+        wire::OD_SEC2_STATE_UNCLAIMED | wire::OD_SEC2_STATE_CLAIM_PENDING => {}
+        other => {
+            return Err(Sec2ClaimError::Rejected(format!(
+                "Device is not claimable (sec_status state={other})."
+            )));
+        }
+    }
+    let uid: [u8; UID_LEN] = status[7..15].try_into().expect("8-byte uid");
+
+    // 2. Generate ephemeral P-256 keypair + 16-byte client nonce.
+    let mut rng = OsRandomSource;
+    let kp = EphemeralKeyPair::generate(&mut rng)
+        .map_err(|e| Sec2ClaimError::Rejected(format!("ECDH keypair generation failed: {e:?}")))?;
+    let mut nc = [0u8; 16];
+    rng.fill_random(&mut nc).map_err(Sec2ClaimError::Rejected)?;
+    let mut cli = Sec2ClaimClient::new(uid, kp.public_xy(), nc);
+
+    // 3. CLAIM_BEGIN: send Qc, receive Qd + commitment Cd, compute ECDH shared secret Z.
+    let mut body_buf = [0u8; SEC2_MAX_BODY_LEN];
+    let begin_len = cli
+        .encode_begin_body(frag_cap as u8, &mut body_buf)
+        .map_err(|e| Sec2ClaimError::Rejected(format!("encode CLAIM_BEGIN failed: {e:?}")))?;
+    send_sec2_claim_fragments(
+        link,
+        wire::OD_SEC2_CLAIM_BEGIN as u8,
+        &body_buf[..begin_len],
+        frag_cap,
+    )
+    .await?;
+    let begin_reply = recv_sec2_claim_message(link).await?;
+    let nonce_len = cli
+        .handle_begin_reply(&begin_reply, |peer| kp.agree(peer), &mut body_buf)
+        .map_err(|e| Sec2ClaimError::Rejected(format!("SEC2 CLAIM_BEGIN failed: {e:?}")))?;
+
+    // 4. CLAIM_NONCE: send Nc, receive Nd + wrapped K_new, verify Cd & unwrap K_new.
+    send_sec2_claim_fragments(
+        link,
+        wire::OD_SEC2_CLAIM_NONCE as u8,
+        &body_buf[..nonce_len],
+        frag_cap,
+    )
+    .await?;
+    let nonce_reply = recv_sec2_claim_message(link).await?;
+    let (confirm_len, _code) = cli
+        .handle_nonce_reply::<()>(&nonce_reply, &mut body_buf)
+        .map_err(|e| Sec2ClaimError::Rejected(format!("SEC2 CLAIM_NONCE failed: {e:?}")))?;
+
+    // 5. CLAIM_CONFIRM: send tag_c, receive device commit proof tag_d + session_timeout_s.
+    send_sec2_claim_fragments(
+        link,
+        wire::OD_SEC2_CLAIM_CONFIRM as u8,
+        &body_buf[..confirm_len],
+        frag_cap,
+    )
+    .await?;
+    let confirm_reply = recv_sec2_claim_message(link).await?;
+    cli.handle_confirm_reply::<()>(&confirm_reply)
+        .map_err(|e| Sec2ClaimError::Rejected(format!("SEC2 CLAIM_CONFIRM failed: {e:?}")))
+}
+
+async fn send_sec2_claim_fragments<L: Sec2FrameLink>(
+    link: &mut L,
+    sub_op: u8,
+    body: &[u8],
+    frag_cap: usize,
+) -> Result<(), Sec2ClaimError> {
+    let mut frags = Vec::new();
+    encode_sec2_fragments(wire::CMD_SEC_CLAIM as u8, sub_op, body, frag_cap, |f| {
+        frags.push(f.to_vec());
+        Ok::<(), ()>(())
+    })
+    .map_err(|e| Sec2ClaimError::Rejected(format!("fragment SEC2 claim failed: {e:?}")))?;
+    for f in &frags {
+        link.send_frame(f)
+            .await
+            .map_err(Sec2ClaimError::Transport)?;
+    }
+    Ok(())
+}
+
+async fn recv_sec2_claim_message<L: Sec2FrameLink>(
+    link: &mut L,
+) -> Result<Vec<u8>, Sec2ClaimError> {
+    let mut reasm = Sec2Reassembler::new();
+    loop {
+        let frame = link.recv_frame().await.map_err(Sec2ClaimError::Transport)?;
+        if frame.len() >= 2
+            && frame[0] == wire::RESP_NACK as u8
+            && frame[1] == wire::CMD_SEC_CLAIM as u8
+        {
+            let code = frame.get(2).copied().unwrap_or(0);
+            return Err(map_claim_nack_code(code));
+        }
+        match reasm.push(&frame) {
+            Ok(Some(msg)) => return Ok(msg.body.to_vec()),
+            Ok(None) => continue,
+            Err(e) => {
+                return Err(Sec2ClaimError::Rejected(format!(
+                    "malformed SEC2 claim reply fragment: {e:?}"
+                )));
+            }
+        }
+    }
 }
 
 async fn recv_sec2_message<L: Sec2FrameLink>(

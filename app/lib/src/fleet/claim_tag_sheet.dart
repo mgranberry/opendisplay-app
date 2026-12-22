@@ -383,7 +383,7 @@ class _AddAndClaimTagSheetState extends State<AddAndClaimTagSheet> {
                     ),
                 ] else ...[
                   const Text(
-                    'Paste a 32-character hex device key from Home Assistant or `od` CLI to store it encrypted in the Studio vault.',
+                    'Paste a 32-char hex key, 16-byte base64 key, or opendisplay.org/l/?... QR URL from Home Assistant or `od` CLI to store it encrypted in the Studio vault.',
                     style: TextStyle(fontSize: 12, color: StudioColors.mutedInk),
                   ),
                   if (widget.candidates.isNotEmpty) ...[
@@ -437,10 +437,11 @@ class _AddAndClaimTagSheetState extends State<AddAndClaimTagSheet> {
                     autocorrect: false,
                     enableSuggestions: false,
                     decoration: const InputDecoration(
-                      labelText: 'Device Key (32-char Hex)',
-                      hintText: '0123456789abcdef0011223344556677',
+                      labelText: 'Device Key (Hex, Base64, or QR URL)',
+                      hintText:
+                          '32-char hex, base64, or https://opendisplay.org/l/?...',
                       helperText:
-                          'Colons, spaces, and leading 0x are accepted.',
+                          'Accepts 32-char hex (with optional 0x/colons/spaces), 16-byte base64, or opendisplay.org/l/?... URL.',
                       isDense: true,
                     ),
                   ),
@@ -960,10 +961,11 @@ class _DeviceVaultDetailSheetState extends State<DeviceVaultDetailSheet> {
                           autocorrect: false,
                           enableSuggestions: false,
                           decoration: const InputDecoration(
-                            labelText: '32-char Hex Key',
-                            hintText: '0123456789abcdef0011223344556677',
+                            labelText: 'Device Key (Hex, Base64, or QR URL)',
+                            hintText:
+                                '32-char hex, base64, or https://opendisplay.org/l/?...',
                             helperText:
-                                'Colons, spaces, and leading 0x are accepted.',
+                                'Accepts 32-char hex (0x/colons/spaces), 16-byte base64, or opendisplay.org/l/?... URL.',
                             isDense: true,
                           ),
                         ),

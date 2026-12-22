@@ -846,6 +846,156 @@ pub fn lan_run_upload_session(
     })
 }
 
+struct TcpSec2FrameLink {
+    host: String,
+    port: u16,
+    stream: Option<std::net::TcpStream>,
+    decoder: od_host::lan::LanFrameDecoder,
+    rx_queue: std::collections::VecDeque<Vec<u8>>,
+    cancel_flag: Arc<AtomicBool>,
+}
+
+impl TcpSec2FrameLink {
+    fn new(host: String, port: u16, cancel_flag: Arc<AtomicBool>) -> Self {
+        Self {
+            host,
+            port,
+            stream: None,
+            decoder: od_host::lan::LanFrameDecoder::new(),
+            rx_queue: std::collections::VecDeque::new(),
+            cancel_flag,
+        }
+    }
+
+    fn ensure_connected(&mut self) -> Result<&mut std::net::TcpStream, String> {
+        if self.cancel_flag.load(Ordering::SeqCst) {
+            return Err("cancelled".to_owned());
+        }
+        if self.stream.is_none() {
+            use std::net::ToSocketAddrs as _;
+            let endpoint = format!("{}:{}", self.host, self.port);
+            let mut addrs = endpoint
+                .to_socket_addrs()
+                .map_err(|e| format!("LAN resolve {endpoint} failed: {e}"))?;
+            let addr = addrs
+                .next()
+                .ok_or_else(|| format!("LAN resolve {endpoint} returned no addresses"))?;
+            let timeout = Duration::from_millis(BLE_TIMEOUT_BUDGET.connect_timeout_ms.min(5_000));
+            let stream = std::net::TcpStream::connect_timeout(&addr, timeout)
+                .map_err(|e| format!("LAN connect to {endpoint} failed: {e}"))?;
+            let _ = stream.set_nodelay(true);
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+            self.stream = Some(stream);
+        }
+        Ok(self.stream.as_mut().expect("tcp stream connected"))
+    }
+}
+
+impl od_host::sec2_client::Sec2FrameLink for TcpSec2FrameLink {
+    async fn send_frame(&mut self, frame: &[u8]) -> Result<(), String> {
+        use std::io::Write as _;
+        let encoded = od_host::lan::encode_lan_frame(frame)
+            .map_err(|e| format!("LAN frame encode failed: {e}"))?;
+        let stream = self.ensure_connected()?;
+        stream
+            .write_all(&encoded)
+            .map_err(|e| format!("LAN write failed during SEC2 claim: {e}"))?;
+        stream
+            .flush()
+            .map_err(|e| format!("LAN flush failed during SEC2 claim: {e}"))?;
+        Ok(())
+    }
+
+    async fn recv_frame(&mut self) -> Result<Vec<u8>, String> {
+        use std::io::Read as _;
+        if let Some(frame) = self.rx_queue.pop_front() {
+            return Ok(frame);
+        }
+        let deadline =
+            Instant::now() + Duration::from_millis(BLE_TIMEOUT_BUDGET.upload_inactivity_timeout_ms);
+        let mut buf = [0u8; 1024];
+        loop {
+            if self.cancel_flag.load(Ordering::SeqCst) {
+                return Err("cancelled".to_owned());
+            }
+            if Instant::now() >= deadline {
+                return Err("LAN SEC2 claim timed out waiting for tag response.".to_owned());
+            }
+            let read_res = {
+                let stream = self.ensure_connected()?;
+                stream.read(&mut buf)
+            };
+            match read_res {
+                Ok(0) => {
+                    return Err("LAN tag closed connection during SEC2 claim.".to_owned());
+                }
+                Ok(n) => {
+                    let frames = self
+                        .decoder
+                        .push(&buf[..n])
+                        .map_err(|e| format!("LAN frame decode error during SEC2 claim: {e}"))?;
+                    self.rx_queue.extend(frames);
+                    if let Some(frame) = self.rx_queue.pop_front() {
+                        return Ok(frame);
+                    }
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue;
+                }
+                Err(e) => {
+                    return Err(format!("LAN read failed during SEC2 claim: {e}"));
+                }
+            }
+        }
+    }
+}
+
+/// Connects to an OpenDisplay tag over framed LAN TCP, runs the live FW 3.0
+/// SEC2 P-256 ECDH claim handshake (`0x0054`/`0x0055`), and persists the
+/// device-committed 16-byte master key into the `OD-33` SQLite vault only after
+/// the device commits and proves possession (`tag_d`).
+#[allow(clippy::too_many_arguments)]
+pub fn lan_claim_device_sec2(
+    job_id: u64,
+    host: String,
+    port: u16,
+    device_key: String,
+    display_name: Option<String>,
+    firmware_version: Option<String>,
+    route_kind: String,
+    session_ttl_ms: Option<u64>,
+    now_ms: u64,
+    cancel_flag: Arc<AtomicBool>,
+) -> Result<crate::fleet::FleetClaimActionResult, String> {
+    let _lease = check_or_acquire_route_lease(&device_key, job_id, "lan")?;
+    let frag_max = effective_lan_max_payload(&host, false);
+    let mut link = TcpSec2FrameLink::new(host, port, Arc::clone(&cancel_flag));
+    block_on_cancellable(
+        crate::fleet::claim_device_sec2_over_link(
+            device_key,
+            display_name,
+            firmware_version,
+            if route_kind.trim().is_empty() {
+                "lan".to_owned()
+            } else {
+                route_kind
+            },
+            session_ttl_ms,
+            Some(job_id),
+            now_ms,
+            frag_max,
+            &mut link,
+        ),
+        &cancel_flag,
+    )?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

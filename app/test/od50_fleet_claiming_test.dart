@@ -1191,5 +1191,31 @@ void main() {
         expect(exported, importedHex);
       },
     );
+
+    test(
+      'validateDeviceKeyHexInput accepts opendisplay.org/l/?... URL & base64 and rejects f=1 setup URL',
+      () {
+        expect(
+          validateDeviceKeyHexInput(
+            'https://opendisplay.org/l/?AAD2j6UQI0VniavN7_7cuph2VDIQAAA',
+          ),
+          isNull,
+        );
+        expect(
+          validateDeviceKeyHexInput('ASNFZ4mrze8AESIzRFVmdw=='),
+          isNull,
+        );
+        expect(
+          validateDeviceKeyHexInput('ECNFZ4mrze_-3LqYdlQyEA'),
+          isNull,
+        );
+        expect(
+          validateDeviceKeyHexInput(
+            'https://opendisplay.org/l/?f=1&k=1&i=1A2B3C&t=3&v=3.0.0',
+          ),
+          contains('Setup URL'),
+        );
+      },
+    );
   });
 }
