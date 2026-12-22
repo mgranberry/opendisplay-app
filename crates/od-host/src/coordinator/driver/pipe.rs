@@ -496,6 +496,7 @@ impl PipeUploadDriver {
             }
         }
 
+        let start_offset = self.offset;
         while self.phase == PipePhase::StreamingData
             && !self.control_write_in_flight
             && slots_left > 0
@@ -616,10 +617,23 @@ impl PipeUploadDriver {
             break;
         }
 
+        let progress = if self.offset > start_offset {
+            DriverProgress::AcceptedProgress {
+                sent: usize_to_u64(self.offset),
+                acknowledged: self.acknowledged_bytes(),
+                total: Some(usize_to_u64(self.compressed.len())),
+                units: ProgressUnits::Bytes,
+                retries: self.retries,
+                awaiting_refresh: false,
+                compression_downgraded: false,
+            }
+        } else {
+            DriverProgress::None
+        };
         DriverPoll {
             transmits,
             next_deadline: self.next_deadline(),
-            progress: DriverProgress::None,
+            progress,
         }
     }
 
