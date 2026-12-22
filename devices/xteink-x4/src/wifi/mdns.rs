@@ -7,7 +7,7 @@ use embassy_net::udp::UdpSocket;
 use embassy_net::IpEndpoint;
 use embassy_time::{Duration, Instant};
 use od_device::DisplayConfiguration;
-use od_device_net::discovery::{NetDeviceIdentity, OPENDISPLAY_TCP_PORT};
+use od_device_net::discovery::{NetDeviceIdentity, NetLinkKind, OPENDISPLAY_TCP_PORT};
 use od_device_net::discovery_state::{DiscoveryPolicy, DiscoveryPublisherState};
 use od_device_net::mdns::{
     encode_mdns_service_announcement, is_relevant_mdns_query, MDNS_MULTICAST_V4, MDNS_PORT,
@@ -54,9 +54,11 @@ impl<'a> MdnsDriver<'a> {
         pkt: &mut [u8],
         ip: Ipv4Addr,
     ) -> bool {
-        let meta = self
-            .identity
-            .canonical_txt_metadata(self.display, crate::app::current_msd_bytes());
+        let meta = self.identity.canonical_txt_metadata_for_net(
+            self.display,
+            crate::app::current_msd_bytes(),
+            NetLinkKind::Wifi,
+        );
         let protos: &[&str] = if self.udp_bound {
             &["_tcp", "_udp"]
         } else {

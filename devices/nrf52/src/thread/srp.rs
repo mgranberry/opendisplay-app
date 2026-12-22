@@ -10,7 +10,9 @@ use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::signal::Signal;
 use embassy_time::{Instant, Timer};
 use od_device::DisplayConfiguration;
-use od_device_net::discovery::{FormattedTxt, NetDeviceIdentity, OPENDISPLAY_TCP_PORT};
+use od_device_net::discovery::{
+    FormattedTxt, NetDeviceIdentity, NetLinkKind, MAX_TXT_ENTRIES, OPENDISPLAY_TCP_PORT,
+};
 use od_device_net::discovery_state::{DiscoveryPolicy, DiscoveryPublisherState};
 use openthread::enet::{EnetLinkState, EnetStateRunner};
 use openthread::{OpenThread, SrpConf, SrpService};
@@ -50,11 +52,13 @@ impl<'a, 'ot> SrpRegistrar<'a, 'ot> {
             defmt::warn!("thread: srp_set_conf failed: {:?}", err);
             return false;
         }
-        let meta = self
-            .identity
-            .canonical_txt_metadata(self.display, crate::app::current_msd_bytes());
+        let meta = self.identity.canonical_txt_metadata_for_net(
+            self.display,
+            crate::app::current_msd_bytes(),
+            NetLinkKind::Thread,
+        );
         let formatted = FormattedTxt::from_metadata(&meta);
-        let mut pairs = [("", &[][..]); 11];
+        let mut pairs = [("", &[][..]); MAX_TXT_ENTRIES];
         let count = formatted.entries(&mut pairs);
         let services: &[&str] = if self.udp_service_bound.load(Ordering::Acquire) {
             &["_opendisplay._tcp", "_opendisplay._udp"]
