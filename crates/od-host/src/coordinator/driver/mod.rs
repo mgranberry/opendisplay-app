@@ -17,7 +17,7 @@ mod upload;
 mod write;
 
 pub(crate) use read::{ConfigReadDriver, ReadIdentDriver};
-pub(crate) use upload::ImageUploadDriver;
+pub(crate) use upload::{ImageUploadDriver, UploadPreparedPayload};
 pub(crate) use write::ConfigWriteDriver;
 
 use std::collections::VecDeque;
@@ -98,6 +98,13 @@ impl DriverStep {
             Self::ConfigWrite(c) => c.on_notification(now_ms, frame),
             Self::ReadIdent(r) => r.on_notification(now_ms, frame),
             Self::ImageUpload(u) => u.on_notification(now_ms, frame),
+        }
+    }
+
+    pub(crate) fn into_upload_fallback_payload(self) -> Option<UploadPreparedPayload> {
+        match self {
+            Self::ImageUpload(u) => Some(u.into_fallback_payload()),
+            Self::ConfigRead(_) | Self::ConfigWrite(_) | Self::ReadIdent(_) => None,
         }
     }
 
@@ -519,7 +526,7 @@ pub(super) fn compress_all(input: &[u8]) -> Result<Vec<u8>, FailureReason> {
 
 /// Shared monotonic inactivity and refresh deadline tracker for Pipe and Direct uploads.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct UploadDeadlines {
+pub(crate) struct UploadDeadlines {
     inactivity_deadline_ms: u64,
     inactivity_timeout_ms: u64,
     refresh_timeout_ms: u64,
@@ -527,9 +534,22 @@ pub(super) struct UploadDeadlines {
 }
 
 impl UploadDeadlines {
+    #[cfg(test)]
     pub(super) fn new(now_ms: u64, inactivity_timeout_ms: u64, refresh_timeout_ms: u64) -> Self {
+        Self::with_absolute_inactivity(
+            now_ms.saturating_add(inactivity_timeout_ms),
+            inactivity_timeout_ms,
+            refresh_timeout_ms,
+        )
+    }
+
+    pub(crate) fn with_absolute_inactivity(
+        inactivity_deadline_ms: u64,
+        inactivity_timeout_ms: u64,
+        refresh_timeout_ms: u64,
+    ) -> Self {
         Self {
-            inactivity_deadline_ms: now_ms.saturating_add(inactivity_timeout_ms),
+            inactivity_deadline_ms,
             inactivity_timeout_ms,
             refresh_timeout_ms,
             refresh_deadline_ms: None,

@@ -7,7 +7,10 @@
 
 use std::collections::VecDeque;
 
-use od_proto::direct::{DirectError, PartialNack, TransferCapabilities};
+#[cfg(test)]
+use od_proto::direct::TransferCapabilities;
+use od_proto::direct::{DirectError, PartialNack};
+#[cfg(test)]
 use od_proto::drive_modes::PartialState;
 use od_proto::image_upload::{
     ImageUpload, ImageUploadContext, ImageUploadError, ImageUploadFailure, ImageUploadInitError,
@@ -17,14 +20,17 @@ use od_proto::image_upload::{
 use od_proto::pipe::{PipeError, PipeStartNack};
 use od_proto::pipe_sender::AckTimerEffect;
 use od_proto::sack::SackError;
+#[cfg(test)]
+use od_proto::upload_policy::UpdateKind;
 use od_proto::upload_policy::{
-    CompressionPolicy, UpdateKind, UploadBaseline, UploadEncoding, UploadPolicyError,
+    CompressionPolicy, UploadBaseline, UploadEncoding, UploadPolicyError,
 };
 
 use super::super::state::WriteKind;
-use super::super::types::{
-    FailureReason, ProgressUnits, StepResult, UploadImageSpec, UploadRefreshMode,
-};
+use super::super::step_plan::ResolvedUploadPlan;
+use super::super::types::{FailureReason, ProgressUnits, StepResult};
+#[cfg(test)]
+use super::super::types::{UploadImageSpec, UploadRefreshMode};
 use super::{
     compress_all, DriverDeadlineKind, DriverPoll, DriverProgress, DriverTransmit, UploadDeadlines,
 };
@@ -71,6 +77,16 @@ fn map_progress(p: UploadProgress) -> DriverProgress {
     }
 }
 
+/// Payload bytes transferred into [`ImageUploadDriver::start_from_plan`] on either
+/// initial start (`Fresh`) or single Pipe-to-Direct fallback (`Fallback`).
+pub(crate) enum UploadPreparedPayload {
+    Fresh(Vec<u8>),
+    Fallback {
+        raw_bytes: Option<Vec<u8>>,
+        compressed_bytes: Option<Vec<u8>>,
+    },
+}
+
 /// Thin host adapter over [`ImageUpload`] for all transfer paths (`Pipe`, `Direct`, `Partial`,
 /// and FW 3.x `drive_mode`).
 pub(crate) struct ImageUploadDriver {
@@ -88,8 +104,131 @@ pub(crate) struct ImageUploadDriver {
 }
 
 impl ImageUploadDriver {
+    /// Constructs an [`ImageUploadDriver`] from a [`ResolvedUploadPlan`] via the
+    /// single `step_plan` preparation path (used by both initial start and fallback).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn start(
+    pub(crate) fn start_from_plan(
+        plan: &ResolvedUploadPlan,
+        payload: UploadPreparedPayload,
+        deadlines: UploadDeadlines,
+        ack_retry_timeout_ms: u64,
+        tail_flush_timeout_ms: u64,
+        max_pending_notifications: usize,
+        pipe_req_window: u8,
+        pipe_req_ack_every: u8,
+        max_in_flight_writes: u8,
+        retain_raw_for_fallback: bool,
+    ) -> Result<Self, FailureReason> {
+        let baseline = plan
+            .refresh_intent
+            .baseline_etag()
+            .map_or(UploadBaseline::None, |etag| UploadBaseline::Verified {
+                etag,
+            });
+        let req = ImageUploadRequest {
+            kind: plan.refresh_intent.update_kind(),
+            width: plan.width,
+            height: plan.height,
+            partial_rect: plan.partial_rect,
+            baseline,
+            proposed_etag: plan.proposed_etag,
+            compression: if plan.prefer_compression {
+                CompressionPolicy::Auto
+            } else {
+                CompressionPolicy::ForceUncompressed
+            },
+            uncompressed_size: plan.uncompressed_size,
+        };
+        let mut ctx = ImageUploadContext::new(
+            plan.capabilities,
+            plan.supports_fast_refresh,
+            plan.max_payload,
+            plan.security,
+            max_in_flight_writes,
+        );
+        ctx.partial_requires_full_frame = plan.partial_requires_full_frame;
+        ctx.drive_mode_supports_rect = plan.drive_mode_supports_rect;
+        ctx.require_auth = plan.require_auth;
+        ctx.pipe_req_window = pipe_req_window.max(1);
+        ctx.pipe_req_ack_every = pipe_req_ack_every.max(1);
+
+        let engine = if let Some(mode) = plan.drive_mode {
+            ImageUpload::new_with_drive_mode(req, mode, plan.drive_pipe_unsupported, ctx)
+                .map_err(classify_init_error)?
+        } else {
+            ImageUpload::new(req, ctx).map_err(classify_init_error)?
+        };
+
+        let keep_raw = engine.needs_raw_fallback() || retain_raw_for_fallback;
+        let (raw_bytes, compressed_bytes) = match payload {
+            UploadPreparedPayload::Fresh(raw_taken) => {
+                if engine.active_encoding() == UploadEncoding::Compressed {
+                    let comp = compress_all(&raw_taken)?;
+                    if keep_raw {
+                        (Some(raw_taken), Some(comp))
+                    } else {
+                        // Non-fallback Pipe compressed transfers never downgrade to raw.
+                        (None, Some(comp))
+                    }
+                } else {
+                    (Some(raw_taken), None)
+                }
+            }
+            UploadPreparedPayload::Fallback {
+                raw_bytes,
+                compressed_bytes,
+            } => {
+                if engine.active_encoding() == UploadEncoding::Compressed {
+                    let comp = match compressed_bytes {
+                        Some(c) => c,
+                        None => {
+                            let raw_ref = raw_bytes.as_deref().ok_or_else(|| {
+                                FailureReason::Protocol(
+                                    "missing raw payload for fallback compression".into(),
+                                )
+                            })?;
+                            compress_all(raw_ref)?
+                        }
+                    };
+                    if keep_raw {
+                        (raw_bytes, Some(comp))
+                    } else {
+                        (None, Some(comp))
+                    }
+                } else {
+                    let raw = raw_bytes.ok_or_else(|| {
+                        FailureReason::Protocol("missing raw payload for direct fallback".into())
+                    })?;
+                    (Some(raw), None)
+                }
+            }
+        };
+
+        Ok(Self {
+            engine,
+            source_state: RandomAccessSourceState::new(),
+            raw_bytes,
+            compressed_bytes,
+            early_notifications: VecDeque::new(),
+            max_pending_notifications,
+            max_payload: plan.max_payload,
+            deadlines,
+            ack_retry_timeout_ms,
+            tail_flush_timeout_ms,
+            ack_retry_deadline_ms: None,
+        })
+    }
+
+    pub(crate) fn into_fallback_payload(self) -> UploadPreparedPayload {
+        UploadPreparedPayload::Fallback {
+            raw_bytes: self.raw_bytes,
+            compressed_bytes: self.compressed_bytes,
+        }
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn start(
         now_ms: u64,
         inactivity_timeout_ms: u64,
         refresh_timeout_ms: u64,
@@ -165,7 +304,6 @@ impl ImageUploadDriver {
                 if engine.needs_raw_fallback() {
                     (Some(raw_taken), Some(comp))
                 } else {
-                    // Pipe compressed transfers never downgrade to raw: drop raw buffer immediately!
                     (None, Some(comp))
                 }
             } else {

@@ -33,7 +33,7 @@ pub mod ports;
 pub mod retirement;
 mod routing;
 mod state;
-mod step_plan;
+pub mod step_plan;
 mod turn;
 pub mod types;
 
@@ -42,8 +42,8 @@ use std::collections::BTreeMap;
 use self::types::DriveModeSummary;
 use cache::{CacheLookup, ProgressBroker, ResultCache};
 use driver::{
-    ConfigReadDriver, ConfigWriteDriver, DriverDeadlineKind, DriverProgress, DriverStep,
-    ImageUploadDriver, ReadIdentDriver,
+    ConfigWriteDriver, DriverDeadlineKind, DriverProgress, DriverStep, ReadIdentDriver,
+    UploadPreparedPayload,
 };
 use identity::IdentityRegistry;
 use od_proto::direct::TransferCapabilities;
@@ -1636,25 +1636,28 @@ impl<S: Storage> Coordinator<S> {
 
             match &mut active.steps[step_idx] {
                 CompoundStep::ReadConfig => {
-                    match ConfigReadDriver::start(
+                    let purpose = if is_reconcile {
+                        step_plan::ConfigReadPurpose::Reconcile
+                    } else {
+                        step_plan::ConfigReadPurpose::Normal
+                    };
+                    let plan = step_plan::plan_config_read(
+                        purpose,
                         now_ms,
                         self.config.upload_inactivity_timeout_ms,
+                        self.config.recovery_timeout_ms,
                         max_payload,
+                    );
+                    match step_plan::prepare_config_read(
+                        &plan,
+                        now_ms,
                         self.config.max_pending_early_notifications,
-                        DriverDeadlineKind::UploadInactivity,
                     ) {
-                        Ok(drv) => {
-                            active.phase = ActivePhase::running_driver(
-                                if is_reconcile {
-                                    RunningStepKind::Reconcile
-                                } else {
-                                    RunningStepKind::Normal
-                                },
-                                DriverStep::ConfigRead(Box::new(drv)),
-                            );
+                        Ok((kind, drv)) => {
+                            active.phase = ActivePhase::running_driver(kind, drv);
                             Action::StartedDriver
                         }
-                        Err(r) => Action::Fail(r, uncertain_so_far),
+                        Err(r) => Action::Fail(r, uncertain_so_far || plan.abort_uncertain),
                     }
                 }
                 CompoundStep::WriteConfig(config) => {
@@ -1695,33 +1698,44 @@ impl<S: Storage> Coordinator<S> {
                     }
                 }
                 CompoundStep::UploadImage(spec) => {
-                    let max_pipe_writes = u8::try_from(self.config.max_concurrent_pipe_writes)
-                        .unwrap_or(u8::MAX)
-                        .max(1);
-                    let drv_res = ImageUploadDriver::start(
+                    let uncompressed_size = match u32::try_from(spec.frame_bytes.len()) {
+                        Ok(n) => n,
+                        Err(_) => {
+                            break 'step Action::Fail(
+                                FailureReason::Protocol("image exceeds u32".into()),
+                                uncertain_so_far,
+                            );
+                        }
+                    };
+                    let input = step_plan::upload_plan_input_from_spec(
+                        active.job_id.0,
                         now_ms,
-                        self.config.upload_inactivity_timeout_ms,
-                        self.config.refresh_timeout_ms,
-                        self.config.pipe_ack_retry_timeout_ms,
-                        self.config.pipe_tail_flush_timeout_ms,
-                        self.config.max_pending_early_notifications,
-                        self.config.pipe_req_window,
-                        self.config.pipe_req_ack_every,
-                        max_pipe_writes,
+                        &self.config,
                         max_payload,
                         transfer_caps,
                         supports_fast_refresh,
                         partial_requires_full_frame,
                         drive_mode_supports_rect,
                         drive_pipe_unsupported,
-                        &partial_state,
+                        partial_state,
                         spec,
-                    )
-                    .map(|d| DriverStep::ImageUpload(Box::new(d)));
-                    match drv_res {
-                        Ok(drv) => {
-                            active.phase =
-                                ActivePhase::running_driver(RunningStepKind::Normal, drv);
+                        uncompressed_size,
+                    );
+                    let plan = match step_plan::plan_upload_attempt(&input) {
+                        Ok(p) => p,
+                        Err(err) => {
+                            break 'step Action::Fail(err.into_failure_reason(), uncertain_so_far);
+                        }
+                    };
+                    let payload =
+                        UploadPreparedPayload::Fresh(core::mem::take(&mut spec.frame_bytes));
+                    match step_plan::prepare_upload_driver(plan, payload, &self.config) {
+                        Ok((drv, fallback_permit)) => {
+                            active.phase = ActivePhase::running_driver_with_fallback(
+                                RunningStepKind::Normal,
+                                drv,
+                                fallback_permit,
+                            );
                             Action::StartedDriver
                         }
                         Err(r) => Action::Fail(r, uncertain_so_far),
@@ -1735,22 +1749,25 @@ impl<S: Storage> Coordinator<S> {
                     Action::PauseForNextStep
                 }
                 CompoundStep::VerifyOrRecover { label } => {
-                    let label_owned = label.clone();
-                    match ConfigReadDriver::start(
+                    let plan = step_plan::plan_config_read(
+                        step_plan::ConfigReadPurpose::VerifyOrRecover {
+                            label: label.clone(),
+                        },
                         now_ms,
+                        self.config.upload_inactivity_timeout_ms,
                         self.config.recovery_timeout_ms,
                         max_payload,
+                    );
+                    match step_plan::prepare_config_read(
+                        &plan,
+                        now_ms,
                         self.config.max_pending_early_notifications,
-                        DriverDeadlineKind::Recovery,
                     ) {
-                        Ok(drv) => {
-                            active.phase = ActivePhase::running_driver(
-                                RunningStepKind::VerifyOrRecover { label: label_owned },
-                                DriverStep::ConfigRead(Box::new(drv)),
-                            );
+                        Ok((kind, drv)) => {
+                            active.phase = ActivePhase::running_driver(kind, drv);
                             Action::StartedDriver
                         }
-                        Err(r) => Action::Fail(r, true),
+                        Err(r) => Action::Fail(r, uncertain_so_far || plan.abort_uncertain),
                     }
                 }
                 CompoundStep::PlannedReconnect {
@@ -1978,76 +1995,144 @@ impl<S: Storage> Coordinator<S> {
             DriverProgress::None => false,
             DriverProgress::NeedsPoll => true,
             DriverProgress::FallbackToDirect => {
-                let fallback_res = self.devices.get_mut(&device_id).map(|dev| {
-                    dev.drive_pipe_unsupported = true;
-                    let partial_state = dev.partial_state;
-                    let supports_fast_refresh = dev.supports_fast_refresh_effective();
-                    let active_drive_mode = dev
-                        .active
-                        .as_ref()
-                        .and_then(|a| a.steps.get(a.step_index))
-                        .and_then(|s| match s {
-                            CompoundStep::UploadImage(spec) => spec.drive_mode,
-                            _ => None,
-                        });
-                    let (transfer_caps, partial_requires_full_frame, drive_mode_supports_rect) =
-                        dev.effective_upload_capabilities(active_drive_mode);
-                    let active = dev.active.as_mut().ok_or_else(|| {
-                        FailureReason::Protocol("missing active job for direct fallback".into())
-                    })?;
-                    let max_payload = active
-                        .chosen_route
-                        .and_then(|rid| dev.routes.iter().find(|r| r.route_id == rid))
-                        .map_or(DEFAULT_ROUTE_MAX_PAYLOAD, |r| r.capabilities.max_payload);
-                    let mut spec = match active.steps.get(active.step_index) {
-                        Some(CompoundStep::UploadImage(spec)) => spec.clone(),
-                        _ => {
-                            return Err(FailureReason::Protocol(
-                                "direct fallback on non-upload step".into(),
+                let fallback_res: Option<Result<(), (FailureReason, bool)>> =
+                    self.devices.get_mut(&device_id).map(|dev| {
+                        let partial_state = dev.partial_state;
+                        let supports_fast_refresh = dev.supports_fast_refresh_effective();
+                        let active_drive_mode = dev
+                            .active
+                            .as_ref()
+                            .and_then(|a| a.steps.get(a.step_index))
+                            .and_then(|s| match s {
+                                CompoundStep::UploadImage(spec) => spec.drive_mode,
+                                _ => None,
+                            });
+                        let (transfer_caps, partial_requires_full_frame, drive_mode_supports_rect) =
+                            dev.effective_upload_capabilities(active_drive_mode);
+                        let active = dev.active.as_mut().ok_or_else(|| {
+                            (
+                                FailureReason::Protocol(
+                                    "missing active job for direct fallback".into(),
+                                ),
+                                false,
+                            )
+                        })?;
+                        let max_payload = active
+                            .chosen_route
+                            .and_then(|rid| dev.routes.iter().find(|r| r.route_id == rid))
+                            .map_or(DEFAULT_ROUTE_MAX_PAYLOAD, |r| r.capabilities.max_payload);
+                        let prev_phase = core::mem::replace(
+                            &mut active.phase,
+                            ActivePhase::Ready {
+                                idle_deadline: None,
+                            },
+                        );
+                        let ActivePhase::RunningDriver {
+                            kind: step_kind,
+                            driver: old_driver,
+                            fallback_permit,
+                            ..
+                        } = prev_phase
+                        else {
+                            active.phase = prev_phase;
+                            return Err((
+                                FailureReason::Protocol(
+                                    "direct fallback outside RunningDriver phase".into(),
+                                ),
+                                false,
                             ));
-                        }
-                    };
-                    let max_pipe_writes = u8::try_from(self.config.max_concurrent_pipe_writes)
-                        .unwrap_or(u8::MAX)
-                        .max(1);
-                    let direct_drv = ImageUploadDriver::start(
-                        now_ms,
-                        self.config.upload_inactivity_timeout_ms,
-                        self.config.refresh_timeout_ms,
-                        self.config.pipe_ack_retry_timeout_ms,
-                        self.config.pipe_tail_flush_timeout_ms,
-                        self.config.max_pending_early_notifications,
-                        self.config.pipe_req_window,
-                        self.config.pipe_req_ack_every,
-                        max_pipe_writes,
-                        max_payload,
-                        transfer_caps,
-                        supports_fast_refresh,
-                        partial_requires_full_frame,
-                        drive_mode_supports_rect,
-                        true,
-                        &partial_state,
-                        &mut spec,
-                    )?;
-                    let step_kind = match &active.phase {
-                        ActivePhase::RunningDriver { kind, .. } => kind.clone(),
-                        _ => RunningStepKind::Normal,
-                    };
-                    active.phase = ActivePhase::running_driver(
-                        step_kind,
-                        DriverStep::ImageUpload(Box::new(direct_drv)),
-                    );
-                    Ok(())
-                });
+                        };
+                        let outcome_uncertain = old_driver.is_outcome_uncertain();
+                        let Some(permit) = fallback_permit else {
+                            return Err((
+                                FailureReason::Protocol(
+                                    "fallback permit already consumed or unavailable".into(),
+                                ),
+                                outcome_uncertain,
+                            ));
+                        };
+                        let receipt = permit
+                            .consume(
+                                step_plan::FallbackTrigger::DrivePipeUnsupported,
+                                outcome_uncertain,
+                            )
+                            .map_err(|rej| {
+                                let uncertain =
+                                    matches!(rej, step_plan::FallbackRejected::OutcomeUncertain);
+                                (
+                                    FailureReason::Protocol(format!(
+                                        "direct fallback rejected: {rej:?}"
+                                    )),
+                                    uncertain,
+                                )
+                            })?;
+                        let Some(payload) = old_driver.into_upload_fallback_payload() else {
+                            return Err((
+                                FailureReason::Protocol(
+                                    "direct fallback on non-upload driver".into(),
+                                ),
+                                false,
+                            ));
+                        };
+                        let uncompressed_size = match &payload {
+                            UploadPreparedPayload::Fallback {
+                                raw_bytes: Some(raw),
+                                ..
+                            } => u32::try_from(raw.len()).map_err(|_| {
+                                (FailureReason::Protocol("image exceeds u32".into()), false)
+                            })?,
+                            _ => {
+                                return Err((
+                                    FailureReason::Protocol(
+                                        "missing raw payload for direct fallback".into(),
+                                    ),
+                                    false,
+                                ));
+                            }
+                        };
+                        let Some(CompoundStep::UploadImage(spec)) =
+                            active.steps.get(active.step_index)
+                        else {
+                            return Err((
+                                FailureReason::Protocol(
+                                    "direct fallback on non-upload step".into(),
+                                ),
+                                false,
+                            ));
+                        };
+                        dev.drive_pipe_unsupported = true;
+                        let input = step_plan::upload_plan_input_from_spec(
+                            active.job_id.0,
+                            now_ms,
+                            &self.config,
+                            max_payload,
+                            transfer_caps,
+                            supports_fast_refresh,
+                            partial_requires_full_frame,
+                            drive_mode_supports_rect,
+                            true,
+                            partial_state,
+                            spec,
+                            uncompressed_size,
+                        );
+                        let fb_plan = step_plan::plan_fallback_upload(receipt, &input)
+                            .map_err(|e| (e.into_failure_reason(), false))?;
+                        let (drv, next_permit) =
+                            step_plan::prepare_upload_driver(fb_plan, payload, &self.config)
+                                .map_err(|r| (r, false))?;
+                        active.phase =
+                            ActivePhase::running_driver_with_fallback(step_kind, drv, next_permit);
+                        Ok(())
+                    });
                 match fallback_res {
                     Some(Ok(())) => true,
-                    Some(Err(reason)) => {
+                    Some(Err((reason, outcome_uncertain))) => {
                         let _ = self.retire_link_and_finish(
                             device_id,
                             now_ms,
                             TerminalOutcome::Failed {
                                 reason,
-                                outcome_uncertain: false,
+                                outcome_uncertain,
                                 chosen_route: None,
                                 attempted_routes: Vec::new(),
                             },

@@ -70,6 +70,61 @@ flowchart TD
 
 ## Stateful Flow Lifecycles
 
+### End-to-End Image Upload Protocol State Machine
+
+All upload paths (`Direct` 0x0070, `Partial` 0x0076, `Pipe` 0x0080, and FW 3.x `DriveMode` 0x0085) share one sans-IO host engine (`ImageUpload`) paired with device receivers (`DirectReceiver` / `PipeReceiver`). Fallback is permitted **only before commit uncertainty** (before `END` or uncompressed Pipe final-frame auto-commit).
+
+```mermaid
+stateDiagram-v2
+    [*] --> Planned : "plan_upload / step_plan (validates caps + ValidatedBaseline)"
+    Planned --> FailedPreCommit : "InvalidDimensions / UnsupportedRefreshMode / StaleBaseline"
+
+    state "Direct Path (0x0070 / 0x0076 / 0x0085)" as DirectPath {
+        [*] --> DirectStart
+        DirectStart --> DirectStart : "Compressed START refused (0xFF or 0x70) and raw fallback exists -> rewind to 0, bump control_epoch"
+        DirectStart --> DirectData : "ACK START"
+        DirectData --> DirectData : "ACK DATA (0x0071) and bytes remaining"
+        DirectData --> DirectEndSent : "Send END (0x0072, refresh_mode, optional ETag)"
+        DirectEndSent --> DirectRefreshing : "ACK END (0x0072)"
+    }
+
+    state "Pipe Path (0x0080 / Pipelined 0x0085)" as PipePath {
+        [*] --> PipeNegotiating
+        PipeNegotiating --> PipeStreaming : "ACK START (window, ack_every, max_frame)"
+        PipeStreaming --> PipeStreaming : "DATA (0x0081) / SACK / PTO or TailProbe retry within budget"
+        PipeStreaming --> PipeEndSent : "All ACKed -> send explicit END (0x0082 or 0x0072)"
+        PipeStreaming --> PipeAutoCommitRefreshing : "Uncompressed 0x0080 full-frame: last byte received -> device auto-commits"
+        PipeEndSent --> PipeRefreshing : "ACK END"
+    }
+
+    Planned --> DirectPath : "Direct / Partial / DriveDirect"
+    Planned --> PipePath : "Pipe / DrivePipe (mints single-use FallbackPermit)"
+
+    PipeNegotiating --> DirectPath : "0x0085 NACK OD_ERR_DRIVE_UNSUPPORTED -> consume FallbackPermit once (preserves deadline & raw bytes)"
+    PipeNegotiating --> FailedPreCommit : "StartRejected (EtagMismatch / Invalid / AuthRequired / no permit)"
+    DirectStart --> FailedPreCommit : "CompressionRefusedNoRawFallback / EtagMismatch / NACK / AuthRequired"
+    DirectData --> FailedPreCommit : "NACK / Inactivity timeout / Disconnect"
+    PipeStreaming --> FailedPreCommit : "RetryBudgetExceeded / NACK / Inactivity timeout / Disconnect"
+
+    DirectRefreshing --> Completed : "0x0073 RefreshSuccess (commits ETag once local writes drained)"
+    PipeRefreshing --> Completed : "0x0073 RefreshSuccess (commits ETag once local writes drained)"
+    PipeAutoCommitRefreshing --> Completed : "0x0073 RefreshSuccess (local writes drained)"
+
+    DirectRefreshing --> FailedPreCommit : "0x0074 RefreshTimeout (device retains prior ETag)"
+    PipeRefreshing --> FailedPreCommit : "0x0074 RefreshTimeout (device retains prior ETag)"
+    PipeAutoCommitRefreshing --> FailedPreCommit : "0x0074 RefreshTimeout (device retains prior ETag)"
+
+    DirectEndSent --> UnknownDeviceOutcome : "Timeout or Disconnect after END (no fallback/resend)"
+    PipeEndSent --> UnknownDeviceOutcome : "Timeout or Disconnect after END (no fallback/resend)"
+    DirectRefreshing --> UnknownDeviceOutcome : "Timeout or Disconnect while Refreshing (no fallback/resend)"
+    PipeRefreshing --> UnknownDeviceOutcome : "Timeout or Disconnect while Refreshing (no fallback/resend)"
+    PipeAutoCommitRefreshing --> UnknownDeviceOutcome : "Timeout or Disconnect after auto-commit (no fallback/resend)"
+
+    Completed --> [*]
+    FailedPreCommit --> [*]
+    UnknownDeviceOutcome --> [*]
+```
+
 ### Device Receivers (`DirectReceiver` & `PipeReceiver`)
 
 | Phase | Legal Incoming Events | Next Phase | ETag / Side Effects | Stale / Failure / Reset Behavior |

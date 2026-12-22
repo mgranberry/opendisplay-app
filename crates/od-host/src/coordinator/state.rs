@@ -103,13 +103,14 @@ pub(crate) enum ActivePhase {
     Connecting { connect_deadline: u64 },
     /// Waiting for asynchronous authentication on a connected link.
     Authenticating { auth_deadline: u64 },
-    /// Driving one protocol step (`ConfigRead`, `ReadIdent`, `PipeUpload`, `DirectUpload`).
+    /// Driving one protocol step (`ConfigRead`, `ConfigWrite`, `ReadIdent`, `ImageUpload`).
     RunningDriver {
         kind: RunningStepKind,
         driver: DriverStep,
         in_flight_writes: VecDeque<InFlightWrite>,
         driver_deadline: Option<(u64, DriverDeadlineKind)>,
         awaiting_refresh: bool,
+        fallback_permit: Option<super::step_plan::FallbackPermit>,
     },
     /// Paused at [`CompoundStep::AwaitNextStep`] waiting for [`super::Coordinator::resume_compound_step`].
     AwaitingNextStep { idle_deadline: u64 },
@@ -134,12 +135,21 @@ pub(crate) enum ActivePhase {
 
 impl ActivePhase {
     pub(crate) fn running_driver(kind: RunningStepKind, driver: DriverStep) -> Self {
+        Self::running_driver_with_fallback(kind, driver, None)
+    }
+
+    pub(crate) fn running_driver_with_fallback(
+        kind: RunningStepKind,
+        driver: DriverStep,
+        fallback_permit: Option<super::step_plan::FallbackPermit>,
+    ) -> Self {
         Self::RunningDriver {
             kind,
             driver,
             in_flight_writes: VecDeque::new(),
             driver_deadline: None,
             awaiting_refresh: false,
+            fallback_permit,
         }
     }
 
