@@ -226,6 +226,7 @@ fn all_upstream_drive_presets_validate_and_exercise_flex_sink() {
 
             // Check whether single-CS sink accepts this mode; dual-CS panels must reject upfront
             // with UnsupportedEscape(CsSelect) when no secondary SPI bus is attached.
+            let mut inflater = od_proto::inflate::BoundedZlibInflater::new();
             let mut single_sink = FlexDisplaySink::new(
                 MockSpi::default(),
                 MockPin,
@@ -233,7 +234,8 @@ fn all_upstream_drive_presets_validate_and_exercise_flex_sink() {
                 MockPin,
                 &mut stage,
                 blob,
-            );
+            )
+            .with_inflater(&mut inflater);
             single_sink.select_drive_mode(Some(mode_idx));
             let single_res = block_on(single_sink.begin_frame(disp_cfg, partial_rect));
             let needs_dual_cs = matches!(
@@ -256,6 +258,7 @@ fn all_upstream_drive_presets_validate_and_exercise_flex_sink() {
                 compressed_modes += 1;
             }
             if needs_dual_cs {
+                drop(single_sink);
                 dual_cs_modes += 1;
                 let mut dual_sink = FlexDisplaySink::new(
                     MockSpi::default(),
@@ -265,7 +268,8 @@ fn all_upstream_drive_presets_validate_and_exercise_flex_sink() {
                     &mut stage,
                     blob,
                 )
-                .with_secondary_spi(MockSpi::default());
+                .with_secondary_spi(MockSpi::default())
+                .with_inflater(&mut inflater);
                 dual_sink.select_drive_mode(Some(mode_idx));
                 block_on(dual_sink.begin_frame(disp_cfg, partial_rect)).unwrap_or_else(|e| {
                     panic!(

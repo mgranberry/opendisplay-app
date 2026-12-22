@@ -8,7 +8,7 @@ use crate::generated::wire_constants as wire;
 mod config;
 mod partial;
 mod rectangle;
-mod sequence;
+pub mod sequence;
 pub use config::{
     derive_primary_display_capabilities, DisplayCapabilitiesError, PrimaryDisplayCapabilities,
 };
@@ -121,9 +121,12 @@ impl ConfiguredDriveMode {
         matches!(
             self.fast_stream_requirement,
             FastStreamRequirement::OldAndNewPlanes
-        ) || (self.color_scheme == wire::ColorScheme::Mono as u8
-            && self.image_count == 2
-            && self.sequence_has_window)
+        ) || sequence::is_differential_two_plane(
+            self.color_scheme,
+            self.image_count as usize,
+            self.sequence_has_window,
+            false,
+        )
     }
     pub const fn rectangle_alignment(&self) -> u8 {
         self.rectangle_alignment
