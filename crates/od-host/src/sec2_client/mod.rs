@@ -10,8 +10,6 @@ mod transport;
 #[cfg(test)]
 mod regression;
 
-use std::io::Read as _;
-
 use od_crypto_rust::handshake::{
     encode_sec2_fragments, Sec2AuthClient, Sec2ClaimClient, Sec2Reassembler, SEC2_FRAG_HDR_LEN,
     SEC2_MAX_BODY_LEN,
@@ -91,17 +89,20 @@ pub fn parse_encryption_key_hex(input: &str) -> Result<[u8; CRYPTO_KEY_LEN], Str
     })
 }
 
-/// OS CSPRNG backed by `/dev/urandom` (fails closed if unreadable).
+/// Portable OS CSPRNG backed by `getrandom` (fails closed if unavailable).
 pub struct OsRandomSource;
 
 impl RandomSource for OsRandomSource {
     type Error = String;
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn fill_random(&mut self, dest: &mut [u8]) -> Result<(), Self::Error> {
-        let mut f = std::fs::File::open("/dev/urandom")
-            .map_err(|e| format!("failed to open /dev/urandom: {e}"))?;
-        f.read_exact(dest)
-            .map_err(|e| format!("failed to read OS randomness: {e}"))
+        getrandom::fill(dest).map_err(|e| format!("OS CSPRNG failed: {e}"))
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn fill_random(&mut self, _dest: &mut [u8]) -> Result<(), Self::Error> {
+        Err("OS CSPRNG unavailable on wasm32".to_owned())
     }
 }
 

@@ -8,8 +8,9 @@
 pub mod crop;
 
 pub use crop::{
-    analyze_saliency_rgb, smart_crop_and_dither_rgb, smart_crop_rgb, AspectPreset, CropRect,
-    SaliencyFocus, SmartCropTransform,
+    analyze_saliency_ratio_rgb, analyze_saliency_rgb, apply_exif_orientation_rgb,
+    cover_crop_fraction, prepare_oriented_rgb, smart_crop_and_dither_rgb, smart_crop_rgb,
+    AspectPreset, CropRect, SaliencyFocus, SmartCropTransform,
 };
 #[cfg(feature = "decode")]
 pub use crop::{decode_and_smart_crop_bytes, dither_smart_crop_bytes};

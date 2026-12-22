@@ -1090,3 +1090,96 @@ fn vault_authenticator_sec2_0x0056_authenticates_locked_device_and_rejects_wrong
     let _ = server_handle.join();
     let _ = RouteId(0);
 }
+
+#[test]
+fn open_protected_migrates_plaintext_rows_to_aead_and_scrubs_raw_sqlite_bytes() {
+    let dir = unique_temp_dir("open_protected_migration");
+    let db_path = dir.join("device_vault.sqlite3");
+    let key_path = od_host::vault::protector::local_master_key_path(&db_path);
+    let secret_bytes: [u8; 16] = [
+        0x10, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF, 0xFE, 0xDC, 0xBA, 0x98, 0x76, 0x54, 0x32,
+        0x10,
+    ];
+
+    // 1. Seed a legacy plaintext vault (simulating pre-migration on-device state).
+    {
+        let mut legacy = DeviceVault::open(&db_path).expect("open legacy plaintext vault");
+        legacy
+            .record_claim(
+                "16:63:93:f6:8f:a5",
+                AuthProtocol::Sec2Ecdh,
+                KeySlot::PRIMARY,
+                KeyKind::Sec2Master,
+                &KeyMaterial::from_bytes(secret_bytes),
+                Some(300_000),
+                10_000,
+            )
+            .expect("record legacy plaintext claim");
+    }
+    assert!(
+        !key_path.exists(),
+        "legacy plaintext open must not create master key file"
+    );
+
+    // Confirm raw SQLite file (or WAL) contains the plaintext key before migration.
+    let contains_secret = |path: &std::path::Path| -> bool {
+        std::fs::read(path)
+            .map(|bytes| bytes.windows(secret_bytes.len()).any(|w| w == secret_bytes))
+            .unwrap_or(false)
+    };
+    let wal_path = db_path.with_extension("sqlite3-wal");
+    assert!(
+        contains_secret(&db_path) || contains_secret(&wal_path),
+        "legacy plaintext vault should contain raw key bytes before migration"
+    );
+
+    // 2. Open via SharedDeviceVault::open_protected -> creates 0600 32-byte key file
+    //    and transparently migrates legacy plaintext row to AEAD.
+    {
+        let protected =
+            SharedDeviceVault::open_protected(&db_path).expect("open_protected migrates vault");
+        assert!(key_path.exists(), "master key file must be created");
+        let meta = std::fs::metadata(&key_path).expect("key metadata");
+        assert_eq!(meta.len(), 32, "master key file must be exactly 32 bytes");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                meta.permissions().mode() & 0o777,
+                0o600,
+                "master key file must have 0600 permissions"
+            );
+        }
+
+        let (kind, mat, gen) = protected
+            .with_vault(|v| v.get_key("16:63:93:f6:8f:a5", KeySlot::PRIMARY))
+            .expect("get_key")
+            .expect("migrated key must exist");
+        assert_eq!(kind, KeyKind::Sec2Master);
+        assert_eq!(gen, 1);
+        assert_eq!(mat.expose_bytes(), &secret_bytes);
+    }
+
+    // 3. Raw SQLite bytes (and WAL) must no longer contain the plaintext key.
+    assert!(
+        !contains_secret(&db_path),
+        "raw SQLite file must not contain plaintext key bytes after AEAD migration"
+    );
+    assert!(
+        !contains_secret(&wal_path),
+        "SQLite WAL must not contain plaintext key bytes after AEAD migration"
+    );
+
+    // 4. Re-opening via open_protected still reads the migrated key verbatim.
+    let reopened =
+        SharedDeviceVault::open_protected(&db_path).expect("reopen_protected after migration");
+    let (kind, mat, gen) = reopened
+        .with_vault(|v| v.get_key("16:63:93:f6:8f:a5", KeySlot::PRIMARY))
+        .expect("reopen get_key")
+        .expect("key present after reopen");
+    assert_eq!(kind, KeyKind::Sec2Master);
+    assert_eq!(gen, 1);
+    assert_eq!(mat.expose_bytes(), &secret_bytes);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

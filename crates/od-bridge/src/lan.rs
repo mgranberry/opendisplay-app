@@ -94,6 +94,9 @@ pub struct LanUploadRequest {
     pub rotation_deg: u16,
     pub fit_mode: String,
     pub contrast: f64,
+    pub exposure: f32,
+    pub saturation: f32,
+    pub tone_map_knee: f32,
     pub auto_contrast: bool,
     pub algorithm: String,
     pub refresh_mode: String,
@@ -216,7 +219,7 @@ pub fn lan_discover_tags(timeout_ms: u64) -> Result<Vec<LanDiscoveredTag>, Strin
                 }
                 None => (false, None, None),
             };
-            LanDiscoveredTag {
+            let tag = LanDiscoveredTag {
                 device_key: format!("lan:{mac_str}"),
                 instance_name: rec.instance_name,
                 host: rec.host,
@@ -228,7 +231,9 @@ pub fn lan_discover_tags(timeout_ms: u64) -> Result<Vec<LanDiscoveredTag>, Strin
                 temperature_c,
                 supports_udp,
                 link_class: rec.link_class.map(|c| c.as_str().to_owned()),
-            }
+            };
+            crate::fleet::record_telemetry_from_lan_discovery(&tag);
+            tag
         })
         .collect())
 }
@@ -459,7 +464,14 @@ pub fn lan_probe_tag(
         return Err("probe did not produce probed state".to_owned());
     };
 
-    assemble_and_cache_probe_result(&RouteAlias::new(&device_key), config_read_ok, &snap, false)
+    let probed = assemble_and_cache_probe_result(
+        &RouteAlias::new(&device_key),
+        config_read_ok,
+        &snap,
+        false,
+    )?;
+    crate::fleet::record_telemetry_from_lan_probe(&device_key, &host, false, &snap);
+    Ok(probed)
 }
 
 pub fn lan_run_upload_session(
@@ -580,6 +592,12 @@ pub fn lan_run_upload_session(
             snap,
             false,
         );
+        crate::fleet::record_telemetry_from_lan_probe(
+            &req.device_key,
+            &req.host,
+            req.use_udp,
+            snap,
+        );
     }
 
     let prep_input = UploadPreparationInput {
@@ -594,6 +612,9 @@ pub fn lan_run_upload_session(
             rotation_deg: req.rotation_deg,
             fit_mode: req.fit_mode.clone(),
             contrast: req.contrast,
+            exposure: req.exposure,
+            saturation: req.saturation,
+            tone_map_knee: req.tone_map_knee,
             auto_contrast: req.auto_contrast,
             algorithm: req.algorithm.clone(),
             refresh_mode: req.refresh_mode.clone(),
@@ -1037,6 +1058,9 @@ mod tests {
                 rotation_deg: 0,
                 fit_mode: "cover".to_owned(),
                 contrast: 1.0,
+                exposure: 1.0,
+                saturation: 1.0,
+                tone_map_knee: 0.0,
                 auto_contrast: false,
                 algorithm: "burkes".to_owned(),
                 refresh_mode: "full".to_owned(),
@@ -1337,6 +1361,8 @@ mod tests {
                     active_height_mm: 0,
                     screen_diagonal_tenths_inch: 0,
                     display_count: 1,
+                    capacity_estimator_wire: None,
+                    power_mode_wire: None,
                 },
             );
         }
@@ -1361,6 +1387,9 @@ mod tests {
                 rotation_deg: 0,
                 fit_mode: "cover".to_owned(),
                 contrast: 1.0,
+                exposure: 1.0,
+                saturation: 1.0,
+                tone_map_knee: 0.0,
                 auto_contrast: false,
                 algorithm: "burkes".to_owned(),
                 refresh_mode: "full".to_owned(),
@@ -1409,6 +1438,9 @@ mod tests {
                 rotation_deg: 0,
                 fit_mode: "cover".to_owned(),
                 contrast: 1.0,
+                exposure: 1.0,
+                saturation: 1.0,
+                tone_map_knee: 0.0,
                 auto_contrast: false,
                 algorithm: "burkes".to_owned(),
                 refresh_mode: "full".to_owned(),
@@ -1462,6 +1494,9 @@ mod tests {
                 rotation_deg: 0,
                 fit_mode: "cover".to_owned(),
                 contrast: 1.0,
+                exposure: 1.0,
+                saturation: 1.0,
+                tone_map_knee: 0.0,
                 auto_contrast: false,
                 algorithm: "burkes".to_owned(),
                 refresh_mode: "full".to_owned(),

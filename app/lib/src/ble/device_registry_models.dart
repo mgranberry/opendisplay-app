@@ -1075,6 +1075,8 @@ class DeviceRegistryCodec {
       screenDiagonalTenthsInch:
           (rawCfg['screenDiagonalTenthsInch'] as num?)?.toInt() ?? 0,
       displayCount: (rawCfg['displayCount'] as num?)?.toInt() ?? 0,
+      capacityEstimatorWire: (rawCfg['capacityEstimatorWire'] as num?)?.toInt(),
+      powerModeWire: (rawCfg['powerModeWire'] as num?)?.toInt(),
     );
     return (cfg, extraCfg);
   }
@@ -1143,6 +1145,9 @@ class DeviceRegistryCodec {
       'activeHeightMm': cfg.activeHeightMm,
       'screenDiagonalTenthsInch': cfg.screenDiagonalTenthsInch,
       'displayCount': cfg.displayCount,
+      if (cfg.capacityEstimatorWire != null)
+        'capacityEstimatorWire': cfg.capacityEstimatorWire,
+      if (cfg.powerModeWire != null) 'powerModeWire': cfg.powerModeWire,
       'driveModes': [
         for (final m in cfg.driveModes)
           <String, dynamic>{

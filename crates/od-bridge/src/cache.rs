@@ -810,7 +810,7 @@ pub fn init_tag_cache_from_store_path(store_path: &str) {
     let path_changed = cache.cache_file_path.as_ref() != Some(&cache_path);
     #[cfg(not(target_arch = "wasm32"))]
     if path_changed || cache.vault.is_none() {
-        cache.vault = SharedDeviceVault::open(&vault_path).ok();
+        cache.vault = SharedDeviceVault::open_protected(&vault_path).ok();
     }
     if path_changed {
         cache.cache_file_path = Some(cache_path);

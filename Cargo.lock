@@ -1548,6 +1548,7 @@ dependencies = [
  "embedded-hal-async",
  "embedded-io-async",
  "futures",
+ "getrandom",
  "od-crypto-rust",
  "od-device",
  "od-device-net",

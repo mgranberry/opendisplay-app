@@ -2816,7 +2816,9 @@ fn compute_diagonal_tenths_inch(width_mm: u16, height_mm: u16) -> u16 {
 pub(crate) fn parse_config_device_metadata(
     raw_config: &[u8],
 ) -> Option<types::ConfigDeviceMetadata> {
-    use od_proto::generated::tlv_schema::{DataExtendedRef, DisplayConfigRef, ManufacturerDataRef};
+    use od_proto::generated::tlv_schema::{
+        DataExtendedRef, DisplayConfigRef, ManufacturerDataRef, PowerOptionRef,
+    };
 
     let Ok(env) = od_proto::config::FlexEnvelope::parse(raw_config) else {
         return None;
@@ -2866,13 +2868,22 @@ pub(crate) fn parse_config_device_metadata(
         meta.screen_diagonal_tenths_inch = compute_diagonal_tenths_inch(w_mm, h_mm);
     }
 
+    for item in env.tlvs().iter_of::<PowerOptionRef<'_>>() {
+        let Ok((_, power)) = item else { continue };
+        meta.power_mode_wire = Some(power.power_mode());
+        meta.capacity_estimator_wire = Some(power.capacity_estimator());
+        break;
+    }
+
     let has_any = meta.friendly_name.is_some()
         || meta.model_name.is_some()
         || meta.manufacturer_name.is_some()
         || meta.device_location.is_some()
         || meta.active_width_mm > 0
         || meta.active_height_mm > 0
-        || meta.display_count > 0;
+        || meta.display_count > 0
+        || meta.capacity_estimator_wire.is_some()
+        || meta.power_mode_wire.is_some();
     if has_any {
         Some(meta)
     } else {
@@ -2886,7 +2897,7 @@ mod metadata_tests {
     use super::parse_config_device_metadata;
     use od_proto::config::FlexBuilder;
     use od_proto::generated::tlv_schema::{
-        DataExtended, DisplayConfig, ManufacturerData, SystemConfig,
+        DataExtended, DisplayConfig, ManufacturerData, PowerOption, SystemConfig,
     };
 
     #[test]
@@ -2918,6 +2929,11 @@ mod metadata_tests {
         ext.set_device_location(&loc);
         builder.push(&ext).expect("ext");
 
+        let mut power = PowerOption::zeroed();
+        power.set_power_mode(1); // Battery
+        power.set_capacity_estimator(4); // LithiumPrimary
+        builder.push(&power).expect("power");
+
         let raw = builder.finish().expect("finish");
         let meta = parse_config_device_metadata(raw).expect("metadata");
         assert_eq!(meta.friendly_name.as_deref(), Some("LivingTag"));
@@ -2928,6 +2944,8 @@ mod metadata_tests {
         assert_eq!(meta.active_height_mm, 98);
         assert_eq!(meta.screen_diagonal_tenths_inch, 75);
         assert_eq!(meta.display_count, 2);
+        assert_eq!(meta.power_mode_wire, Some(1));
+        assert_eq!(meta.capacity_estimator_wire, Some(4));
     }
 
     #[test]

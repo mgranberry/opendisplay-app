@@ -1409,6 +1409,9 @@ class DeviceRegistry {
       displayCount: next.displayCount > 0
           ? next.displayCount
           : prev.displayCount,
+      capacityEstimatorWire:
+          next.capacityEstimatorWire ?? prev.capacityEstimatorWire,
+      powerModeWire: next.powerModeWire ?? prev.powerModeWire,
     );
   }
 

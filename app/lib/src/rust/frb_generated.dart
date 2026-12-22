@@ -71,7 +71,7 @@ class RustLib extends BaseEntrypoint<RustLibApi, RustLibApiImpl, RustLibWire> {
   String get codegenVersion => '2.13.0';
 
   @override
-  int get rustContentHash => 980887899;
+  int get rustContentHash => 2072902574;
 
   static const kDefaultExternalLibraryLoaderConfig =
       ExternalLibraryLoaderConfig(
@@ -209,6 +209,11 @@ abstract class RustLibApi extends BaseApi {
 
   Future<String> crateApiFleetExportRedactedVaultJson();
 
+  Future<FleetClaimActionResult> crateApiFleetForgetLocalKey({
+    required String deviceKey,
+    required BigInt nowMs,
+  });
+
   Future<FleetVaultDeviceSummary> crateApiFleetImportDeviceKeyHex({
     required String hardwareId,
     required int slot,
@@ -325,6 +330,33 @@ abstract class RustLibApi extends BaseApi {
 
   Future<UploadSummary> crateApiRunScriptedUploadOnce({
     required ScriptedUploadRequest req,
+  });
+
+  Future<SmartCropSaliencyResult> crateApiSmartCropAnalyzeSaliencyRgba({
+    required SmartCropSaliencyRequest req,
+  });
+
+  SmartCropRectDto crateApiSmartCropClampRect({
+    required SmartCropRectDto rect,
+    required double minExtent,
+  });
+
+  SmartCropRectDto crateApiSmartCropCoverFraction({
+    required int srcWidth,
+    required int srcHeight,
+    required double targetRatio,
+  });
+
+  Future<SmartCropRgbaResult> crateApiSmartCropPrepareOrientedRgba({
+    required SmartCropOrientRequest req,
+  });
+
+  Future<PreviewResponse> crateApiSmartCropRenderEncoded({
+    required SmartCropEncodedPreviewRequest req,
+  });
+
+  Future<SmartCropRgbaResult> crateApiSmartCropRgba({
+    required SmartCropRgbaRequest req,
   });
 
   int crateApiTransportActiveLeaseCount();
@@ -1328,6 +1360,41 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       );
 
   @override
+  Future<FleetClaimActionResult> crateApiFleetForgetLocalKey({
+    required String deviceKey,
+    required BigInt nowMs,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(deviceKey, serializer);
+          sse_encode_u_64(nowMs, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 30,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_fleet_claim_action_result,
+          decodeErrorData: sse_decode_String,
+        ),
+        constMeta: kCrateApiFleetForgetLocalKeyConstMeta,
+        argValues: [deviceKey, nowMs],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiFleetForgetLocalKeyConstMeta =>
+      const TaskConstMeta(
+        debugName: "fleet_forget_local_key",
+        argNames: ["deviceKey", "nowMs"],
+      );
+
+  @override
   Future<FleetVaultDeviceSummary> crateApiFleetImportDeviceKeyHex({
     required String hardwareId,
     required int slot,
@@ -1345,7 +1412,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 30,
+            funcId: 31,
             port: port_,
           );
         },
@@ -1386,7 +1453,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 31,
+            funcId: 32,
             port: port_,
           );
         },
@@ -1434,7 +1501,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           sse_encode_opt_box_autoadd_i_8(temperatureC, serializer);
           sse_encode_opt_box_autoadd_i_16(rssi, serializer);
           sse_encode_String(routeKind, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 32)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 33)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_device_telemetry_snapshot,
@@ -1485,7 +1552,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 33,
+            funcId: 34,
             port: port_,
           );
         },
@@ -1515,7 +1582,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_String(deviceKey, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 34)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 35)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_device_telemetry_snapshot,
@@ -1540,7 +1607,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       SyncTask(
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 35)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 36)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_list_device_telemetry_snapshot,
@@ -1570,7 +1637,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 36,
+            funcId: 37,
             port: port_,
           );
         },
@@ -1602,7 +1669,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 37,
+            funcId: 38,
             port: port_,
           );
         },
@@ -1631,7 +1698,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 38,
+            funcId: 39,
             port: port_,
           );
         },
@@ -1656,7 +1723,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_u_64(jobId, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 39)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 40)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_bool,
@@ -1700,7 +1767,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 40,
+            funcId: 41,
             port: port_,
           );
         },
@@ -1752,7 +1819,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 41,
+            funcId: 42,
             port: port_,
           );
         },
@@ -1790,7 +1857,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 42,
+            funcId: 43,
             port: port_,
           );
         },
@@ -1822,7 +1889,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 43,
+            funcId: 44,
             port: port_,
           );
         },
@@ -1849,7 +1916,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       SyncTask(
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 44)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 45)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_list_bridge_device_info,
@@ -1885,7 +1952,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 45,
+            funcId: 46,
             port: port_,
           );
         },
@@ -1933,7 +2000,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 46,
+            funcId: 47,
             port: port_,
           );
         },
@@ -1967,7 +2034,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 47,
+            funcId: 48,
             port: port_,
           );
         },
@@ -2003,7 +2070,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
             pdeCallFfi(
               generalizedFrbRustBinding,
               serializer,
-              funcId: 48,
+              funcId: 49,
               port: port_,
             );
           },
@@ -2033,7 +2100,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_u_64(jobId, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 49)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 50)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_unit,
@@ -2061,7 +2128,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 50,
+            funcId: 51,
             port: port_,
           );
         },
@@ -2094,7 +2161,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 51,
+            funcId: 52,
             port: port_,
           );
         },
@@ -2127,7 +2194,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
             pdeCallFfi(
               generalizedFrbRustBinding,
               serializer,
-              funcId: 52,
+              funcId: 53,
               port: port_,
             );
           },
@@ -2161,7 +2228,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 53,
+            funcId: 54,
             port: port_,
           );
         },
@@ -2183,12 +2250,205 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       );
 
   @override
+  Future<SmartCropSaliencyResult> crateApiSmartCropAnalyzeSaliencyRgba({
+    required SmartCropSaliencyRequest req,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_box_autoadd_smart_crop_saliency_request(req, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 55,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_smart_crop_saliency_result,
+          decodeErrorData: sse_decode_String,
+        ),
+        constMeta: kCrateApiSmartCropAnalyzeSaliencyRgbaConstMeta,
+        argValues: [req],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiSmartCropAnalyzeSaliencyRgbaConstMeta =>
+      const TaskConstMeta(
+        debugName: "smart_crop_analyze_saliency_rgba",
+        argNames: ["req"],
+      );
+
+  @override
+  SmartCropRectDto crateApiSmartCropClampRect({
+    required SmartCropRectDto rect,
+    required double minExtent,
+  }) {
+    return handler.executeSync(
+      SyncTask(
+        callFfi: () {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_box_autoadd_smart_crop_rect_dto(rect, serializer);
+          sse_encode_f_64(minExtent, serializer);
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 56)!;
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_smart_crop_rect_dto,
+          decodeErrorData: null,
+        ),
+        constMeta: kCrateApiSmartCropClampRectConstMeta,
+        argValues: [rect, minExtent],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiSmartCropClampRectConstMeta => const TaskConstMeta(
+    debugName: "smart_crop_clamp_rect",
+    argNames: ["rect", "minExtent"],
+  );
+
+  @override
+  SmartCropRectDto crateApiSmartCropCoverFraction({
+    required int srcWidth,
+    required int srcHeight,
+    required double targetRatio,
+  }) {
+    return handler.executeSync(
+      SyncTask(
+        callFfi: () {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_u_32(srcWidth, serializer);
+          sse_encode_u_32(srcHeight, serializer);
+          sse_encode_f_64(targetRatio, serializer);
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 57)!;
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_smart_crop_rect_dto,
+          decodeErrorData: null,
+        ),
+        constMeta: kCrateApiSmartCropCoverFractionConstMeta,
+        argValues: [srcWidth, srcHeight, targetRatio],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiSmartCropCoverFractionConstMeta =>
+      const TaskConstMeta(
+        debugName: "smart_crop_cover_fraction",
+        argNames: ["srcWidth", "srcHeight", "targetRatio"],
+      );
+
+  @override
+  Future<SmartCropRgbaResult> crateApiSmartCropPrepareOrientedRgba({
+    required SmartCropOrientRequest req,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_box_autoadd_smart_crop_orient_request(req, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 58,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_smart_crop_rgba_result,
+          decodeErrorData: sse_decode_String,
+        ),
+        constMeta: kCrateApiSmartCropPrepareOrientedRgbaConstMeta,
+        argValues: [req],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiSmartCropPrepareOrientedRgbaConstMeta =>
+      const TaskConstMeta(
+        debugName: "smart_crop_prepare_oriented_rgba",
+        argNames: ["req"],
+      );
+
+  @override
+  Future<PreviewResponse> crateApiSmartCropRenderEncoded({
+    required SmartCropEncodedPreviewRequest req,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_box_autoadd_smart_crop_encoded_preview_request(
+            req,
+            serializer,
+          );
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 59,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_preview_response,
+          decodeErrorData: sse_decode_String,
+        ),
+        constMeta: kCrateApiSmartCropRenderEncodedConstMeta,
+        argValues: [req],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiSmartCropRenderEncodedConstMeta =>
+      const TaskConstMeta(
+        debugName: "smart_crop_render_encoded",
+        argNames: ["req"],
+      );
+
+  @override
+  Future<SmartCropRgbaResult> crateApiSmartCropRgba({
+    required SmartCropRgbaRequest req,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_box_autoadd_smart_crop_rgba_request(req, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 60,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_smart_crop_rgba_result,
+          decodeErrorData: sse_decode_String,
+        ),
+        constMeta: kCrateApiSmartCropRgbaConstMeta,
+        argValues: [req],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiSmartCropRgbaConstMeta =>
+      const TaskConstMeta(debugName: "smart_crop_rgba", argNames: ["req"]);
+
+  @override
   int crateApiTransportActiveLeaseCount() {
     return handler.executeSync(
       SyncTask(
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 54)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 61)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_u_32,
@@ -2214,7 +2474,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_String(canonicalTargetId, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 55)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 62)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_bool,
@@ -2248,7 +2508,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           sse_encode_u_64(ownerId, serializer);
           sse_encode_u_64(attemptId, serializer);
           sse_encode_u_64(connectionGeneration, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 56)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 63)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_bool,
@@ -2292,7 +2552,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           sse_encode_u_64(ownerId, serializer);
           sse_encode_u_64(attemptId, serializer);
           sse_encode_u_64(connectionGeneration, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 57)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 64)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_bool,
@@ -2328,7 +2588,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_u_64(ownerId, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 58)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 65)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_u_32,
@@ -2364,7 +2624,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           sse_encode_u_64(attemptId, serializer);
           sse_encode_u_64(jobId, serializer);
           sse_encode_String(routeKind, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 59)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 66)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_target_lease_grant,
@@ -2517,8 +2777,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   BleUploadSessionRequest dco_decode_ble_upload_session_request(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 16)
-      throw Exception('unexpected arr length: expect 16 but see ${arr.length}');
+    if (arr.length != 19)
+      throw Exception('unexpected arr length: expect 19 but see ${arr.length}');
     return BleUploadSessionRequest(
       jobId: dco_decode_u_64(arr[0]),
       deviceKey: dco_decode_String(arr[1]),
@@ -2533,9 +2793,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       rotationDeg: dco_decode_u_16(arr[10]),
       fitMode: dco_decode_String(arr[11]),
       contrast: dco_decode_f_64(arr[12]),
-      autoContrast: dco_decode_bool(arr[13]),
-      algorithm: dco_decode_String(arr[14]),
-      refreshMode: dco_decode_String(arr[15]),
+      exposure: dco_decode_f_32(arr[13]),
+      saturation: dco_decode_f_32(arr[14]),
+      toneMapKnee: dco_decode_f_32(arr[15]),
+      autoContrast: dco_decode_bool(arr[16]),
+      algorithm: dco_decode_String(arr[17]),
+      refreshMode: dco_decode_String(arr[18]),
     );
   }
 
@@ -2631,6 +2894,43 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   ) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return dco_decode_scripted_upload_request(raw);
+  }
+
+  @protected
+  SmartCropEncodedPreviewRequest
+  dco_decode_box_autoadd_smart_crop_encoded_preview_request(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return dco_decode_smart_crop_encoded_preview_request(raw);
+  }
+
+  @protected
+  SmartCropOrientRequest dco_decode_box_autoadd_smart_crop_orient_request(
+    dynamic raw,
+  ) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return dco_decode_smart_crop_orient_request(raw);
+  }
+
+  @protected
+  SmartCropRectDto dco_decode_box_autoadd_smart_crop_rect_dto(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return dco_decode_smart_crop_rect_dto(raw);
+  }
+
+  @protected
+  SmartCropRgbaRequest dco_decode_box_autoadd_smart_crop_rgba_request(
+    dynamic raw,
+  ) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return dco_decode_smart_crop_rgba_request(raw);
+  }
+
+  @protected
+  SmartCropSaliencyRequest dco_decode_box_autoadd_smart_crop_saliency_request(
+    dynamic raw,
+  ) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return dco_decode_smart_crop_saliency_request(raw);
   }
 
   @protected
@@ -2750,6 +3050,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       toneMapKnee: dco_decode_opt_box_autoadd_f_64(arr[13]),
       refineDithering: dco_decode_opt_box_autoadd_bool(arr[14]),
     );
+  }
+
+  @protected
+  double dco_decode_f_32(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return raw as double;
   }
 
   @protected
@@ -2904,8 +3210,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   LanUploadRequest dco_decode_lan_upload_request(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 16)
-      throw Exception('unexpected arr length: expect 16 but see ${arr.length}');
+    if (arr.length != 19)
+      throw Exception('unexpected arr length: expect 19 but see ${arr.length}');
     return LanUploadRequest(
       jobId: dco_decode_u_64(arr[0]),
       host: dco_decode_String(arr[1]),
@@ -2919,10 +3225,13 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       rotationDeg: dco_decode_u_16(arr[9]),
       fitMode: dco_decode_String(arr[10]),
       contrast: dco_decode_f_64(arr[11]),
-      autoContrast: dco_decode_bool(arr[12]),
-      algorithm: dco_decode_String(arr[13]),
-      refreshMode: dco_decode_String(arr[14]),
-      useUdp: dco_decode_bool(arr[15]),
+      exposure: dco_decode_f_32(arr[12]),
+      saturation: dco_decode_f_32(arr[13]),
+      toneMapKnee: dco_decode_f_32(arr[14]),
+      autoContrast: dco_decode_bool(arr[15]),
+      algorithm: dco_decode_String(arr[16]),
+      refreshMode: dco_decode_String(arr[17]),
+      useUdp: dco_decode_bool(arr[18]),
     );
   }
 
@@ -3074,6 +3383,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  SmartCropRectDto? dco_decode_opt_box_autoadd_smart_crop_rect_dto(
+    dynamic raw,
+  ) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return raw == null ? null : dco_decode_box_autoadd_smart_crop_rect_dto(raw);
+  }
+
+  @protected
   int? dco_decode_opt_box_autoadd_u_16(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return raw == null ? null : dco_decode_box_autoadd_u_16(raw);
@@ -3149,8 +3466,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   ProbedDisplayConfig dco_decode_probed_display_config(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 15)
-      throw Exception('unexpected arr length: expect 15 but see ${arr.length}');
+    if (arr.length != 17)
+      throw Exception('unexpected arr length: expect 17 but see ${arr.length}');
     return ProbedDisplayConfig(
       deviceKey: dco_decode_String(arr[0]),
       configReadOk: dco_decode_bool(arr[1]),
@@ -3167,6 +3484,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       activeHeightMm: dco_decode_u_16(arr[12]),
       screenDiagonalTenthsInch: dco_decode_u_16(arr[13]),
       displayCount: dco_decode_u_8(arr[14]),
+      capacityEstimatorWire: dco_decode_opt_box_autoadd_u_8(arr[15]),
+      powerModeWire: dco_decode_opt_box_autoadd_u_8(arr[16]),
     );
   }
 
@@ -3185,6 +3504,141 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       colorSchemeWire: dco_decode_u_8(arr[5]),
       canonicalPixels: dco_decode_list_prim_u_8_strict(arr[6]),
       refreshMode: dco_decode_String(arr[7]),
+    );
+  }
+
+  @protected
+  SmartCropEncodedPreviewRequest dco_decode_smart_crop_encoded_preview_request(
+    dynamic raw,
+  ) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 21)
+      throw Exception('unexpected arr length: expect 21 but see ${arr.length}');
+    return SmartCropEncodedPreviewRequest(
+      generation: dco_decode_u_64(arr[0]),
+      bytes: dco_decode_list_prim_u_8_strict(arr[1]),
+      targetWidth: dco_decode_u_16(arr[2]),
+      targetHeight: dco_decode_u_16(arr[3]),
+      colorSchemeWire: dco_decode_u_8(arr[4]),
+      paletteName: dco_decode_opt_String(arr[5]),
+      algorithm: dco_decode_String(arr[6]),
+      deviceRotationDeg: dco_decode_u_16(arr[7]),
+      userRotationDeg: dco_decode_f_64(arr[8]),
+      flipHorizontal: dco_decode_bool(arr[9]),
+      flipVertical: dco_decode_bool(arr[10]),
+      fitMode: dco_decode_String(arr[11]),
+      aspectPreset: dco_decode_String(arr[12]),
+      manualCrop: dco_decode_opt_box_autoadd_smart_crop_rect_dto(arr[13]),
+      saliencyFraming: dco_decode_bool(arr[14]),
+      contrast: dco_decode_f_64(arr[15]),
+      exposure: dco_decode_f_64(arr[16]),
+      saturation: dco_decode_f_64(arr[17]),
+      autoContrast: dco_decode_bool(arr[18]),
+      toneMapKnee: dco_decode_opt_box_autoadd_f_64(arr[19]),
+      refineDithering: dco_decode_opt_box_autoadd_bool(arr[20]),
+    );
+  }
+
+  @protected
+  SmartCropOrientRequest dco_decode_smart_crop_orient_request(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 11)
+      throw Exception('unexpected arr length: expect 11 but see ${arr.length}');
+    return SmartCropOrientRequest(
+      srcWidth: dco_decode_u_32(arr[0]),
+      srcHeight: dco_decode_u_32(arr[1]),
+      srcRgba: dco_decode_list_prim_u_8_strict(arr[2]),
+      exifOrientation: dco_decode_u_8(arr[3]),
+      deviceRotationDeg: dco_decode_u_16(arr[4]),
+      flipHorizontal: dco_decode_bool(arr[5]),
+      flipVertical: dco_decode_bool(arr[6]),
+      userRotationDeg: dco_decode_f_64(arr[7]),
+      backgroundR: dco_decode_u_8(arr[8]),
+      backgroundG: dco_decode_u_8(arr[9]),
+      backgroundB: dco_decode_u_8(arr[10]),
+    );
+  }
+
+  @protected
+  SmartCropRectDto dco_decode_smart_crop_rect_dto(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 4)
+      throw Exception('unexpected arr length: expect 4 but see ${arr.length}');
+    return SmartCropRectDto(
+      x: dco_decode_f_64(arr[0]),
+      y: dco_decode_f_64(arr[1]),
+      width: dco_decode_f_64(arr[2]),
+      height: dco_decode_f_64(arr[3]),
+    );
+  }
+
+  @protected
+  SmartCropRgbaRequest dco_decode_smart_crop_rgba_request(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 16)
+      throw Exception('unexpected arr length: expect 16 but see ${arr.length}');
+    return SmartCropRgbaRequest(
+      srcWidth: dco_decode_u_32(arr[0]),
+      srcHeight: dco_decode_u_32(arr[1]),
+      srcRgba: dco_decode_list_prim_u_8_strict(arr[2]),
+      targetWidth: dco_decode_u_16(arr[3]),
+      targetHeight: dco_decode_u_16(arr[4]),
+      deviceRotationDeg: dco_decode_u_16(arr[5]),
+      userRotationDeg: dco_decode_f_64(arr[6]),
+      flipHorizontal: dco_decode_bool(arr[7]),
+      flipVertical: dco_decode_bool(arr[8]),
+      fitMode: dco_decode_String(arr[9]),
+      aspectPreset: dco_decode_String(arr[10]),
+      manualCrop: dco_decode_opt_box_autoadd_smart_crop_rect_dto(arr[11]),
+      saliencyFraming: dco_decode_bool(arr[12]),
+      backgroundR: dco_decode_u_8(arr[13]),
+      backgroundG: dco_decode_u_8(arr[14]),
+      backgroundB: dco_decode_u_8(arr[15]),
+    );
+  }
+
+  @protected
+  SmartCropRgbaResult dco_decode_smart_crop_rgba_result(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 3)
+      throw Exception('unexpected arr length: expect 3 but see ${arr.length}');
+    return SmartCropRgbaResult(
+      width: dco_decode_u_32(arr[0]),
+      height: dco_decode_u_32(arr[1]),
+      rgba: dco_decode_list_prim_u_8_strict(arr[2]),
+    );
+  }
+
+  @protected
+  SmartCropSaliencyRequest dco_decode_smart_crop_saliency_request(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 4)
+      throw Exception('unexpected arr length: expect 4 but see ${arr.length}');
+    return SmartCropSaliencyRequest(
+      width: dco_decode_u_32(arr[0]),
+      height: dco_decode_u_32(arr[1]),
+      rgba: dco_decode_list_prim_u_8_strict(arr[2]),
+      targetAspectRatio: dco_decode_f_64(arr[3]),
+    );
+  }
+
+  @protected
+  SmartCropSaliencyResult dco_decode_smart_crop_saliency_result(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 4)
+      throw Exception('unexpected arr length: expect 4 but see ${arr.length}');
+    return SmartCropSaliencyResult(
+      centerX: dco_decode_f_64(arr[0]),
+      centerY: dco_decode_f_64(arr[1]),
+      suggestedCrop: dco_decode_smart_crop_rect_dto(arr[2]),
+      score: dco_decode_f_64(arr[3]),
     );
   }
 
@@ -3515,6 +3969,9 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_rotationDeg = sse_decode_u_16(deserializer);
     var var_fitMode = sse_decode_String(deserializer);
     var var_contrast = sse_decode_f_64(deserializer);
+    var var_exposure = sse_decode_f_32(deserializer);
+    var var_saturation = sse_decode_f_32(deserializer);
+    var var_toneMapKnee = sse_decode_f_32(deserializer);
     var var_autoContrast = sse_decode_bool(deserializer);
     var var_algorithm = sse_decode_String(deserializer);
     var var_refreshMode = sse_decode_String(deserializer);
@@ -3532,6 +3989,9 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       rotationDeg: var_rotationDeg,
       fitMode: var_fitMode,
       contrast: var_contrast,
+      exposure: var_exposure,
+      saturation: var_saturation,
+      toneMapKnee: var_toneMapKnee,
       autoContrast: var_autoContrast,
       algorithm: var_algorithm,
       refreshMode: var_refreshMode,
@@ -3638,6 +4098,47 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     return (sse_decode_scripted_upload_request(deserializer));
+  }
+
+  @protected
+  SmartCropEncodedPreviewRequest
+  sse_decode_box_autoadd_smart_crop_encoded_preview_request(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return (sse_decode_smart_crop_encoded_preview_request(deserializer));
+  }
+
+  @protected
+  SmartCropOrientRequest sse_decode_box_autoadd_smart_crop_orient_request(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return (sse_decode_smart_crop_orient_request(deserializer));
+  }
+
+  @protected
+  SmartCropRectDto sse_decode_box_autoadd_smart_crop_rect_dto(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return (sse_decode_smart_crop_rect_dto(deserializer));
+  }
+
+  @protected
+  SmartCropRgbaRequest sse_decode_box_autoadd_smart_crop_rgba_request(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return (sse_decode_smart_crop_rgba_request(deserializer));
+  }
+
+  @protected
+  SmartCropSaliencyRequest sse_decode_box_autoadd_smart_crop_saliency_request(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return (sse_decode_smart_crop_saliency_request(deserializer));
   }
 
   @protected
@@ -3793,6 +4294,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       toneMapKnee: var_toneMapKnee,
       refineDithering: var_refineDithering,
     );
+  }
+
+  @protected
+  double sse_decode_f_32(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return deserializer.buffer.getFloat32();
   }
 
   @protected
@@ -4005,6 +4512,9 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_rotationDeg = sse_decode_u_16(deserializer);
     var var_fitMode = sse_decode_String(deserializer);
     var var_contrast = sse_decode_f_64(deserializer);
+    var var_exposure = sse_decode_f_32(deserializer);
+    var var_saturation = sse_decode_f_32(deserializer);
+    var var_toneMapKnee = sse_decode_f_32(deserializer);
     var var_autoContrast = sse_decode_bool(deserializer);
     var var_algorithm = sse_decode_String(deserializer);
     var var_refreshMode = sse_decode_String(deserializer);
@@ -4022,6 +4532,9 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       rotationDeg: var_rotationDeg,
       fitMode: var_fitMode,
       contrast: var_contrast,
+      exposure: var_exposure,
+      saturation: var_saturation,
+      toneMapKnee: var_toneMapKnee,
       autoContrast: var_autoContrast,
       algorithm: var_algorithm,
       refreshMode: var_refreshMode,
@@ -4286,6 +4799,19 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  SmartCropRectDto? sse_decode_opt_box_autoadd_smart_crop_rect_dto(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    if (sse_decode_bool(deserializer)) {
+      return (sse_decode_box_autoadd_smart_crop_rect_dto(deserializer));
+    } else {
+      return null;
+    }
+  }
+
+  @protected
   int? sse_decode_opt_box_autoadd_u_16(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
 
@@ -4418,6 +4944,10 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_activeHeightMm = sse_decode_u_16(deserializer);
     var var_screenDiagonalTenthsInch = sse_decode_u_16(deserializer);
     var var_displayCount = sse_decode_u_8(deserializer);
+    var var_capacityEstimatorWire = sse_decode_opt_box_autoadd_u_8(
+      deserializer,
+    );
+    var var_powerModeWire = sse_decode_opt_box_autoadd_u_8(deserializer);
     return ProbedDisplayConfig(
       deviceKey: var_deviceKey,
       configReadOk: var_configReadOk,
@@ -4434,6 +4964,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       activeHeightMm: var_activeHeightMm,
       screenDiagonalTenthsInch: var_screenDiagonalTenthsInch,
       displayCount: var_displayCount,
+      capacityEstimatorWire: var_capacityEstimatorWire,
+      powerModeWire: var_powerModeWire,
     );
   }
 
@@ -4459,6 +4991,199 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       colorSchemeWire: var_colorSchemeWire,
       canonicalPixels: var_canonicalPixels,
       refreshMode: var_refreshMode,
+    );
+  }
+
+  @protected
+  SmartCropEncodedPreviewRequest sse_decode_smart_crop_encoded_preview_request(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_generation = sse_decode_u_64(deserializer);
+    var var_bytes = sse_decode_list_prim_u_8_strict(deserializer);
+    var var_targetWidth = sse_decode_u_16(deserializer);
+    var var_targetHeight = sse_decode_u_16(deserializer);
+    var var_colorSchemeWire = sse_decode_u_8(deserializer);
+    var var_paletteName = sse_decode_opt_String(deserializer);
+    var var_algorithm = sse_decode_String(deserializer);
+    var var_deviceRotationDeg = sse_decode_u_16(deserializer);
+    var var_userRotationDeg = sse_decode_f_64(deserializer);
+    var var_flipHorizontal = sse_decode_bool(deserializer);
+    var var_flipVertical = sse_decode_bool(deserializer);
+    var var_fitMode = sse_decode_String(deserializer);
+    var var_aspectPreset = sse_decode_String(deserializer);
+    var var_manualCrop = sse_decode_opt_box_autoadd_smart_crop_rect_dto(
+      deserializer,
+    );
+    var var_saliencyFraming = sse_decode_bool(deserializer);
+    var var_contrast = sse_decode_f_64(deserializer);
+    var var_exposure = sse_decode_f_64(deserializer);
+    var var_saturation = sse_decode_f_64(deserializer);
+    var var_autoContrast = sse_decode_bool(deserializer);
+    var var_toneMapKnee = sse_decode_opt_box_autoadd_f_64(deserializer);
+    var var_refineDithering = sse_decode_opt_box_autoadd_bool(deserializer);
+    return SmartCropEncodedPreviewRequest(
+      generation: var_generation,
+      bytes: var_bytes,
+      targetWidth: var_targetWidth,
+      targetHeight: var_targetHeight,
+      colorSchemeWire: var_colorSchemeWire,
+      paletteName: var_paletteName,
+      algorithm: var_algorithm,
+      deviceRotationDeg: var_deviceRotationDeg,
+      userRotationDeg: var_userRotationDeg,
+      flipHorizontal: var_flipHorizontal,
+      flipVertical: var_flipVertical,
+      fitMode: var_fitMode,
+      aspectPreset: var_aspectPreset,
+      manualCrop: var_manualCrop,
+      saliencyFraming: var_saliencyFraming,
+      contrast: var_contrast,
+      exposure: var_exposure,
+      saturation: var_saturation,
+      autoContrast: var_autoContrast,
+      toneMapKnee: var_toneMapKnee,
+      refineDithering: var_refineDithering,
+    );
+  }
+
+  @protected
+  SmartCropOrientRequest sse_decode_smart_crop_orient_request(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_srcWidth = sse_decode_u_32(deserializer);
+    var var_srcHeight = sse_decode_u_32(deserializer);
+    var var_srcRgba = sse_decode_list_prim_u_8_strict(deserializer);
+    var var_exifOrientation = sse_decode_u_8(deserializer);
+    var var_deviceRotationDeg = sse_decode_u_16(deserializer);
+    var var_flipHorizontal = sse_decode_bool(deserializer);
+    var var_flipVertical = sse_decode_bool(deserializer);
+    var var_userRotationDeg = sse_decode_f_64(deserializer);
+    var var_backgroundR = sse_decode_u_8(deserializer);
+    var var_backgroundG = sse_decode_u_8(deserializer);
+    var var_backgroundB = sse_decode_u_8(deserializer);
+    return SmartCropOrientRequest(
+      srcWidth: var_srcWidth,
+      srcHeight: var_srcHeight,
+      srcRgba: var_srcRgba,
+      exifOrientation: var_exifOrientation,
+      deviceRotationDeg: var_deviceRotationDeg,
+      flipHorizontal: var_flipHorizontal,
+      flipVertical: var_flipVertical,
+      userRotationDeg: var_userRotationDeg,
+      backgroundR: var_backgroundR,
+      backgroundG: var_backgroundG,
+      backgroundB: var_backgroundB,
+    );
+  }
+
+  @protected
+  SmartCropRectDto sse_decode_smart_crop_rect_dto(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_x = sse_decode_f_64(deserializer);
+    var var_y = sse_decode_f_64(deserializer);
+    var var_width = sse_decode_f_64(deserializer);
+    var var_height = sse_decode_f_64(deserializer);
+    return SmartCropRectDto(
+      x: var_x,
+      y: var_y,
+      width: var_width,
+      height: var_height,
+    );
+  }
+
+  @protected
+  SmartCropRgbaRequest sse_decode_smart_crop_rgba_request(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_srcWidth = sse_decode_u_32(deserializer);
+    var var_srcHeight = sse_decode_u_32(deserializer);
+    var var_srcRgba = sse_decode_list_prim_u_8_strict(deserializer);
+    var var_targetWidth = sse_decode_u_16(deserializer);
+    var var_targetHeight = sse_decode_u_16(deserializer);
+    var var_deviceRotationDeg = sse_decode_u_16(deserializer);
+    var var_userRotationDeg = sse_decode_f_64(deserializer);
+    var var_flipHorizontal = sse_decode_bool(deserializer);
+    var var_flipVertical = sse_decode_bool(deserializer);
+    var var_fitMode = sse_decode_String(deserializer);
+    var var_aspectPreset = sse_decode_String(deserializer);
+    var var_manualCrop = sse_decode_opt_box_autoadd_smart_crop_rect_dto(
+      deserializer,
+    );
+    var var_saliencyFraming = sse_decode_bool(deserializer);
+    var var_backgroundR = sse_decode_u_8(deserializer);
+    var var_backgroundG = sse_decode_u_8(deserializer);
+    var var_backgroundB = sse_decode_u_8(deserializer);
+    return SmartCropRgbaRequest(
+      srcWidth: var_srcWidth,
+      srcHeight: var_srcHeight,
+      srcRgba: var_srcRgba,
+      targetWidth: var_targetWidth,
+      targetHeight: var_targetHeight,
+      deviceRotationDeg: var_deviceRotationDeg,
+      userRotationDeg: var_userRotationDeg,
+      flipHorizontal: var_flipHorizontal,
+      flipVertical: var_flipVertical,
+      fitMode: var_fitMode,
+      aspectPreset: var_aspectPreset,
+      manualCrop: var_manualCrop,
+      saliencyFraming: var_saliencyFraming,
+      backgroundR: var_backgroundR,
+      backgroundG: var_backgroundG,
+      backgroundB: var_backgroundB,
+    );
+  }
+
+  @protected
+  SmartCropRgbaResult sse_decode_smart_crop_rgba_result(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_width = sse_decode_u_32(deserializer);
+    var var_height = sse_decode_u_32(deserializer);
+    var var_rgba = sse_decode_list_prim_u_8_strict(deserializer);
+    return SmartCropRgbaResult(
+      width: var_width,
+      height: var_height,
+      rgba: var_rgba,
+    );
+  }
+
+  @protected
+  SmartCropSaliencyRequest sse_decode_smart_crop_saliency_request(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_width = sse_decode_u_32(deserializer);
+    var var_height = sse_decode_u_32(deserializer);
+    var var_rgba = sse_decode_list_prim_u_8_strict(deserializer);
+    var var_targetAspectRatio = sse_decode_f_64(deserializer);
+    return SmartCropSaliencyRequest(
+      width: var_width,
+      height: var_height,
+      rgba: var_rgba,
+      targetAspectRatio: var_targetAspectRatio,
+    );
+  }
+
+  @protected
+  SmartCropSaliencyResult sse_decode_smart_crop_saliency_result(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_centerX = sse_decode_f_64(deserializer);
+    var var_centerY = sse_decode_f_64(deserializer);
+    var var_suggestedCrop = sse_decode_smart_crop_rect_dto(deserializer);
+    var var_score = sse_decode_f_64(deserializer);
+    return SmartCropSaliencyResult(
+      centerX: var_centerX,
+      centerY: var_centerY,
+      suggestedCrop: var_suggestedCrop,
+      score: var_score,
     );
   }
 
@@ -4866,6 +5591,9 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_u_16(self.rotationDeg, serializer);
     sse_encode_String(self.fitMode, serializer);
     sse_encode_f_64(self.contrast, serializer);
+    sse_encode_f_32(self.exposure, serializer);
+    sse_encode_f_32(self.saturation, serializer);
+    sse_encode_f_32(self.toneMapKnee, serializer);
     sse_encode_bool(self.autoContrast, serializer);
     sse_encode_String(self.algorithm, serializer);
     sse_encode_String(self.refreshMode, serializer);
@@ -4983,6 +5711,51 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  void sse_encode_box_autoadd_smart_crop_encoded_preview_request(
+    SmartCropEncodedPreviewRequest self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_smart_crop_encoded_preview_request(self, serializer);
+  }
+
+  @protected
+  void sse_encode_box_autoadd_smart_crop_orient_request(
+    SmartCropOrientRequest self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_smart_crop_orient_request(self, serializer);
+  }
+
+  @protected
+  void sse_encode_box_autoadd_smart_crop_rect_dto(
+    SmartCropRectDto self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_smart_crop_rect_dto(self, serializer);
+  }
+
+  @protected
+  void sse_encode_box_autoadd_smart_crop_rgba_request(
+    SmartCropRgbaRequest self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_smart_crop_rgba_request(self, serializer);
+  }
+
+  @protected
+  void sse_encode_box_autoadd_smart_crop_saliency_request(
+    SmartCropSaliencyRequest self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_smart_crop_saliency_request(self, serializer);
+  }
+
+  @protected
   void sse_encode_box_autoadd_u_16(int self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_u_16(self, serializer);
@@ -5089,6 +5862,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_bool(self.autoContrast, serializer);
     sse_encode_opt_box_autoadd_f_64(self.toneMapKnee, serializer);
     sse_encode_opt_box_autoadd_bool(self.refineDithering, serializer);
+  }
+
+  @protected
+  void sse_encode_f_32(double self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    serializer.buffer.putFloat32(self);
   }
 
   @protected
@@ -5246,6 +6025,9 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_u_16(self.rotationDeg, serializer);
     sse_encode_String(self.fitMode, serializer);
     sse_encode_f_64(self.contrast, serializer);
+    sse_encode_f_32(self.exposure, serializer);
+    sse_encode_f_32(self.saturation, serializer);
+    sse_encode_f_32(self.toneMapKnee, serializer);
     sse_encode_bool(self.autoContrast, serializer);
     sse_encode_String(self.algorithm, serializer);
     sse_encode_String(self.refreshMode, serializer);
@@ -5494,6 +6276,19 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  void sse_encode_opt_box_autoadd_smart_crop_rect_dto(
+    SmartCropRectDto? self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    sse_encode_bool(self != null, serializer);
+    if (self != null) {
+      sse_encode_box_autoadd_smart_crop_rect_dto(self, serializer);
+    }
+  }
+
+  @protected
   void sse_encode_opt_box_autoadd_u_16(int? self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
 
@@ -5605,6 +6400,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_u_16(self.activeHeightMm, serializer);
     sse_encode_u_16(self.screenDiagonalTenthsInch, serializer);
     sse_encode_u_8(self.displayCount, serializer);
+    sse_encode_opt_box_autoadd_u_8(self.capacityEstimatorWire, serializer);
+    sse_encode_opt_box_autoadd_u_8(self.powerModeWire, serializer);
   }
 
   @protected
@@ -5621,6 +6418,125 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_u_8(self.colorSchemeWire, serializer);
     sse_encode_list_prim_u_8_strict(self.canonicalPixels, serializer);
     sse_encode_String(self.refreshMode, serializer);
+  }
+
+  @protected
+  void sse_encode_smart_crop_encoded_preview_request(
+    SmartCropEncodedPreviewRequest self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_u_64(self.generation, serializer);
+    sse_encode_list_prim_u_8_strict(self.bytes, serializer);
+    sse_encode_u_16(self.targetWidth, serializer);
+    sse_encode_u_16(self.targetHeight, serializer);
+    sse_encode_u_8(self.colorSchemeWire, serializer);
+    sse_encode_opt_String(self.paletteName, serializer);
+    sse_encode_String(self.algorithm, serializer);
+    sse_encode_u_16(self.deviceRotationDeg, serializer);
+    sse_encode_f_64(self.userRotationDeg, serializer);
+    sse_encode_bool(self.flipHorizontal, serializer);
+    sse_encode_bool(self.flipVertical, serializer);
+    sse_encode_String(self.fitMode, serializer);
+    sse_encode_String(self.aspectPreset, serializer);
+    sse_encode_opt_box_autoadd_smart_crop_rect_dto(self.manualCrop, serializer);
+    sse_encode_bool(self.saliencyFraming, serializer);
+    sse_encode_f_64(self.contrast, serializer);
+    sse_encode_f_64(self.exposure, serializer);
+    sse_encode_f_64(self.saturation, serializer);
+    sse_encode_bool(self.autoContrast, serializer);
+    sse_encode_opt_box_autoadd_f_64(self.toneMapKnee, serializer);
+    sse_encode_opt_box_autoadd_bool(self.refineDithering, serializer);
+  }
+
+  @protected
+  void sse_encode_smart_crop_orient_request(
+    SmartCropOrientRequest self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_u_32(self.srcWidth, serializer);
+    sse_encode_u_32(self.srcHeight, serializer);
+    sse_encode_list_prim_u_8_strict(self.srcRgba, serializer);
+    sse_encode_u_8(self.exifOrientation, serializer);
+    sse_encode_u_16(self.deviceRotationDeg, serializer);
+    sse_encode_bool(self.flipHorizontal, serializer);
+    sse_encode_bool(self.flipVertical, serializer);
+    sse_encode_f_64(self.userRotationDeg, serializer);
+    sse_encode_u_8(self.backgroundR, serializer);
+    sse_encode_u_8(self.backgroundG, serializer);
+    sse_encode_u_8(self.backgroundB, serializer);
+  }
+
+  @protected
+  void sse_encode_smart_crop_rect_dto(
+    SmartCropRectDto self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_f_64(self.x, serializer);
+    sse_encode_f_64(self.y, serializer);
+    sse_encode_f_64(self.width, serializer);
+    sse_encode_f_64(self.height, serializer);
+  }
+
+  @protected
+  void sse_encode_smart_crop_rgba_request(
+    SmartCropRgbaRequest self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_u_32(self.srcWidth, serializer);
+    sse_encode_u_32(self.srcHeight, serializer);
+    sse_encode_list_prim_u_8_strict(self.srcRgba, serializer);
+    sse_encode_u_16(self.targetWidth, serializer);
+    sse_encode_u_16(self.targetHeight, serializer);
+    sse_encode_u_16(self.deviceRotationDeg, serializer);
+    sse_encode_f_64(self.userRotationDeg, serializer);
+    sse_encode_bool(self.flipHorizontal, serializer);
+    sse_encode_bool(self.flipVertical, serializer);
+    sse_encode_String(self.fitMode, serializer);
+    sse_encode_String(self.aspectPreset, serializer);
+    sse_encode_opt_box_autoadd_smart_crop_rect_dto(self.manualCrop, serializer);
+    sse_encode_bool(self.saliencyFraming, serializer);
+    sse_encode_u_8(self.backgroundR, serializer);
+    sse_encode_u_8(self.backgroundG, serializer);
+    sse_encode_u_8(self.backgroundB, serializer);
+  }
+
+  @protected
+  void sse_encode_smart_crop_rgba_result(
+    SmartCropRgbaResult self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_u_32(self.width, serializer);
+    sse_encode_u_32(self.height, serializer);
+    sse_encode_list_prim_u_8_strict(self.rgba, serializer);
+  }
+
+  @protected
+  void sse_encode_smart_crop_saliency_request(
+    SmartCropSaliencyRequest self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_u_32(self.width, serializer);
+    sse_encode_u_32(self.height, serializer);
+    sse_encode_list_prim_u_8_strict(self.rgba, serializer);
+    sse_encode_f_64(self.targetAspectRatio, serializer);
+  }
+
+  @protected
+  void sse_encode_smart_crop_saliency_result(
+    SmartCropSaliencyResult self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_f_64(self.centerX, serializer);
+    sse_encode_f_64(self.centerY, serializer);
+    sse_encode_smart_crop_rect_dto(self.suggestedCrop, serializer);
+    sse_encode_f_64(self.score, serializer);
   }
 
   @protected

@@ -768,6 +768,10 @@ pub struct ConfigDeviceMetadata {
     pub active_height_mm: u16,
     pub screen_diagonal_tenths_inch: u16,
     pub display_count: u8,
+    #[serde(default)]
+    pub capacity_estimator_wire: Option<u8>,
+    #[serde(default)]
+    pub power_mode_wire: Option<u8>,
 }
 
 /// Serializable subset of [`DeviceSnapshot`] persisted across process restarts

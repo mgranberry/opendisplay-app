@@ -234,8 +234,29 @@ pub fn analyze_saliency_rgb(
     target_width: u16,
     target_height: u16,
 ) -> Result<SaliencyFocus, PhotoError> {
-    if src_width == 0 || src_height == 0 || target_width == 0 || target_height == 0 {
+    if target_width == 0 || target_height == 0 {
         return Err(PhotoError::ZeroDimension);
+    }
+    let target_ratio = f64::from(target_width) / f64::from(target_height);
+    analyze_saliency_ratio_rgb(src_width, src_height, rgb, target_ratio)
+}
+
+/// Analyze an RGB24 image for visual saliency and return the highest-saliency
+/// crop window matching an arbitrary positive finite `target_ratio` (`width / height`).
+pub fn analyze_saliency_ratio_rgb(
+    src_width: u32,
+    src_height: u32,
+    rgb: &[u8],
+    target_ratio: f64,
+) -> Result<SaliencyFocus, PhotoError> {
+    if src_width == 0 || src_height == 0 {
+        return Err(PhotoError::ZeroDimension);
+    }
+    if !target_ratio.is_finite() || target_ratio <= 0.0 {
+        return Err(PhotoError::InvalidSetting {
+            name: "target_ratio",
+            reason: "must be finite and positive",
+        });
     }
     let expected = (src_width as usize)
         .checked_mul(src_height as usize)
@@ -248,7 +269,6 @@ pub fn analyze_saliency_rgb(
         });
     }
 
-    let target_ratio = f64::from(target_width) / f64::from(target_height);
     let (norm_crop_w, norm_crop_h) = cover_crop_fraction(src_width, src_height, target_ratio);
 
     // Downsample to a compact analysis grid (<= 64x64) for fast O(1) memory and
@@ -598,7 +618,105 @@ pub fn dither_smart_crop_bytes(
     Ok((norm, rendered))
 }
 
-fn cover_crop_fraction(src_w: u32, src_h: u32, target_ratio: f64) -> (f64, f64) {
+/// Apply EXIF orientation (`1..=8`) to RGB24 pixels.
+pub fn apply_exif_orientation_rgb(
+    src_width: u32,
+    src_height: u32,
+    rgb: &[u8],
+    exif_orientation: u8,
+) -> Result<(u32, u32, Vec<u8>), PhotoError> {
+    if src_width == 0 || src_height == 0 {
+        return Err(PhotoError::ZeroDimension);
+    }
+    let expected = (src_width as usize)
+        .checked_mul(src_height as usize)
+        .and_then(|n| n.checked_mul(3))
+        .ok_or(PhotoError::DimensionOverflow)?;
+    if rgb.len() != expected {
+        return Err(PhotoError::InvalidRgbLength {
+            expected,
+            actual: rgb.len(),
+        });
+    }
+    Ok(match exif_orientation {
+        2 => (
+            src_width,
+            src_height,
+            flip_rgb(src_width, src_height, rgb, true, false),
+        ),
+        3 => rotate_90_steps(src_width, src_height, rgb, Rotation::Deg180),
+        4 => (
+            src_width,
+            src_height,
+            flip_rgb(src_width, src_height, rgb, false, true),
+        ),
+        5 => {
+            let (rw, rh, rbuf) = rotate_90_steps(src_width, src_height, rgb, Rotation::Deg90);
+            (rw, rh, flip_rgb(rw, rh, &rbuf, true, false))
+        }
+        6 => rotate_90_steps(src_width, src_height, rgb, Rotation::Deg90),
+        7 => {
+            let (rw, rh, rbuf) = rotate_90_steps(src_width, src_height, rgb, Rotation::Deg270);
+            (rw, rh, flip_rgb(rw, rh, &rbuf, true, false))
+        }
+        8 => rotate_90_steps(src_width, src_height, rgb, Rotation::Deg270),
+        _ => (src_width, src_height, rgb.to_vec()),
+    })
+}
+
+/// Apply EXIF orientation (`1..=8`), device 90-degree rotation, flip H/V, and
+/// arbitrary radial user rotation (`-180.0..=180.0` deg CW) to RGB24 pixels,
+/// producing the oriented source canvas on which normalized [`CropRect`] values
+/// operate (`OD-56`).
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_oriented_rgb(
+    src_width: u32,
+    src_height: u32,
+    rgb: &[u8],
+    exif_orientation: u8,
+    device_rotation: Rotation,
+    flip_horizontal: bool,
+    flip_vertical: bool,
+    user_rotation_deg: f64,
+    background_rgb: [u8; 3],
+) -> Result<(u32, u32, Vec<u8>), PhotoError> {
+    if !user_rotation_deg.is_finite() || !(-180.0..=180.0).contains(&user_rotation_deg) {
+        return Err(PhotoError::InvalidSetting {
+            name: "user_rotation_deg",
+            reason: "must be finite and within -180.0..=180.0 degrees",
+        });
+    }
+    let (mut cur_w, mut cur_h, mut buf) =
+        apply_exif_orientation_rgb(src_width, src_height, rgb, exif_orientation)?;
+
+    if device_rotation != Rotation::Deg0 {
+        let (rw, rh, rbuf) = rotate_90_steps(cur_w, cur_h, &buf, device_rotation);
+        cur_w = rw;
+        cur_h = rh;
+        buf = rbuf;
+    }
+
+    if flip_horizontal || flip_vertical {
+        buf = flip_rgb(cur_w, cur_h, &buf, flip_horizontal, flip_vertical);
+    }
+
+    if user_rotation_deg.abs() > 1e-6 {
+        let (rw, rh, rbuf) =
+            rotate_arbitrary_rgb(cur_w, cur_h, &buf, user_rotation_deg, background_rgb);
+        cur_w = rw;
+        cur_h = rh;
+        buf = rbuf;
+    }
+
+    Ok((cur_w, cur_h, buf))
+}
+
+/// Compute the Cover-mode normalized crop width/height fraction `(w, h)` in
+/// `(0.0, 1.0]` for a `src_w × src_h` source targeting `target_ratio` (`w / h`).
+pub fn cover_crop_fraction(src_w: u32, src_h: u32, target_ratio: f64) -> (f64, f64) {
+    if src_w == 0 || src_h == 0 || !target_ratio.is_finite() || target_ratio <= 0.0 {
+        return (1.0, 1.0);
+    }
     let src_ratio = src_w as f64 / src_h as f64;
     if src_ratio > target_ratio {
         ((target_ratio / src_ratio).clamp(1e-4, 1.0), 1.0)

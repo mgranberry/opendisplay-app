@@ -134,6 +134,28 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  SmartCropEncodedPreviewRequest
+  dco_decode_box_autoadd_smart_crop_encoded_preview_request(dynamic raw);
+
+  @protected
+  SmartCropOrientRequest dco_decode_box_autoadd_smart_crop_orient_request(
+    dynamic raw,
+  );
+
+  @protected
+  SmartCropRectDto dco_decode_box_autoadd_smart_crop_rect_dto(dynamic raw);
+
+  @protected
+  SmartCropRgbaRequest dco_decode_box_autoadd_smart_crop_rgba_request(
+    dynamic raw,
+  );
+
+  @protected
+  SmartCropSaliencyRequest dco_decode_box_autoadd_smart_crop_saliency_request(
+    dynamic raw,
+  );
+
+  @protected
   int dco_decode_box_autoadd_u_16(dynamic raw);
 
   @protected
@@ -159,6 +181,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   EncodedPreviewRequest dco_decode_encoded_preview_request(dynamic raw);
+
+  @protected
+  double dco_decode_f_32(dynamic raw);
 
   @protected
   double dco_decode_f_64(dynamic raw);
@@ -269,6 +294,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  SmartCropRectDto? dco_decode_opt_box_autoadd_smart_crop_rect_dto(dynamic raw);
+
+  @protected
   int? dco_decode_opt_box_autoadd_u_16(dynamic raw);
 
   @protected
@@ -294,6 +322,29 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   ScriptedUploadRequest dco_decode_scripted_upload_request(dynamic raw);
+
+  @protected
+  SmartCropEncodedPreviewRequest dco_decode_smart_crop_encoded_preview_request(
+    dynamic raw,
+  );
+
+  @protected
+  SmartCropOrientRequest dco_decode_smart_crop_orient_request(dynamic raw);
+
+  @protected
+  SmartCropRectDto dco_decode_smart_crop_rect_dto(dynamic raw);
+
+  @protected
+  SmartCropRgbaRequest dco_decode_smart_crop_rgba_request(dynamic raw);
+
+  @protected
+  SmartCropRgbaResult dco_decode_smart_crop_rgba_result(dynamic raw);
+
+  @protected
+  SmartCropSaliencyRequest dco_decode_smart_crop_saliency_request(dynamic raw);
+
+  @protected
+  SmartCropSaliencyResult dco_decode_smart_crop_saliency_result(dynamic raw);
 
   @protected
   TargetLeaseGrant dco_decode_target_lease_grant(dynamic raw);
@@ -451,6 +502,32 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  SmartCropEncodedPreviewRequest
+  sse_decode_box_autoadd_smart_crop_encoded_preview_request(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  SmartCropOrientRequest sse_decode_box_autoadd_smart_crop_orient_request(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  SmartCropRectDto sse_decode_box_autoadd_smart_crop_rect_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  SmartCropRgbaRequest sse_decode_box_autoadd_smart_crop_rgba_request(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  SmartCropSaliencyRequest sse_decode_box_autoadd_smart_crop_saliency_request(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   int sse_decode_box_autoadd_u_16(SseDeserializer deserializer);
 
   @protected
@@ -480,6 +557,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   EncodedPreviewRequest sse_decode_encoded_preview_request(
     SseDeserializer deserializer,
   );
+
+  @protected
+  double sse_decode_f_32(SseDeserializer deserializer);
 
   @protected
   double sse_decode_f_64(SseDeserializer deserializer);
@@ -616,6 +696,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  SmartCropRectDto? sse_decode_opt_box_autoadd_smart_crop_rect_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   int? sse_decode_opt_box_autoadd_u_16(SseDeserializer deserializer);
 
   @protected
@@ -643,6 +728,39 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   ScriptedUploadRequest sse_decode_scripted_upload_request(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  SmartCropEncodedPreviewRequest sse_decode_smart_crop_encoded_preview_request(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  SmartCropOrientRequest sse_decode_smart_crop_orient_request(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  SmartCropRectDto sse_decode_smart_crop_rect_dto(SseDeserializer deserializer);
+
+  @protected
+  SmartCropRgbaRequest sse_decode_smart_crop_rgba_request(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  SmartCropRgbaResult sse_decode_smart_crop_rgba_result(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  SmartCropSaliencyRequest sse_decode_smart_crop_saliency_request(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  SmartCropSaliencyResult sse_decode_smart_crop_saliency_result(
     SseDeserializer deserializer,
   );
 
@@ -835,6 +953,36 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_box_autoadd_smart_crop_encoded_preview_request(
+    SmartCropEncodedPreviewRequest self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_smart_crop_orient_request(
+    SmartCropOrientRequest self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_smart_crop_rect_dto(
+    SmartCropRectDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_smart_crop_rgba_request(
+    SmartCropRgbaRequest self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_smart_crop_saliency_request(
+    SmartCropSaliencyRequest self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_box_autoadd_u_16(int self, SseSerializer serializer);
 
   @protected
@@ -875,6 +1023,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
     EncodedPreviewRequest self,
     SseSerializer serializer,
   );
+
+  @protected
+  void sse_encode_f_32(double self, SseSerializer serializer);
 
   @protected
   void sse_encode_f_64(double self, SseSerializer serializer);
@@ -1045,6 +1196,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_opt_box_autoadd_smart_crop_rect_dto(
+    SmartCropRectDto? self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_opt_box_autoadd_u_16(int? self, SseSerializer serializer);
 
   @protected
@@ -1083,6 +1240,48 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_scripted_upload_request(
     ScriptedUploadRequest self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_smart_crop_encoded_preview_request(
+    SmartCropEncodedPreviewRequest self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_smart_crop_orient_request(
+    SmartCropOrientRequest self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_smart_crop_rect_dto(
+    SmartCropRectDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_smart_crop_rgba_request(
+    SmartCropRgbaRequest self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_smart_crop_rgba_result(
+    SmartCropRgbaResult self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_smart_crop_saliency_request(
+    SmartCropSaliencyRequest self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_smart_crop_saliency_result(
+    SmartCropSaliencyResult self,
     SseSerializer serializer,
   );
 

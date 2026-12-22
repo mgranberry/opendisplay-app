@@ -12,10 +12,12 @@ use od_proto::crypto::{CRYPTO_KEY_LEN, CRYPTO_NONCE_LEN, CRYPTO_TAG_LEN};
 
 use super::{KeyKind, KeyMaterial, KeySlot, VaultError};
 
-const BLOB_FORMAT_PLAINTEXT: u8 = 0x00;
+pub(crate) const BLOB_FORMAT_PLAINTEXT: u8 = 0x00;
 const BLOB_FORMAT_AEAD_CCM_V1: u8 = 0x01;
 const AEAD_BLOB_LEN: usize = 1 + CRYPTO_NONCE_LEN + CRYPTO_KEY_LEN + CRYPTO_TAG_LEN;
 const PLAINTEXT_BLOB_LEN: usize = 1 + CRYPTO_KEY_LEN;
+#[cfg(not(target_arch = "wasm32"))]
+const LOCAL_MASTER_KEY_FILE_LEN: usize = 32;
 
 /// Wraps and unwraps key material stored in SQLite.
 pub trait KeyProtector: Send + Sync {
@@ -190,4 +192,97 @@ impl KeyProtector for AeadKeyProtector {
         .map_err(|_| VaultError::KeyProtection("AEAD authentication failed".into()))?;
         Ok(KeyMaterial::from_bytes(buf))
     }
+}
+
+/// Computes the sibling master-key file path (`<vault_path>.key`).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn local_master_key_path(vault_path: &std::path::Path) -> std::path::PathBuf {
+    let mut os = vault_path.as_os_str().to_os_string();
+    os.push(".key");
+    std::path::PathBuf::from(os)
+}
+
+/// Loads (or atomically creates with `0600` permissions on Unix) the 32-byte
+/// device-local master key file `<vault_path>.key` and derives the 16-byte
+/// AES-128 key for [`AeadKeyProtector`].
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn load_or_create_local_master_key(
+    vault_path: &std::path::Path,
+) -> Result<AeadKeyProtector, VaultError> {
+    use od_crypto_rust::RandomSource;
+    use sha2::{Digest, Sha256};
+    use std::io::Write as _;
+
+    let key_path = local_master_key_path(vault_path);
+    let mut raw_key = [0u8; LOCAL_MASTER_KEY_FILE_LEN];
+
+    match std::fs::read(&key_path) {
+        Ok(mut bytes) => {
+            if bytes.len() != LOCAL_MASTER_KEY_FILE_LEN {
+                let actual = bytes.len();
+                bytes.fill(0);
+                return Err(VaultError::KeyProtection(format!(
+                    "invalid master key file length {actual} (expected {LOCAL_MASTER_KEY_FILE_LEN})"
+                )));
+            }
+            raw_key.copy_from_slice(&bytes);
+            bytes.fill(0);
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(parent) = key_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| VaultError::Io(format!("create vault key dir: {e}")))?;
+            }
+            let mut rng = crate::sec2_client::OsRandomSource;
+            rng.fill_random(&mut raw_key).map_err(|e| {
+                VaultError::KeyProtection(format!("master key generation failed: {e}"))
+            })?;
+
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let mut tmp_os = key_path.as_os_str().to_os_string();
+            tmp_os.push(format!(".tmp.{}.{nanos}", std::process::id()));
+            let tmp_path = std::path::PathBuf::from(tmp_os);
+
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                opts.mode(0o600);
+            }
+            let write_res = (|| -> Result<(), std::io::Error> {
+                let mut file = opts.open(&tmp_path)?;
+                file.write_all(&raw_key)?;
+                file.sync_all()?;
+                Ok(())
+            })();
+            if let Err(e) = write_res {
+                let _ = std::fs::remove_file(&tmp_path);
+                raw_key.fill(0);
+                return Err(VaultError::Io(format!("write vault master key: {e}")));
+            }
+            if let Err(e) = std::fs::rename(&tmp_path, &key_path) {
+                let _ = std::fs::remove_file(&tmp_path);
+                raw_key.fill(0);
+                return Err(VaultError::Io(format!("commit vault master key: {e}")));
+            }
+        }
+        Err(e) => {
+            return Err(VaultError::Io(format!("read vault master key: {e}")));
+        }
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"od-vault-master-v1:");
+    hasher.update(raw_key);
+    raw_key.fill(0);
+    let mut digest = hasher.finalize();
+    let mut derived = [0u8; CRYPTO_KEY_LEN];
+    derived.copy_from_slice(&digest[..CRYPTO_KEY_LEN]);
+    digest.fill(0);
+    let protector = AeadKeyProtector::new(derived);
+    derived.fill(0);
+    Ok(protector)
 }

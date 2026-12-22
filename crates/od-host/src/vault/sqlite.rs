@@ -12,7 +12,9 @@ use crate::coordinator::identity::HardwareKey;
 use crate::coordinator::ports::{RecoveryObligation, RecoveryRecord, Storage, StorageKey};
 use crate::coordinator::types::{CachedTagSnapshot, DeviceId, JobId, RouteId, RouteKind};
 
-use super::protector::{KeyProtector, PlaintextKeyProtector};
+use super::protector::{
+    load_or_create_local_master_key, KeyProtector, PlaintextKeyProtector, BLOB_FORMAT_PLAINTEXT,
+};
 use super::{
     AuthProtocol, CachedDeviceConfig, ClaimState, DeviceAlias, DeviceRecord, DeviceVaultSummary,
     KeyKind, KeyMaterial, KeySlot, KeySlotSummary, VaultError,
@@ -94,6 +96,82 @@ impl fmt::Debug for DeviceVault {
 }
 
 impl DeviceVault {
+    /// Opens (or creates) a SQLite vault at `path` protected by
+    /// [`super::AeadKeyProtector`] backed by a `0600` (Unix) 32-byte
+    /// device-local master key file `<path>.key`.
+    ///
+    /// Any legacy plaintext rows (`0x00` blob format) already present in
+    /// `device_keys` are transparently migrated in-place to AEAD and the
+    /// database is checkpointed/vacuumed so no plaintext key bytes remain on
+    /// disk.
+    pub fn open_protected(path: impl AsRef<Path>) -> Result<Self, VaultError> {
+        let path = path.as_ref();
+        let protector = load_or_create_local_master_key(path)?;
+        let mut vault = Self::open_with_protector(path, Arc::new(protector))?;
+        let _ = vault.migrate_plaintext_keys()?;
+        Ok(vault)
+    }
+
+    /// Re-encrypts any legacy plaintext rows in `device_keys` using the active
+    /// [`KeyProtector`], preserving key bytes, generation, and timestamps
+    /// verbatim. When one or more rows are migrated, checkpoints WAL and runs
+    /// `VACUUM` so raw SQLite pages no longer retain plaintext key material.
+    pub fn migrate_plaintext_keys(&mut self) -> Result<usize, VaultError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_err)?;
+        let legacy_rows: Vec<(String, i64, String, Vec<u8>)> = {
+            let mut stmt = tx
+                .prepare("SELECT hardware_key, slot, key_kind, key_blob FROM device_keys")
+                .map_err(sql_err)?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, Vec<u8>>(3)?,
+                    ))
+                })
+                .map_err(sql_err)?;
+            let mut out = Vec::new();
+            for row in rows {
+                let item = row.map_err(sql_err)?;
+                if item.3.first() == Some(&BLOB_FORMAT_PLAINTEXT) {
+                    out.push(item);
+                }
+            }
+            out
+        };
+
+        let mut migrated = 0usize;
+        for (hw, slot_i, kind_str, blob) in legacy_rows {
+            let slot_u8 = u8::try_from(slot_i)
+                .map_err(|_| VaultError::Sql(format!("invalid slot {slot_i}")))?;
+            let slot = KeySlot(slot_u8);
+            let kind = KeyKind::parse(&kind_str)
+                .ok_or_else(|| VaultError::Sql(format!("unknown key_kind '{kind_str}'")))?;
+            let plaintext = PlaintextKeyProtector.unwrap(&hw, slot, kind, &blob)?;
+            let wrapped = self.protector.wrap(&hw, slot, kind, &plaintext)?;
+            drop(plaintext);
+            tx.execute(
+                "UPDATE device_keys SET key_blob = ?1 WHERE hardware_key = ?2 AND slot = ?3",
+                params![wrapped, hw, slot_i],
+            )
+            .map_err(sql_err)?;
+            migrated += 1;
+        }
+        tx.commit().map_err(sql_err)?;
+
+        if migrated > 0 {
+            let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+            self.conn.execute_batch("VACUUM;").map_err(sql_err)?;
+            let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        }
+        Ok(migrated)
+    }
+
     /// Opens (or creates) a SQLite vault at `path` using [`PlaintextKeyProtector`].
     pub fn open(path: impl AsRef<Path>) -> Result<Self, VaultError> {
         Self::open_with_protector(path, Arc::new(PlaintextKeyProtector))
@@ -902,6 +980,13 @@ impl SharedDeviceVault {
         Self {
             inner: Arc::new(Mutex::new(vault)),
         }
+    }
+
+    /// Opens (or creates) an AEAD-protected SQLite vault at `path` backed by a
+    /// `0600` (Unix) 32-byte device-local master key file `<path>.key`,
+    /// transparently migrating any legacy plaintext key rows to AEAD.
+    pub fn open_protected(path: impl AsRef<Path>) -> Result<Self, VaultError> {
+        Ok(Self::new(DeviceVault::open_protected(path)?))
     }
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self, VaultError> {

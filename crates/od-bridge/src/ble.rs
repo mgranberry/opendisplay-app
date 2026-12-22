@@ -160,6 +160,9 @@ pub struct BleUploadSessionRequest {
     pub rotation_deg: u16,
     pub fit_mode: String,
     pub contrast: f64,
+    pub exposure: f32,
+    pub saturation: f32,
+    pub tone_map_knee: f32,
     pub auto_contrast: bool,
     pub algorithm: String,
     pub refresh_mode: String,
@@ -216,6 +219,8 @@ pub struct ProbedDisplayConfig {
     pub active_height_mm: u16,
     pub screen_diagonal_tenths_inch: u16,
     pub display_count: u8,
+    pub capacity_estimator_wire: Option<u8>,
+    pub power_mode_wire: Option<u8>,
 }
 
 use crate::progress::{upload_progress_phase, UPLOAD_PROGRESS_END};
@@ -391,6 +396,9 @@ pub fn ble_prepare_upload_frame(req: BleUploadSessionRequest) -> Result<bool, St
             rotation_deg: req.rotation_deg,
             fit_mode: req.fit_mode,
             contrast: req.contrast,
+            exposure: req.exposure,
+            saturation: req.saturation,
+            tone_map_knee: req.tone_map_knee,
             auto_contrast: req.auto_contrast,
             algorithm: req.algorithm,
             refresh_mode: req.refresh_mode,
@@ -973,6 +981,9 @@ impl BleLinkHandle {
                     rotation_deg: req.rotation_deg,
                     fit_mode: req.fit_mode.clone(),
                     contrast: req.contrast,
+                    exposure: req.exposure,
+                    saturation: req.saturation,
+                    tone_map_knee: req.tone_map_knee,
                     auto_contrast: req.auto_contrast,
                     algorithm: req.algorithm.clone(),
                 },
@@ -1041,6 +1052,9 @@ impl BleLinkHandle {
                 rotation_deg: req.rotation_deg,
                 fit_mode: req.fit_mode.clone(),
                 contrast: req.contrast,
+                exposure: req.exposure,
+                saturation: req.saturation,
+                tone_map_knee: req.tone_map_knee,
                 auto_contrast: req.auto_contrast,
                 algorithm: req.algorithm.clone(),
                 refresh_mode: req.refresh_mode.clone(),
@@ -1082,6 +1096,9 @@ impl BleLinkHandle {
                                 rotation_deg: req_ref.rotation_deg,
                                 fit_mode: req_ref.fit_mode.clone(),
                                 contrast: req_ref.contrast,
+                                exposure: req_ref.exposure,
+                                saturation: req_ref.saturation,
+                                tone_map_knee: req_ref.tone_map_knee,
                                 auto_contrast: req_ref.auto_contrast,
                                 algorithm: req_ref.algorithm.clone(),
                             },
@@ -1823,6 +1840,9 @@ struct DitherInput {
     rotation_deg: u16,
     fit_mode: String,
     contrast: f64,
+    exposure: f32,
+    saturation: f32,
+    tone_map_knee: f32,
     auto_contrast: bool,
     algorithm: String,
 }
@@ -1878,13 +1898,30 @@ fn dither_upload_input(
     } else {
         1.0
     };
-    let settings = crate::api::resolve_render_settings(
+    let exposure = if input.exposure.is_finite() && input.exposure > 0.0 {
+        f64::from(input.exposure)
+    } else {
+        1.0
+    };
+    let saturation = if input.saturation.is_finite() && input.saturation >= 0.0 {
+        f64::from(input.saturation)
+    } else {
+        1.0
+    };
+    let tone_knee = if input.tone_map_knee.is_finite() && input.tone_map_knee >= 0.0 {
+        f64::from(input.tone_map_knee)
+    } else {
+        0.0
+    };
+    let settings = crate::api::resolve_preview_render_settings(
         scheme,
         algorithm,
         contrast,
-        1.0,
-        1.0,
+        exposure,
+        saturation,
+        Some(tone_knee),
         input.auto_contrast,
+        None,
     );
     let rendered = if !input.encoded_image.is_empty() {
         let user_rotation = match input.rotation_deg % 360 {
@@ -2364,6 +2401,8 @@ pub(crate) fn build_probed_tag_config(
         active_height_mm: meta.map_or(0, |m| m.active_height_mm),
         screen_diagonal_tenths_inch: meta.map_or(0, |m| m.screen_diagonal_tenths_inch),
         display_count: meta.map_or(0, |m| m.display_count),
+        capacity_estimator_wire: meta.and_then(|m| m.capacity_estimator_wire),
+        power_mode_wire: meta.and_then(|m| m.power_mode_wire),
     }
 }
 
@@ -2763,6 +2802,9 @@ mod tests {
                 rotation_deg: 0,
                 fit_mode: "cover".to_owned(),
                 contrast: 1.0,
+                exposure: 1.0,
+                saturation: 1.0,
+                tone_map_knee: 0.0,
                 auto_contrast: false,
                 algorithm: "ordered".to_owned(),
                 refresh_mode: "full".to_owned(),
@@ -2814,6 +2856,9 @@ mod tests {
             rotation_deg: 0,
             fit_mode: "cover".to_owned(),
             contrast: 1.0,
+            exposure: 1.0,
+            saturation: 1.0,
+            tone_map_knee: 0.0,
             auto_contrast: false,
             algorithm: "ordered".to_owned(),
             refresh_mode: "full".to_owned(),
@@ -3072,6 +3117,9 @@ mod tests {
                 rotation_deg: 0,
                 fit_mode: "cover".to_owned(),
                 contrast: 1.0,
+                exposure: 1.0,
+                saturation: 1.0,
+                tone_map_knee: 0.0,
                 auto_contrast: false,
                 algorithm: "ordered".to_owned(),
                 refresh_mode: "full".to_owned(),
@@ -3209,6 +3257,9 @@ mod tests {
             rotation_deg: 0,
             fit_mode: "cover".to_owned(),
             contrast: 1.0,
+            exposure: 1.0,
+            saturation: 1.0,
+            tone_map_knee: 0.0,
             auto_contrast: false,
             algorithm: "ordered".to_owned(),
             refresh_mode: "full".to_owned(),
@@ -3284,6 +3335,9 @@ mod tests {
             rotation_deg: 0,
             fit_mode: "cover".to_owned(),
             contrast: 1.0,
+            exposure: 1.0,
+            saturation: 1.0,
+            tone_map_knee: 0.0,
             auto_contrast: false,
             algorithm: "ordered".to_owned(),
             refresh_mode: "full".to_owned(),
@@ -3310,6 +3364,9 @@ mod tests {
                 rotation_deg: 0,
                 fit_mode: "cover".to_owned(),
                 contrast: 1.0,
+                exposure: 1.0,
+                saturation: 1.0,
+                tone_map_knee: 0.0,
                 auto_contrast: false,
                 algorithm: "ordered".to_owned(),
                 refresh_mode: "full".to_owned(),
@@ -3406,6 +3463,9 @@ mod tests {
                 rotation_deg: 0,
                 fit_mode: "cover".to_owned(),
                 contrast: 1.0,
+                exposure: 1.0,
+                saturation: 1.0,
+                tone_map_knee: 0.0,
                 auto_contrast: false,
                 algorithm: "ordered".to_owned(),
                 refresh_mode: "full".to_owned(),

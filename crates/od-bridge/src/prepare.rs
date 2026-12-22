@@ -85,6 +85,9 @@ pub(crate) struct UploadImageSettings {
     pub(crate) rotation_deg: u16,
     pub(crate) fit_mode: String,
     pub(crate) contrast: f64,
+    pub(crate) exposure: f32,
+    pub(crate) saturation: f32,
+    pub(crate) tone_map_knee: f32,
     pub(crate) auto_contrast: bool,
     pub(crate) algorithm: String,
     pub(crate) refresh_mode: String,
@@ -105,6 +108,30 @@ impl UploadImageSettings {
             self.contrast
         } else {
             1.0
+        }
+    }
+
+    pub(crate) fn normalized_exposure(&self) -> f32 {
+        if self.exposure.is_finite() && self.exposure > 0.0 {
+            self.exposure
+        } else {
+            1.0
+        }
+    }
+
+    pub(crate) fn normalized_saturation(&self) -> f32 {
+        if self.saturation.is_finite() && self.saturation >= 0.0 {
+            self.saturation
+        } else {
+            1.0
+        }
+    }
+
+    pub(crate) fn normalized_tone_map_knee(&self) -> f32 {
+        if self.tone_map_knee.is_finite() && self.tone_map_knee >= 0.0 {
+            self.tone_map_knee
+        } else {
+            0.0
         }
     }
 
@@ -154,6 +181,9 @@ impl UploadImageSettings {
             rotation_deg: self.normalized_rotation(),
             fit_mode: fit_code,
             contrast_bits: self.normalized_contrast().to_bits(),
+            exposure_bits: self.normalized_exposure().to_bits(),
+            saturation_bits: self.normalized_saturation().to_bits(),
+            tone_map_knee_bits: self.normalized_tone_map_knee().to_bits(),
             auto_contrast: self.auto_contrast,
             algorithm: algo_code,
             refresh_mode: refresh_code,
@@ -333,13 +363,16 @@ pub(crate) fn dither_upload_source(
     if let UploadImageSource::Fixture(name) = source {
         return load_named_fixture(name);
     }
-    let render_settings = crate::api::resolve_render_settings(
+    let tone_knee = f64::from(settings.normalized_tone_map_knee());
+    let render_settings = crate::api::resolve_preview_render_settings(
         scheme,
         settings.parsed_algorithm(),
         settings.normalized_contrast(),
-        1.0,
-        1.0,
+        f64::from(settings.normalized_exposure()),
+        f64::from(settings.normalized_saturation()),
+        Some(tone_knee),
         settings.auto_contrast,
+        None,
     );
     let rendered = match source {
         UploadImageSource::Fixture(_) => unreachable!(),
@@ -829,6 +862,9 @@ mod tests {
             rotation_deg: 0,
             fit_mode: "cover".to_owned(),
             contrast: 1.0,
+            exposure: 1.0,
+            saturation: 1.0,
+            tone_map_knee: 0.0,
             auto_contrast: false,
             algorithm: "ordered".to_owned(),
             refresh_mode: "full".to_owned(),

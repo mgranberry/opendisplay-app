@@ -11,8 +11,10 @@ use od_host::scripted::{
 use od_host::update::{AsyncClock, IndexedFrame, UpdateKind};
 use od_imaging::{ColorScheme, FrameLayout};
 use od_photo::{
-    dither_image_bytes, dither_rgba, DecodeLimits, DisplayPalette, DitherAlgorithm, FitMode,
-    RenderSettings, Rotation, SourceTransform,
+    analyze_saliency_ratio_rgb, cover_crop_fraction, dither_image_bytes, dither_rgba,
+    dither_smart_crop_bytes, prepare_oriented_rgb, smart_crop_rgb, AspectPreset, CropRect,
+    DecodeLimits, DisplayPalette, DitherAlgorithm, FitMode, RenderSettings, Rotation,
+    SmartCropTransform, SourceTransform,
 };
 
 use crate::frb_generated::StreamSink;
@@ -398,7 +400,7 @@ pub(crate) fn resolve_render_settings(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn resolve_preview_render_settings(
+pub(crate) fn resolve_preview_render_settings(
     scheme: ColorScheme,
     algorithm: DitherAlgorithm,
     contrast: f64,
@@ -1041,8 +1043,8 @@ pub fn fleet_mark_device_locked(
     )
 }
 
-/// Unclaims a device in the vault, deleting stored key slots while preserving
-/// its canonical identity and route aliases.
+/// Fail-closed transport-less unclaim guard (`OD-50`).
+/// Never mutates local SQLite without an active authenticated device session.
 pub fn fleet_unclaim_device(
     device_key: String,
     now_ms: u64,
@@ -1050,14 +1052,23 @@ pub fn fleet_unclaim_device(
     crate::fleet::fleet_unclaim_device(device_key, now_ms)
 }
 
-/// Rotates a claimed device's key in `slot` inside Rust and marks cached config
-/// as requiring reboot. Returns only redacted metadata.
+/// Fail-closed transport-less key rotation guard (`OD-50`).
+/// Never mutates local SQLite without an active authenticated device session.
 pub fn fleet_rotate_device_key(
     device_key: String,
     slot: u8,
     now_ms: u64,
 ) -> Result<FleetClaimActionResult, String> {
     crate::fleet::fleet_rotate_device_key(device_key, slot, now_ms)
+}
+
+/// Explicitly removes local vault credentials for `device_key` without
+/// contacting the physical device, preserving canonical identity and aliases.
+pub fn fleet_forget_local_key(
+    device_key: String,
+    now_ms: u64,
+) -> Result<FleetClaimActionResult, String> {
+    crate::fleet::fleet_forget_local_key(device_key, now_ms)
 }
 
 /// Exports redacted vault metadata JSON (strictly zero secret key bytes).
@@ -1117,6 +1128,352 @@ pub fn fleet_telemetry_snapshot(device_key: String) -> DeviceTelemetrySnapshot {
 #[flutter_rust_bridge::frb(sync)]
 pub fn fleet_telemetry_snapshots() -> Vec<DeviceTelemetrySnapshot> {
     crate::fleet::fleet_telemetry_snapshots()
+}
+
+// ── Smart Crop, Saliency & Arbitrary Rotation (OD-56 SSOT over od-photo::crop) ──
+
+/// Normalized crop rectangle in `[0.0, 1.0]` coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SmartCropRectDto {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl From<CropRect> for SmartCropRectDto {
+    fn from(r: CropRect) -> Self {
+        Self {
+            x: r.x,
+            y: r.y,
+            width: r.width,
+            height: r.height,
+        }
+    }
+}
+
+impl From<SmartCropRectDto> for CropRect {
+    fn from(r: SmartCropRectDto) -> Self {
+        Self {
+            x: r.x,
+            y: r.y,
+            width: r.width,
+            height: r.height,
+        }
+    }
+}
+
+/// Request to apply EXIF orientation, device 90-deg rotation, flip H/V, and
+/// arbitrary radial rotation (`-180..+180` deg CW) to an RGBA8888 buffer.
+#[derive(Clone, Debug)]
+pub struct SmartCropOrientRequest {
+    pub src_width: u32,
+    pub src_height: u32,
+    pub src_rgba: Vec<u8>,
+    pub exif_orientation: u8,
+    pub device_rotation_deg: u16,
+    pub flip_horizontal: bool,
+    pub flip_vertical: bool,
+    pub user_rotation_deg: f64,
+    pub background_r: u8,
+    pub background_g: u8,
+    pub background_b: u8,
+}
+
+/// RGBA8888 output from Rust smart-crop / orientation operations.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SmartCropRgbaResult {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// Request to run visual saliency framing on an oriented RGBA8888 image.
+#[derive(Clone, Debug)]
+pub struct SmartCropSaliencyRequest {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+    pub target_aspect_ratio: f64,
+}
+
+/// Saliency focus center and suggested normalized crop rectangle.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SmartCropSaliencyResult {
+    pub center_x: f64,
+    pub center_y: f64,
+    pub suggested_crop: SmartCropRectDto,
+    pub score: f64,
+}
+
+/// Request to crop, transform, and resample an RGBA8888 image to exact panel
+/// dimensions using `od_photo::crop::smart_crop_rgb`.
+#[derive(Clone, Debug)]
+pub struct SmartCropRgbaRequest {
+    pub src_width: u32,
+    pub src_height: u32,
+    pub src_rgba: Vec<u8>,
+    pub target_width: u16,
+    pub target_height: u16,
+    pub device_rotation_deg: u16,
+    pub user_rotation_deg: f64,
+    pub flip_horizontal: bool,
+    pub flip_vertical: bool,
+    pub fit_mode: String,
+    pub aspect_preset: String,
+    pub manual_crop: Option<SmartCropRectDto>,
+    pub saliency_framing: bool,
+    pub background_r: u8,
+    pub background_g: u8,
+    pub background_b: u8,
+}
+
+/// Request to decode encoded image bytes, apply full [`SmartCropTransform`],
+/// and dither into canonical palette pixels in one Rust call (`OD-56`).
+#[derive(Clone, Debug)]
+pub struct SmartCropEncodedPreviewRequest {
+    pub generation: u64,
+    pub bytes: Vec<u8>,
+    pub target_width: u16,
+    pub target_height: u16,
+    pub color_scheme_wire: u8,
+    pub palette_name: Option<String>,
+    pub algorithm: String,
+    pub device_rotation_deg: u16,
+    pub user_rotation_deg: f64,
+    pub flip_horizontal: bool,
+    pub flip_vertical: bool,
+    pub fit_mode: String,
+    pub aspect_preset: String,
+    pub manual_crop: Option<SmartCropRectDto>,
+    pub saliency_framing: bool,
+    pub contrast: f64,
+    pub exposure: f64,
+    pub saturation: f64,
+    pub auto_contrast: bool,
+    pub tone_map_knee: Option<f64>,
+    pub refine_dithering: Option<bool>,
+}
+
+fn rgba_to_rgb_over_bg(rgba: &[u8], bg: [u8; 3]) -> Result<Vec<u8>, String> {
+    if !rgba.len().is_multiple_of(4) {
+        return Err(format!(
+            "RGBA buffer length {} is not a multiple of 4",
+            rgba.len()
+        ));
+    }
+    let mut rgb = Vec::with_capacity((rgba.len() / 4) * 3);
+    for px in rgba.as_chunks::<4>().0 {
+        let a = px[3];
+        if a == 255 {
+            rgb.extend_from_slice(&[px[0], px[1], px[2]]);
+        } else if a == 0 {
+            rgb.extend_from_slice(&bg);
+        } else {
+            let af = u16::from(a);
+            let inv = 255 - af;
+            let r = ((u16::from(px[0]) * af + u16::from(bg[0]) * inv + 127) / 255) as u8;
+            let g = ((u16::from(px[1]) * af + u16::from(bg[1]) * inv + 127) / 255) as u8;
+            let b = ((u16::from(px[2]) * af + u16::from(bg[2]) * inv + 127) / 255) as u8;
+            rgb.extend_from_slice(&[r, g, b]);
+        }
+    }
+    Ok(rgb)
+}
+
+fn parse_device_rotation(deg: u16) -> Rotation {
+    match deg % 360 {
+        90 => Rotation::Deg90,
+        180 => Rotation::Deg180,
+        270 => Rotation::Deg270,
+        _ => Rotation::Deg0,
+    }
+}
+
+fn parse_aspect_preset(raw: &str) -> AspectPreset {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "4:3" | "ratio4x3" => AspectPreset::Ratio4x3,
+        "16:9" | "ratio16x9" => AspectPreset::Ratio16x9,
+        "1:1" | "ratio1x1" => AspectPreset::Ratio1x1,
+        "free" => AspectPreset::Free,
+        _ => AspectPreset::Panel,
+    }
+}
+
+/// Computes the centered Cover-mode normalized crop rectangle for
+/// `src_width × src_height` targeting `target_ratio` (`width / height`).
+#[flutter_rust_bridge::frb(sync)]
+pub fn smart_crop_cover_fraction(
+    src_width: u32,
+    src_height: u32,
+    target_ratio: f64,
+) -> SmartCropRectDto {
+    let (w, h) = cover_crop_fraction(src_width, src_height, target_ratio);
+    SmartCropRectDto {
+        x: (1.0 - w) * 0.5,
+        y: (1.0 - h) * 0.5,
+        width: w,
+        height: h,
+    }
+}
+
+/// Clamps an arbitrary normalized crop rectangle into `[0.0, 1.0]` with at
+/// least `min_extent` width and height.
+#[flutter_rust_bridge::frb(sync)]
+pub fn smart_crop_clamp_rect(rect: SmartCropRectDto, min_extent: f64) -> SmartCropRectDto {
+    CropRect::from(rect).clamped(min_extent).into()
+}
+
+/// Applies EXIF orientation, device 90-degree rotation, flip H/V, and arbitrary
+/// radial rotation (`-180..+180` deg CW) to RGBA8888 pixels via `od-photo::crop`.
+pub fn smart_crop_prepare_oriented_rgba(
+    req: SmartCropOrientRequest,
+) -> Result<SmartCropRgbaResult, String> {
+    let bg = [req.background_r, req.background_g, req.background_b];
+    let rgb = rgba_to_rgb_over_bg(&req.src_rgba, bg)?;
+    let (w, h, out_rgb) = prepare_oriented_rgb(
+        req.src_width,
+        req.src_height,
+        &rgb,
+        req.exif_orientation,
+        parse_device_rotation(req.device_rotation_deg),
+        req.flip_horizontal,
+        req.flip_vertical,
+        req.user_rotation_deg,
+        bg,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(SmartCropRgbaResult {
+        width: w,
+        height: h,
+        rgba: rgb_to_rgba(&out_rgb),
+    })
+}
+
+/// Analyzes visual saliency on an oriented RGBA8888 image via `od-photo::crop`
+/// and returns the focal center and optimal aspect-matched crop rectangle.
+pub fn smart_crop_analyze_saliency_rgba(
+    req: SmartCropSaliencyRequest,
+) -> Result<SmartCropSaliencyResult, String> {
+    let rgb = rgba_to_rgb_over_bg(&req.rgba, [255, 255, 255])?;
+    let focus = analyze_saliency_ratio_rgb(req.width, req.height, &rgb, req.target_aspect_ratio)
+        .map_err(|e| e.to_string())?;
+    Ok(SmartCropSaliencyResult {
+        center_x: focus.center_x,
+        center_y: focus.center_y,
+        suggested_crop: focus.suggested_crop.into(),
+        score: focus.score,
+    })
+}
+
+/// Applies smart crop / manual crop, rotation, flip, and exact panel resampling
+/// to RGBA8888 pixels via `od-photo::crop::smart_crop_rgb`.
+pub fn smart_crop_rgba(req: SmartCropRgbaRequest) -> Result<SmartCropRgbaResult, String> {
+    let bg = [req.background_r, req.background_g, req.background_b];
+    let rgb = rgba_to_rgb_over_bg(&req.src_rgba, bg)?;
+    let fit = if req.fit_mode.is_empty() {
+        FitMode::Cover
+    } else {
+        req.fit_mode
+            .parse::<FitMode>()
+            .map_err(|e| format!("{e:?}"))?
+    };
+    let transform = SmartCropTransform {
+        device_rotation: parse_device_rotation(req.device_rotation_deg),
+        user_rotation_deg: req.user_rotation_deg,
+        flip_horizontal: req.flip_horizontal,
+        flip_vertical: req.flip_vertical,
+        fit,
+        aspect: parse_aspect_preset(&req.aspect_preset),
+        manual_crop: req.manual_crop.map(CropRect::from),
+        saliency_framing: req.saliency_framing,
+        background_rgb: bg,
+    };
+    let norm = smart_crop_rgb(
+        req.src_width,
+        req.src_height,
+        &rgb,
+        req.target_width,
+        req.target_height,
+        &transform,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(SmartCropRgbaResult {
+        width: u32::from(norm.width),
+        height: u32::from(norm.height),
+        rgba: rgb_to_rgba(&norm.rgb),
+    })
+}
+
+/// Decodes encoded image bytes, applies full [`SmartCropTransform`] (EXIF,
+/// rotation, flip, saliency/manual crop, exact panel resample), and dithers
+/// into canonical palette pixels in one Rust call (`OD-56`).
+pub fn smart_crop_render_encoded(
+    req: SmartCropEncodedPreviewRequest,
+) -> Result<PreviewResponse, String> {
+    let scheme = ColorScheme::from_display_config(req.color_scheme_wire)
+        .ok_or_else(|| format!("unsupported color_scheme_wire {}", req.color_scheme_wire))?;
+    let algorithm = req
+        .algorithm
+        .parse::<DitherAlgorithm>()
+        .map_err(|e| e.to_string())?;
+    let fit = if req.fit_mode.is_empty() {
+        FitMode::Cover
+    } else {
+        req.fit_mode
+            .parse::<FitMode>()
+            .map_err(|e| format!("{e:?}"))?
+    };
+    let palette = match req.palette_name.as_deref() {
+        Some(name) => DisplayPalette::builtin_by_name(name).map_err(|e| e.to_string())?,
+        None => DisplayPalette::builtin(scheme).map_err(|e| e.to_string())?,
+    };
+    let transform = SmartCropTransform {
+        device_rotation: parse_device_rotation(req.device_rotation_deg),
+        user_rotation_deg: req.user_rotation_deg,
+        flip_horizontal: req.flip_horizontal,
+        flip_vertical: req.flip_vertical,
+        fit,
+        aspect: parse_aspect_preset(&req.aspect_preset),
+        manual_crop: req.manual_crop.map(CropRect::from),
+        saliency_framing: req.saliency_framing,
+        background_rgb: [255, 255, 255],
+    };
+    let settings = resolve_preview_render_settings(
+        scheme,
+        algorithm,
+        req.contrast,
+        req.exposure,
+        req.saturation,
+        req.tone_map_knee,
+        req.auto_contrast,
+        req.refine_dithering,
+    );
+    let (norm, rendered) = dither_smart_crop_bytes(
+        &req.bytes,
+        req.target_width,
+        req.target_height,
+        &transform,
+        DecodeLimits::default(),
+        &palette,
+        &settings,
+    )
+    .map_err(|e| e.to_string())?;
+    let preview_rgba = rendered.preview_rgba();
+    let source_rgba = Some(rgb_to_rgba(&norm.rgb));
+    let fingerprint_hex = hex_encode(&rendered.fingerprint);
+
+    Ok(PreviewResponse {
+        generation: req.generation,
+        width: rendered.width,
+        height: rendered.height,
+        color_scheme_wire: rendered.scheme as u8,
+        palette_id: rendered.palette_id,
+        preview_rgba,
+        canonical_pixels: rendered.canonical_pixels,
+        fingerprint_hex,
+        source_rgba,
+    })
 }
 
 #[cfg(test)]
@@ -1543,5 +1900,151 @@ mod tests {
         assert_eq!(battery_min_safe_write_mv(4, 1), 2620);
         assert_eq!(battery_min_safe_write_mv(5, 1), 3300);
         assert_eq!(battery_min_safe_write_mv(1, 2), 0);
+    }
+
+    #[test]
+    fn od48_upload_prep_matches_preview_canonical_pixels_with_tone_controls() {
+        let width = 16u16;
+        let height = 16u16;
+        let mut rgba = Vec::with_capacity(usize::from(width) * usize::from(height) * 4);
+        for y in 0..height {
+            for x in 0..width {
+                let r = 80 + ((x as u32 * 100) / (width as u32 - 1)) as u8;
+                let g = 90 + ((y as u32 * 80) / (height as u32 - 1)) as u8;
+                let b = 70 + (((x + y) as u32 * 40) / (width as u32)) as u8;
+                rgba.extend_from_slice(&[r, g, b, 255]);
+            }
+        }
+
+        let preview = render_preview_rgba(PreviewRequest {
+            generation: 1,
+            width,
+            height,
+            rgba: rgba.clone(),
+            color_scheme_wire: 1, // BWR
+            palette_name: None,
+            algorithm: "floyd_steinberg".to_owned(),
+            contrast: 1.2,
+            exposure: 1.15,
+            saturation: 1.35,
+            auto_contrast: true,
+            tone_map_knee: Some(0.5),
+            refine_dithering: None,
+        })
+        .unwrap();
+
+        let palette = DisplayPalette::builtin(ColorScheme::BwrDualPlane).unwrap();
+        let upload_frame = crate::prepare::dither_upload_source(
+            width,
+            height,
+            ColorScheme::BwrDualPlane,
+            &palette,
+            &crate::prepare::UploadImageSource::Rgba(rgba),
+            &crate::prepare::UploadImageSettings {
+                rotation_deg: 0,
+                fit_mode: "cover".to_owned(),
+                contrast: 1.2,
+                exposure: 1.15,
+                saturation: 1.35,
+                tone_map_knee: 0.5,
+                auto_contrast: true,
+                algorithm: "floyd_steinberg".to_owned(),
+                refresh_mode: "full".to_owned(),
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            upload_frame.pixels, preview.canonical_pixels,
+            "upload preparation must produce identical canonical pixels to preview"
+        );
+    }
+
+    #[test]
+    fn od56_smart_crop_frb_surface_delegates_to_od_photo_crop() {
+        let cover = smart_crop_cover_fraction(1600, 900, 1.0);
+        assert!((cover.height - 1.0).abs() < 1e-6);
+        assert!((cover.width - 900.0 / 1600.0).abs() < 1e-6);
+
+        let clamped = smart_crop_clamp_rect(
+            SmartCropRectDto {
+                x: -0.2,
+                y: 0.9,
+                width: 0.5,
+                height: 0.5,
+            },
+            0.05,
+        );
+        assert!(clamped.x >= 0.0 && clamped.y >= 0.0);
+        assert!(clamped.x + clamped.width <= 1.0 + 1e-6);
+        assert!(clamped.y + clamped.height <= 1.0 + 1e-6);
+
+        // 8x4 source with bright red subject on the right half.
+        let mut rgba = vec![20u8; 8 * 4 * 4];
+        for y in 0..4 {
+            for x in 0..8 {
+                let off = (y * 8 + x) * 4;
+                if x >= 5 {
+                    rgba[off] = 250;
+                    rgba[off + 1] = 20;
+                    rgba[off + 2] = 20;
+                }
+                rgba[off + 3] = 255;
+            }
+        }
+
+        let oriented = smart_crop_prepare_oriented_rgba(SmartCropOrientRequest {
+            src_width: 8,
+            src_height: 4,
+            src_rgba: rgba.clone(),
+            exif_orientation: 6, // 90 deg CW -> 4x8
+            device_rotation_deg: 0,
+            flip_horizontal: false,
+            flip_vertical: false,
+            user_rotation_deg: 0.0,
+            background_r: 255,
+            background_g: 255,
+            background_b: 255,
+        })
+        .unwrap();
+        assert_eq!(oriented.width, 4);
+        assert_eq!(oriented.height, 8);
+        assert_eq!(oriented.rgba.len(), 4 * 8 * 4);
+
+        let saliency = smart_crop_analyze_saliency_rgba(SmartCropSaliencyRequest {
+            width: 8,
+            height: 4,
+            rgba: rgba.clone(),
+            target_aspect_ratio: 1.0,
+        })
+        .unwrap();
+        assert!(
+            saliency.center_x > 0.5,
+            "saliency center should shift toward right-half subject: {}",
+            saliency.center_x
+        );
+
+        let cropped = smart_crop_rgba(SmartCropRgbaRequest {
+            src_width: 8,
+            src_height: 4,
+            src_rgba: rgba,
+            target_width: 4,
+            target_height: 4,
+            device_rotation_deg: 0,
+            user_rotation_deg: 0.0,
+            flip_horizontal: false,
+            flip_vertical: false,
+            fit_mode: "cover".to_owned(),
+            aspect_preset: "panel".to_owned(),
+            manual_crop: None,
+            saliency_framing: true,
+            background_r: 255,
+            background_g: 255,
+            background_b: 255,
+        })
+        .unwrap();
+        assert_eq!(cropped.width, 4);
+        assert_eq!(cropped.height, 4);
+        assert_eq!(cropped.rgba.len(), 4 * 4 * 4);
     }
 }

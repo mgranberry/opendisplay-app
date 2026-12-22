@@ -11,9 +11,9 @@ import 'lease.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `cancel_state`, `cancelled_summary`, `execute_scripted_upload_inner`, `hex_encode`, `is_cancelled`, `next_job_counter`, `register`, `resolve_preview_render_settings`, `resolve_render_settings`, `rgb_to_rgba`
+// These functions are ignored because they are not marked as `pub`: `cancel_state`, `cancelled_summary`, `execute_scripted_upload_inner`, `hex_encode`, `is_cancelled`, `next_job_counter`, `parse_aspect_preset`, `parse_device_rotation`, `register`, `resolve_preview_render_settings`, `resolve_render_settings`, `rgb_to_rgba`, `rgba_to_rgb_over_bg`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `JobGuard`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `drop`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `drop`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`
 
 /// Allocate a fresh monotonic job identifier for Flutter upload requests.
 BigInt allocateJobId() => RustLib.instance.api.crateApiAllocateJobId();
@@ -345,8 +345,8 @@ Future<FleetClaimActionResult> fleetMarkDeviceLocked({
   nowMs: nowMs,
 );
 
-/// Unclaims a device in the vault, deleting stored key slots while preserving
-/// its canonical identity and route aliases.
+/// Fail-closed transport-less unclaim guard (`OD-50`).
+/// Never mutates local SQLite without an active authenticated device session.
 Future<FleetClaimActionResult> fleetUnclaimDevice({
   required String deviceKey,
   required BigInt nowMs,
@@ -355,8 +355,8 @@ Future<FleetClaimActionResult> fleetUnclaimDevice({
   nowMs: nowMs,
 );
 
-/// Rotates a claimed device's key in `slot` inside Rust and marks cached config
-/// as requiring reboot. Returns only redacted metadata.
+/// Fail-closed transport-less key rotation guard (`OD-50`).
+/// Never mutates local SQLite without an active authenticated device session.
 Future<FleetClaimActionResult> fleetRotateDeviceKey({
   required String deviceKey,
   required int slot,
@@ -364,6 +364,16 @@ Future<FleetClaimActionResult> fleetRotateDeviceKey({
 }) => RustLib.instance.api.crateApiFleetRotateDeviceKey(
   deviceKey: deviceKey,
   slot: slot,
+  nowMs: nowMs,
+);
+
+/// Explicitly removes local vault credentials for `device_key` without
+/// contacting the physical device, preserving canonical identity and aliases.
+Future<FleetClaimActionResult> fleetForgetLocalKey({
+  required String deviceKey,
+  required BigInt nowMs,
+}) => RustLib.instance.api.crateApiFleetForgetLocalKey(
+  deviceKey: deviceKey,
   nowMs: nowMs,
 );
 
@@ -424,6 +434,53 @@ DeviceTelemetrySnapshot fleetTelemetrySnapshot({required String deviceKey}) =>
 /// Returns telemetry history snapshots for all devices observed in this process.
 List<DeviceTelemetrySnapshot> fleetTelemetrySnapshots() =>
     RustLib.instance.api.crateApiFleetTelemetrySnapshots();
+
+/// Computes the centered Cover-mode normalized crop rectangle for
+/// `src_width × src_height` targeting `target_ratio` (`width / height`).
+SmartCropRectDto smartCropCoverFraction({
+  required int srcWidth,
+  required int srcHeight,
+  required double targetRatio,
+}) => RustLib.instance.api.crateApiSmartCropCoverFraction(
+  srcWidth: srcWidth,
+  srcHeight: srcHeight,
+  targetRatio: targetRatio,
+);
+
+/// Clamps an arbitrary normalized crop rectangle into `[0.0, 1.0]` with at
+/// least `min_extent` width and height.
+SmartCropRectDto smartCropClampRect({
+  required SmartCropRectDto rect,
+  required double minExtent,
+}) => RustLib.instance.api.crateApiSmartCropClampRect(
+  rect: rect,
+  minExtent: minExtent,
+);
+
+/// Applies EXIF orientation, device 90-degree rotation, flip H/V, and arbitrary
+/// radial rotation (`-180..+180` deg CW) to RGBA8888 pixels via `od-photo::crop`.
+Future<SmartCropRgbaResult> smartCropPrepareOrientedRgba({
+  required SmartCropOrientRequest req,
+}) => RustLib.instance.api.crateApiSmartCropPrepareOrientedRgba(req: req);
+
+/// Analyzes visual saliency on an oriented RGBA8888 image via `od-photo::crop`
+/// and returns the focal center and optimal aspect-matched crop rectangle.
+Future<SmartCropSaliencyResult> smartCropAnalyzeSaliencyRgba({
+  required SmartCropSaliencyRequest req,
+}) => RustLib.instance.api.crateApiSmartCropAnalyzeSaliencyRgba(req: req);
+
+/// Applies smart crop / manual crop, rotation, flip, and exact panel resampling
+/// to RGBA8888 pixels via `od-photo::crop::smart_crop_rgb`.
+Future<SmartCropRgbaResult> smartCropRgba({
+  required SmartCropRgbaRequest req,
+}) => RustLib.instance.api.crateApiSmartCropRgba(req: req);
+
+/// Decodes encoded image bytes, applies full [`SmartCropTransform`] (EXIF,
+/// rotation, flip, saliency/manual crop, exact panel resample), and dithers
+/// into canonical palette pixels in one Rust call (`OD-56`).
+Future<PreviewResponse> smartCropRenderEncoded({
+  required SmartCropEncodedPreviewRequest req,
+}) => RustLib.instance.api.crateApiSmartCropRenderEncoded(req: req);
 
 // Rust type: RustOpaqueMoi<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<BleLink>>
 abstract class BleLink implements RustOpaqueInterface {
@@ -805,6 +862,367 @@ class ScriptedUploadRequest {
           colorSchemeWire == other.colorSchemeWire &&
           canonicalPixels == other.canonicalPixels &&
           refreshMode == other.refreshMode;
+}
+
+/// Request to decode encoded image bytes, apply full [`SmartCropTransform`],
+/// and dither into canonical palette pixels in one Rust call (`OD-56`).
+class SmartCropEncodedPreviewRequest {
+  final BigInt generation;
+  final Uint8List bytes;
+  final int targetWidth;
+  final int targetHeight;
+  final int colorSchemeWire;
+  final String? paletteName;
+  final String algorithm;
+  final int deviceRotationDeg;
+  final double userRotationDeg;
+  final bool flipHorizontal;
+  final bool flipVertical;
+  final String fitMode;
+  final String aspectPreset;
+  final SmartCropRectDto? manualCrop;
+  final bool saliencyFraming;
+  final double contrast;
+  final double exposure;
+  final double saturation;
+  final bool autoContrast;
+  final double? toneMapKnee;
+  final bool? refineDithering;
+
+  const SmartCropEncodedPreviewRequest({
+    required this.generation,
+    required this.bytes,
+    required this.targetWidth,
+    required this.targetHeight,
+    required this.colorSchemeWire,
+    this.paletteName,
+    required this.algorithm,
+    required this.deviceRotationDeg,
+    required this.userRotationDeg,
+    required this.flipHorizontal,
+    required this.flipVertical,
+    required this.fitMode,
+    required this.aspectPreset,
+    this.manualCrop,
+    required this.saliencyFraming,
+    required this.contrast,
+    required this.exposure,
+    required this.saturation,
+    required this.autoContrast,
+    this.toneMapKnee,
+    this.refineDithering,
+  });
+
+  @override
+  int get hashCode =>
+      generation.hashCode ^
+      bytes.hashCode ^
+      targetWidth.hashCode ^
+      targetHeight.hashCode ^
+      colorSchemeWire.hashCode ^
+      paletteName.hashCode ^
+      algorithm.hashCode ^
+      deviceRotationDeg.hashCode ^
+      userRotationDeg.hashCode ^
+      flipHorizontal.hashCode ^
+      flipVertical.hashCode ^
+      fitMode.hashCode ^
+      aspectPreset.hashCode ^
+      manualCrop.hashCode ^
+      saliencyFraming.hashCode ^
+      contrast.hashCode ^
+      exposure.hashCode ^
+      saturation.hashCode ^
+      autoContrast.hashCode ^
+      toneMapKnee.hashCode ^
+      refineDithering.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is SmartCropEncodedPreviewRequest &&
+          runtimeType == other.runtimeType &&
+          generation == other.generation &&
+          bytes == other.bytes &&
+          targetWidth == other.targetWidth &&
+          targetHeight == other.targetHeight &&
+          colorSchemeWire == other.colorSchemeWire &&
+          paletteName == other.paletteName &&
+          algorithm == other.algorithm &&
+          deviceRotationDeg == other.deviceRotationDeg &&
+          userRotationDeg == other.userRotationDeg &&
+          flipHorizontal == other.flipHorizontal &&
+          flipVertical == other.flipVertical &&
+          fitMode == other.fitMode &&
+          aspectPreset == other.aspectPreset &&
+          manualCrop == other.manualCrop &&
+          saliencyFraming == other.saliencyFraming &&
+          contrast == other.contrast &&
+          exposure == other.exposure &&
+          saturation == other.saturation &&
+          autoContrast == other.autoContrast &&
+          toneMapKnee == other.toneMapKnee &&
+          refineDithering == other.refineDithering;
+}
+
+/// Request to apply EXIF orientation, device 90-deg rotation, flip H/V, and
+/// arbitrary radial rotation (`-180..+180` deg CW) to an RGBA8888 buffer.
+class SmartCropOrientRequest {
+  final int srcWidth;
+  final int srcHeight;
+  final Uint8List srcRgba;
+  final int exifOrientation;
+  final int deviceRotationDeg;
+  final bool flipHorizontal;
+  final bool flipVertical;
+  final double userRotationDeg;
+  final int backgroundR;
+  final int backgroundG;
+  final int backgroundB;
+
+  const SmartCropOrientRequest({
+    required this.srcWidth,
+    required this.srcHeight,
+    required this.srcRgba,
+    required this.exifOrientation,
+    required this.deviceRotationDeg,
+    required this.flipHorizontal,
+    required this.flipVertical,
+    required this.userRotationDeg,
+    required this.backgroundR,
+    required this.backgroundG,
+    required this.backgroundB,
+  });
+
+  @override
+  int get hashCode =>
+      srcWidth.hashCode ^
+      srcHeight.hashCode ^
+      srcRgba.hashCode ^
+      exifOrientation.hashCode ^
+      deviceRotationDeg.hashCode ^
+      flipHorizontal.hashCode ^
+      flipVertical.hashCode ^
+      userRotationDeg.hashCode ^
+      backgroundR.hashCode ^
+      backgroundG.hashCode ^
+      backgroundB.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is SmartCropOrientRequest &&
+          runtimeType == other.runtimeType &&
+          srcWidth == other.srcWidth &&
+          srcHeight == other.srcHeight &&
+          srcRgba == other.srcRgba &&
+          exifOrientation == other.exifOrientation &&
+          deviceRotationDeg == other.deviceRotationDeg &&
+          flipHorizontal == other.flipHorizontal &&
+          flipVertical == other.flipVertical &&
+          userRotationDeg == other.userRotationDeg &&
+          backgroundR == other.backgroundR &&
+          backgroundG == other.backgroundG &&
+          backgroundB == other.backgroundB;
+}
+
+/// Normalized crop rectangle in `[0.0, 1.0]` coordinates.
+class SmartCropRectDto {
+  final double x;
+  final double y;
+  final double width;
+  final double height;
+
+  const SmartCropRectDto({
+    required this.x,
+    required this.y,
+    required this.width,
+    required this.height,
+  });
+
+  @override
+  int get hashCode =>
+      x.hashCode ^ y.hashCode ^ width.hashCode ^ height.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is SmartCropRectDto &&
+          runtimeType == other.runtimeType &&
+          x == other.x &&
+          y == other.y &&
+          width == other.width &&
+          height == other.height;
+}
+
+/// Request to crop, transform, and resample an RGBA8888 image to exact panel
+/// dimensions using `od_photo::crop::smart_crop_rgb`.
+class SmartCropRgbaRequest {
+  final int srcWidth;
+  final int srcHeight;
+  final Uint8List srcRgba;
+  final int targetWidth;
+  final int targetHeight;
+  final int deviceRotationDeg;
+  final double userRotationDeg;
+  final bool flipHorizontal;
+  final bool flipVertical;
+  final String fitMode;
+  final String aspectPreset;
+  final SmartCropRectDto? manualCrop;
+  final bool saliencyFraming;
+  final int backgroundR;
+  final int backgroundG;
+  final int backgroundB;
+
+  const SmartCropRgbaRequest({
+    required this.srcWidth,
+    required this.srcHeight,
+    required this.srcRgba,
+    required this.targetWidth,
+    required this.targetHeight,
+    required this.deviceRotationDeg,
+    required this.userRotationDeg,
+    required this.flipHorizontal,
+    required this.flipVertical,
+    required this.fitMode,
+    required this.aspectPreset,
+    this.manualCrop,
+    required this.saliencyFraming,
+    required this.backgroundR,
+    required this.backgroundG,
+    required this.backgroundB,
+  });
+
+  @override
+  int get hashCode =>
+      srcWidth.hashCode ^
+      srcHeight.hashCode ^
+      srcRgba.hashCode ^
+      targetWidth.hashCode ^
+      targetHeight.hashCode ^
+      deviceRotationDeg.hashCode ^
+      userRotationDeg.hashCode ^
+      flipHorizontal.hashCode ^
+      flipVertical.hashCode ^
+      fitMode.hashCode ^
+      aspectPreset.hashCode ^
+      manualCrop.hashCode ^
+      saliencyFraming.hashCode ^
+      backgroundR.hashCode ^
+      backgroundG.hashCode ^
+      backgroundB.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is SmartCropRgbaRequest &&
+          runtimeType == other.runtimeType &&
+          srcWidth == other.srcWidth &&
+          srcHeight == other.srcHeight &&
+          srcRgba == other.srcRgba &&
+          targetWidth == other.targetWidth &&
+          targetHeight == other.targetHeight &&
+          deviceRotationDeg == other.deviceRotationDeg &&
+          userRotationDeg == other.userRotationDeg &&
+          flipHorizontal == other.flipHorizontal &&
+          flipVertical == other.flipVertical &&
+          fitMode == other.fitMode &&
+          aspectPreset == other.aspectPreset &&
+          manualCrop == other.manualCrop &&
+          saliencyFraming == other.saliencyFraming &&
+          backgroundR == other.backgroundR &&
+          backgroundG == other.backgroundG &&
+          backgroundB == other.backgroundB;
+}
+
+/// RGBA8888 output from Rust smart-crop / orientation operations.
+class SmartCropRgbaResult {
+  final int width;
+  final int height;
+  final Uint8List rgba;
+
+  const SmartCropRgbaResult({
+    required this.width,
+    required this.height,
+    required this.rgba,
+  });
+
+  @override
+  int get hashCode => width.hashCode ^ height.hashCode ^ rgba.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is SmartCropRgbaResult &&
+          runtimeType == other.runtimeType &&
+          width == other.width &&
+          height == other.height &&
+          rgba == other.rgba;
+}
+
+/// Request to run visual saliency framing on an oriented RGBA8888 image.
+class SmartCropSaliencyRequest {
+  final int width;
+  final int height;
+  final Uint8List rgba;
+  final double targetAspectRatio;
+
+  const SmartCropSaliencyRequest({
+    required this.width,
+    required this.height,
+    required this.rgba,
+    required this.targetAspectRatio,
+  });
+
+  @override
+  int get hashCode =>
+      width.hashCode ^
+      height.hashCode ^
+      rgba.hashCode ^
+      targetAspectRatio.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is SmartCropSaliencyRequest &&
+          runtimeType == other.runtimeType &&
+          width == other.width &&
+          height == other.height &&
+          rgba == other.rgba &&
+          targetAspectRatio == other.targetAspectRatio;
+}
+
+/// Saliency focus center and suggested normalized crop rectangle.
+class SmartCropSaliencyResult {
+  final double centerX;
+  final double centerY;
+  final SmartCropRectDto suggestedCrop;
+  final double score;
+
+  const SmartCropSaliencyResult({
+    required this.centerX,
+    required this.centerY,
+    required this.suggestedCrop,
+    required this.score,
+  });
+
+  @override
+  int get hashCode =>
+      centerX.hashCode ^
+      centerY.hashCode ^
+      suggestedCrop.hashCode ^
+      score.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is SmartCropSaliencyResult &&
+          runtimeType == other.runtimeType &&
+          centerX == other.centerX &&
+          centerY == other.centerY &&
+          suggestedCrop == other.suggestedCrop &&
+          score == other.score;
 }
 
 /// Incremental upload progress emitted from Rust to Flutter.

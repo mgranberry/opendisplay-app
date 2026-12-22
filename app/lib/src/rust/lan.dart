@@ -81,6 +81,9 @@ class LanUploadRequest {
   final int rotationDeg;
   final String fitMode;
   final double contrast;
+  final double exposure;
+  final double saturation;
+  final double toneMapKnee;
   final bool autoContrast;
   final String algorithm;
   final String refreshMode;
@@ -99,6 +102,9 @@ class LanUploadRequest {
     required this.rotationDeg,
     required this.fitMode,
     required this.contrast,
+    required this.exposure,
+    required this.saturation,
+    required this.toneMapKnee,
     required this.autoContrast,
     required this.algorithm,
     required this.refreshMode,
@@ -119,6 +125,9 @@ class LanUploadRequest {
       rotationDeg.hashCode ^
       fitMode.hashCode ^
       contrast.hashCode ^
+      exposure.hashCode ^
+      saturation.hashCode ^
+      toneMapKnee.hashCode ^
       autoContrast.hashCode ^
       algorithm.hashCode ^
       refreshMode.hashCode ^
@@ -141,6 +150,9 @@ class LanUploadRequest {
           rotationDeg == other.rotationDeg &&
           fitMode == other.fitMode &&
           contrast == other.contrast &&
+          exposure == other.exposure &&
+          saturation == other.saturation &&
+          toneMapKnee == other.toneMapKnee &&
           autoContrast == other.autoContrast &&
           algorithm == other.algorithm &&
           refreshMode == other.refreshMode &&

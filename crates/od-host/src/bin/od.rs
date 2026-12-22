@@ -1629,7 +1629,7 @@ pub(crate) fn open_cli_vault() -> Option<SharedDeviceVault> {
     if let Ok(path) = env::var("OD_VAULT_PATH") {
         let trimmed = path.trim();
         if !trimmed.is_empty() {
-            return SharedDeviceVault::open(trimmed).ok();
+            return SharedDeviceVault::open_protected(trimmed).ok();
         }
     }
     let home = env::var_os("HOME")?;
@@ -1637,7 +1637,7 @@ pub(crate) fn open_cli_vault() -> Option<SharedDeviceVault> {
         .join(".config")
         .join("opendisplay")
         .join("device_vault.sqlite3");
-    SharedDeviceVault::open(path).ok()
+    SharedDeviceVault::open_protected(path).ok()
 }
 
 pub(crate) fn build_cli_authenticator(
