@@ -284,6 +284,7 @@ pub struct PipeSender {
     max_in_flight_writes: u8,
     input_finished: bool,
     end_sent: bool,
+    pending_end_tx: Option<TxId>,
     deferred_complete: Option<Option<u32>>,
     tail_probed_base: Option<u32>,
     retries_charged: u32,
@@ -308,6 +309,7 @@ impl PipeSender {
             max_in_flight_writes: clamped,
             input_finished: false,
             end_sent: false,
+            pending_end_tx: None,
             deferred_complete: None,
             tail_probed_base: None,
             retries_charged: 0,
@@ -360,7 +362,18 @@ impl PipeSender {
         replay: &mut R,
     ) -> Result<(PipeEvent, AckTimerEffect), PipeSenderError> {
         let prev_base = self.transfer.window_base();
-        let ev = self.transfer.handle_frame(frame)?;
+        let ev = match self.transfer.handle_frame(frame) {
+            Ok(ev) => ev,
+            Err(err) => {
+                if matches!(
+                    err,
+                    PipeError::Sack(crate::sack::SackError::RetryBudgetExceeded)
+                ) {
+                    self.retries_queue.clear();
+                }
+                return Err(err.into());
+            }
+        };
         let new_base = self.transfer.window_base();
 
         if let Some(base) = new_base {
@@ -399,6 +412,14 @@ impl PipeSender {
 
     /// Handle a local transport write completion matched by its unique [`TxId`].
     pub fn on_tx_completed(&mut self, tx_id: TxId) -> TxCompletionResult {
+        if self.pending_end_tx == Some(tx_id) {
+            self.pending_end_tx = None;
+            return TxCompletionResult {
+                matched: true,
+                timer: AckTimerEffect::Cancel,
+                completed: None,
+            };
+        }
         let Some(frame) = self.pending_tx.remove(tx_id) else {
             return TxCompletionResult {
                 matched: false,
@@ -444,15 +465,27 @@ impl PipeSender {
 
         let base = self.transfer.window_base();
         let base_logical = base.map(FrameIndex::logical);
-        let plan = if tail_probe
+        let plan_res = if tail_probe
             && !self.transfer.accepts_automatic_end()
             && self.transfer.tail_probe_needed(self.input_finished)
             && self.tail_probed_base != base_logical
         {
             self.tail_probed_base = base_logical;
-            self.transfer.timeout_retransmit()?
+            self.transfer.timeout_retransmit()
         } else {
-            self.transfer.timeout_retransmit_window()?
+            self.transfer.timeout_retransmit_window()
+        };
+        let plan = match plan_res {
+            Ok(plan) => plan,
+            Err(err) => {
+                if matches!(
+                    err,
+                    PipeError::Sack(crate::sack::SackError::RetryBudgetExceeded)
+                ) {
+                    self.retries_queue.clear();
+                }
+                return Err(err.into());
+            }
         };
 
         self.retries_charged = self.retries_charged.saturating_add(1);
@@ -558,6 +591,7 @@ impl PipeSender {
             .checked_add(1)
             .ok_or(PipeSenderError::TxIdExhausted)?;
         self.end_sent = true;
+        self.pending_end_tx = Some(tx_id);
         Ok(PipeSendStep::TransmitEnd { tx_id, len })
     }
 

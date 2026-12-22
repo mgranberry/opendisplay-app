@@ -160,7 +160,11 @@ fn od113_sender_round_trip_with_explicit_end_and_deferred_local_drain() {
             &mut tx_buf,
         )
         .expect("emit END");
-    assert!(matches!(end_step, PipeSendStep::TransmitEnd { .. }));
+    let PipeSendStep::TransmitEnd { tx_id: end_tx, .. } = end_step else {
+        panic!("expected TransmitEnd, got {end_step:?}");
+    };
+    assert!(sender.on_tx_completed(end_tx).matched);
+    assert!(!sender.on_tx_completed(end_tx).matched);
 
     let (end_ev, _) = sender
         .on_frame(&[0, 0x82, 0x00], &mut replay)

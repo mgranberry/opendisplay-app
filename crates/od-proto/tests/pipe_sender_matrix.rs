@@ -268,6 +268,7 @@ fn od113_tail_probe_escalates_to_full_window_and_exhausts_budget() {
         }
     }
     assert!(exhausted, "retry budget must eventually exhaust");
+    assert_eq!(sender.pending_retries(), 0);
 }
 
 #[test]
