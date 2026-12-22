@@ -732,8 +732,12 @@ where
 
             let step = {
                 #[cfg(feature = "sec2-ecdh")]
-                let mut sec2_reply_buf = [0u8; 288];
-                dispatch_frame(
+                let mut sec2_replies = [[0u8; 256]; 2];
+                #[cfg(feature = "sec2-ecdh")]
+                let mut sec2_reply_lens = [0usize; 2];
+                #[cfg(feature = "sec2-ecdh")]
+                let mut sec2_reply_count = 0usize;
+                let step = dispatch_frame(
                     generation,
                     dispatch_slice,
                     t_rx,
@@ -752,23 +756,41 @@ where
                     async |reply| {
                         #[cfg(feature = "sec2-ecdh")]
                         if sec2_sealed_mode {
-                            let Some(sn) = sec2.seal_reply(
-                                &od_device::control::SoftwareAes128,
-                                reply,
-                                &mut sec2_reply_buf,
-                            ) else {
+                            if sec2_reply_count >= sec2_replies.len()
+                                || reply.len() > sec2_replies[0].len()
+                            {
                                 return Err(StreamFrameError::Frame(
                                     crate::framing::FrameError::FrameTooLarge {
                                         declared: reply.len(),
                                     },
                                 ));
-                            };
-                            return write_frame(stream, &sec2_reply_buf[..sn]).await;
+                            }
+                            sec2_replies[sec2_reply_count][..reply.len()].copy_from_slice(reply);
+                            sec2_reply_lens[sec2_reply_count] = reply.len();
+                            sec2_reply_count += 1;
+                            return Ok(());
                         }
                         write_frame(stream, reply).await
                     },
                 )
-                .await?
+                .await?;
+                #[cfg(feature = "sec2-ecdh")]
+                if sec2_sealed_mode {
+                    let mut sec2_reply_buf = [0u8; 288];
+                    for i in 0..sec2_reply_count {
+                        let Some(sn) = sec2.seal_reply(
+                            control.aes_engine(),
+                            &sec2_replies[i][..sec2_reply_lens[i]],
+                            &mut sec2_reply_buf,
+                        ) else {
+                            return Err(TcpSessionError::Device(DeviceError::FrameTooLarge));
+                        };
+                        write_frame(stream, &sec2_reply_buf[..sn])
+                            .await
+                            .map_err(TcpSessionError::Frame)?;
+                    }
+                }
+                step
             };
 
             match step {
@@ -989,7 +1011,7 @@ impl<P: Copy + Eq> UdpSession<P> {
             });
             let busy =
                 device.is_upload_active() || self.ota_rx.is_active() || cfg_writer.is_active();
-            let _ = od_device::security::dispatch_sec2_transport_frame(
+            if let Ok(sec2_out) = od_device::security::dispatch_sec2_transport_frame(
                 sec2,
                 frame,
                 100,
@@ -998,13 +1020,69 @@ impl<P: Copy + Eq> UdpSession<P> {
                 config_scratch,
                 send_reply,
             )
-            .await;
+            .await
+            {
+                if matches!(
+                    sec2_out,
+                    od_device::security::LiveSec2Outcome::Claimed { .. }
+                        | od_device::security::LiveSec2Outcome::Authenticated { .. }
+                ) {
+                    auth.mark_sec2_authenticated(t_rx);
+                }
+            }
             cadence.on_activity(t_rx, false);
             return UdpStep::Active;
         }
+        #[cfg(feature = "sec2-ecdh")]
+        let mut sec2_plain = [0u8; 256];
+        #[cfg(feature = "sec2-ecdh")]
+        let (dispatch_slice, sec2_sealed_mode) = if let Some(sec2) = self.sec2.as_mut() {
+            if sec2.is_active() {
+                match sec2.open_record(control.aes_engine(), frame, &mut sec2_plain) {
+                    od_device::security::Sec2UnwrapOutcome::Plaintext => (frame, false),
+                    od_device::security::Sec2UnwrapOutcome::Decrypted { plain_len } => {
+                        (&sec2_plain[..plain_len], true)
+                    }
+                    od_device::security::Sec2UnwrapOutcome::Rejected { code, teardown } => {
+                        let nack = [
+                            wire::RESP_NACK as u8,
+                            frame.get(1).copied().unwrap_or(0),
+                            code,
+                        ];
+                        let mut sealed_nack = [0u8; 32];
+                        if let Some(sn) =
+                            sec2.seal_reply(control.aes_engine(), &nack, &mut sealed_nack)
+                        {
+                            let _ = send_reply(&sealed_nack[..sn]).await;
+                        }
+                        if teardown {
+                            self.abort_active(t_rx, device, sink, control, ota_sink, cfg_writer)
+                                .await;
+                            self.owner.release(peer);
+                            return UdpStep::Idle;
+                        }
+                        cadence.on_activity(t_rx, false);
+                        return UdpStep::Active;
+                    }
+                }
+            } else {
+                (frame, false)
+            }
+        } else {
+            (frame, false)
+        };
+        #[cfg(not(feature = "sec2-ecdh"))]
+        let dispatch_slice = frame;
+
+        #[cfg(feature = "sec2-ecdh")]
+        let mut udp_sec2_replies = [[0u8; 256]; 2];
+        #[cfg(feature = "sec2-ecdh")]
+        let mut udp_sec2_lens = [0usize; 2];
+        #[cfg(feature = "sec2-ecdh")]
+        let mut udp_sec2_count = 0usize;
         let step = dispatch_frame(
             gen_id,
-            frame,
+            dispatch_slice,
             t_rx,
             device,
             sink,
@@ -1018,9 +1096,46 @@ impl<P: Copy + Eq> UdpSession<P> {
             chunk_buf,
             config_scratch,
             now_ms,
-            send_reply,
+            async |reply| {
+                #[cfg(feature = "sec2-ecdh")]
+                if sec2_sealed_mode {
+                    if udp_sec2_count >= udp_sec2_replies.len()
+                        || reply.len() > udp_sec2_replies[0].len()
+                    {
+                        return Err(StreamFrameError::Frame(
+                            crate::framing::FrameError::FrameTooLarge {
+                                declared: reply.len(),
+                            },
+                        ));
+                    }
+                    udp_sec2_replies[udp_sec2_count][..reply.len()].copy_from_slice(reply);
+                    udp_sec2_lens[udp_sec2_count] = reply.len();
+                    udp_sec2_count += 1;
+                    return Ok(());
+                }
+                send_reply(reply).await
+            },
         )
         .await;
+        #[cfg(feature = "sec2-ecdh")]
+        if sec2_sealed_mode && step.is_ok() {
+            if let Some(sec2) = self.sec2.as_mut() {
+                let mut sec2_reply_buf = [0u8; 288];
+                for i in 0..udp_sec2_count {
+                    let Some(sn) = sec2.seal_reply(
+                        control.aes_engine(),
+                        &udp_sec2_replies[i][..udp_sec2_lens[i]],
+                        &mut sec2_reply_buf,
+                    ) else {
+                        self.abort_active(t_rx, device, sink, control, ota_sink, cfg_writer)
+                            .await;
+                        self.owner.release(peer);
+                        return UdpStep::Idle;
+                    };
+                    let _ = send_reply(&sec2_reply_buf[..sn]).await;
+                }
+            }
+        }
         match step {
             Ok(FrameOutcome::Continue) => {
                 let auth_active = self.auth.as_mut().is_some_and(|a| a.is_active(t_rx));

@@ -446,3 +446,336 @@ fn live_p256_sec2_claim_commits_reloads_and_mutual_auths_with_matching_keys() {
     }
     assert!(dev_after.session_keys().is_none());
 }
+
+#[test]
+fn serve_tcp_connection_completes_sec2_auth_and_sealed_application_command_via_board_aes() {
+    use embedded_io_async::{ErrorType, Read, Write};
+    use od_device::ota::NoopOtaSink;
+    use od_device::{DisplaySink, RefreshMode, SharedDevice};
+    use od_device_net::cadence::{RadioCadence, RadioCadenceConfig};
+    use od_device_net::framing::encode_framed;
+    use od_device_net::session::serve_tcp_connection;
+
+    struct NoopSink;
+    impl DisplaySink for NoopSink {
+        type Error = ();
+        async fn begin_frame(
+            &mut self,
+            _: DisplayConfiguration,
+            _: Option<od_proto::drive_modes::PartialRect>,
+        ) -> Result<(), ()> {
+            Ok(())
+        }
+        async fn write_chunk(&mut self, _: usize, _: &[u8]) -> Result<(), ()> {
+            Ok(())
+        }
+        async fn refresh(&mut self, _: RefreshMode) -> Result<(), ()> {
+            Ok(())
+        }
+        async fn abort(&mut self) {}
+    }
+
+    struct MemStream {
+        rx: Vec<u8>,
+        rx_pos: usize,
+        tx: Vec<u8>,
+    }
+    impl ErrorType for MemStream {
+        type Error = embedded_io_async::ErrorKind;
+    }
+    impl Read for MemStream {
+        async fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
+            let rem = &self.rx[self.rx_pos..];
+            if rem.is_empty() {
+                return Ok(0);
+            }
+            let n = rem.len().min(buf.len());
+            buf[..n].copy_from_slice(&rem[..n]);
+            self.rx_pos += n;
+            Ok(n)
+        }
+    }
+    impl Write for MemStream {
+        async fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
+            self.tx.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        async fn flush(&mut self) -> Result<(), Self::Error> {
+            Ok(())
+        }
+    }
+
+    struct CountingAes(std::rc::Rc<core::cell::Cell<usize>>);
+    impl od_device::control::BlockCipher128 for CountingAes {
+        fn encrypt_block(&self, key: &[u8; 16], block: &mut [u8; 16]) {
+            self.0.set(self.0.get() + 1);
+            od_device::control::SoftwareAes128.encrypt_block(key, block);
+        }
+    }
+
+    struct TcpSec2Control {
+        display: DisplayConfiguration,
+        stored: Vec<u8>,
+        uid: [u8; 8],
+        rng: DeterministicRng,
+        aes: CountingAes,
+    }
+    impl DeviceControl for TcpSec2Control {
+        fn ident(&self) -> DeviceIdentConfig {
+            DeviceIdentConfig {
+                display: self.display,
+                target: FirmwareTarget::Esp32,
+                panel_ic_type: 0,
+                board: Some("x4"),
+            }
+        }
+        fn current_config(&self) -> &[u8] {
+            &self.stored
+        }
+        async fn commit_config(&mut self, blob: &[u8]) -> Result<(), ControlCommitError> {
+            self.stored = blob.to_vec();
+            Ok(())
+        }
+        fn fill_auth_random(&mut self, dest: &mut [u8]) -> bool {
+            self.rng.fill_random(dest).is_ok()
+        }
+        fn aes_engine(&self) -> &dyn od_device::control::BlockCipher128 {
+            &self.aes
+        }
+        fn sec2_uid(&self) -> [u8; 8] {
+            self.uid
+        }
+        fn reboot(&mut self) -> ! {
+            panic!("unexpected reboot")
+        }
+    }
+
+    fn push_framed(dst: &mut Vec<u8>, payload: &[u8]) {
+        let mut tmp = [0u8; 256];
+        let n = encode_framed(payload, &mut tmp).unwrap();
+        dst.extend_from_slice(&tmp[..n]);
+    }
+    fn pop_frames(bytes: &[u8]) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut pos = 0usize;
+        while pos + 2 <= bytes.len() {
+            let n = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+            pos += 2;
+            out.push(bytes[pos..pos + n].to_vec());
+            pos += n;
+        }
+        out
+    }
+
+    let display = DisplayConfiguration {
+        width: 16,
+        height: 16,
+        color_scheme: 0,
+        supports_partial: false,
+    };
+    let uid = [0xAA, 0xBB, 0xCC, 0xDD, 0x11, 0x22, 0x33, 0x44];
+    let k_dev = [0x5Cu8; 16];
+    let mut cfg_buf = [0u8; 256];
+    let cfg = od_device::security::build_claimed_security_config(&k_dev, 120, &[], &mut cfg_buf)
+        .unwrap()
+        .to_vec();
+
+    let aes_calls = std::rc::Rc::new(core::cell::Cell::new(0));
+    let mut control = TcpSec2Control {
+        display,
+        stored: cfg,
+        uid,
+        rng: DeterministicRng(0x41),
+        aes: CountingAes(std::rc::Rc::clone(&aes_calls)),
+    };
+    let mut device = SharedDevice::<64>::new(display).unwrap();
+    let mut sink = NoopSink;
+    let mut ota_sink = NoopOtaSink;
+    let mut cadence = RadioCadence::new(RadioCadenceConfig::default());
+    let mut rx_buf = [0u8; 512];
+    let mut chunk_buf = [0u8; 64];
+    let mut scratch = [0u8; 512];
+
+    let mut cli_rng = DeterministicRng(0x73);
+    let auth_kp = EphemeralKeyPair::generate(&mut cli_rng).unwrap();
+    let mut auth_nc = [0u8; 16];
+    cli_rng.fill_random(&mut auth_nc).unwrap();
+    let mut auth_cli = Sec2AuthClient::new(uid, &k_dev, auth_kp.public_xy(), auth_nc);
+
+    // Step 1: Send 0x0056 AUTH_HELLO through real serve_tcp_connection.
+    let mut body = [0u8; SEC2_MAX_BODY_LEN];
+    let hello_len = auth_cli.encode_hello_body(100, &mut body).unwrap();
+    let mut stream1 = MemStream {
+        rx: Vec::new(),
+        rx_pos: 0,
+        tx: Vec::new(),
+    };
+    encode_sec2_fragments(
+        wire::CMD_SEC_AUTH as u8,
+        wire::OD_SEC2_AUTH_HELLO as u8,
+        &body[..hello_len],
+        100,
+        |f| -> Result<(), ()> {
+            push_framed(&mut stream1.rx, f);
+            Ok(())
+        },
+    )
+    .unwrap();
+    // Run HELLO -> FINISH -> sealed CMD_DIRECT_WRITE_START on a single persistent TCP stream
+    // by driving serve_tcp_connection with a fresh interactive step: verify HELLO reply first.
+    let mut dev_probe = SharedDevice::<64>::new(display).unwrap();
+    let mut probe_ctrl = TcpSec2Control {
+        display,
+        stored: control.stored.clone(),
+        uid,
+        rng: DeterministicRng(0x41),
+        aes: CountingAes(std::rc::Rc::new(core::cell::Cell::new(0))),
+    };
+    futures::executor::block_on(serve_tcp_connection(
+        &mut stream1,
+        &mut dev_probe,
+        &mut sink,
+        &mut probe_ctrl,
+        &mut ota_sink,
+        &mut cadence,
+        &mut rx_buf,
+        &mut chunk_buf,
+        &mut scratch,
+        || 1_000,
+    ))
+    .unwrap();
+    let hello_frames = pop_frames(&stream1.tx);
+    let mut reasm = Sec2Reassembler::new();
+    let mut hello_reply = Vec::new();
+    for f in &hello_frames {
+        if let Ok(Some(m)) = reasm.push(f) {
+            hello_reply = m.body.to_vec();
+        }
+    }
+    let finish_len = auth_cli
+        .handle_hello_reply(&hello_reply, |peer| auth_kp.agree(peer), &mut body)
+        .unwrap();
+
+    // Now drive the FULL single-connection TCP sequence (HELLO + FINISH + sealed CMD_DIRECT_WRITE_START)
+    // using the exact same deterministic RNG seed on `control`.
+    let mut full_stream = MemStream {
+        rx: stream1.rx.clone(),
+        rx_pos: 0,
+        tx: Vec::new(),
+    };
+    encode_sec2_fragments(
+        wire::CMD_SEC_AUTH as u8,
+        wire::OD_SEC2_AUTH_FINISH as u8,
+        &body[..finish_len],
+        100,
+        |f| -> Result<(), ()> {
+            push_framed(&mut full_stream.rx, f);
+            Ok(())
+        },
+    )
+    .unwrap();
+
+    // Run HELLO + FINISH on probe to obtain finish_reply and session keys, then append sealed command!
+    let mut stream2 = MemStream {
+        rx: full_stream.rx.clone(),
+        rx_pos: 0,
+        tx: Vec::new(),
+    };
+    let mut probe_ctrl2 = TcpSec2Control {
+        display,
+        stored: control.stored.clone(),
+        uid,
+        rng: DeterministicRng(0x41),
+        aes: CountingAes(std::rc::Rc::new(core::cell::Cell::new(0))),
+    };
+    futures::executor::block_on(serve_tcp_connection(
+        &mut stream2,
+        &mut dev_probe,
+        &mut sink,
+        &mut probe_ctrl2,
+        &mut ota_sink,
+        &mut cadence,
+        &mut rx_buf,
+        &mut chunk_buf,
+        &mut scratch,
+        || 1_000,
+    ))
+    .unwrap();
+    let tx2 = pop_frames(&stream2.tx);
+    let mut finish_reasm = Sec2Reassembler::new();
+    let mut finish_reply = Vec::new();
+    for f in tx2.iter().skip(hello_frames.len()) {
+        if let Ok(Some(m)) = finish_reasm.push(f) {
+            finish_reply = m.body.to_vec();
+        }
+    }
+    let cli_auth = auth_cli.handle_finish_reply::<()>(&finish_reply).unwrap();
+
+    // Seal H->D CMD_DIRECT_WRITE_START (counter = 1) and append to `full_stream`.
+    let mut sealed_cmd = Vec::new();
+    sealed_cmd.extend_from_slice(&(wire::CMD_DIRECT_WRITE_START as u16).to_be_bytes());
+    sealed_cmd.extend_from_slice(&1u32.to_le_bytes());
+    let mut empty_ct = [];
+    let mut tag = [0u8; od_proto::crypto::CRYPTO_TAG_LEN];
+    od_crypto_rust::ccm_seal_in_place(
+        &od_device::control::SoftwareAes128,
+        &cli_auth.session_keys.k_h2d,
+        &od_proto::crypto::sec2_nonce(false, 1),
+        &[
+            wire::OD_SEC2_VERSION as u8,
+            0x00,
+            wire::CMD_DIRECT_WRITE_START as u8,
+        ],
+        &mut empty_ct,
+        &mut tag,
+    )
+    .unwrap();
+    sealed_cmd.extend_from_slice(&tag);
+    push_framed(&mut full_stream.rx, &sealed_cmd);
+
+    // Execute full end-to-end serve_tcp_connection!
+    let aes_before = aes_calls.get();
+    futures::executor::block_on(serve_tcp_connection(
+        &mut full_stream,
+        &mut device,
+        &mut sink,
+        &mut control,
+        &mut ota_sink,
+        &mut cadence,
+        &mut rx_buf,
+        &mut chunk_buf,
+        &mut scratch,
+        || 1_000,
+    ))
+    .unwrap();
+    assert!(
+        aes_calls.get() > aes_before,
+        "serve_tcp_connection must route SEC2 open AND seal through control.aes_engine()"
+    );
+
+    let all_replies = pop_frames(&full_stream.tx);
+    let sealed_ack = all_replies.last().expect("sealed D->H ACK emitted");
+    let mut cli_backend: od_crypto_rust::RustCryptoBackend<DeterministicRng, 4> =
+        od_crypto_rust::RustCryptoBackend::new(DeterministicRng(9));
+    cli_backend
+        .set_key::<()>(
+            od_crypto_rust::handshake::D2H_KEY_SLOT,
+            cli_auth.session_keys.k_d2h,
+        )
+        .unwrap();
+    let mut plain_ack = [0u8; 32];
+    let mut last_ctr = 0u32;
+    let opened = od_proto::crypto::open_sec2_record(
+        &mut cli_backend,
+        od_crypto_rust::handshake::D2H_KEY_SLOT,
+        sealed_ack,
+        &mut plain_ack,
+        &mut last_ctr,
+    )
+    .expect("client opens sealed D->H ACK from serve_tcp_connection");
+    assert_eq!(
+        &plain_ack[..opened],
+        &[wire::RESP_ACK as u8, wire::CMD_DIRECT_WRITE_START as u8]
+    );
+    assert_eq!(last_ctr, 1);
+}
