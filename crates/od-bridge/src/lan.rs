@@ -92,6 +92,25 @@ pub struct LanUploadRequest {
     pub refresh_mode: String,
 }
 
+/// Thread (802.15.4 / 6LoWPAN) TCP payload cap chosen from live Bedroom Mono
+/// sweeps: 1024 B Direct completed 20% faster than 4094 B Direct (8.0s vs 10.0s
+/// for 48 KB incompressible noise) with smoother per-chunk progress updates.
+const THREAD_TCP_MAX_PAYLOAD: usize = 1024;
+
+fn effective_lan_max_payload(host: &str) -> usize {
+    let lower = host.trim().to_ascii_lowercase();
+    let unbracketed = lower
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(&lower);
+    let is_thread_ula = unbracketed.starts_with("fd") || unbracketed.starts_with("fc");
+    if is_thread_ula || unbracketed.starts_with("od-") {
+        THREAD_TCP_MAX_PAYLOAD.min(LAN_MAX_PAYLOAD)
+    } else {
+        LAN_MAX_PAYLOAD
+    }
+}
+
 fn format_mac(mac: [u8; 6]) -> String {
     format!(
         "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
@@ -216,7 +235,7 @@ async fn run_lan_probe_phase(
                     port,
                 },
                 route_caps: RouteCapabilities {
-                    max_payload: LAN_MAX_PAYLOAD,
+                    max_payload: effective_lan_max_payload(host),
                     supports_encryption: false,
                     ..RouteCapabilities::default()
                 },
@@ -412,7 +431,7 @@ pub fn lan_run_upload_session(
                         port: req.port,
                     },
                     route_caps: RouteCapabilities {
-                        max_payload: LAN_MAX_PAYLOAD,
+                        max_payload: effective_lan_max_payload(&req.host),
                         supports_encryption: false,
                         ..RouteCapabilities::default()
                     },

@@ -437,12 +437,14 @@ impl DirectUploadDriver {
 
         let progress = match self.core.with_direct(&mut self.session, |direct, _, core| {
             // Strict ACK-gating: never queue next DATA or END until previous protocol ACK arrives.
+            let mut sent_progress: Option<(u64, u64, u64)> = None;
             if core.phase == DirectPhase::StreamingData
                 && !write_in_flight
                 && !core.awaiting_protocol_ack
             {
                 let mut scratch = [0u8; DIRECT_SCRATCH_CAP];
                 let active_len = core.active_bytes().len();
+                let prev_offset = core.offset;
                 if core.offset < active_len {
                     let end = core
                         .offset
@@ -453,6 +455,11 @@ impl DirectUploadDriver {
                         Ok(()) => {
                             core.offset = end;
                             core.awaiting_protocol_ack = true;
+                            sent_progress = Some((
+                                usize_to_u64(core.offset),
+                                usize_to_u64(prev_offset),
+                                usize_to_u64(active_len),
+                            ));
                         }
                         Err(e) => {
                             return DriverProgress::Failed {
@@ -500,7 +507,19 @@ impl DirectUploadDriver {
                         kind: WriteKind::Control,
                         frame: frame.to_vec(),
                     });
-                    DriverProgress::None
+                    if let Some((sent, acknowledged, total)) = sent_progress {
+                        DriverProgress::AcceptedProgress {
+                            sent,
+                            acknowledged,
+                            total: Some(total),
+                            units: ProgressUnits::Bytes,
+                            retries: 0,
+                            awaiting_refresh: false,
+                            compression_downgraded: false,
+                        }
+                    } else {
+                        DriverProgress::None
+                    }
                 }
                 PollResult::Complete { outcome, .. } => map_session_outcome(
                     outcome,
