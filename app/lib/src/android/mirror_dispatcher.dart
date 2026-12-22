@@ -144,16 +144,20 @@ class MirrorDispatcher {
     var invalidFrameDeferred = false;
 
     // Group work by target device so we process one device at a time.
+    // When Rust's single-writer engine is active, delegate eligibility and
+    // cooldowns to Rust's `claimAttempt` (SSOT, `OD-161` item 4) instead of
+    // duplicating scheduling decisions in Dart.
     final byDevice = <String, List<MirrorRule>>{};
     for (final rule in ruleStore.rules) {
       if (!rule.enabled || rule.targetDeviceKeys.isEmpty) continue;
-      final targets = force ? rule.targetDeviceKeys : rule.dueTargets(nowMs);
+      final targets = (force || ruleStore.usesRustEngine)
+          ? rule.targetDeviceKeys
+          : rule.dueTargets(nowMs);
       for (final targetKey in targets) {
         (byDevice[targetKey] ??= []).add(rule);
       }
-      // Mark cooling sibling targets pending when another target is due so
-      // headless-only posts never strand target B after target A finishes.
-      if (!force && targets.isNotEmpty) {
+      // Mark cooling sibling targets pending only in non-Rust fallback mode.
+      if (!force && !ruleStore.usesRustEngine && targets.isNotEmpty) {
         final coolingSiblings = rule.targetDeviceKeys
             .where((k) => !targets.contains(k) && rule.remainingCooldownMs(k, nowMs) > 0)
             .toList(growable: false);
