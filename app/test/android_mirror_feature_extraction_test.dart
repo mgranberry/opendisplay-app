@@ -14,6 +14,7 @@ import 'package:opendisplay_studio/src/ble/remembered_device_store.dart';
 import 'package:opendisplay_studio/src/ble/universal_ble_adapter.dart';
 import 'package:opendisplay_studio/src/mock/studio_mocks.dart';
 import 'package:opendisplay_studio/src/shell/studio_capabilities.dart';
+import 'support/rust_mirror_store_test_helper.dart';
 
 class _InMemoryDeviceStore implements RememberedDeviceStore {
   _InMemoryDeviceStore(this._raw);
@@ -24,13 +25,7 @@ class _InMemoryDeviceStore implements RememberedDeviceStore {
   Future<void> saveJson(String json) async => _raw = json;
 }
 
-class _InMemoryRulePersistence extends MirrorRulePersistence {
-  String? _raw;
-  @override
-  Future<String?> loadJson() async => _raw;
-  @override
-  Future<void> saveJson(String json) async => _raw = json;
-}
+class _InMemoryRulePersistence extends RustTestMirrorRulePersistence {}
 
 class _FakePolicyRuleStore extends MirrorRuleStore {
   _FakePolicyRuleStore({required this.persisted})
@@ -111,6 +106,7 @@ class _SlowAssetNotificationDriver implements NotificationMirrorDriver {
 }
 
 void main() {
+  setUpAll(ensureTestRustLib);
   test(
     'OD-161 item 2: silent hydration emits zero saves and zero mock notifications',
     () async {

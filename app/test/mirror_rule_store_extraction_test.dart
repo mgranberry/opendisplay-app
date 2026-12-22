@@ -1,6 +1,7 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:opendisplay_studio/src/android/mirror_rules.dart';
 import 'package:opendisplay_studio/src/mock/studio_mocks.dart';
+import 'support/rust_mirror_store_test_helper.dart';
 
 class _BootstrapPersistence extends MirrorRulePersistence {
   _BootstrapPersistence({required this.bootstrapResult});
@@ -155,10 +156,13 @@ void main() {
   test(
     'OD-161 item 4: simultaneous edits serialize and newer demand survives old completion',
     () async {
-      final persistence = _BootstrapPersistence(
-        bootstrapResult: const MirrorBootstrapResult.unsupported(),
+      await ensureTestRustLib();
+      final persistence = RustTestMirrorRulePersistence();
+      addTearDown(persistence.dispose);
+      final store = MirrorRuleStore(
+        persistence: persistence,
+        rustStorePath: persistence.storePath,
       );
-      final store = MirrorRuleStore(persistence: persistence);
       await store.load();
 
       // Simultaneous upserts serialize cleanly without losing either rule.
@@ -189,18 +193,20 @@ void main() {
       expect(store.ruleForId('notif:a'), isNotNull);
       expect(store.ruleForId('notif:b'), isNotNull);
 
-      // Mark pending demand (bumps demandSeq), then simulate an old completion
-      // carrying the pre-demand sequence -> newer pending demand MUST survive
-      // both clearPending and recordSent.
-      final oldSeq = store.demandSeqForRule('notif:a');
+      // Mark pending demand, then verify a stale completion carrying an older
+      // expectedRevision cannot clear newer pending demand in the Rust store.
+      final oldRev = store.ruleForId('notif:a')!.revision;
       await store.markPending('notif:a', const ['T1']);
       expect(store.ruleForId('notif:a')!.pendingTargets, contains('T1'));
 
-      await store.clearPending('notif:a', 'T1', expectedSourceSeq: oldSeq);
+      // Bump revision via rule edit while T1 stays pending.
+      await store.setEnabled('notif:a', false);
+      await store.setEnabled('notif:a', true);
+      await store.clearPending('notif:a', 'T1', expectedRevision: oldRev);
       expect(
         store.ruleForId('notif:a')!.pendingTargets,
         contains('T1'),
-        reason: 'old clearPending must not erase newer pending demand',
+        reason: 'old clearPending must not erase pending demand after revision bump',
       );
 
       await store.recordSent(
@@ -208,18 +214,20 @@ void main() {
         'T1',
         10000,
         contentKey: 'hash-old',
-        expectedSourceSeq: oldSeq,
+        expectedRevision: oldRev,
       );
       expect(
         store.ruleForId('notif:a')!.pendingTargets,
         contains('T1'),
-        reason: 'old recordSent must not erase newer pending demand',
+        reason: 'old recordSent must not erase pending demand after revision bump',
       );
-      expect(store.ruleForId('notif:a')!.lastSentByTargetMs['T1'], 10000);
 
-      // A completion matching the current demand sequence clears pendingTargets.
-      final curSeq = store.demandSeqForRule('notif:a');
-      await store.clearPending('notif:a', 'T1', expectedSourceSeq: curSeq);
+      // A completion matching the current revision clears pendingTargets.
+      await store.clearPending(
+        'notif:a',
+        'T1',
+        expectedRevision: store.ruleForId('notif:a')!.revision,
+      );
       expect(store.ruleForId('notif:a')!.pendingTargets, isEmpty);
 
       store.dispose();

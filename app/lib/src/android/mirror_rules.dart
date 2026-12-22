@@ -10,7 +10,6 @@ import '../bridge/studio_bridge.dart';
 import '../mock/studio_mocks.dart';
 import '../rust/api.dart' as frb;
 import '../rust/frb_generated.dart';
-import 'mirror_legacy_adapter.dart';
 import 'mirror_store_document.dart';
 
 export 'mirror_store_document.dart';
@@ -1245,10 +1244,6 @@ final class _EngineRustReady extends _MirrorStoreEngine {
   final String storePath;
 }
 
-final class _EngineUnsupportedLegacy extends _MirrorStoreEngine {
-  const _EngineUnsupportedLegacy();
-}
-
 final class _EngineBootstrapError extends _MirrorStoreEngine {
   const _EngineBootstrapError({this.storePath});
   final String? storePath;
@@ -1287,7 +1282,6 @@ class MirrorRuleStore extends ChangeNotifier
   bool _disposed = false;
 
   bool get _isPermanentlyFailedClosed => _engine is _EngineFailedClosed;
-  bool get _allowsLegacyFallback => _engine is _EngineUnsupportedLegacy;
   String? get _activeRustPath => switch (_engine) {
     _EngineRustReady(:final storePath) => storePath,
     _ => null,
@@ -1303,9 +1297,7 @@ class MirrorRuleStore extends ChangeNotifier
     _EngineRustReady() => true,
     _EnginePending(:final storePath) =>
       storePath != null && storePath.isNotEmpty,
-    _EngineUnsupportedLegacy() ||
-    _EngineBootstrapError() ||
-    _EngineFailedClosed() => false,
+    _EngineBootstrapError() || _EngineFailedClosed() => false,
   };
   @override
   int get stateGeneration => _stateGeneration;
@@ -1340,33 +1332,6 @@ class MirrorRuleStore extends ChangeNotifier
     if (!_disposed) {
       notifyListeners();
     }
-  }
-
-  void _applyRulesJson(String? raw) {
-    _rules.clear();
-    if (raw != null && raw.isNotEmpty) {
-      try {
-        final decoded = jsonDecode(raw);
-        if (decoded is List<Object?>) {
-          for (final item in decoded) {
-            if (item is Map<String, Object?>) {
-              final rule = MirrorRule.fromJson(item);
-              if (rule.id.isNotEmpty && rule.sourceId.isNotEmpty) {
-                _rules[rule.id] = rule;
-              }
-            }
-          }
-        }
-      } catch (_) {
-        // Ignore corrupt stored JSON rather than crashing startup.
-      }
-    }
-  }
-
-  Future<void> _reloadIntoMap() async {
-    final raw = await _persistence.loadJson();
-    if (_disposed) return;
-    _applyRulesJson(raw);
   }
 
   static final Expando<Future<void>> _persistenceLocks = Expando<Future<void>>();
@@ -1440,7 +1405,7 @@ class MirrorRuleStore extends ChangeNotifier
   Future<bool> _ensureRustReady() async {
     final String? seededPath;
     switch (_engine) {
-      case _EngineFailedClosed() || _EngineUnsupportedLegacy():
+      case _EngineFailedClosed():
         return false;
       case _EngineRustReady():
         return true;
@@ -1458,11 +1423,8 @@ class MirrorRuleStore extends ChangeNotifier
       final boot = await _persistence.loadBootstrap();
       switch (boot.status) {
         case MirrorBootstrapStatus.unsupported:
-          _engine = const _EngineUnsupportedLegacy();
-          return false;
         case MirrorBootstrapStatus.error:
-          // Fail closed on Android channel error; leave migration incomplete so
-          // a subsequent load can retry without falling back to legacy writes!
+          // Fail closed; legacy JSON mirror rule fallback has been removed.
           _enterFailClosed(retryable: true);
           return false;
         case MirrorBootstrapStatus.ready:
@@ -1560,34 +1522,23 @@ class MirrorRuleStore extends ChangeNotifier
           // Keep last valid snapshot if transient read fails.
         }
       }
-      if (_disposed) return;
-      _loaded = true;
-      _safeNotify();
-      return;
     }
-    if (isFailedClosed) {
-      if (_disposed) return;
-      _loaded = true;
-      _safeNotify();
-      return;
-    }
-    await _reloadIntoMap();
     if (_disposed) return;
     _loaded = true;
     _safeNotify();
   });
 
-  /// Loads the persisted [MirrorPolicy]. First-use (`null`/empty) returns the
-  /// default policy; corrupt JSON or read exceptions fail closed (disabled +
-  /// icon-only) so background delivery cannot bypass privacy settings.
+  /// Loads the persisted [MirrorPolicy] from the single-writer Rust store.
+  /// Any read/bootstrap error fails closed (disabled + icon-only).
   @override
   Future<MirrorPolicy> loadPolicy() => _withPersistenceLock(() async {
+    const failClosedPolicy = MirrorPolicy(
+      notificationsEnabled: false,
+      widgetsEnabled: false,
+      privacyFilter: MirrorPrivacyFilter.icon,
+    );
     if (_isPermanentlyFailedClosed) {
-      return const MirrorPolicy(
-        notificationsEnabled: false,
-        widgetsEnabled: false,
-        privacyFilter: MirrorPrivacyFilter.icon,
-      );
+      return failClosedPolicy;
     }
     final wasInitialized = _engine is _EngineRustReady;
     if (await _ensureRustReady()) {
@@ -1595,41 +1546,12 @@ class MirrorRuleStore extends ChangeNotifier
         try {
           await _refreshRustSnapshot();
         } catch (_) {
-          return const MirrorPolicy(
-            notificationsEnabled: false,
-            widgetsEnabled: false,
-            privacyFilter: MirrorPrivacyFilter.icon,
-          );
+          return failClosedPolicy;
         }
       }
       return _cachedPolicy;
     }
-    if (isFailedClosed) {
-      return const MirrorPolicy(
-        notificationsEnabled: false,
-        widgetsEnabled: false,
-        privacyFilter: MirrorPrivacyFilter.icon,
-      );
-    }
-    try {
-      final raw = await _persistence.loadPolicyJson();
-      if (raw == null || raw.isEmpty) return const MirrorPolicy();
-      final decoded = jsonDecode(raw);
-      if (decoded is Map<String, Object?>) {
-        return MirrorPolicy.fromJson(decoded);
-      }
-      return const MirrorPolicy(
-        notificationsEnabled: false,
-        widgetsEnabled: false,
-        privacyFilter: MirrorPrivacyFilter.icon,
-      );
-    } catch (_) {
-      return const MirrorPolicy(
-        notificationsEnabled: false,
-        widgetsEnabled: false,
-        privacyFilter: MirrorPrivacyFilter.icon,
-      );
-    }
+    return failClosedPolicy;
   });
 
   @override
@@ -1646,21 +1568,12 @@ class MirrorRuleStore extends ChangeNotifier
         (policy.generation > 0
             ? policy.generation
             : (_policyGeneration > 0 ? _policyGeneration : null));
-    return _withPersistenceLock(() async {
-      if (_isPermanentlyFailedClosed) return;
-      if (await _ensureRustReady()) {
-        await _runRustOp({
-          'op': 'setPolicy',
-          'notifications_enabled': policy.notificationsEnabled,
-          'widgets_enabled': policy.widgetsEnabled,
-          'privacy_filter': policy.privacyFilter.name,
-          'expected_policy_generation': ?capturedExpGen,
-        });
-        return;
-      }
-      if (!_allowsLegacyFallback) return;
-      _cachedPolicy = policy;
-      await _persistence.savePolicyJson(jsonEncode(policy.toJson()));
+    return _mutate({
+      'op': 'setPolicy',
+      'notifications_enabled': policy.notificationsEnabled,
+      'widgets_enabled': policy.widgetsEnabled,
+      'privacy_filter': policy.privacyFilter.name,
+      'expected_policy_generation': ?capturedExpGen,
     });
   }
 
@@ -1868,112 +1781,60 @@ class MirrorRuleStore extends ChangeNotifier
     } catch (_) {}
   }
 
-  Future<void> _persist() async {
-    final encoded = jsonEncode(
-      _rules.values.map((r) => r.toJson()).toList(growable: false),
-    );
-    await _persistence.saveJson(encoded);
-  }
+  Future<void> _mutate(Map<String, Object?> rustOp) =>
+      _withPersistenceLock(() async {
+        if (_isPermanentlyFailedClosed) return;
+        if (await _ensureRustReady()) {
+          await _runRustOp(rustOp);
+        }
+      });
 
-  Future<void> _mutate(
-    void Function() fn, {
-    Map<String, Object?>? nativeOp,
-    Map<String, Object?>? rustOp,
-  }) => _withPersistenceLock(() async {
-    if (_isPermanentlyFailedClosed) return;
-    if (rustOp != null && await _ensureRustReady()) {
-      await _runRustOp(rustOp);
-      return;
-    }
-    // Only an explicitly unsupported platform may mutate legacy JSON state.
-    if (!_allowsLegacyFallback) return;
-    if (nativeOp != null) {
-      final nativeResult = await _persistence.mutateNative(nativeOp);
-      if (nativeResult != null) {
-        if (_disposed) return;
-        _applyRulesJson(nativeResult);
-        _loaded = true;
-        _safeNotify();
-        return;
-      }
-    }
-    if (_loaded) {
-      await _reloadIntoMap();
-      if (_disposed) return;
-    }
-    fn();
-    _safeNotify();
-    await _persist();
+  /// Merges configuration fields from [rule] into any existing rule via the
+  /// authoritative Rust store while preserving live runtime checkpoints.
+  @override
+  Future<void> upsert(MirrorRule rule) => _mutate({
+    'op': 'upsertRule',
+    'rule': {
+      'id': rule.id,
+      'kind': rule.kind.name,
+      'sourceId': rule.sourceId,
+      'label': rule.label,
+      'targetDeviceKeys': rule.targetDeviceKeys,
+      'enabled': rule.enabled,
+      'minIntervalSeconds': rule.minIntervalSeconds,
+      'maxIntervalSeconds': rule.maxIntervalSeconds,
+      'watchRegion': rule.watchRegion?.toJson(),
+      'privacyFilter': rule.privacyFilter.name,
+      'autoContrast': rule.autoContrast,
+      'algorithm': rule.algorithm,
+      'refreshMode': rule.refreshMode,
+      'fullRefreshEvery': rule.fullRefreshEvery,
+      'onlyOnUpdate': rule.onlyOnUpdate,
+      'baseRevision': rule.revision > 0 ? rule.revision : null,
+    },
   });
 
-  /// Merges configuration fields from [rule] into any existing rule while
-  /// preserving live runtime delivery checkpoints (`lastSentByTargetMs`,
-  /// `lastContentKeyByTarget`, `partialCountByTarget`, failure backoffs,
-  /// `pendingTargets`) and preserving a newer `enabled` state when editing
-  /// from an older revision.
   @override
-  Future<void> upsert(MirrorRule rule) => _mutate(
-    () => LegacyMirrorJsonAdapter.applyUpsert(_rules, rule),
-    nativeOp: {
-      'op': 'upsert',
-      'id': rule.id,
-      'ruleJson': jsonEncode(rule.toJson()),
-    },
-    rustOp: {
-      'op': 'upsertRule',
-      'rule': {
-        'id': rule.id,
-        'kind': rule.kind.name,
-        'sourceId': rule.sourceId,
-        'label': rule.label,
-        'targetDeviceKeys': rule.targetDeviceKeys,
-        'enabled': rule.enabled,
-        'minIntervalSeconds': rule.minIntervalSeconds,
-        'maxIntervalSeconds': rule.maxIntervalSeconds,
-        'watchRegion': rule.watchRegion?.toJson(),
-        'privacyFilter': rule.privacyFilter.name,
-        'autoContrast': rule.autoContrast,
-        'algorithm': rule.algorithm,
-        'refreshMode': rule.refreshMode,
-        'fullRefreshEvery': rule.fullRefreshEvery,
-        'onlyOnUpdate': rule.onlyOnUpdate,
-        'baseRevision': rule.revision > 0 ? rule.revision : null,
-      },
-    },
-  );
-
-  @override
-  Future<void> remove(String id, {int? expectedRevision}) => _mutate(
-    () {
-      _rules.remove(id);
-    },
-    nativeOp: {'op': 'remove', 'id': id},
-    rustOp: {
-      'op': 'removeRule',
-      'id': id,
-      'expected_revision': ?(expectedRevision ?? _rules[id]?.revision),
-    },
-  );
+  Future<void> remove(String id, {int? expectedRevision}) => _mutate({
+    'op': 'removeRule',
+    'id': id,
+    'expected_revision': ?(expectedRevision ?? _rules[id]?.revision),
+  });
 
   @override
   Future<void> setEnabled(
     String id,
     bool enabled, {
     int? expectedRevision,
-  }) => _mutate(
-    () => LegacyMirrorJsonAdapter.applySetEnabled(_rules, id, enabled),
-    nativeOp: {'op': 'setEnabled', 'id': id, 'enabled': enabled},
-    rustOp: {
-      'op': 'setRuleEnabled',
-      'id': id,
-      'enabled': enabled,
-      'expected_revision': ?(expectedRevision ?? _rules[id]?.revision),
-    },
-  );
+  }) => _mutate({
+    'op': 'setRuleEnabled',
+    'id': id,
+    'enabled': enabled,
+    'expected_revision': ?(expectedRevision ?? _rules[id]?.revision),
+  });
 
-  /// Records a completed send against the latest persisted state without
-  /// resurrecting a removed rule, re-enabling a disabled rule, overwriting
-  /// a newer configuration revision, or overwriting a newer send timestamp.
+  /// Records a completed send against the authoritative Rust store without
+  /// resurrecting a removed rule or overwriting a newer revision/timestamp.
   Future<void> recordSent(
     String id,
     String targetKey,
@@ -1982,36 +1843,14 @@ class MirrorRuleStore extends ChangeNotifier
     bool usedFullRefresh = true,
     int? expectedRevision,
     int? expectedSourceSeq,
-  }) => _mutate(
-    () => LegacyMirrorJsonAdapter.applyRecordSent(
-      _rules,
-      _localDemandSeq,
-      id: id,
-      targetKey: targetKey,
-      nowMs: nowMs,
-      contentKey: contentKey,
-      usedFullRefresh: usedFullRefresh,
-      expectedRevision: expectedRevision,
-      expectedSourceSeq: expectedSourceSeq,
-    ),
-    nativeOp: {
-      'op': 'recordSent',
-      'id': id,
-      'targetKey': targetKey,
-      'nowMs': nowMs,
-      'contentKey': ?contentKey,
-      'usedFullRefresh': usedFullRefresh,
-      'expectedRevision': ?expectedRevision,
-    },
-    rustOp: {
-      'op': 'recordSentDirect',
-      'id': id,
-      'target_key': targetKey,
-      'content_key': ?contentKey,
-      'used_full_refresh': usedFullRefresh,
-      'expected_revision': ?expectedRevision,
-    },
-  );
+  }) => _mutate({
+    'op': 'recordSentDirect',
+    'id': id,
+    'target_key': targetKey,
+    'content_key': ?contentKey,
+    'used_full_refresh': usedFullRefresh,
+    'expected_revision': ?expectedRevision,
+  });
 
   /// Records a failed upload for [targetKey] so out-of-range devices back off
   /// (`2m -> 5m -> 15m`) instead of hammering BLE connects on every trigger.
@@ -2020,48 +1859,19 @@ class MirrorRuleStore extends ChangeNotifier
     String targetKey,
     int nowMs, {
     int? expectedRevision,
-  }) => _mutate(
-    () => LegacyMirrorJsonAdapter.applyRecordFailed(
-      _rules,
-      id: id,
-      targetKey: targetKey,
-      nowMs: nowMs,
-      expectedRevision: expectedRevision,
-    ),
-    nativeOp: {
-      'op': 'recordFailed',
-      'id': id,
-      'targetKey': targetKey,
-      'nowMs': nowMs,
-      'expectedRevision': ?expectedRevision,
-    },
-    rustOp: {
-      'op': 'recordFailedDirect',
-      'id': id,
-      'target_key': targetKey,
-      'expected_revision': ?expectedRevision,
-    },
-  );
+  }) => _mutate({
+    'op': 'recordFailedDirect',
+    'id': id,
+    'target_key': targetKey,
+    'expected_revision': ?expectedRevision,
+  });
 
   /// Marks [targetKeys] as having queued updates waiting for cooldown expiry.
-  Future<void> markPending(String id, Iterable<String> targetKeys) => _mutate(
-    () => LegacyMirrorJsonAdapter.applyMarkPending(
-      _rules,
-      _localDemandSeq,
-      id: id,
-      targetKeys: targetKeys,
-    ),
-    nativeOp: {
-      'op': 'markPending',
-      'id': id,
-      'targetKeys': targetKeys.toList(growable: false),
-    },
-    rustOp: {
-      'op': 'markPending',
-      'id': id,
-      'target_keys': targetKeys.toList(growable: false),
-    },
-  );
+  Future<void> markPending(String id, Iterable<String> targetKeys) => _mutate({
+    'op': 'markPending',
+    'id': id,
+    'target_keys': targetKeys.toList(growable: false),
+  });
 
   /// Removes [targetKey] from pendingTargets (e.g., when skipped as unchanged).
   Future<void> clearPending(
@@ -2069,25 +1879,10 @@ class MirrorRuleStore extends ChangeNotifier
     String targetKey, {
     int? expectedRevision,
     int? expectedSourceSeq,
-  }) => _mutate(
-    () => LegacyMirrorJsonAdapter.applyClearPending(
-      _rules,
-      _localDemandSeq,
-      id: id,
-      targetKey: targetKey,
-      expectedRevision: expectedRevision,
-      expectedSourceSeq: expectedSourceSeq,
-    ),
-    nativeOp: {
-      'op': 'clearPending',
-      'id': id,
-      'targetKey': targetKey,
-      'expectedRevision': ?expectedRevision,
-    },
-    rustOp: {
-      'op': 'clearPending',
-      'id': id,
-      'target_key': targetKey,
+  }) => _mutate({
+    'op': 'clearPending',
+    'id': id,
+    'target_key': targetKey,
       'expected_revision': ?expectedRevision,
       'expected_source_seq': ?expectedSourceSeq,
     },

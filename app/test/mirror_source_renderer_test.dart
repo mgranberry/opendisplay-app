@@ -13,14 +13,9 @@ import 'package:opendisplay_studio/src/ble/remembered_device_store.dart';
 import 'package:opendisplay_studio/src/ble/universal_ble_adapter.dart';
 import 'package:opendisplay_studio/src/mock/studio_mocks.dart';
 import 'package:opendisplay_studio/src/rust/ble.dart' as frb_ble;
+import 'support/rust_mirror_store_test_helper.dart';
 
-class _InMemoryRulePersistence extends MirrorRulePersistence {
-  String? _raw;
-  @override
-  Future<String?> loadJson() async => _raw;
-  @override
-  Future<void> saveJson(String json) async => _raw = json;
-}
+class _InMemoryRulePersistence extends RustTestMirrorRulePersistence {}
 
 class _InMemoryDeviceStore implements RememberedDeviceStore {
   _InMemoryDeviceStore(this._raw);
@@ -93,6 +88,7 @@ Future<Uint8List> _solidTestPng(Color color) async {
 }
 
 void main() {
+  setUpAll(ensureTestRustLib);
   TestWidgetsFlutterBinding.ensureInitialized();
 
   test(
@@ -251,7 +247,11 @@ void main() {
   test(
     'OD-161 item 3: dispatcher enforces first full refresh and aborts on revocation between render and send',
     () async {
-      final store = MirrorRuleStore(persistence: _InMemoryRulePersistence());
+      var nowMs = 1_000_000;
+      final store = MirrorRuleStore(
+        persistence: _InMemoryRulePersistence(),
+        clockMs: () => nowMs,
+      );
       final layoutStore = WidgetLayoutStore(mirrorRuleStore: store);
       await store.upsert(
         MirrorRule(
@@ -323,14 +323,6 @@ void main() {
       expect(ble.refreshModes, ['full']);
 
       // 2. Identical image after cooldown is skipped as unchanged (zero BLE sends).
-      final pastCooldown = DateTime.now().millisecondsSinceEpoch - 120_000;
-      final savedRule = store.ruleForId('widget:7')!;
-      await store.remove('widget:7');
-      await store.upsert(
-        savedRule.copyWith(
-          lastSentByTargetMs: {'ble:AA:BB:CC:DD:EE:01': pastCooldown},
-        ),
-      );
       final rUnchanged = await dispatcher.dispatchDue();
       expect(rUnchanged.sent, 0);
       expect(rUnchanged.skipped, 1);
@@ -338,25 +330,14 @@ void main() {
 
       // 3. Watch-region heartbeat: unchanged image still sends when heartbeat is due.
       final ruleForHb = store.ruleForId('widget:7')!;
-      await store.remove('widget:7');
-      await store.upsert(
-        ruleForHb.copyWith(
-          maxIntervalSeconds: 60,
-          lastSentByTargetMs: {'ble:AA:BB:CC:DD:EE:01': pastCooldown},
-        ),
-      );
+      await store.upsert(ruleForHb.copyWith(maxIntervalSeconds: 60));
+      nowMs += 120_000;
       final rHeartbeat = await dispatcher.dispatchDue();
       expect(rHeartbeat.sent, 1);
       expect(ble.refreshModes, ['full', 'fast']);
 
       // 4. Revocation between render and send aborts upload with zero BLE sends.
-      final ruleForRevoke = store.ruleForId('widget:7')!;
-      await store.remove('widget:7');
-      await store.upsert(
-        ruleForRevoke.copyWith(
-          lastSentByTargetMs: {'ble:AA:BB:CC:DD:EE:01': pastCooldown},
-        ),
-      );
+      nowMs += 120_000;
       currentPng = png2;
       revokeDuringRender = true;
       final r2 = await dispatcher.dispatchDue();

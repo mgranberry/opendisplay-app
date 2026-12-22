@@ -10,23 +10,20 @@ import 'package:opendisplay_studio/src/android/notification_mirror_bridge.dart';
 import 'package:opendisplay_studio/src/mock/studio_mocks.dart';
 import 'package:opendisplay_studio/src/widgets/mirror_rule_sheet.dart';
 
-class _InMemoryRulePersistence extends MirrorRulePersistence {
-  String? stored;
+import 'support/rust_mirror_store_test_helper.dart';
+
+class _InMemoryRulePersistence extends RustTestMirrorRulePersistence {
   Completer<String?>? loadGate;
 
   @override
   Future<String?> loadJson() async {
     if (loadGate != null) return loadGate!.future;
-    return stored;
-  }
-
-  @override
-  Future<void> saveJson(String json) async {
-    stored = json;
+    return legacyRulesJson;
   }
 }
 
 void main() {
+  setUpAll(ensureTestRustLib);
   test('MirrorRule tracks per-target debounce independently across multiple tags', () {
     const tagA = 'E1:96:E3:FA:E5:EC';
     const tagB = 'AA:BB:CC:DD:EE:FF';
@@ -75,7 +72,11 @@ void main() {
 
   test('MirrorRuleStore persists multi-target notification and widget rules across reload', () async {
     final persistence = _InMemoryRulePersistence();
-    final store = MirrorRuleStore(persistence: persistence);
+    var nowMs = 123_456;
+    final store = MirrorRuleStore(
+      persistence: persistence,
+      clockMs: () => nowMs,
+    );
     await store.load();
     expect(store.isLoaded, isTrue);
     expect(store.rules, isEmpty);
@@ -125,7 +126,7 @@ void main() {
   });
 
   test('MirrorRuleStore tolerates corrupt JSON and dispose during load()', () async {
-    final corrupt = _InMemoryRulePersistence()..stored = '{not valid json';
+    final corrupt = _InMemoryRulePersistence()..legacyRulesJson = '{not valid json';
     final s1 = MirrorRuleStore(persistence: corrupt);
     await s1.load();
     expect(s1.isLoaded, isTrue);
@@ -171,7 +172,11 @@ void main() {
 
   test('MirrorRule supports refreshMode, content gating, and queued pending targets', () async {
     final persistence = _InMemoryRulePersistence();
-    final store = MirrorRuleStore(persistence: persistence);
+    var nowMs = 100_000;
+    final store = MirrorRuleStore(
+      persistence: persistence,
+      clockMs: () => nowMs,
+    );
     await store.load();
 
     final rule = MirrorRule(
@@ -227,8 +232,15 @@ void main() {
 
   test('stale MirrorRuleStore recordSent never re-enables a disabled rule', () async {
     final persistence = _InMemoryRulePersistence();
-    final uiStore = MirrorRuleStore(persistence: persistence);
-    final bgStore = MirrorRuleStore(persistence: persistence);
+    var nowMs = 1000;
+    final uiStore = MirrorRuleStore(
+      persistence: persistence,
+      clockMs: () => nowMs,
+    );
+    final bgStore = MirrorRuleStore(
+      persistence: persistence,
+      clockMs: () => nowMs,
+    );
     await uiStore.load();
 
     final rule = MirrorRule(
@@ -320,7 +332,11 @@ void main() {
 
   test('MirrorRule supports maxIntervalSeconds heartbeat and fullRefreshEvery promotion', () async {
     final persistence = _InMemoryRulePersistence();
-    final store = MirrorRuleStore(persistence: persistence);
+    var nowMs = 500;
+    final store = MirrorRuleStore(
+      persistence: persistence,
+      clockMs: () => nowMs,
+    );
     await store.load();
 
     final rule = MirrorRule(
@@ -342,10 +358,13 @@ void main() {
     expect(store.ruleForId(rule.id)!.effectiveRefreshModeFor('TAG-A'), 'full');
     await store.recordSent(rule.id, 'TAG-A', 500, contentKey: 'k0', usedFullRefresh: true);
     expect(store.ruleForId(rule.id)!.effectiveRefreshModeFor('TAG-A'), 'partial');
+    nowMs = 1000;
     await store.recordSent(rule.id, 'TAG-A', 1000, contentKey: 'k1', usedFullRefresh: false);
     expect(store.ruleForId(rule.id)!.effectiveRefreshModeFor('TAG-A'), 'partial');
+    nowMs = 35000;
     await store.recordSent(rule.id, 'TAG-A', 35000, contentKey: 'k2', usedFullRefresh: false);
     expect(store.ruleForId(rule.id)!.effectiveRefreshModeFor('TAG-A'), 'full');
+    nowMs = 70000;
     await store.recordSent(rule.id, 'TAG-A', 70000, contentKey: 'k3', usedFullRefresh: true);
     expect(store.ruleForId(rule.id)!.effectiveRefreshModeFor('TAG-A'), 'partial');
 
@@ -416,7 +435,11 @@ void main() {
 
   test('MirrorRule applies per-target failure backoff (2m -> 5m -> 15m) and clears on success', () async {
     final persistence = _InMemoryRulePersistence();
-    final store = MirrorRuleStore(persistence: persistence);
+    var nowMs = 10000;
+    final store = MirrorRuleStore(
+      persistence: persistence,
+      clockMs: () => nowMs,
+    );
     await store.load();
 
     final rule = MirrorRule(
@@ -436,12 +459,14 @@ void main() {
     expect(live.dueTargets(10000 + 120000), ['TAG-A', 'TAG-B']);
 
     // 2nd failure -> 5m backoff.
+    nowMs = 200000;
     await store.recordFailed(rule.id, 'TAG-A', 200000);
     live = store.ruleForId(rule.id)!;
     expect(live.remainingBackoffMs('TAG-A', 200000 + 299000), 1000);
     expect(live.remainingBackoffMs('TAG-A', 200000 + 300000), 0);
 
     // 3rd failure -> 15m backoff (persisted across reload).
+    nowMs = 600000;
     await store.recordFailed(rule.id, 'TAG-A', 600000);
     final reloaded = MirrorRuleStore(persistence: persistence);
     await reloaded.load();

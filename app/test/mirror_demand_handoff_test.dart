@@ -9,6 +9,7 @@ import 'package:opendisplay_studio/src/android/mirror_rules.dart';
 import 'package:opendisplay_studio/src/android/widget_layout_composer.dart';
 import 'package:opendisplay_studio/src/ble/remembered_device_store.dart';
 import 'package:opendisplay_studio/src/ble/universal_ble_adapter.dart';
+import 'support/rust_mirror_store_test_helper.dart';
 
 class _FakeClock {
   _FakeClock([DateTime? start]) : now = start ?? DateTime.utc(2026, 12, 20, 12);
@@ -63,6 +64,7 @@ class _FakeTimer implements MirrorTimerHandle {
 }
 
 void main() {
+  setUpAll(ensureTestRustLib);
   TestWidgetsFlutterBinding.ensureInitialized();
 
   group('OD-146 ForegroundMirrorScheduler', () {
@@ -206,7 +208,12 @@ void main() {
           ),
           onAck: (_, _, _) => ackCalls++,
         );
-        final store = MirrorRuleStore(persistence: persistence);
+        final store = MirrorRuleStore(
+          persistence: _FailClosedInboxPersistence(
+            snapshot: persistence.snapshot,
+            onAck: persistence.onAck,
+          ),
+        );
         final imported = await store.importNativeDemandInbox();
         expect(imported, 0);
         expect(ackCalls, 0);
@@ -295,21 +302,36 @@ void main() {
   });
 }
 
-class _FakeInboxPersistence extends MirrorRulePersistence {
+class _FailClosedInboxPersistence extends MirrorRulePersistence {
+  _FailClosedInboxPersistence({this.snapshot, this.onAck});
+  final MirrorDemandInboxSnapshot? snapshot;
+  final void Function(String epoch, Map<String, int> entries, int rescanEv)?
+      onAck;
+  @override
+  Future<String?> loadJson() async => null;
+  @override
+  Future<void> saveJson(String json) async {}
+  @override
+  Future<MirrorBootstrapResult> loadBootstrap() async =>
+      const MirrorBootstrapResult.error('unavailable');
+  @override
+  Future<MirrorDemandInboxSnapshot?> readDemandInbox() async => snapshot;
+  @override
+  Future<void> ackDemandInbox({
+    required String epoch,
+    required Map<String, int> ackedEntries,
+    required int ackedRescanEventNumber,
+  }) async {
+    onAck?.call(epoch, ackedEntries, ackedRescanEventNumber);
+  }
+}
+
+class _FakeInboxPersistence extends RustTestMirrorRulePersistence {
   _FakeInboxPersistence({this.snapshot, this.onAck});
 
   final MirrorDemandInboxSnapshot? snapshot;
   final void Function(String epoch, Map<String, int> entries, int rescanEv)?
       onAck;
-  String? _rulesJson;
-
-  @override
-  Future<String?> loadJson() async => _rulesJson;
-
-  @override
-  Future<void> saveJson(String json) async {
-    _rulesJson = json;
-  }
 
   @override
   Future<MirrorDemandInboxSnapshot?> readDemandInbox() async => snapshot;

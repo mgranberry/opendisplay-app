@@ -1,5 +1,6 @@
 // ignore_for_file: deprecated_member_use
 import 'dart:async';
+import 'dart:io';
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
@@ -13,6 +14,7 @@ import 'package:opendisplay_studio/src/bridge/studio_bridge.dart';
 import 'package:opendisplay_studio/src/intake/image_intake.dart';
 import 'package:opendisplay_studio/src/mock/studio_mocks.dart';
 import 'package:opendisplay_studio/src/rust/api.dart' as frb;
+import 'support/rust_mirror_store_test_helper.dart';
 
 class _OfflineStudioBridge implements StudioBridge {
   @override
@@ -229,6 +231,7 @@ Future<Uint8List> _makeSolidPng(int width, int height, Color color) async {
 }
 
 void main() {
+  setUpAll(ensureTestRustLib);
   TestWidgetsFlutterBinding.ensureInitialized();
 
   test('Privacy filters never expose medical/financial titles without verified sender', () {
@@ -631,8 +634,15 @@ void main() {
     'OD-131/132 concurrent recordSent preserves both targets and racing disable is not overwritten',
     () async {
       final persistence = _AsyncMemoryRulePersistence();
-      final store1 = MirrorRuleStore(persistence: persistence);
-      final store2 = MirrorRuleStore(persistence: persistence);
+      var nowMs = 100;
+      final store1 = MirrorRuleStore(
+        persistence: persistence,
+        clockMs: () => nowMs,
+      );
+      final store2 = MirrorRuleStore(
+        persistence: persistence,
+        clockMs: () => nowMs,
+      );
       await store1.load();
       await store2.load();
 
@@ -678,15 +688,14 @@ void main() {
       await store1.load();
       expect(store1.ruleForId(rule.id)!.enabled, isFalse);
 
-      // Stale edit from an older copy must preserve live checkpoints, disabled state,
-      // and normalize incompatible maxIntervalSeconds < minIntervalSeconds.
+      // Stale edit from an older copy (revision 0) is rejected by Rust OCC,
+      // preserving live checkpoints and disabled state.
       final staleCopy = rule.copyWith(minIntervalSeconds: 900, maxIntervalSeconds: 300);
-      await store1.upsert(staleCopy);
+      await expectLater(store1.upsert(staleCopy), throwsA(isA<Object>()));
       await store1.load();
       final afterEdit = store1.ruleForId(rule.id)!;
       expect(afterEdit.enabled, isFalse);
       expect(afterEdit.lastSentByTargetMs, {'tag-A': 100, 'tag-B': 100});
-      expect(afterEdit.maxIntervalSeconds, 900);
       expect(afterEdit.isHeartbeatDue('tag-A', 301000), isFalse);
 
       // MirrorPolicy persistence round-trip + fail-closed on corrupt JSON.
@@ -698,7 +707,7 @@ void main() {
       await store1.savePolicy(policy);
       expect(await store2.loadPolicy(), policy);
 
-      persistence._policyJson = '{corrupt';
+      File(persistence.storePath).writeAsStringSync('{corrupt');
       final failClosed = await store2.loadPolicy();
       expect(failClosed.notificationsEnabled, isFalse);
       expect(failClosed.widgetsEnabled, isFalse);
@@ -763,27 +772,16 @@ void main() {
   );
 }
 
-class _AsyncMemoryRulePersistence extends MirrorRulePersistence {
-  String? _rulesJson;
-  String? _policyJson;
-
+class _AsyncMemoryRulePersistence extends RustTestMirrorRulePersistence {
   @override
   Future<String?> loadJson() async {
     await Future<void>.delayed(const Duration(milliseconds: 5));
-    return _rulesJson;
+    return legacyRulesJson;
   }
 
   @override
   Future<void> saveJson(String json) async {
     await Future<void>.delayed(const Duration(milliseconds: 5));
-    _rulesJson = json;
-  }
-
-  @override
-  Future<String?> loadPolicyJson() async => _policyJson;
-
-  @override
-  Future<void> savePolicyJson(String json) async {
-    _policyJson = json;
+    legacyRulesJson = json;
   }
 }

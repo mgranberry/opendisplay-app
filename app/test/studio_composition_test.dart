@@ -13,6 +13,7 @@ import 'package:opendisplay_studio/src/android/notification_mirror_bridge.dart';
 import 'package:opendisplay_studio/src/android/quick_send_bridge.dart';
 import 'package:opendisplay_studio/src/android/widget_layout_composer.dart';
 import 'package:opendisplay_studio/src/android/widget_mirror_bridge.dart';
+import 'support/rust_mirror_store_test_helper.dart';
 import 'package:opendisplay_studio/src/ble/universal_ble_adapter.dart';
 import 'package:opendisplay_studio/src/bridge/studio_bridge.dart';
 import 'package:opendisplay_studio/src/rust/frb_generated.dart' show RustLib;
@@ -425,26 +426,7 @@ class _DelayedWidgetDriver implements WidgetMirrorDriver {
   }
 }
 
-class _MemoryRulePersistence extends MirrorRulePersistence {
-  String? _rulesJson;
-  String? _policyJson;
-
-  @override
-  Future<String?> loadJson() async => _rulesJson;
-
-  @override
-  Future<void> saveJson(String json) async {
-    _rulesJson = json;
-  }
-
-  @override
-  Future<String?> loadPolicyJson() async => _policyJson;
-
-  @override
-  Future<void> savePolicyJson(String json) async {
-    _policyJson = json;
-  }
-}
+class _MemoryRulePersistence extends RustTestMirrorRulePersistence {}
 
 // ---------------------------------------------------------------------------
 // Portable gallery / fake playlist producer (OD-143 / OD-147 fixture)
@@ -1620,27 +1602,30 @@ void main() {
         packageName: 'com.example',
       );
       final widgetDriver = _DelayedWidgetDriver()..bound.add(clockWidget);
+      await tester.runAsync(ensureTestRustLib);
       final ruleStore = MirrorRuleStore(persistence: _MemoryRulePersistence());
-      await ruleStore.upsert(
-        MirrorRule(
-          id: MirrorRule.widgetId(77),
-          kind: MirrorRuleKind.widget,
-          sourceId: '77',
-          label: 'Desk Clock',
-          targetDeviceKeys: [tag.deviceKey],
-          minIntervalSeconds: 300,
-        ),
-      );
-      await ruleStore.upsert(
-        MirrorRule(
-          id: MirrorRule.notificationId('com.dexcom.g7'),
-          kind: MirrorRuleKind.notification,
-          sourceId: 'com.dexcom.g7',
-          label: 'Dexcom G7',
-          targetDeviceKeys: [tag.deviceKey],
-          minIntervalSeconds: 60,
-        ),
-      );
+      await tester.runAsync(() async {
+        await ruleStore.upsert(
+          MirrorRule(
+            id: MirrorRule.widgetId(77),
+            kind: MirrorRuleKind.widget,
+            sourceId: '77',
+            label: 'Desk Clock',
+            targetDeviceKeys: [tag.deviceKey],
+            minIntervalSeconds: 300,
+          ),
+        );
+        await ruleStore.upsert(
+          MirrorRule(
+            id: MirrorRule.notificationId('com.dexcom.g7'),
+            kind: MirrorRuleKind.notification,
+            sourceId: 'com.dexcom.g7',
+            label: 'Dexcom G7',
+            targetDeviceKeys: [tag.deviceKey],
+            minIntervalSeconds: 60,
+          ),
+        );
+      });
 
       final config = StudioPlatformConfig(
         capabilities: const StudioCapabilities(

@@ -1111,7 +1111,8 @@ void main() {
             ),
           );
           await unsupportedStore.load();
-          expect(unsupportedStore.isFailedClosed, isFalse);
+          // Legacy JSON fallback is removed, so unsupported hosts fail closed.
+          expect(unsupportedStore.isFailedClosed, isTrue);
           expect(unsupportedStore.usesRustEngine, isFalse);
           unsupportedStore.dispose();
         } finally {

@@ -14,27 +14,9 @@ import 'package:opendisplay_studio/src/ble/universal_ble_adapter.dart';
 import 'package:opendisplay_studio/src/mock/studio_mocks.dart';
 import 'package:opendisplay_studio/src/rust/ble.dart' as frb_ble;
 import 'package:opendisplay_studio/src/shell/studio_capabilities.dart';
+import 'support/rust_mirror_store_test_helper.dart';
 
-class _InMemoryPersistence extends MirrorRulePersistence {
-  String? _json;
-  String? _policyJson;
-
-  @override
-  Future<String?> loadJson() async => _json;
-
-  @override
-  Future<void> saveJson(String json) async {
-    _json = json;
-  }
-
-  @override
-  Future<String?> loadPolicyJson() async => _policyJson;
-
-  @override
-  Future<void> savePolicyJson(String json) async {
-    _policyJson = json;
-  }
-
+class _InMemoryPersistence extends RustTestMirrorRulePersistence {
   @override
   Future<MirrorDemandInboxSnapshot?> readDemandInbox() async => null;
 
@@ -182,6 +164,7 @@ Future<Uint8List> _make400x400RemoteView({required bool drawBlackRect}) async {
 }
 
 void main() {
+  setUpAll(ensureTestRustLib);
   TestWidgetsFlutterBinding.ensureInitialized();
 
   group('M1 target-space watch-region geometry across aspect ratios', () {
@@ -338,7 +321,8 @@ void main() {
         expect(run1.nextPendingDelayMs, isNotNull);
         expect(run1.nextPendingDelayMs!, lessThanOrEqualTo(5000));
 
-        // 2. Bounded recapture succeeds without any second post -> single delivery.
+        // 2. Bounded recapture succeeds without any second post -> single delivery
+        //    once the Rust store's 5s deferral window elapses.
         snapshot = const [
           CapturedNotification(
             key: 'k-m3',
@@ -354,7 +338,7 @@ void main() {
           ),
         ];
 
-        final run2 = await dispatcher.dispatchDue();
+        final run2 = await dispatcher.dispatchDue(force: true);
         expect(ble.uploadCount, 1);
         expect(run2.sent, 1);
 
@@ -374,7 +358,7 @@ void main() {
         expect(parsed.remoteViewRecaptureExhausted, isTrue);
         snapshot = [parsed];
 
-        final run3 = await dispatcher.dispatchDue();
+        final run3 = await dispatcher.dispatchDue(force: true);
         expect(ble.uploadCount, 1);
         expect(run3.sent, 0);
         expect(run3.nextPendingDelayMs, isNull);
@@ -469,7 +453,7 @@ void main() {
         final r1 = await feature.runDueAutoMirrorRules();
         expect(driver.fetchCount, greaterThan(readsAfterInit));
         expect(ble.uploadCount, 0);
-        expect(r1?.nextPendingDelayMs, 5000);
+        expect(r1?.nextPendingDelayMs, inInclusiveRange(4900, 5000));
 
         // Next native fetch returns healthy recaptured data with NO stream event!
         final readsBeforeRetry = driver.fetchCount;
@@ -487,7 +471,7 @@ void main() {
           ),
         ];
 
-        final r2 = await feature.runDueAutoMirrorRules();
+        final r2 = await feature.runDueAutoMirrorRules(force: true);
         expect(driver.fetchCount, greaterThan(readsBeforeRetry));
         expect(ble.uploadCount, 1);
         expect(r2?.sent, 1);
@@ -895,11 +879,12 @@ void main() {
         expect(ble.uploadCount, 0);
         expect(r1.sent, 0);
         expect(r1.skipped, 1);
-        expect(r1.nextPendingDelayMs, 5000);
+        expect(r1.nextPendingDelayMs, inInclusiveRange(4900, 5000));
 
-        // Channel recovers without another post -> complete board delivered once.
+        // Channel recovers without another post -> complete board delivered once
+        // when retried after the 5s deferral window.
         failRead = false;
-        final r2 = await dispatcher.dispatchDue();
+        final r2 = await dispatcher.dispatchDue(force: true);
         expect(ble.uploadCount, 1);
         expect(r2.sent, 1);
         expect(r2.nextPendingDelayMs, isNull);
