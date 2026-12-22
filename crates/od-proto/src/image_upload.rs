@@ -573,7 +573,7 @@ impl ImageUpload {
         };
         op.drive_mode = Some(drive_mode);
         op.plan.path = if context.capabilities.supports_pipe
-            && request.kind != UpdateKind::Partial
+            && context.security == DirectSecurity::Plaintext
             && !drive_pipe_unsupported
         {
             UploadPath::Pipe
@@ -615,6 +615,10 @@ impl ImageUpload {
                     } else {
                         None
                     };
+                    let old_etag = op.plan.old_etag;
+                    if old_etag.is_some() {
+                        flags |= wire::DRIVE_WRITE_FLAG_ETAG as u8;
+                    }
                     if op.plan.partial_rect.is_some() {
                         flags |= wire::DRIVE_WRITE_FLAG_RECT as u8;
                     }
@@ -623,7 +627,7 @@ impl ImageUpload {
                         refresh: direct_refresh,
                         flags,
                         reserved: 0,
-                        old_etag: None,
+                        old_etag,
                         rect: op.plan.partial_rect,
                         uncompressed_size,
                     };

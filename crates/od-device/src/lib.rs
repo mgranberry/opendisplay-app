@@ -935,21 +935,30 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
                 w: r.w,
                 h: r.h,
             };
-            if let Err(err) = mode_meta.validate_rectangle(rect) {
-                let code = match err {
-                    od_proto::drive_modes::DriveModeError::UnsupportedMode
-                        if !mode_meta.supports_rectangle() =>
-                    {
-                        wire::OD_ERR_DRIVE_BAD_ARGS
-                    }
-                    od_proto::drive_modes::DriveModeError::EmptyRect => wire::OD_ERR_DRIVE_BAD_ARGS,
-                    od_proto::drive_modes::DriveModeError::UnsupportedMode
-                    | od_proto::drive_modes::DriveModeError::RectOutOfBounds
-                    | od_proto::drive_modes::DriveModeError::RectUnaligned => {
-                        wire::OD_ERR_DRIVE_BAD_SIZE
-                    }
-                };
-                return Self::drive_start_nack(code, config.mode, request.len());
+            let is_full_frame_diff = mode_meta.requires_old_and_new_planes()
+                && rect.x == 0
+                && rect.y == 0
+                && rect.w == mode_meta.width()
+                && rect.h == mode_meta.height();
+            if !is_full_frame_diff {
+                if let Err(err) = mode_meta.validate_rectangle(rect) {
+                    let code = match err {
+                        od_proto::drive_modes::DriveModeError::UnsupportedMode
+                            if !mode_meta.supports_rectangle() =>
+                        {
+                            wire::OD_ERR_DRIVE_BAD_ARGS
+                        }
+                        od_proto::drive_modes::DriveModeError::EmptyRect => {
+                            wire::OD_ERR_DRIVE_BAD_ARGS
+                        }
+                        od_proto::drive_modes::DriveModeError::UnsupportedMode
+                        | od_proto::drive_modes::DriveModeError::RectOutOfBounds
+                        | od_proto::drive_modes::DriveModeError::RectUnaligned => {
+                            wire::OD_ERR_DRIVE_BAD_SIZE
+                        }
+                    };
+                    return Self::drive_start_nack(code, config.mode, request.len());
+                }
             }
         }
 

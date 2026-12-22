@@ -738,6 +738,10 @@ pub struct DriveModeSummary {
     pub color_scheme: u8,
     pub passes: u8,
     pub requires_old_and_new_planes: bool,
+    #[serde(default)]
+    pub supports_rectangle: bool,
+    #[serde(default)]
+    pub rectangle_requires_full_frame: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

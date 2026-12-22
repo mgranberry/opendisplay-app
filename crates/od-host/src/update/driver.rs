@@ -1043,17 +1043,15 @@ where
         source: PreparedSource,
         options: UpdateOptions,
     ) -> Result<SubmitAck, UpdateError> {
-        let caps = self
+        let (caps, partial_requires_full_frame) = self
             .coordinator
-            .transfer_capabilities(self.device_id)
+            .effective_upload_capabilities(self.device_id, options.drive_mode)
             .ok_or_else(|| UpdateError::Unsupported("unknown device".into()))?;
         let partial_state = self
             .coordinator
             .partial_state(self.device_id)
             .ok_or_else(|| UpdateError::Unsupported("unknown device".into()))?;
         let supports_fast_refresh = self.coordinator.supports_fast_refresh(self.device_id);
-        let partial_requires_full_frame =
-            self.coordinator.partial_requires_full_frame(self.device_id);
         let max_payload = self
             .coordinator
             .selected_route_payload(self.device_id)

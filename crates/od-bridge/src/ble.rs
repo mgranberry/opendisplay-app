@@ -1189,12 +1189,21 @@ impl BleLinkHandle {
                 match upload_plan {
                     BridgeUploadPlan::PartialWithFallback {
                         ref before,
+                        drive_mode,
+                        fallback_drive_mode,
                         supports_partial,
                         ..
                     } => {
                         let partial_res = match Diff::between(before, &frame) {
                             Ok(diff) => match display
-                                .submit(UpdateKind::Partial, diff, UpdateOptions::default())
+                                .submit(
+                                    UpdateKind::Partial,
+                                    diff,
+                                    UpdateOptions {
+                                        drive_mode,
+                                        ..UpdateOptions::default()
+                                    },
+                                )
                                 .await
                             {
                                 Ok(job) => {
@@ -1217,6 +1226,7 @@ impl BleLinkHandle {
                                         UpdateKind::Full,
                                         &frame,
                                         UpdateOptions {
+                                            drive_mode: fallback_drive_mode,
                                             establish_baseline: supports_partial,
                                             ..UpdateOptions::default()
                                         },
@@ -2118,6 +2128,8 @@ pub(crate) enum BridgeUploadPlan {
     PartialWithFallback {
         etag: u32,
         before: IndexedFrame,
+        drive_mode: Option<u8>,
+        fallback_drive_mode: Option<u8>,
         supports_partial: bool,
     },
     Single {
@@ -2136,7 +2148,43 @@ pub(crate) fn plan_bridge_upload(
 ) -> BridgeUploadPlan {
     let is_diff_partial_mode = mode_requires_old_and_new_planes(snap_opt, resolved_drive_mode);
     let wants_partial = is_diff_partial_mode || kind == UpdateKind::Partial;
-    let supports_partial = snap_opt.is_some_and(|s| s.transfer_capabilities.supports_partial);
+    let primary_is_1bpp = snap_opt.is_some_and(|s| s.transfer_capabilities.is_1bpp);
+    let mode_supports_partial = resolved_drive_mode.is_some_and(|mode_idx| {
+        snap_opt.is_some_and(|s| {
+            s.drive_modes.iter().any(|m| {
+                m.mode_index == mode_idx
+                    && m.color_scheme == ColorScheme::Mono1Bpp as u8
+                    && (m.requires_old_and_new_planes || m.supports_rectangle)
+            })
+        })
+    });
+    let supports_partial = if resolved_drive_mode.is_some() && !primary_is_1bpp {
+        mode_supports_partial
+    } else {
+        snap_opt.is_some_and(|s| s.transfer_capabilities.supports_partial) || mode_supports_partial
+    };
+    // When running a 1-bpp mode on a non-1bpp primary panel (e.g., Solum Newton BWRY),
+    // keep the drive mode on Full fallback/baseline uploads (preferring a 1-bpp full mode if
+    // advertised, else the selected 1-bpp mode itself, which od-device accepts as 1-plane full).
+    let baseline_full_drive_mode = if primary_is_1bpp {
+        None
+    } else {
+        snap_opt
+            .and_then(|s| {
+                s.drive_modes.iter().find(|m| {
+                    m.color_scheme == ColorScheme::Mono1Bpp as u8
+                        && m.passes == 1
+                        && !m.requires_old_and_new_planes
+                })
+            })
+            .map(|m| m.mode_index)
+            .or(resolved_drive_mode)
+    };
+    let partial_drive_mode = if primary_is_1bpp {
+        None
+    } else {
+        resolved_drive_mode
+    };
 
     if wants_partial {
         if supports_partial {
@@ -2148,13 +2196,15 @@ pub(crate) fn plan_bridge_upload(
                 return BridgeUploadPlan::PartialWithFallback {
                     etag,
                     before,
+                    drive_mode: partial_drive_mode,
+                    fallback_drive_mode: baseline_full_drive_mode,
                     supports_partial,
                 };
             }
         }
         return BridgeUploadPlan::Single {
             kind: UpdateKind::Full,
-            drive_mode: None,
+            drive_mode: baseline_full_drive_mode,
             establish_baseline: supports_partial && frame.scheme == ColorScheme::Mono1Bpp,
         };
     }
@@ -2163,9 +2213,9 @@ pub(crate) fn plan_bridge_upload(
         kind,
         drive_mode: resolved_drive_mode,
         establish_baseline: kind == UpdateKind::Full
-            && resolved_drive_mode.is_none()
             && frame.scheme == ColorScheme::Mono1Bpp
-            && supports_partial,
+            && supports_partial
+            && (resolved_drive_mode.is_none() || !primary_is_1bpp),
     }
 }
 

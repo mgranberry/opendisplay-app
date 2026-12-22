@@ -289,6 +289,16 @@ impl<S: Storage> Coordinator<S> {
             .is_some_and(DeviceState::partial_requires_full_frame_effective)
     }
 
+    pub fn effective_upload_capabilities(
+        &self,
+        device_id: DeviceId,
+        drive_mode: Option<u8>,
+    ) -> Option<(TransferCapabilities, bool)> {
+        self.devices
+            .get(&device_id)
+            .map(|dev| dev.effective_upload_capabilities(drive_mode))
+    }
+
     pub fn transfer_capabilities(&self, device_id: DeviceId) -> Option<TransferCapabilities> {
         self.devices.get(&device_id).map(|dev| dev.transfer_caps)
     }
@@ -1586,7 +1596,16 @@ impl<S: Storage> Coordinator<S> {
                 break 'step Action::NotConnected;
             };
             let supports_fast_refresh = dev.supports_fast_refresh_effective();
-            let partial_requires_full_frame = dev.partial_requires_full_frame_effective();
+            let active_drive_mode = dev
+                .active
+                .as_ref()
+                .and_then(|a| a.steps.get(a.step_index))
+                .and_then(|s| match s {
+                    CompoundStep::UploadImage(spec) => spec.drive_mode,
+                    _ => None,
+                });
+            let (transfer_caps, partial_requires_full_frame) =
+                dev.effective_upload_capabilities(active_drive_mode);
             let Some(active) = dev.active.as_mut() else {
                 break 'step Action::NotConnected;
             };
@@ -1601,7 +1620,6 @@ impl<S: Storage> Coordinator<S> {
                 .chosen_route
                 .and_then(|rid| dev.routes.iter().find(|r| r.route_id == rid))
                 .map_or(DEFAULT_ROUTE_MAX_PAYLOAD, |r| r.capabilities.max_payload);
-            let transfer_caps = dev.transfer_caps;
             let drive_pipe_unsupported = dev.drive_pipe_unsupported;
             let partial_state = dev.partial_state;
             let LinkState::Connected {
@@ -1961,10 +1979,18 @@ impl<S: Storage> Coordinator<S> {
             DriverProgress::FallbackToDirect => {
                 let fallback_res = self.devices.get_mut(&device_id).map(|dev| {
                     dev.drive_pipe_unsupported = true;
-                    let transfer_caps = dev.transfer_caps;
                     let partial_state = dev.partial_state;
                     let supports_fast_refresh = dev.supports_fast_refresh_effective();
-                    let partial_requires_full_frame = dev.partial_requires_full_frame_effective();
+                    let active_drive_mode = dev
+                        .active
+                        .as_ref()
+                        .and_then(|a| a.steps.get(a.step_index))
+                        .and_then(|s| match s {
+                            CompoundStep::UploadImage(spec) => spec.drive_mode,
+                            _ => None,
+                        });
+                    let (transfer_caps, partial_requires_full_frame) =
+                        dev.effective_upload_capabilities(active_drive_mode);
                     let active = dev.active.as_mut().ok_or_else(|| {
                         FailureReason::Protocol("missing active job for direct fallback".into())
                     })?;
@@ -2492,23 +2518,32 @@ fn parse_drive_mode_summaries(raw_config: &[u8], default_scheme: u8) -> Vec<Driv
         } else {
             mode.color_scheme()
         };
+        let configured = od_proto::drive_modes::ConfiguredDriveMode::from_flex_with_decoder(
+            &env,
+            0,
+            mode.mode_index(),
+            &mut decoder,
+            Some(&mut scratch),
+        )
+        .ok()
+        .flatten();
         let requires_old_and_new_planes =
-            od_proto::drive_modes::ConfiguredDriveMode::from_flex_with_decoder(
-                &env,
-                0,
-                mode.mode_index(),
-                &mut decoder,
-                Some(&mut scratch),
+            configured.is_some_and(|m| m.requires_old_and_new_planes());
+        let supports_rectangle = configured.is_some_and(|m| m.supports_rectangle());
+        let rectangle_requires_full_frame = configured.is_some_and(|m| {
+            matches!(
+                m.rectangle_support(),
+                od_proto::drive_modes::RectangleModeSupport::FullFrameOnly
             )
-            .ok()
-            .flatten()
-            .is_some_and(|m| m.requires_old_and_new_planes());
+        });
         modes.push(DriveModeSummary {
             mode_index: mode.mode_index(),
             name,
             color_scheme,
             passes: mode.passes().max(1),
             requires_old_and_new_planes,
+            supports_rectangle,
+            rectangle_requires_full_frame,
         });
     }
     modes

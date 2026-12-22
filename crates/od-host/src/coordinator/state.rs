@@ -629,6 +629,43 @@ impl DeviceState {
             .is_some_and(DriveModeCapabilities::partial_requires_full_frame)
     }
 
+    /// Resolves effective `(TransferCapabilities, partial_requires_full_frame)` for an upload,
+    /// overriding primary display `is_1bpp` / `supports_partial` with the selected FW 3.x
+    /// `drive_mode`'s own capabilities when `drive_mode` is `Some(mode_idx)` (e.g., 1-bpp
+    /// mono partial mode on a BWRY/Spectra6 panel).
+    pub(crate) fn effective_upload_capabilities(
+        &self,
+        drive_mode: Option<u8>,
+    ) -> (TransferCapabilities, bool) {
+        let Some(mode_idx) = drive_mode else {
+            return (
+                self.transfer_caps,
+                self.partial_requires_full_frame_effective(),
+            );
+        };
+        let Some(mode) = self.drive_modes.iter().find(|m| m.mode_index == mode_idx) else {
+            return (
+                self.transfer_caps,
+                self.partial_requires_full_frame_effective(),
+            );
+        };
+        let mode_is_1bpp =
+            mode.color_scheme == od_proto::generated::wire_constants::ColorScheme::Mono as u8;
+        let mode_supports_partial =
+            mode.supports_rectangle || (mode_is_1bpp && mode.requires_old_and_new_planes);
+        let mode_requires_full_frame =
+            mode.rectangle_requires_full_frame || !mode.supports_rectangle;
+        (
+            TransferCapabilities {
+                supports_pipe: self.transfer_caps.supports_pipe,
+                supports_compression: self.transfer_caps.supports_compression,
+                supports_partial: mode_supports_partial,
+                is_1bpp: mode_is_1bpp,
+            },
+            mode_requires_full_frame,
+        )
+    }
+
     pub(crate) fn is_route_staged(&self, route_id: RouteId) -> bool {
         self.active
             .as_ref()

@@ -711,6 +711,8 @@ pub fn lan_run_upload_session(
             match upload_plan {
                 BridgeUploadPlan::PartialWithFallback {
                     ref before,
+                    drive_mode,
+                    fallback_drive_mode,
                     supports_partial,
                     ..
                 } => {
@@ -720,7 +722,10 @@ pub fn lan_run_upload_session(
                                 .update_with_options(
                                     UpdateKind::Partial,
                                     diff,
-                                    UpdateOptions::default(),
+                                    UpdateOptions {
+                                        drive_mode,
+                                        ..UpdateOptions::default()
+                                    },
                                 )
                                 .await
                         }
@@ -739,6 +744,7 @@ pub fn lan_run_upload_session(
                                     UpdateKind::Full,
                                     &frame,
                                     UpdateOptions {
+                                        drive_mode: fallback_drive_mode,
                                         establish_baseline: supports_partial,
                                         ..UpdateOptions::default()
                                     },
@@ -979,6 +985,8 @@ mod tests {
                 color_scheme: 0,
                 passes: 1,
                 requires_old_and_new_planes: false,
+                supports_rectangle: false,
+                rectangle_requires_full_frame: false,
             },
             DriveModeSummary {
                 mode_index: 1,
@@ -986,6 +994,8 @@ mod tests {
                 color_scheme: 0,
                 passes: 1,
                 requires_old_and_new_planes: true,
+                supports_rectangle: true,
+                rectangle_requires_full_frame: false,
             },
         ];
 
@@ -1048,6 +1058,104 @@ mod tests {
                 kind: UpdateKind::Full,
                 drive_mode: None,
                 establish_baseline: true
+            }
+        ));
+
+        // 4) Non-1bpp primary panel (e.g. Solum Newton 2.6" BWRY) with 1bpp mono partial drive mode:
+        // keeps drive_mode on baseline establishment and PartialWithFallback instead of dropping to BWRY.
+        let bwry_key = "test-plan-bwry-mono-partial";
+        let mut bwry_snap = snap.clone();
+        bwry_snap.transfer_capabilities = TransferCapabilities {
+            supports_pipe: true,
+            supports_compression: true,
+            supports_partial: false,
+            is_1bpp: false,
+        };
+        bwry_snap.drive_modes = vec![
+            DriveModeSummary {
+                mode_index: 0,
+                name: "bwry".to_owned(),
+                color_scheme: 3, // BWRY
+                passes: 1,
+                requires_old_and_new_planes: false,
+                supports_rectangle: false,
+                rectangle_requires_full_frame: false,
+            },
+            DriveModeSummary {
+                mode_index: 1,
+                name: "mono_partial".to_owned(),
+                color_scheme: 0, // Mono 1bpp
+                passes: 1,
+                requires_old_and_new_planes: true,
+                supports_rectangle: false,
+                rectangle_requires_full_frame: false,
+            },
+        ];
+        device_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .invalidate_baseline(bwry_key);
+        let bwry_p1 = plan_bridge_upload(
+            bwry_key,
+            Some(&bwry_snap),
+            UpdateKind::Partial,
+            &mono_frame,
+            Some(1),
+        );
+        assert!(matches!(
+            bwry_p1,
+            BridgeUploadPlan::Single {
+                kind: UpdateKind::Full,
+                drive_mode: Some(1),
+                establish_baseline: true
+            }
+        ));
+        device_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_upload_outcome(bwry_key, &mono_frame, &outcome);
+        let bwry_p2 = plan_bridge_upload(
+            bwry_key,
+            Some(&bwry_snap),
+            UpdateKind::Partial,
+            &mono_frame,
+            Some(1),
+        );
+        assert!(matches!(
+            bwry_p2,
+            BridgeUploadPlan::PartialWithFallback {
+                etag: 42,
+                drive_mode: Some(1),
+                fallback_drive_mode: Some(1),
+                supports_partial: true,
+                ..
+            }
+        ));
+        // Adding an explicit 1bpp full mode prefers it for fallback/baseline while keeping mode 1 for partial.
+        bwry_snap.drive_modes.push(DriveModeSummary {
+            mode_index: 2,
+            name: "mono_full".to_owned(),
+            color_scheme: 0,
+            passes: 1,
+            requires_old_and_new_planes: false,
+            supports_rectangle: false,
+            rectangle_requires_full_frame: false,
+        });
+        let bwry_p3 = plan_bridge_upload(
+            bwry_key,
+            Some(&bwry_snap),
+            UpdateKind::Partial,
+            &mono_frame,
+            Some(1),
+        );
+        assert!(matches!(
+            bwry_p3,
+            BridgeUploadPlan::PartialWithFallback {
+                etag: 42,
+                drive_mode: Some(1),
+                fallback_drive_mode: Some(2),
+                supports_partial: true,
+                ..
             }
         ));
     }

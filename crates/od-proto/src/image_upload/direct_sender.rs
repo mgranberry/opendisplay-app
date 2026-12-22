@@ -214,6 +214,10 @@ impl DirectSender {
             } else {
                 None
             };
+            let old_etag = self.old_etag;
+            if old_etag.is_some() {
+                flags |= wire::DRIVE_WRITE_FLAG_ETAG as u8;
+            }
             if self.partial_rect.is_some() {
                 flags |= wire::DRIVE_WRITE_FLAG_RECT as u8;
             }
@@ -222,7 +226,7 @@ impl DirectSender {
                 refresh: self.refresh_mode,
                 flags,
                 reserved: 0,
-                old_etag: None,
+                old_etag,
                 rect: self.partial_rect,
                 uncompressed_size,
             };
