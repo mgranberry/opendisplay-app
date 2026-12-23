@@ -15,6 +15,13 @@
 
 use crate::discovery::{DISCOVERY_MIN_REPUBLISH_MS, DISCOVERY_REFRESH_SECS};
 
+/// Thread SRP steady-state periodic refresh interval (8 minutes).
+///
+/// Stays safely inside Home Assistant's 10-minute (600 s) freshness budget
+/// (leaving 2 minutes of headroom for 30 s retries if a refresh packet drops)
+/// while halving steady-state SRP radio wakeups compared to 240 s Wi-Fi mDNS.
+pub const THREAD_SRP_REFRESH_SECS: u64 = 480;
+
 /// Thread SRP registration failure retry floor (`T4` / `OD-160`).
 pub const THREAD_SRP_RETRY_MS: u64 = 30_000;
 
@@ -42,11 +49,11 @@ impl DiscoveryPolicy {
         }
     }
 
-    /// Default Thread SRP policy preserving the fixed `30s` retry floor (`T4`).
+    /// Default Thread SRP policy (`8m` steady refresh, fixed `30s` retry floor `T4`).
     pub const fn thread_srp_default() -> Self {
         Self {
             min_interval_ms: DISCOVERY_MIN_REPUBLISH_MS,
-            refresh_interval_ms: DISCOVERY_REFRESH_SECS * 1_000,
+            refresh_interval_ms: THREAD_SRP_REFRESH_SECS * 1_000,
             initial_backoff_ms: THREAD_SRP_RETRY_MS,
             max_backoff_ms: THREAD_SRP_RETRY_MS,
         }
@@ -342,7 +349,7 @@ mod tests {
         st.seed_initial_result(true, 1_000);
         assert_eq!(st.next_deadline_ms(), None);
         st.on_bind_state(true);
-        assert_eq!(st.next_deadline_ms(), Some(241_000));
+        assert_eq!(st.next_deadline_ms(), Some(481_000));
 
         let mut fail_st = DiscoveryPublisherState::new(DiscoveryPolicy::thread_srp_default());
         fail_st.seed_initial_result(false, 1_000);
@@ -398,14 +405,14 @@ mod tests {
         srp.seed_initial_result(true, 500);
         assert_eq!(srp.next_deadline_ms(), None); // no-address sleep (T4)
         srp.on_bind_state(true);
-        assert_eq!(srp.next_deadline_ms(), Some(240_500)); // zero extra wake on first IPv6
+        assert_eq!(srp.next_deadline_ms(), Some(480_500)); // zero extra wake on first IPv6
 
         // UDP socket bound triggers immediate SRP republish (R5).
         srp.on_endpoint_changed();
         assert_eq!(srp.next_deadline_ms(), Some(0));
         let t = srp.begin_publish().unwrap();
         srp.on_publish_ok(t, 2_000);
-        assert_eq!(srp.next_deadline_ms(), Some(242_000));
+        assert_eq!(srp.next_deadline_ms(), Some(482_000));
 
         // Telemetry dirty wakes at 2s min interval; failure enforces fixed 30s retry floor.
         srp.mark_dirty();
@@ -518,7 +525,7 @@ mod kani_proofs {
         // First bind preserves initial schedule without extra wake.
         st.on_bind_state(true);
         if initial_ok {
-            assert!(st.next_deadline_ms() == Some(t0 + 240_000));
+            assert!(st.next_deadline_ms() == Some(t0 + 480_000));
             assert!(!st.is_dirty());
         } else {
             assert!(st.next_deadline_ms() == Some(t0 + 30_000));

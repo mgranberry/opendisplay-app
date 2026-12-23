@@ -77,7 +77,7 @@ Upstream protocol bugs, ambiguities, and cross-implementation inconsistencies ar
   - Canonical hostname `od-<last6hex>.local`, instance `OD-<LAST6HEX>`, port `2446`.
   - TXT keys: `mac`, `tls`, `fw`, `pv`, `cm`, `msd` (14-byte hex MSD payload), `id`, `w`, `h`, `cs`, `pipe`, `batt`, and optional `net` (`wifi` or `thread`, `OD-183`).
   - **`net=` Link-Class Hint (`OD-183`)**: Optional key advertising the physical IP link class (`net=wifi` for Wi-Fi LAN, `net=thread` for 802.15.4 / Thread 6LoWPAN). Clients that recognize `net=` use it to rank reachable routes (`Wi-Fi LAN` > strong-RSSI `BLE` > `Thread LAN` > weak-RSSI `BLE`), falling back to IPv6 ULA (`fd00::/8`) / link-local (`fe80::/10`) heuristics only when `net=` is absent on older firmware. Per RFC 6763 Sections 6.4–6.5, unknown TXT keys and unrecognized `net=` values are silently ignored by upstream `py-opendisplay`, Home Assistant (`ha-opendisplay`), and older clients.
-  - Refresh cadence: `DISCOVERY_REFRESH_SECS = 240 s` periodic, `DISCOVERY_MIN_REPUBLISH_MS = 2 s` event-driven debounce.
+  - Refresh cadence: Wi-Fi mDNS `DISCOVERY_REFRESH_SECS = 240 s` periodic, Thread SRP `THREAD_SRP_REFRESH_SECS = 480 s` (8 min, inside HA's 10 min freshness budget) periodic, `DISCOVERY_MIN_REPUBLISH_MS = 2 s` event-driven debounce.
 
 ---
 
