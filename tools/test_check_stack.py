@@ -51,6 +51,32 @@ StackSizes [
         self.assertEqual(mapped["demo::poll::<A, B>"], 0x120)
         self.assertEqual(mapped["demo::foo"], 0x40)
 
+    def test_rlib_zero_offset_function_sections_join_cleanly_and_rank(self) -> None:
+        # In `.rlib` archives with `-ffunction-sections`, every symbol in a `.rcgu.o`
+        # member sits at offset `0000000000000000`; ordered `(member, addr)` join must
+        # map each symbol cleanly and suppress raw `_ZN` / `_R` duplicates in `--top`.
+        mangled_ss = {
+            "_ZN8od_proto5smallE": 32,
+            "_RNvCs123_8od_proto5heavy": 1536,
+        }
+        nm_mangled = """
+od_proto.0.rcgu.o:
+0000000000000000 T _ZN8od_proto5smallE
+0000000000000000 T _RNvCs123_8od_proto5heavy
+"""
+        nm_demangled = """
+od_proto.0.rcgu.o:
+0000000000000000 T od_proto::small
+0000000000000000 T od_proto::heavy
+"""
+        mapped = check_stack.map_stack_sizes_to_demangled(mangled_ss, nm_mangled, nm_demangled)
+        self.assertEqual(mapped["od_proto::small"], 32)
+        self.assertEqual(mapped["od_proto::heavy"], 1536)
+        ranked = check_stack.rank_top_frames(
+            mangled_ss, mapped, substr_filter="od_proto::", limit=5
+        )
+        self.assertEqual(ranked, [("od_proto::heavy", 1536), ("od_proto::small", 32)])
+
     def test_stack_sizes_preferred_over_fallback_prologue(self) -> None:
         # Unparseable/exotic prologue instruction is bypassed completely when
         # LLVM `.stack_sizes` provides the exact frame size.

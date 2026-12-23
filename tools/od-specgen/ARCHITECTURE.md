@@ -4,10 +4,11 @@
 
 Follows the [repository architecture and ownership registry rule](../../AGENTS.md#architecture-and-ownership-registry) and [crate AGENTS.md](AGENTS.md).
 
-`od-specgen` (`tools/od-specgen`) is the workspace `xtask` binary (aliased as `cargo xtask` in [../../.cargo/config.toml](../../.cargo/config.toml)). It owns three host build/verification workflows:
+`od-specgen` (`tools/od-specgen`) is the workspace `xtask` binary (aliased as `cargo xtask` in [../../.cargo/config.toml](../../.cargo/config.toml)). It owns four host build/verification workflows:
 1. `cargo xtask sync-spec [--check]` — deterministic code generation from pinned upstream OpenDisplay C headers, TLV YAML schema, and drive-presets JSON into `od-proto`, `od-device`, and `specs/`.
-2. `cargo xtask check-stacks [--board nrf52|xiao-nrf52|xteink-x4] [--no-build]` — orchestration of embedded board ELF builds (`-Z emit-stack-sizes`) and LLVM stack-headroom audits via [../check_stack.py](../check_stack.py).
+2. `cargo xtask check-stacks [--board nrf52|xiao-nrf52|xteink-x4] [--crate <pkg>]... [--target <triple>] [--top <N>] [--filter <substr>] [--max-frame <bytes>] [--no-build]` — orchestration of embedded board ELF builds and workspace crate `.rlib` builds (`-Z emit-stack-sizes`) plus LLVM stack-headroom and top-frame audits via [../check_stack.py](../check_stack.py).
 3. `cargo xtask kani [--all | --fast] [--crate <name>]... [-j <N>] [--check-budgets]` — workspace-wide Kani proof runner across all 9 verified crates with per-crate timing summaries and budget enforcement (`OD-176`).
+4. `cargo xtask quint [--typecheck | --verify | --replay | --all] [--spec <name>]...` — dynamic Quint model typechecking, TLC verification (`--backend=tlc`), and `od-host` ITF trace replay orchestration across all `specs/*.qnt` (excluding `generated_constants.qnt`) and `crates/od-host/tests/*quint_itf_replay.rs`.
 
 ## Ownership Registry
 
@@ -19,8 +20,9 @@ Follows the [repository architecture and ownership registry rule](../../AGENTS.m
 | Wire constants & Quint emitter | [src/main.rs](src/main.rs#L84-L242) (`generate`, `emit_protocol_enum`, `common_prefix`, `rust_variant_name`, `screaming_snake_case`) | Stateless | Emits `crates/od-proto/src/generated/wire_constants.rs` and `specs/generated_constants.qnt` | Produces SHA-256 header digests, `CommandOpcode`/`PipeNackCode`/`AuthStatus` newtypes, constants, and `#[repr(u32)]` enums (`from_wire`, `TryFrom<u32>`) for `od-proto` and Quint specs |
 | TLV schema codegen (`config.yaml` × `opendisplay_structs.h`) | [src/tlv.rs](src/tlv.rs#L6-L751) (`generate`, `emit_validate_reserved`, `emit_getter`, `emit_setter`, `upper_camel_case`) | Stateless | Emits `crates/od-proto/src/generated/tlv_schema.rs` | Enforces schema version `1.6`, cross-checks `@packet`/`@required`/`@repeatable`/`max_instances` between header and YAML, and emits fixed `Packet<B>` + `Ref`/`Mut` views, extended zero-copy `Packet<'a>` types, `legacy_body_len`, `PACKET_MULTIPLICITY`, `validate_known_packet_body`, `CONFIG_FIELDS`, and `#[cfg(kani)]` `symbolic` constructors |
 | Drive presets codegen (`drive-presets.json`) | [src/drive_presets.rs](src/drive_presets.rs#L5-L143) (`generate`, `sanitize_const_name`, `decode_hex`) | Stateless | Emits `crates/od-device/src/generated/drive_presets.rs` | Parses panel metadata and hex packet bodies into `DrivePreset`, `DrivePresetPacket`, per-panel constants, and `ALL_PRESETS` for `od-device` |
-| Embedded board stack-headroom orchestration (`check-stacks`) | [src/main.rs](src/main.rs#L329-L484) (`BOARD_STACK_SPECS`, `BoardStackSpec`, `check_stacks`, `run_checked`) | Stateless subprocess orchestrator | Spawns `python3` and `cargo` builds into `<board>/target/stack-check` | Runs [../test_check_stack.py](../test_check_stack.py), builds selected boards (`nrf52`, `xiao-nrf52`, `xteink-x4`) with `-Z emit-stack-sizes` (clearing `CARGO`/`RUSTC`/`RUSTUP_TOOLCHAIN` so per-board `rust-toolchain.toml` applies), and invokes [../check_stack.py](../check_stack.py) |
+| Embedded board & crate `.rlib` stack-headroom orchestration (`check-stacks`) | [src/main.rs](src/main.rs) (`BOARD_STACK_SPECS`, `BoardStackSpec`, `CheckStacksArgs`, `parse_check_stacks_args`, `check_stacks`, `run_checked`) | Stateless subprocess orchestrator | Spawns `python3` and `cargo` builds into `<board>/target/stack-check` or `target/stack-check` | Runs [../test_check_stack.py](../test_check_stack.py), then either builds/audits workspace crate `.rlib`s (`--crate <pkg>` with `--top` / `--filter` / `--max-frame`) or builds selected boards (`nrf52`, `xiao-nrf52`, `xteink-x4`) with `-Z emit-stack-sizes` (clearing `CARGO`/`RUSTC`/`RUSTUP_TOOLCHAIN` so per-board `rust-toolchain.toml` applies) and invokes [../check_stack.py](../check_stack.py) |
 | Workspace Kani proof runner & budget gate (`kani`) | [src/kani.rs](src/kani.rs) (`VERIFIED_CRATES`, `FAST_CRATES`, `DOCUMENTED_HARNESS_EXCEPTIONS`, `parse_args`, `check_budgets`, `run`) | Stateless subprocess orchestrator & terse-output parser | Spawns `cargo kani -p <crate> --output-format terse -j <N>` | Verifies all 9 Kani-bearing crates (`od-proto`, `od-crypto-rust`, `od-device`, `od-device-net`, `od-device-ble`, `od-ota`, `od-imaging`, `od-host`, `od-bridge`), prints per-crate pass counts and wall-clock verify durations (excluding compile), and enforces `< 30 s` per-harness (outside the 4 documented `pipe_receiver` exceptions) and `< 180 s` total verify budgets under `--check-budgets`; called by [../../scripts/quality-gate.sh](../../scripts/quality-gate.sh) |
+| Quint model verification & ITF replay runner (`quint`) | [src/quint.rs](src/quint.rs) (`QUINT_PKG`, `EXCLUDED_SPEC_FILE`, `QuintMode`, `QuintRunner`, `parse_args`, `discover_specs`, `discover_replay_tests`, `select_specs`, `select_replay_tests`, `build_typecheck_command`, `build_verify_command`, `build_replay_command`, `run`) | Stateless subprocess orchestrator | Spawns `quint` (or `npx --yes --package @informalsystems/quint@0.35.0 quint`) and `cargo test -p od-host --test <name> --locked` | Dynamically discovers standalone `specs/*.qnt` (excluding `generated_constants.qnt`) and `crates/od-host/tests/*quint_itf_replay.rs`, runs `typecheck`, `verify --backend=tlc`, and strict ITF trace replay (`OD_REQUIRE_QUINT=1`, `OD23_REQUIRE_QUINT=1`, `OD102_REQUIRE_QUINT=1`), and prints per-step timing summaries |
 
 ## Cross-Crate Generated Contracts ([spec-files.txt](spec-files.txt))
 
@@ -41,12 +43,13 @@ flowchart LR
     ConfigYaml["config.yaml (v1.6)"]
     PresetsJson["drive-presets.json"]
 
-    Main["src/main.rs (sync-spec / check-stacks / kani)"]
+    Main["src/main.rs (sync-spec / check-stacks / kani / quint)"]
     HdrParser["src/protocol_header.rs"]
     StrParser["src/protocol_structs.rs"]
     TlvGen["src/tlv.rs"]
     PresetGen["src/drive_presets.rs"]
     KaniRunner["src/kani.rs"]
+    QuintRunner["src/quint.rs"]
 
     WireRs["od-proto/src/generated/wire_constants.rs"]
     TlvRs["od-proto/src/generated/tlv_schema.rs"]
@@ -54,6 +57,7 @@ flowchart LR
     PresetsRs["od-device/src/generated/drive_presets.rs"]
     StackPy["tools/check_stack.py + board ELFs"]
     KaniCrates["9 verified workspace crates (cargo kani)"]
+    QuintTargets["specs/*.qnt + od-host *quint_itf_replay.rs"]
 
     Manifest --> Main
     ProtoH --> HdrParser
@@ -71,6 +75,8 @@ flowchart LR
     Main -->|"check-stacks"| StackPy
     Main --> KaniRunner
     KaniRunner -->|"--output-format terse -j N"| KaniCrates
+    Main --> QuintRunner
+    QuintRunner -->|"typecheck / verify --backend=tlc / cargo test"| QuintTargets
 ```
 
 ## Lifecycle & Modes
@@ -78,8 +84,9 @@ flowchart LR
 `od-specgen` is a short-lived, stateless CLI process:
 - **`sync-spec` (write mode)**: parses all 4 inputs and writes all 4 outputs via `fs::write`.
 - **`sync-spec --check` (CI gate mode)**: verifies all 4 input SHA-256 digests against `vendor/SHA256SUMS`, regenerates all 4 outputs in memory, and fails without modifying disk if any output differs or is missing.
-- **`check-stacks`**: runs Python unit tests first, then for each selected board builds (unless `--no-build`) with `-Z emit-stack-sizes` and runs `tools/check_stack.py` (with `--require-stack-sizes` when using the `target/stack-check` ELF).
+- **`check-stacks`**: runs Python unit tests first, then either audits workspace crate `.rlib`/bin top frames (`--crate <pkg>` with `-Z emit-stack-sizes` into `target/stack-check` and `tools/check_stack.py --top <N>`) or builds/audits each selected board ELF (with `--require-stack-sizes` when using the `target/stack-check` ELF, plus optional `--top <N>` frame ranking).
 - **`kani`**: runs `cargo kani --output-format terse -j <N>` across the selected verified crates (`--all`, `--fast`, or `--crate`), parses per-harness timings and summary counts, prints the workspace timing table, and fails on any harness error or (with `--check-budgets`) any timing-budget violation.
+- **`quint`**: dynamically discovers `specs/*.qnt` (excluding `generated_constants.qnt`) and `crates/od-host/tests/*quint_itf_replay.rs`, filters by any `--spec <name>` flags, runs the requested phase(s) (`--typecheck`, `--verify`, `--replay`, or `--all` by default) via local `quint` or pinned `npx @informalsystems/quint@0.35.0` and `cargo test -p od-host --test <name> --locked` with strict Quint env flags, and prints a per-step timing summary.
 
 ## Invariants, Evidence & Gaps
 
@@ -92,8 +99,10 @@ flowchart LR
 | `config.yaml` and `opendisplay_structs.h` must agree on every packet's ID, `required`, `repeatable`, and `max_instances` | Cross-validation in `tlv::generate` | [src/tlv.rs](src/tlv.rs#L753-L812) |
 | Workspace Kani gate detects failed harnesses, 0-harness crates, and synthetic per-harness (`> 30 s`) / total-suite (`> 180 s`) budget violations while honoring the 4 documented `pipe_receiver` exceptions | `kani::parse_args`, `kani::TerseParser`, `kani::check_budgets` | [src/kani.rs](src/kani.rs) unit tests |
 
+| `check-stacks` CLI parsing rejects conflicting `--board` + `--crate` flags and parses `--top`/`--filter`/`--max-frame` | `parse_check_stacks_args` | `check_stacks_arg_parser_handles_boards_crates_top_and_conflicts` in [src/main.rs](src/main.rs) + [../test_check_stack.py](../test_check_stack.py) |
+| `quint` CLI parsing rejects conflicting mode flags, excludes `generated_constants.qnt`, dynamically discovers specs & `*quint_itf_replay.rs` tests, and constructs exact `quint`/`npx`/`cargo test` commands | `quint::parse_args`, `quint::discover_specs`, `quint::discover_replay_tests`, `quint::select_specs`, `quint::select_replay_tests`, `quint::build_*_command` | [src/quint.rs](src/quint.rs) unit tests |
+
 ### Known Gaps & Follow-Ups
 - **No unit tests in `src/drive_presets.rs`**: `drive_presets::generate`, duplicate-name disambiguation, and `decode_hex` error handling rely solely on [tests/check_drift.py](tests/check_drift.py) against the live `drive-presets.json`.
-- **No Rust tests for `check_stacks`**: board filter parsing and command assembly in `src/main.rs` are not unit-tested in Rust (ELF analysis itself is tested by `tools/test_check_stack.py`).
 - **Checksum check is `--check`-only**: `cargo xtask sync-spec` without `--check` does not run `check_input_hashes`, and `write_or_check_artifact` writes in place via `fs::write` rather than temp-file + atomic rename.
 - **No Kani proofs**: host code-generation/build tool; correctness of generated `od-proto` codecs is proved in `od-proto`'s Kani harnesses using the generated `symbolic()` constructors.

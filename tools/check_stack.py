@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""Generic embedded ELF stack headroom checker powered by LLVM `.stack_sizes`.
+"""Generic embedded ELF & Rust `.rlib` stack headroom checker powered by LLVM `.stack_sizes`.
 
 Uses LLVM's architecture-independent `.stack_sizes` section (`-Z emit-stack-sizes`)
-for exact post-regalloc function frame sizes, paired with the final linked ELF's
-call graph so LTO, inlining, linker GC, and precompiled C/C++ vendor blobs
-(SoftDevice, OpenThread, esp-radio) are all accounted for accurately.
+for exact post-regalloc function frame sizes, paired with either:
+1. Full linked embedded ELF call-graph mode (default) accounting for LTO, inlining,
+   linker GC, and precompiled C/C++ vendor blobs (SoftDevice, OpenThread, esp-radio).
+2. Top-frame / `.rlib` audit mode (`--top N`) ranking individual function stack frames
+   across an ELF, `.o` object, or Rust `.rlib` archive with optional `--filter` and
+   `--max-frame` ceiling enforcement.
 """
 from __future__ import annotations
 
@@ -19,7 +22,7 @@ from pathlib import Path
 FUNC_HEADER_RE = re.compile(r"^([0-9a-f]+) <(.+)>:$")
 STACK_SIZES_FUNCS_RE = re.compile(r"Functions:\s*\[(.+)\]")
 STACK_SIZES_SIZE_RE = re.compile(r"Size:\s*(0x[0-9a-fA-F]+|\d+)")
-ARCH_RE = re.compile(r"^\s*Arch:\s*(\S+)", re.M)
+ARCH_RE = re.compile(r"^\s*Arch:\s*(\S+)", re.MULTILINE)
 
 INSN_DEST_RE = re.compile(r"(?:\t|\s{2,}|^)([a-z][a-z0-9.]*)\s+([a-z][a-z0-9]*),")
 
@@ -53,7 +56,7 @@ class ArchDefaults:
 
 
 def arch_defaults(arch: str) -> ArchDefaults:
-    if arch.startswith("arm") or arch.startswith("thumb"):
+    if arch.startswith(("arm", "thumb")):
         return ArchDefaults(
             label="nRF52",
             min_reserved=49_152,   # 48 KiB floor above .data/.bss/.uninit
@@ -117,7 +120,7 @@ def parse_stack_sizes(readobj_output: str) -> dict[str, int]:
     return sizes
 
 
-def parse_nm_symbols(nm_output: str) -> dict[str, list[str]]:
+def parse_nm_symbols(nm_output: str) -> dict[int, list[str]]:
     """Parse `llvm-nm` output into {hex_addr_int: [sym_names...]}."""
     by_addr: dict[int, list[str]] = {}
     for line in nm_output.splitlines():
@@ -132,6 +135,28 @@ def parse_nm_symbols(nm_output: str) -> dict[str, list[str]]:
     return by_addr
 
 
+def parse_nm_symbol_names_ordered(nm_output: str) -> list[tuple[str, int, str]]:
+    """Parse `llvm-nm` output preserving archive member boundaries: [(member, addr, sym)]."""
+    entries: list[tuple[str, int, str]] = []
+    cur_member = ""
+    for line in nm_output.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.endswith(":") and " " not in stripped:
+            cur_member = stripped[:-1]
+            continue
+        parts = line.split(None, 2)
+        if len(parts) != 3:
+            continue
+        try:
+            addr = int(parts[0], 16)
+        except ValueError:
+            continue
+        entries.append((cur_member, addr, parts[2]))
+    return entries
+
+
 def map_stack_sizes_to_demangled(
     mangled_sizes: dict[str, int],
     nm_mangled: str,
@@ -140,27 +165,49 @@ def map_stack_sizes_to_demangled(
     """Map `.stack_sizes` mangled symbol sizes to demangled names via ELF symbol addresses."""
     if not mangled_sizes:
         return {}
-    mangled_by_addr = parse_nm_symbols(nm_mangled)
-    demangled_by_addr = parse_nm_symbols(nm_demangled)
+    mangled_entries = parse_nm_symbol_names_ordered(nm_mangled)
+    demangled_entries = parse_nm_symbol_names_ordered(nm_demangled)
     result: dict[str, int] = {}
-    for addr, mnames in mangled_by_addr.items():
-        # Match both exact address and Thumb-bit-cleared address (addr & ~1).
-        dnames = demangled_by_addr.get(addr) or demangled_by_addr.get(addr & ~1) or []
-        best = None
-        for mname in mnames:
-            sz = mangled_sizes.get(mname)
-            if sz is not None and (best is None or sz > best):
-                best = sz
-        if best is None:
-            continue
-        for name in dnames:
-            prev = result.get(name)
-            if prev is None or best > prev:
-                result[name] = best
-        for mname in mnames:
-            prev = result.get(mname)
-            if prev is None or best > prev:
-                result[mname] = best
+
+    # 1. Exact index join across identical `llvm-nm` vs `llvm-nm -C` streams
+    #    (handles `-ffunction-sections` `.rlib` objects where every function is at addr 0x0).
+    if len(mangled_entries) == len(demangled_entries) and mangled_entries:
+        for (m_mem, m_addr, mname), (d_mem, d_addr, dname) in zip(
+            mangled_entries, demangled_entries
+        ):
+            if m_mem == d_mem and m_addr == d_addr:
+                sz = mangled_sizes.get(mname)
+                if sz is not None:
+                    prev = result.get(dname)
+                    if prev is None or sz > prev:
+                        result[dname] = sz
+                    prev_m = result.get(mname)
+                    if prev_m is None or sz > prev_m:
+                        result[mname] = sz
+
+    # 2. Address join (handles Thumb-bit differences and multi-alias addresses in linked ELFs).
+    has_members = any(mem for mem, _, _ in mangled_entries)
+    if not has_members:
+        mangled_by_addr = parse_nm_symbols(nm_mangled)
+        demangled_by_addr = parse_nm_symbols(nm_demangled)
+        for addr, mnames in mangled_by_addr.items():
+            # Match both exact address and Thumb-bit-cleared address (addr & ~1).
+            dnames = demangled_by_addr.get(addr) or demangled_by_addr.get(addr & ~1) or []
+            best = None
+            for mname in mnames:
+                sz = mangled_sizes.get(mname)
+                if sz is not None and (best is None or sz > best):
+                    best = sz
+            if best is None:
+                continue
+            for name in dnames:
+                prev = result.get(name)
+                if prev is None or best > prev:
+                    result[name] = best
+            for mname in mnames:
+                prev = result.get(mname)
+                if prev is None or best > prev:
+                    result[mname] = best
     return result
 
 
@@ -369,7 +416,7 @@ def fallback_prologue_riscv(lines: list[str], func_name: str) -> int:
 
 
 def fallback_prologue(arch: str, lines: list[str], func_name: str) -> int:
-    if arch.startswith("arm") or arch.startswith("thumb"):
+    if arch.startswith(("arm", "thumb")):
         return fallback_prologue_arm(lines, func_name)
     if arch.startswith("riscv"):
         return fallback_prologue_riscv(lines, func_name)
@@ -513,11 +560,89 @@ def analyze_call_chain(
     return chain, best_total
 
 
+def rank_top_frames(
+    mangled_sizes: dict[str, int],
+    demangled_map: dict[str, int],
+    *,
+    substr_filter: str | None = None,
+    limit: int = 20,
+) -> list[tuple[str, int]]:
+    """Return top `limit` `(demangled_or_mangled_name, frame_bytes)` entries."""
+    candidates: dict[str, int] = {}
+    mangled_keys = set(mangled_sizes.keys())
+    for name, sz in demangled_map.items():
+        if name in mangled_keys and name.startswith(("_ZN", "_R")):
+            continue
+        prev = candidates.get(name)
+        if prev is None or sz > prev:
+            candidates[name] = sz
+    if not candidates:
+        candidates = dict(mangled_sizes)
+
+    items = [
+        (name, sz)
+        for name, sz in candidates.items()
+        if substr_filter is None or substr_filter in name
+    ]
+    items.sort(key=lambda kv: (-kv[1], kv[0]))
+    return items[: max(limit, 0)]
+
+
+def run_top_frames_mode(
+    target_path: str,
+    readobj: str,
+    nm_tool: str,
+    *,
+    top_n: int,
+    substr_filter: str | None,
+    max_frame: int | None,
+    label: str | None,
+) -> int:
+    ss_out = subprocess.check_output(
+        [readobj, "--stack-sizes", target_path], text=True, stderr=subprocess.DEVNULL
+    )
+    mangled_ss = parse_stack_sizes(ss_out)
+    if not mangled_ss:
+        print(
+            f"ERROR: {target_path} contains zero LLVM .stack_sizes entries "
+            f"(compile with RUSTC_BOOTSTRAP=1 RUSTFLAGS='-Z emit-stack-sizes')!",
+            file=sys.stderr,
+        )
+        return 1
+
+    nm_mangled = subprocess.check_output(
+        [nm_tool, target_path], text=True, stderr=subprocess.DEVNULL
+    )
+    nm_demangled = subprocess.check_output(
+        [nm_tool, "-C", target_path], text=True, stderr=subprocess.DEVNULL
+    )
+    demangled_ss = map_stack_sizes_to_demangled(mangled_ss, nm_mangled, nm_demangled)
+    ranked = rank_top_frames(
+        mangled_ss, demangled_ss, substr_filter=substr_filter, limit=top_n
+    )
+    tag = label or Path(target_path).name
+    print(
+        f"=== {tag}: {len(mangled_ss)} functions with .stack_sizes "
+        f"(showing top {len(ranked)}{f', filter={substr_filter!r}' if substr_filter else ''}) ==="
+    )
+    for idx, (fn_name, sz) in enumerate(ranked, start=1):
+        print(f"  {idx:2d}. {sz:6d} B  {fn_name}")
+
+    if max_frame is not None and ranked and ranked[0][1] > max_frame:
+        worst_fn, worst_sz = ranked[0]
+        print(
+            f"ERROR: {worst_fn} stack frame ({worst_sz} B) exceeds --max-frame {max_frame} B!",
+            file=sys.stderr,
+        )
+        return 1
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Verify embedded ELF reserved stack and worst-case Embassy poll call chain."
+        description="Verify embedded ELF reserved stack and worst-case Embassy poll call chain, or rank LLVM .stack_sizes frames."
     )
-    parser.add_argument("elf", help="Path to compiled ELF binary")
+    parser.add_argument("elf", help="Path to compiled ELF binary, .o object, or Rust .rlib")
     parser.add_argument("--min-reserved", type=int, default=None)
     parser.add_argument("--min-remaining", type=int, default=None)
     parser.add_argument("--label", type=str, default=None)
@@ -526,10 +651,43 @@ def main() -> int:
         action="store_true",
         help="Fail if the ELF lacks an LLVM .stack_sizes section",
     )
+    parser.add_argument(
+        "--top",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Rank top N per-function .stack_sizes frames (supports .rlib, .o, and host/MCU ELFs)",
+    )
+    parser.add_argument(
+        "--filter",
+        type=str,
+        default=None,
+        help="Substring filter for --top mode (e.g. 'od_proto::')",
+    )
+    parser.add_argument(
+        "--max-frame",
+        type=int,
+        default=None,
+        help="Optional per-function stack frame ceiling in bytes for --top mode",
+    )
     args = parser.parse_args()
 
     readobj = find_tool(("llvm-readobj", "llvm-readobj-18", "rust-readobj"))
-    nm_tool = find_tool(("llvm-nm", "llvm-nm-18", "arm-none-eabi-nm", "riscv32-esp-elf-nm", "nm"))
+    nm_tool = find_tool(
+        ("llvm-nm", "llvm-nm-18", "rust-nm", "arm-none-eabi-nm", "riscv32-esp-elf-nm", "nm")
+    )
+
+    if args.top is not None:
+        return run_top_frames_mode(
+            args.elf,
+            readobj,
+            nm_tool,
+            top_n=args.top,
+            substr_filter=args.filter,
+            max_frame=args.max_frame,
+            label=args.label,
+        )
+
     objdump = find_tool(
         ("llvm-objdump", "llvm-objdump-18", "rust-objdump", "arm-none-eabi-objdump", "riscv32-esp-elf-objdump")
     )

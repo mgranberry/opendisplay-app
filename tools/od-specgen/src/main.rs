@@ -2,6 +2,7 @@ mod drive_presets;
 mod kani;
 mod protocol_header;
 mod protocol_structs;
+mod quint;
 mod rodie_extensions;
 mod tlv;
 use sha2::{Digest, Sha256};
@@ -25,7 +26,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     match args.next().as_deref() {
         None | Some("help") => {
             println!(
-                "Usage:\n  cargo xtask sync-spec [--check]\n  cargo xtask check-stacks [--board nrf52|xiao-nrf52|xteink-x4] [--no-build]\n  cargo xtask kani [--all | --fast] [--crate <name>]... [-j <N>] [--check-budgets]\n\nGenerates/checks protocol codecs, audits embedded board ELF stack headroom, or runs workspace Kani proofs."
+                "Usage:\n  cargo xtask sync-spec [--check]\n  cargo xtask check-stacks [--board nrf52|xiao-nrf52|xteink-x4] [--crate <pkg>]... [--target <triple>] [--top <N>] [--filter <substr>] [--max-frame <bytes>] [--no-build]\n  cargo xtask kani [--all | --fast] [--crate <name>]... [-j <N>] [--check-budgets]\n  cargo xtask quint [--typecheck | --verify | --replay | --all] [--spec <name>]...\n\nGenerates/checks protocol codecs, audits embedded board ELF or crate .rlib stack usage, runs workspace Kani proofs, or verifies/replays Quint specs."
             );
             Ok(())
         }
@@ -38,6 +39,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Some("kani") => {
             let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
             kani::run(&root, args)
+        }
+        Some("quint") => {
+            let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+            quint::run(&root, args)
         }
         _ => Err("Unknown command or arguments. Run cargo xtask help.".into()),
     }
@@ -439,37 +444,96 @@ fn run_checked(cmd: &mut Command, label: &str) -> Result<(), Box<dyn std::error:
     Ok(())
 }
 
-fn check_stacks(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn std::error::Error>> {
-    let mut board_filter: Option<String> = None;
-    let mut no_build = false;
+const CHECK_STACKS_USAGE: &str = "Usage: cargo xtask check-stacks [--board nrf52|xiao-nrf52|xteink-x4] [--crate <pkg>]... [--target <triple>] [--top <N>] [--filter <substr>] [--max-frame <bytes>] [--no-build]";
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct CheckStacksArgs {
+    board_filter: Option<String>,
+    crates: Vec<String>,
+    target_triple: Option<String>,
+    top_n: Option<usize>,
+    substr_filter: Option<String>,
+    max_frame: Option<usize>,
+    no_build: bool,
+}
+
+fn parse_check_stacks_args(
+    mut args: impl Iterator<Item = String>,
+) -> Result<CheckStacksArgs, String> {
+    let mut parsed = CheckStacksArgs::default();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--board" => {
-                let name = args
-                    .next()
-                    .ok_or("Usage: cargo xtask check-stacks [--board nrf52|xiao-nrf52|xteink-x4] [--no-build]")?;
-                board_filter = Some(name);
+                let name = args.next().ok_or_else(|| CHECK_STACKS_USAGE.to_owned())?;
+                parsed.board_filter = Some(name);
             }
-            "--no-build" => no_build = true,
-            _ => return Err(
-                "Usage: cargo xtask check-stacks [--board nrf52|xiao-nrf52|xteink-x4] [--no-build]"
-                    .into(),
-            ),
+            "--crate" | "-p" => {
+                let pkg = args.next().ok_or_else(|| CHECK_STACKS_USAGE.to_owned())?;
+                parsed.crates.push(pkg);
+            }
+            "--target" => {
+                let triple = args.next().ok_or_else(|| CHECK_STACKS_USAGE.to_owned())?;
+                parsed.target_triple = Some(triple);
+            }
+            "--top" => {
+                let raw = args.next().ok_or_else(|| CHECK_STACKS_USAGE.to_owned())?;
+                let n = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --top value {raw:?}"))?;
+                parsed.top_n = Some(n);
+            }
+            "--filter" => {
+                let pat = args.next().ok_or_else(|| CHECK_STACKS_USAGE.to_owned())?;
+                parsed.substr_filter = Some(pat);
+            }
+            "--max-frame" => {
+                let raw = args.next().ok_or_else(|| CHECK_STACKS_USAGE.to_owned())?;
+                let max = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --max-frame value {raw:?}"))?;
+                parsed.max_frame = Some(max);
+            }
+            "--no-build" => parsed.no_build = true,
+            _ => return Err(CHECK_STACKS_USAGE.to_owned()),
         }
     }
-
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let selected: Vec<&BoardStackSpec> = BOARD_STACK_SPECS
-        .iter()
-        .filter(|spec| board_filter.as_deref().is_none_or(|b| b == spec.name))
-        .collect();
-    if selected.is_empty() {
-        return Err(format!(
-            "unknown board {:?} (expected one of: nrf52, xiao-nrf52, xteink-x4)",
-            board_filter.unwrap_or_default()
-        )
-        .into());
+    if parsed.board_filter.is_some() && !parsed.crates.is_empty() {
+        return Err("cannot combine --board and --crate in the same check-stacks run".to_owned());
     }
+    Ok(parsed)
+}
+
+fn default_crate_stack_target() -> Result<String, Box<dyn std::error::Error>> {
+    if let Ok(out) = Command::new("rustup")
+        .args(["target", "list", "--installed"])
+        .output()
+    {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            if text
+                .lines()
+                .any(|line| line.trim() == "thumbv7em-none-eabihf")
+            {
+                return Ok("thumbv7em-none-eabihf".to_owned());
+            }
+        }
+    }
+    let out = Command::new("rustc").arg("-vV").output()?;
+    if !out.status.success() {
+        return Err("rustc -vV failed".into());
+    }
+    let text = String::from_utf8(out.stdout)?;
+    for line in text.lines() {
+        if let Some(host) = line.strip_prefix("host:") {
+            return Ok(host.trim().to_owned());
+        }
+    }
+    Err("could not determine host target triple from rustc -vV".into())
+}
+
+fn check_stacks(args: impl Iterator<Item = String>) -> Result<(), Box<dyn std::error::Error>> {
+    let opts = parse_check_stacks_args(args)?;
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
 
     // 1. Run Python unit tests for the unified stack checker.
     println!("=== {UNIFIED_STACK_CHECKER_TEST} ===");
@@ -477,10 +541,102 @@ fn check_stacks(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn st
     test_cmd.arg(root.join(UNIFIED_STACK_CHECKER_TEST));
     run_checked(&mut test_cmd, UNIFIED_STACK_CHECKER_TEST)?;
 
-    // 2. Build with LLVM `-Z emit-stack-sizes` into `target/stack-check` (unless
-    //    `--no-build`) and audit each selected board ELF.
-    //    Use the `cargo` proxy on PATH (clearing inherited `CARGO`/`RUSTC`) so
-    //    per-board `rust-toolchain.toml` files (e.g. nightly for `xteink-x4`) are honored.
+    // 2a. Crate `.rlib` / binary `--top` frame audit mode when `--crate` is supplied.
+    if !opts.crates.is_empty() {
+        let triple = match opts.target_triple {
+            Some(t) => t,
+            None => default_crate_stack_target()?,
+        };
+        let top_n = opts.top_n.unwrap_or(15);
+        let stack_target_dir = root.join("target/stack-check");
+
+        if !opts.no_build {
+            println!(
+                "=== building crates {:?} with -Z emit-stack-sizes (target: {}) ===",
+                opts.crates, triple
+            );
+            let mut build = Command::new("cargo");
+            build
+                .env_remove("CARGO")
+                .env_remove("RUSTC")
+                .env_remove("RUSTUP_TOOLCHAIN")
+                .env("RUSTC_BOOTSTRAP", "1")
+                .current_dir(&root)
+                .args([
+                    "build",
+                    "--locked",
+                    "--release",
+                    "--target",
+                    &triple,
+                    "--target-dir",
+                ])
+                .arg(&stack_target_dir);
+            let rustflags_cfg = format!("target.{triple}.rustflags=[\"-Z\",\"emit-stack-sizes\"]");
+            build.args(["--config", &rustflags_cfg]);
+            for pkg in &opts.crates {
+                build.args(["-p", pkg]);
+            }
+            run_checked(&mut build, "cargo build (crate stack check)")?;
+        }
+
+        let release_dir = stack_target_dir.join(&triple).join("release");
+        for pkg in &opts.crates {
+            let ident = pkg.replace('-', "_");
+            let rlib_path = release_dir.join(format!("lib{ident}.rlib"));
+            let bin_path = release_dir.join(pkg);
+            let artifact = if rlib_path.is_file() {
+                rlib_path
+            } else if bin_path.is_file() {
+                bin_path
+            } else {
+                return Err(format!(
+                    "compiled artifact not found for {pkg} under {} (looked for lib{ident}.rlib or {pkg})",
+                    release_dir.display()
+                )
+                .into());
+            };
+            let default_filter = format!("{ident}::");
+            let filter = opts
+                .substr_filter
+                .as_deref()
+                .unwrap_or(default_filter.as_str());
+            let mut check = Command::new("python3");
+            check
+                .arg(root.join(UNIFIED_STACK_CHECKER))
+                .arg(&artifact)
+                .args([
+                    "--top",
+                    &top_n.to_string(),
+                    "--label",
+                    &format!("{pkg} ({triple})"),
+                ]);
+            if !filter.is_empty() {
+                check.args(["--filter", filter]);
+            }
+            if let Some(max_frame) = opts.max_frame {
+                check.args(["--max-frame", &max_frame.to_string()]);
+            }
+            run_checked(&mut check, &format!("check-stack --top ({pkg})"))?;
+        }
+        return Ok(());
+    }
+
+    let selected: Vec<&BoardStackSpec> = BOARD_STACK_SPECS
+        .iter()
+        .filter(|spec| opts.board_filter.as_deref().is_none_or(|b| b == spec.name))
+        .collect();
+    if selected.is_empty() {
+        return Err(format!(
+            "unknown board {:?} (expected one of: nrf52, xiao-nrf52, xteink-x4)",
+            opts.board_filter.unwrap_or_default()
+        )
+        .into());
+    }
+
+    // 2b. Build with LLVM `-Z emit-stack-sizes` into `target/stack-check` (unless
+    //     `--no-build`) and audit each selected board ELF.
+    //     Use the `cargo` proxy on PATH (clearing inherited `CARGO`/`RUSTC`) so
+    //     per-board `rust-toolchain.toml` files (e.g. nightly for `xteink-x4`) are honored.
     for spec in selected {
         println!("=== stack check: {} ===", spec.name);
         let board_dir = root.join(spec.dir);
@@ -495,7 +651,7 @@ fn check_stacks(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn st
             .join("release")
             .join(spec.bin_name);
 
-        let (elf_path, require_stack_sizes) = if !no_build {
+        let (elf_path, require_stack_sizes) = if !opts.no_build {
             let mut build = Command::new("cargo");
             build
                 .env_remove("CARGO")
@@ -537,6 +693,21 @@ fn check_stacks(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn st
             check.arg("--require-stack-sizes");
         }
         run_checked(&mut check, &format!("check-stack ({})", spec.name))?;
+
+        if let Some(top_n) = opts.top_n {
+            let mut top_cmd = Command::new("python3");
+            top_cmd
+                .arg(root.join(UNIFIED_STACK_CHECKER))
+                .arg(&elf_path)
+                .args(["--top", &top_n.to_string(), "--label", spec.name]);
+            if let Some(filter) = &opts.substr_filter {
+                top_cmd.args(["--filter", filter]);
+            }
+            if let Some(max_frame) = opts.max_frame {
+                top_cmd.args(["--max-frame", &max_frame.to_string()]);
+            }
+            run_checked(&mut top_cmd, &format!("check-stack --top ({})", spec.name))?;
+        }
     }
     Ok(())
 }
@@ -577,5 +748,45 @@ mod protocol_enum_tests {
         assert!(generated.contains("Value3d = 2"));
         assert!(generated.contains("Device = 3"));
         assert!(generated.contains("ValueSelf = 4"));
+    }
+
+    #[test]
+    fn check_stacks_arg_parser_handles_boards_crates_top_and_conflicts() {
+        let parsed = super::parse_check_stacks_args(
+            [
+                "--crate",
+                "od-proto",
+                "--crate",
+                "od-device",
+                "--target",
+                "thumbv7em-none-eabihf",
+                "--top",
+                "10",
+                "--filter",
+                "od_proto::",
+                "--max-frame",
+                "2048",
+                "--no-build",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        )
+        .unwrap();
+        assert_eq!(parsed.crates, vec!["od-proto", "od-device"]);
+        assert_eq!(
+            parsed.target_triple.as_deref(),
+            Some("thumbv7em-none-eabihf")
+        );
+        assert_eq!(parsed.top_n, Some(10));
+        assert_eq!(parsed.substr_filter.as_deref(), Some("od_proto::"));
+        assert_eq!(parsed.max_frame, Some(2048));
+        assert!(parsed.no_build);
+
+        assert!(super::parse_check_stacks_args(
+            ["--board", "nrf52", "--crate", "od-proto"]
+                .into_iter()
+                .map(str::to_owned)
+        )
+        .is_err());
     }
 }
