@@ -20,6 +20,9 @@ import 'lease.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated_web.dart';
 
+import 'prefs.dart';
+import 'preview_store.dart';
+
 abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   RustLibApiImplPlatform({
     required super.handler,
@@ -132,10 +135,19 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   LanUploadRequest dco_decode_box_autoadd_lan_upload_request(dynamic raw);
 
   @protected
+  LastSentPreviewRecord dco_decode_box_autoadd_last_sent_preview_record(
+    dynamic raw,
+  );
+
+  @protected
   PreviewRequest dco_decode_box_autoadd_preview_request(dynamic raw);
 
   @protected
   ProbedDisplayConfig dco_decode_box_autoadd_probed_display_config(dynamic raw);
+
+  @protected
+  SaveLastSentPreviewRequest
+  dco_decode_box_autoadd_save_last_sent_preview_request(dynamic raw);
 
   @protected
   ScriptedUploadRequest dco_decode_box_autoadd_scripted_upload_request(
@@ -163,6 +175,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   SmartCropSaliencyRequest dco_decode_box_autoadd_smart_crop_saliency_request(
     dynamic raw,
   );
+
+  @protected
+  StudioAppPrefs dco_decode_box_autoadd_studio_app_prefs(dynamic raw);
 
   @protected
   int dco_decode_box_autoadd_u_16(dynamic raw);
@@ -243,6 +258,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   LanUploadRequest dco_decode_lan_upload_request(dynamic raw);
 
   @protected
+  LastSentPreviewMeta dco_decode_last_sent_preview_meta(dynamic raw);
+
+  @protected
+  LastSentPreviewRecord dco_decode_last_sent_preview_record(dynamic raw);
+
+  @protected
   List<BleMsdEntry> dco_decode_list_ble_msd_entry(dynamic raw);
 
   @protected
@@ -279,6 +300,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<LanDiscoveredTag> dco_decode_list_lan_discovered_tag(dynamic raw);
 
   @protected
+  List<LastSentPreviewMeta> dco_decode_list_last_sent_preview_meta(dynamic raw);
+
+  @protected
   Uint16List dco_decode_list_prim_u_16_strict(dynamic raw);
 
   @protected
@@ -286,6 +310,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   Uint8List dco_decode_list_prim_u_8_strict(dynamic raw);
+
+  @protected
+  List<StudioTonePresetInfo> dco_decode_list_studio_tone_preset_info(
+    dynamic raw,
+  );
 
   @protected
   List<TelemetrySample> dco_decode_list_telemetry_sample(dynamic raw);
@@ -314,6 +343,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   int? dco_decode_opt_box_autoadd_i_8(dynamic raw);
+
+  @protected
+  LastSentPreviewRecord? dco_decode_opt_box_autoadd_last_sent_preview_record(
+    dynamic raw,
+  );
 
   @protected
   ProbedDisplayConfig? dco_decode_opt_box_autoadd_probed_display_config(
@@ -348,6 +382,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   ProbedDisplayConfig dco_decode_probed_display_config(dynamic raw);
 
   @protected
+  SaveLastSentPreviewRequest dco_decode_save_last_sent_preview_request(
+    dynamic raw,
+  );
+
+  @protected
   ScriptedUploadRequest dco_decode_scripted_upload_request(dynamic raw);
 
   @protected
@@ -374,10 +413,19 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   SmartCropSaliencyResult dco_decode_smart_crop_saliency_result(dynamic raw);
 
   @protected
+  StudioAppPrefs dco_decode_studio_app_prefs(dynamic raw);
+
+  @protected
+  StudioTonePresetInfo dco_decode_studio_tone_preset_info(dynamic raw);
+
+  @protected
   TargetLeaseGrant dco_decode_target_lease_grant(dynamic raw);
 
   @protected
   TelemetrySample dco_decode_telemetry_sample(dynamic raw);
+
+  @protected
+  ToneOverrides dco_decode_tone_overrides(dynamic raw);
 
   @protected
   TransferProgressEvent dco_decode_transfer_progress_event(dynamic raw);
@@ -524,12 +572,23 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  LastSentPreviewRecord sse_decode_box_autoadd_last_sent_preview_record(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   PreviewRequest sse_decode_box_autoadd_preview_request(
     SseDeserializer deserializer,
   );
 
   @protected
   ProbedDisplayConfig sse_decode_box_autoadd_probed_display_config(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  SaveLastSentPreviewRequest
+  sse_decode_box_autoadd_save_last_sent_preview_request(
     SseDeserializer deserializer,
   );
 
@@ -561,6 +620,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   SmartCropSaliencyRequest sse_decode_box_autoadd_smart_crop_saliency_request(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  StudioAppPrefs sse_decode_box_autoadd_studio_app_prefs(
     SseDeserializer deserializer,
   );
 
@@ -663,6 +727,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   LanUploadRequest sse_decode_lan_upload_request(SseDeserializer deserializer);
 
   @protected
+  LastSentPreviewMeta sse_decode_last_sent_preview_meta(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  LastSentPreviewRecord sse_decode_last_sent_preview_record(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   List<BleMsdEntry> sse_decode_list_ble_msd_entry(SseDeserializer deserializer);
 
   @protected
@@ -711,6 +785,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  List<LastSentPreviewMeta> sse_decode_list_last_sent_preview_meta(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   Uint16List sse_decode_list_prim_u_16_strict(SseDeserializer deserializer);
 
   @protected
@@ -718,6 +797,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   Uint8List sse_decode_list_prim_u_8_strict(SseDeserializer deserializer);
+
+  @protected
+  List<StudioTonePresetInfo> sse_decode_list_studio_tone_preset_info(
+    SseDeserializer deserializer,
+  );
 
   @protected
   List<TelemetrySample> sse_decode_list_telemetry_sample(
@@ -756,6 +840,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   int? sse_decode_opt_box_autoadd_i_8(SseDeserializer deserializer);
 
   @protected
+  LastSentPreviewRecord? sse_decode_opt_box_autoadd_last_sent_preview_record(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   ProbedDisplayConfig? sse_decode_opt_box_autoadd_probed_display_config(
     SseDeserializer deserializer,
   );
@@ -788,6 +877,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   ProbedDisplayConfig sse_decode_probed_display_config(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  SaveLastSentPreviewRequest sse_decode_save_last_sent_preview_request(
     SseDeserializer deserializer,
   );
 
@@ -830,10 +924,21 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  StudioAppPrefs sse_decode_studio_app_prefs(SseDeserializer deserializer);
+
+  @protected
+  StudioTonePresetInfo sse_decode_studio_tone_preset_info(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   TargetLeaseGrant sse_decode_target_lease_grant(SseDeserializer deserializer);
 
   @protected
   TelemetrySample sse_decode_telemetry_sample(SseDeserializer deserializer);
+
+  @protected
+  ToneOverrides sse_decode_tone_overrides(SseDeserializer deserializer);
 
   @protected
   TransferProgressEvent sse_decode_transfer_progress_event(
@@ -1012,6 +1117,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_box_autoadd_last_sent_preview_record(
+    LastSentPreviewRecord self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_box_autoadd_preview_request(
     PreviewRequest self,
     SseSerializer serializer,
@@ -1020,6 +1131,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_box_autoadd_probed_display_config(
     ProbedDisplayConfig self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_save_last_sent_preview_request(
+    SaveLastSentPreviewRequest self,
     SseSerializer serializer,
   );
 
@@ -1056,6 +1173,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_box_autoadd_smart_crop_saliency_request(
     SmartCropSaliencyRequest self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_studio_app_prefs(
+    StudioAppPrefs self,
     SseSerializer serializer,
   );
 
@@ -1189,6 +1312,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_last_sent_preview_meta(
+    LastSentPreviewMeta self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_last_sent_preview_record(
+    LastSentPreviewRecord self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_list_ble_msd_entry(
     List<BleMsdEntry> self,
     SseSerializer serializer,
@@ -1249,6 +1384,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_list_last_sent_preview_meta(
+    List<LastSentPreviewMeta> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_list_prim_u_16_strict(
     Uint16List self,
     SseSerializer serializer,
@@ -1260,6 +1401,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_list_prim_u_8_strict(
     Uint8List self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_studio_tone_preset_info(
+    List<StudioTonePresetInfo> self,
     SseSerializer serializer,
   );
 
@@ -1301,6 +1448,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_opt_box_autoadd_i_8(int? self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_opt_box_autoadd_last_sent_preview_record(
+    LastSentPreviewRecord? self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_opt_box_autoadd_probed_display_config(
@@ -1347,6 +1500,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_probed_display_config(
     ProbedDisplayConfig self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_save_last_sent_preview_request(
+    SaveLastSentPreviewRequest self,
     SseSerializer serializer,
   );
 
@@ -1399,6 +1558,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_studio_app_prefs(
+    StudioAppPrefs self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_studio_tone_preset_info(
+    StudioTonePresetInfo self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_target_lease_grant(
     TargetLeaseGrant self,
     SseSerializer serializer,
@@ -1409,6 +1580,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
     TelemetrySample self,
     SseSerializer serializer,
   );
+
+  @protected
+  void sse_encode_tone_overrides(ToneOverrides self, SseSerializer serializer);
 
   @protected
   void sse_encode_transfer_progress_event(

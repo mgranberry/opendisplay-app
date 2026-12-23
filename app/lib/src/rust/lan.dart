@@ -86,6 +86,12 @@ class LanUploadRequest {
   final double saturation;
   final double toneMapKnee;
   final bool autoContrast;
+  final double? gamma;
+  final double? shadowBoost;
+  final double? highlightCompress;
+  final double? vibrance;
+  final double? sharpen;
+  final int? mattePx;
   final String algorithm;
   final String refreshMode;
   final bool useUdp;
@@ -109,6 +115,12 @@ class LanUploadRequest {
     required this.saturation,
     required this.toneMapKnee,
     required this.autoContrast,
+    this.gamma,
+    this.shadowBoost,
+    this.highlightCompress,
+    this.vibrance,
+    this.sharpen,
+    this.mattePx,
     required this.algorithm,
     required this.refreshMode,
     required this.useUdp,
@@ -134,6 +146,12 @@ class LanUploadRequest {
       saturation.hashCode ^
       toneMapKnee.hashCode ^
       autoContrast.hashCode ^
+      gamma.hashCode ^
+      shadowBoost.hashCode ^
+      highlightCompress.hashCode ^
+      vibrance.hashCode ^
+      sharpen.hashCode ^
+      mattePx.hashCode ^
       algorithm.hashCode ^
       refreshMode.hashCode ^
       useUdp.hashCode ^
@@ -161,6 +179,12 @@ class LanUploadRequest {
           saturation == other.saturation &&
           toneMapKnee == other.toneMapKnee &&
           autoContrast == other.autoContrast &&
+          gamma == other.gamma &&
+          shadowBoost == other.shadowBoost &&
+          highlightCompress == other.highlightCompress &&
+          vibrance == other.vibrance &&
+          sharpen == other.sharpen &&
+          mattePx == other.mattePx &&
           algorithm == other.algorithm &&
           refreshMode == other.refreshMode &&
           useUdp == other.useUdp &&

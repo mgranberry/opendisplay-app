@@ -6,6 +6,7 @@
 //! `od-imaging`; third-party types are never exposed in the public API.
 
 pub mod crop;
+pub mod tone;
 
 pub use crop::{
     analyze_saliency_ratio_rgb, analyze_saliency_rgb, apply_exif_orientation_rgb,
@@ -14,6 +15,7 @@ pub use crop::{
 };
 #[cfg(feature = "decode")]
 pub use crop::{decode_and_smart_crop_bytes, dither_smart_crop_bytes};
+pub use tone::{all_tone_presets, StudioTonePreset, ToneParams, TonePresetInfo};
 
 use std::fmt;
 #[cfg(feature = "decode")]
@@ -297,6 +299,18 @@ pub struct RenderSettings {
     pub highlights: f64,
     pub tone: f64,
     pub gamut: f64,
+    /// OKLab midtone lift `L^(1/gamma)` pinning `0.0` and `1.0` (default `1.0`).
+    pub gamma: f64,
+    /// Smooth monotonic OKLab shadow S-curve in `-1.0..=1.0` (default `0.0`).
+    pub shadow_boost: f64,
+    /// Smooth monotonic OKLab highlight compression in `0.0..=1.0` (default `0.0`).
+    pub highlight_compress: f64,
+    /// Skin-tone-safe OKLab chroma boost (default `1.0`).
+    pub vibrance: f64,
+    /// Pre-dither separable 5-tap unsharp mask on OKLab `L` in `0.0..=2.0` (default `0.0`).
+    pub sharpen: f64,
+    /// Optional pure paper-white gallery matte border in pixels (default `0`).
+    pub matte_px: u16,
     pub anchor: bool,
     pub snap: bool,
     pub refine_dithering: bool,
@@ -319,6 +333,12 @@ impl Default for RenderSettings {
             highlights: core.highlights,
             tone: core.tone,
             gamut: core.gamut,
+            gamma: 1.0,
+            shadow_boost: 0.0,
+            highlight_compress: 0.0,
+            vibrance: 1.0,
+            sharpen: 0.0,
+            matte_px: 0,
             anchor: core.anchor,
             snap: core.snap,
             refine_dithering: false,
@@ -328,7 +348,7 @@ impl Default for RenderSettings {
 }
 
 impl RenderSettings {
-    /// Validate that floating-point parameters are finite and non-negative.
+    /// Validate that floating-point parameters are finite and within range.
     pub fn validate(&self) -> Result<(), PhotoError> {
         let checks = [
             ("exposure", self.exposure),
@@ -338,6 +358,7 @@ impl RenderSettings {
             ("highlights", self.highlights),
             ("tone", self.tone),
             ("gamut", self.gamut),
+            ("vibrance", self.vibrance),
         ];
         for (name, val) in checks {
             if !val.is_finite() || val < 0.0 {
@@ -346,6 +367,30 @@ impl RenderSettings {
                     reason: "must be finite and non-negative",
                 });
             }
+        }
+        if !self.gamma.is_finite() || self.gamma <= 0.0 {
+            return Err(PhotoError::InvalidSetting {
+                name: "gamma",
+                reason: "must be finite and > 0.0",
+            });
+        }
+        if !self.shadow_boost.is_finite() || !(-1.0..=1.0).contains(&self.shadow_boost) {
+            return Err(PhotoError::InvalidSetting {
+                name: "shadow_boost",
+                reason: "must be finite and within -1.0..=1.0",
+            });
+        }
+        if !self.highlight_compress.is_finite() || !(0.0..=1.0).contains(&self.highlight_compress) {
+            return Err(PhotoError::InvalidSetting {
+                name: "highlight_compress",
+                reason: "must be finite and within 0.0..=1.0",
+            });
+        }
+        if !self.sharpen.is_finite() || !(0.0..=2.0).contains(&self.sharpen) {
+            return Err(PhotoError::InvalidSetting {
+                name: "sharpen",
+                reason: "must be finite and within 0.0..=2.0",
+            });
         }
         Ok(())
     }
@@ -833,9 +878,10 @@ pub fn dither_rgb(
         });
     }
 
+    let tone_params = ToneParams::from_render_settings(settings);
     let adjusted_buf;
-    let dither_input = if settings.auto_contrast || (settings.contrast - 1.0).abs() > f64::EPSILON {
-        adjusted_buf = apply_tone_adjustments(rgb, settings);
+    let dither_input = if !tone_params.is_identity() {
+        adjusted_buf = tone::apply_studio_tone_rgb(width, height, rgb, &tone_params);
         adjusted_buf.as_slice()
     } else {
         rgb
@@ -927,9 +973,15 @@ fn compute_fingerprint(
         settings.highlights,
         settings.tone,
         settings.gamut,
+        settings.gamma,
+        settings.shadow_boost,
+        settings.highlight_compress,
+        settings.vibrance,
+        settings.sharpen,
     ] {
         hasher.update(canonical_f64_bits(val).to_le_bytes());
     }
+    hasher.update(settings.matte_px.to_le_bytes());
     hasher.update([
         u8::from(settings.auto_contrast),
         u8::from(settings.anchor),
@@ -945,147 +997,6 @@ fn compute_fingerprint(
     }
     hasher.update(canonical_pixels);
     hasher.finalize().into()
-}
-
-fn srgb_u8_to_linear_lut() -> [f64; 256] {
-    let mut lut = [0.0f64; 256];
-    for (i, slot) in lut.iter_mut().enumerate() {
-        let c = i as f64 / 255.0;
-        *slot = if c <= 0.04045 {
-            c / 12.92
-        } else {
-            ((c + 0.055) / 1.055).powf(2.4)
-        };
-    }
-    lut
-}
-
-fn linear_to_srgb_u8(v: f64) -> u8 {
-    let c = v.clamp(0.0, 1.0);
-    let srgb = if c <= 0.003_130_8 {
-        12.92 * c
-    } else {
-        1.055 * c.powf(1.0 / 2.4) - 0.055
-    };
-    (srgb * 255.0 + 0.5).clamp(0.0, 255.0) as u8
-}
-
-fn linear_srgb_to_oklab(r: f64, g: f64, b: f64) -> (f64, f64, f64) {
-    let l = 0.412_221_470_8 * r + 0.536_332_536_3 * g + 0.051_445_992_9 * b;
-    let m = 0.211_903_498_2 * r + 0.680_699_545_1 * g + 0.107_396_956_6 * b;
-    let s = 0.088_302_461_9 * r + 0.281_718_837_6 * g + 0.629_978_700_5 * b;
-    let l_ = l.cbrt();
-    let m_ = m.cbrt();
-    let s_ = s.cbrt();
-    let l_ok = 0.210_454_255_3 * l_ + 0.793_617_785_0 * m_ - 0.004_072_046_8 * s_;
-    let a = 1.977_998_495_1 * l_ - 2.428_592_205_0 * m_ + 0.450_593_709_9 * s_;
-    let b_ok = 0.025_904_037_1 * l_ + 0.782_771_766_2 * m_ - 0.808_675_766_0 * s_;
-    (l_ok, a, b_ok)
-}
-
-fn oklab_to_linear_srgb(l_ok: f64, a: f64, b: f64) -> (f64, f64, f64) {
-    let l_ = l_ok + 0.396_337_777_4 * a + 0.215_803_757_3 * b;
-    let m_ = l_ok - 0.105_561_345_8 * a - 0.063_854_172_8 * b;
-    let s_ = l_ok - 0.089_484_177_5 * a - 1.291_485_548_0 * b;
-    let l = l_ * l_ * l_;
-    let m = m_ * m_ * m_;
-    let s = s_ * s_ * s_;
-    let r = 4.076_741_662_1 * l - 3.307_711_591_3 * m + 0.230_969_929_2 * s;
-    let g = -1.268_438_004_6 * l + 2.609_757_401_1 * m - 0.341_319_396_5 * s;
-    let b_lin = -0.004_196_086_3 * l - 0.703_418_614_7 * m + 1.707_614_701_0 * s;
-    (r, g, b_lin)
-}
-
-fn in_unit_rgb(r: f64, g: f64, b: f64) -> bool {
-    (0.0..=1.0).contains(&r) && (0.0..=1.0).contains(&g) && (0.0..=1.0).contains(&b)
-}
-
-fn oklab_to_gamut_linear_srgb(l_ok: f64, a: f64, b: f64) -> (f64, f64, f64) {
-    if l_ok <= 0.0 {
-        return (0.0, 0.0, 0.0);
-    }
-    if l_ok >= 1.0 {
-        return (1.0, 1.0, 1.0);
-    }
-    let (r, g, b_lin) = oklab_to_linear_srgb(l_ok, a, b);
-    if in_unit_rgb(r, g, b_lin) {
-        return (r, g, b_lin);
-    }
-    // Preserve OKLab lightness and hue by scaling chroma inward to the sRGB gamut boundary.
-    let mut lo_s = 0.0f64;
-    let mut hi_s = 1.0f64;
-    for _ in 0..12 {
-        let mid = 0.5 * (lo_s + hi_s);
-        let (mr, mg, mb) = oklab_to_linear_srgb(l_ok, a * mid, b * mid);
-        if in_unit_rgb(mr, mg, mb) {
-            lo_s = mid;
-        } else {
-            hi_s = mid;
-        }
-    }
-    oklab_to_linear_srgb(l_ok, a * lo_s, b * lo_s)
-}
-
-/// Apply optional percentile black/white-point stretch (`auto_contrast`, 2%–98%)
-/// and midtone `contrast` scaling in perceptual OKLab lightness (`L`) while
-/// preserving hue and chroma.
-fn apply_tone_adjustments(rgb: &[u8], settings: &RenderSettings) -> Vec<u8> {
-    const HIST_BINS: usize = 1024;
-    let srgb_lut = srgb_u8_to_linear_lut();
-    let mut oklab_pixels = Vec::with_capacity(rgb.len() / 3);
-    for px in rgb.as_chunks::<3>().0 {
-        let r = srgb_lut[usize::from(px[0])];
-        let g = srgb_lut[usize::from(px[1])];
-        let b = srgb_lut[usize::from(px[2])];
-        oklab_pixels.push(linear_srgb_to_oklab(r, g, b));
-    }
-
-    let mut lo = 0.0f64;
-    let mut hi = 1.0f64;
-    if settings.auto_contrast && !oklab_pixels.is_empty() {
-        let mut hist = [0u64; HIST_BINS];
-        let total = oklab_pixels.len() as u64;
-        for &(l_ok, _, _) in &oklab_pixels {
-            let bin = ((l_ok.clamp(0.0, 1.0) * (HIST_BINS - 1) as f64) + 0.5) as usize;
-            hist[bin.min(HIST_BINS - 1)] += 1;
-        }
-        let cut = total / 50; // 2% tail clip on each end
-        let mut acc = 0u64;
-        let mut low_bin = 0usize;
-        for (i, &c) in hist.iter().enumerate() {
-            acc += c;
-            if acc > cut {
-                low_bin = i;
-                break;
-            }
-        }
-        acc = 0;
-        let mut high_bin = HIST_BINS - 1;
-        for (i, &c) in hist.iter().enumerate().rev() {
-            acc += c;
-            if acc > cut {
-                high_bin = i;
-                break;
-            }
-        }
-        if high_bin > low_bin {
-            lo = low_bin as f64 / (HIST_BINS - 1) as f64;
-            hi = high_bin as f64 / (HIST_BINS - 1) as f64;
-        }
-    }
-
-    let span = hi - lo;
-    let contrast = settings.contrast;
-    let mut out = Vec::with_capacity(rgb.len());
-    for (l_ok, a, b) in oklab_pixels {
-        let stretched = ((l_ok - lo) / span).clamp(0.0, 1.0);
-        let l_out = ((stretched - 0.5) * contrast + 0.5).clamp(0.0, 1.0);
-        let (r, g, b_lin) = oklab_to_gamut_linear_srgb(l_out, a, b);
-        out.push(linear_to_srgb_u8(r));
-        out.push(linear_to_srgb_u8(g));
-        out.push(linear_to_srgb_u8(b_lin));
-    }
-    out
 }
 
 /// Dither a flat row-major RGBA8888 buffer (compositing alpha over white)
@@ -1388,6 +1299,7 @@ pub enum PhotoError {
     },
     UnknownBuiltinPalette(String),
     UnknownAlgorithm(String),
+    UnknownTonePreset(String),
     UnknownFitMode(String),
     UnknownRotation(String),
     DitherFailed(String),
@@ -1431,6 +1343,7 @@ impl fmt::Display for PhotoError {
             }
             Self::UnknownBuiltinPalette(name) => write!(f, "unknown built-in palette '{name}'"),
             Self::UnknownAlgorithm(name) => write!(f, "unknown dither algorithm '{name}'"),
+            Self::UnknownTonePreset(name) => write!(f, "unknown tone preset '{name}'"),
             Self::UnknownFitMode(name) => write!(f, "unknown fit mode '{name}'"),
             Self::UnknownRotation(name) => {
                 write!(f, "unknown rotation '{name}' (expected 0, 90, 180, or 270)")
@@ -1819,15 +1732,16 @@ mod tests {
 
     #[test]
     fn oklab_tone_adjustments_preserve_hue_and_neutral_gray() {
-        let srgb_lut = srgb_u8_to_linear_lut();
+        let srgb_lut = tone::srgb_u8_to_linear_lut();
         let settings = RenderSettings {
             contrast: 1.4,
             auto_contrast: false,
             ..Default::default()
         };
+        let params = ToneParams::from_render_settings(&settings);
 
         // Neutral gray must remain neutral (R == G == B), with darks (< L=0.5) darkened and lights (> L=0.5) lightened.
-        let gray_out = apply_tone_adjustments(&[70, 70, 70, 180, 180, 180], &settings);
+        let gray_out = tone::apply_studio_tone_rgb(2, 1, &[70, 70, 70, 180, 180, 180], &params);
         assert_eq!(gray_out[0], gray_out[1]);
         assert_eq!(gray_out[1], gray_out[2]);
         assert_eq!(gray_out[3], gray_out[4]);
@@ -1837,13 +1751,13 @@ mod tests {
 
         // Chromatic colors (terracotta and blue) must preserve OKLab hue atan2(b, a).
         for src in [[168u8, 108, 76], [80u8, 110, 180]] {
-            let out = apply_tone_adjustments(&src, &settings);
-            let (l_in, a_in, b_in) = linear_srgb_to_oklab(
+            let out = tone::apply_studio_tone_rgb(1, 1, &src, &params);
+            let (l_in, a_in, b_in) = tone::linear_srgb_to_oklab(
                 srgb_lut[usize::from(src[0])],
                 srgb_lut[usize::from(src[1])],
                 srgb_lut[usize::from(src[2])],
             );
-            let (l_out, a_out, b_out) = linear_srgb_to_oklab(
+            let (l_out, a_out, b_out) = tone::linear_srgb_to_oklab(
                 srgb_lut[usize::from(out[0])],
                 srgb_lut[usize::from(out[1])],
                 srgb_lut[usize::from(out[2])],

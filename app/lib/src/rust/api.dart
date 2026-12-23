@@ -12,9 +12,39 @@ import 'lease.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `cancel_state`, `cancelled_summary`, `execute_scripted_upload_inner`, `get`, `hex_encode`, `insert_preview_source`, `insert`, `is_cancelled`, `lookup_preview_source`, `new`, `next_job_counter`, `parse_aspect_preset`, `parse_device_rotation`, `preview_source_cache`, `register`, `resolve_preview_render_settings`, `resolve_render_settings`, `rgb_to_rgba`, `rgba_to_rgb_over_bg`
+import 'prefs.dart';
+import 'preview_store.dart';
+
+// These functions are ignored because they are not marked as `pub`: `cancel_state`, `cancelled_summary`, `execute_scripted_upload_inner`, `get`, `hex_encode`, `insert_preview_source`, `insert`, `is_cancelled`, `lookup_preview_source`, `new`, `next_job_counter`, `parse_aspect_preset`, `parse_device_rotation`, `preview_source_cache`, `register`, `resolve_preview_render_settings_with_tone`, `resolve_preview_render_settings`, `resolve_render_settings`, `rgb_to_rgba`, `rgba_to_rgb_over_bg`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `CachedPreviewSource`, `JobGuard`, `PreviewSourceCache`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `drop`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `drop`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`
+
+/// Returns all named Studio tone presets from `od-photo` SSOT.
+List<StudioTonePresetInfo> listTonePresets() =>
+    RustLib.instance.api.crateApiListTonePresets();
+
+/// Persists the latest sent preview RGBA + metadata to SQLite + disk and warms
+/// the in-memory LRU and `PreviewSourceCache`.
+Future<LastSentPreviewMeta> saveLastSentPreview({
+  required SaveLastSentPreviewRequest req,
+}) => RustLib.instance.api.crateApiSaveLastSentPreview(req: req);
+
+/// Loads the latest sent preview for `device_key` (hot from LRU or disk+SQLite).
+Future<LastSentPreviewRecord?> loadLastSentPreview({
+  required String deviceKey,
+}) => RustLib.instance.api.crateApiLoadLastSentPreview(deviceKey: deviceKey);
+
+/// Lists metadata for all persisted last-sent previews ordered by `sent_at_ms DESC`.
+Future<List<LastSentPreviewMeta>> listLastSentPreviews() =>
+    RustLib.instance.api.crateApiListLastSentPreviews();
+
+/// Loads persisted OpenDisplay Studio app preferences from SQLite `app_prefs`.
+Future<StudioAppPrefs> getAppPrefs() =>
+    RustLib.instance.api.crateApiGetAppPrefs();
+
+/// Validates and persists OpenDisplay Studio app preferences to SQLite `app_prefs`.
+Future<StudioAppPrefs> setAppPrefs({required StudioAppPrefs prefs}) =>
+    RustLib.instance.api.crateApiSetAppPrefs(prefs: prefs);
 
 /// Allocate a fresh monotonic job identifier for Flutter upload requests.
 BigInt allocateJobId() => RustLib.instance.api.crateApiAllocateJobId();
@@ -654,6 +684,12 @@ class EncodedPreviewRequest {
   /// Optional tone-map knee (`od_photo::RenderSettings::tone`, `>= 0.0`).
   /// When `None`, uses the per-scheme default.
   final double? toneMapKnee;
+  final double? gamma;
+  final double? shadowBoost;
+  final double? highlightCompress;
+  final double? vibrance;
+  final double? sharpen;
+  final int? mattePx;
 
   /// Optional DBS iterative refinement override (`od_photo::RenderSettings::refine_dithering`).
   /// When `Some(false)`, skips slow iterative DBS refinement for fast interactive previews.
@@ -679,6 +715,12 @@ class EncodedPreviewRequest {
     required this.saturation,
     required this.autoContrast,
     this.toneMapKnee,
+    this.gamma,
+    this.shadowBoost,
+    this.highlightCompress,
+    this.vibrance,
+    this.sharpen,
+    this.mattePx,
     this.refineDithering,
     this.dbsMaxPasses,
   });
@@ -699,6 +741,12 @@ class EncodedPreviewRequest {
       saturation.hashCode ^
       autoContrast.hashCode ^
       toneMapKnee.hashCode ^
+      gamma.hashCode ^
+      shadowBoost.hashCode ^
+      highlightCompress.hashCode ^
+      vibrance.hashCode ^
+      sharpen.hashCode ^
+      mattePx.hashCode ^
       refineDithering.hashCode ^
       dbsMaxPasses.hashCode;
 
@@ -721,6 +769,12 @@ class EncodedPreviewRequest {
           saturation == other.saturation &&
           autoContrast == other.autoContrast &&
           toneMapKnee == other.toneMapKnee &&
+          gamma == other.gamma &&
+          shadowBoost == other.shadowBoost &&
+          highlightCompress == other.highlightCompress &&
+          vibrance == other.vibrance &&
+          sharpen == other.sharpen &&
+          mattePx == other.mattePx &&
           refineDithering == other.refineDithering &&
           dbsMaxPasses == other.dbsMaxPasses;
 }
@@ -743,6 +797,12 @@ class PreviewRequest {
   /// Optional tone-map knee (`od_photo::RenderSettings::tone`, `>= 0.0`).
   /// When `None`, uses the per-scheme default.
   final double? toneMapKnee;
+  final double? gamma;
+  final double? shadowBoost;
+  final double? highlightCompress;
+  final double? vibrance;
+  final double? sharpen;
+  final int? mattePx;
 
   /// Optional DBS iterative refinement override (`od_photo::RenderSettings::refine_dithering`).
   /// When `Some(false)`, skips slow iterative DBS refinement for fast interactive previews.
@@ -773,6 +833,12 @@ class PreviewRequest {
     required this.saturation,
     required this.autoContrast,
     this.toneMapKnee,
+    this.gamma,
+    this.shadowBoost,
+    this.highlightCompress,
+    this.vibrance,
+    this.sharpen,
+    this.mattePx,
     this.refineDithering,
     this.dbsMaxPasses,
     this.sourceHandle,
@@ -792,6 +858,12 @@ class PreviewRequest {
       saturation.hashCode ^
       autoContrast.hashCode ^
       toneMapKnee.hashCode ^
+      gamma.hashCode ^
+      shadowBoost.hashCode ^
+      highlightCompress.hashCode ^
+      vibrance.hashCode ^
+      sharpen.hashCode ^
+      mattePx.hashCode ^
       refineDithering.hashCode ^
       dbsMaxPasses.hashCode ^
       sourceHandle.hashCode;
@@ -813,6 +885,12 @@ class PreviewRequest {
           saturation == other.saturation &&
           autoContrast == other.autoContrast &&
           toneMapKnee == other.toneMapKnee &&
+          gamma == other.gamma &&
+          shadowBoost == other.shadowBoost &&
+          highlightCompress == other.highlightCompress &&
+          vibrance == other.vibrance &&
+          sharpen == other.sharpen &&
+          mattePx == other.mattePx &&
           refineDithering == other.refineDithering &&
           dbsMaxPasses == other.dbsMaxPasses &&
           sourceHandle == other.sourceHandle;
@@ -957,6 +1035,12 @@ class SmartCropEncodedPreviewRequest {
   final double saturation;
   final bool autoContrast;
   final double? toneMapKnee;
+  final double? gamma;
+  final double? shadowBoost;
+  final double? highlightCompress;
+  final double? vibrance;
+  final double? sharpen;
+  final int? mattePx;
   final bool? refineDithering;
   final int? dbsMaxPasses;
 
@@ -981,6 +1065,12 @@ class SmartCropEncodedPreviewRequest {
     required this.saturation,
     required this.autoContrast,
     this.toneMapKnee,
+    this.gamma,
+    this.shadowBoost,
+    this.highlightCompress,
+    this.vibrance,
+    this.sharpen,
+    this.mattePx,
     this.refineDithering,
     this.dbsMaxPasses,
   });
@@ -1007,6 +1097,12 @@ class SmartCropEncodedPreviewRequest {
       saturation.hashCode ^
       autoContrast.hashCode ^
       toneMapKnee.hashCode ^
+      gamma.hashCode ^
+      shadowBoost.hashCode ^
+      highlightCompress.hashCode ^
+      vibrance.hashCode ^
+      sharpen.hashCode ^
+      mattePx.hashCode ^
       refineDithering.hashCode ^
       dbsMaxPasses.hashCode;
 
@@ -1035,6 +1131,12 @@ class SmartCropEncodedPreviewRequest {
           saturation == other.saturation &&
           autoContrast == other.autoContrast &&
           toneMapKnee == other.toneMapKnee &&
+          gamma == other.gamma &&
+          shadowBoost == other.shadowBoost &&
+          highlightCompress == other.highlightCompress &&
+          vibrance == other.vibrance &&
+          sharpen == other.sharpen &&
+          mattePx == other.mattePx &&
           refineDithering == other.refineDithering &&
           dbsMaxPasses == other.dbsMaxPasses;
 }
@@ -1297,6 +1399,118 @@ class SmartCropSaliencyResult {
           centerY == other.centerY &&
           suggestedCrop == other.suggestedCrop &&
           score == other.score;
+}
+
+/// FRB DTO for one named Studio tone preset (`od-photo` SSOT).
+class StudioTonePresetInfo {
+  final String id;
+  final String name;
+  final String summary;
+  final double exposure;
+  final double contrast;
+  final bool autoContrast;
+  final double saturation;
+  final double gamma;
+  final double shadowBoost;
+  final double highlightCompress;
+  final double vibrance;
+  final double sharpen;
+  final int mattePx;
+
+  const StudioTonePresetInfo({
+    required this.id,
+    required this.name,
+    required this.summary,
+    required this.exposure,
+    required this.contrast,
+    required this.autoContrast,
+    required this.saturation,
+    required this.gamma,
+    required this.shadowBoost,
+    required this.highlightCompress,
+    required this.vibrance,
+    required this.sharpen,
+    required this.mattePx,
+  });
+
+  @override
+  int get hashCode =>
+      id.hashCode ^
+      name.hashCode ^
+      summary.hashCode ^
+      exposure.hashCode ^
+      contrast.hashCode ^
+      autoContrast.hashCode ^
+      saturation.hashCode ^
+      gamma.hashCode ^
+      shadowBoost.hashCode ^
+      highlightCompress.hashCode ^
+      vibrance.hashCode ^
+      sharpen.hashCode ^
+      mattePx.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is StudioTonePresetInfo &&
+          runtimeType == other.runtimeType &&
+          id == other.id &&
+          name == other.name &&
+          summary == other.summary &&
+          exposure == other.exposure &&
+          contrast == other.contrast &&
+          autoContrast == other.autoContrast &&
+          saturation == other.saturation &&
+          gamma == other.gamma &&
+          shadowBoost == other.shadowBoost &&
+          highlightCompress == other.highlightCompress &&
+          vibrance == other.vibrance &&
+          sharpen == other.sharpen &&
+          mattePx == other.mattePx;
+}
+
+/// Optional Guy-Sie-grade OKLab tone overrides threaded identically across
+/// preview and upload requests so preview == uploaded pixels byte-for-byte.
+class ToneOverrides {
+  final double? gamma;
+  final double? shadowBoost;
+  final double? highlightCompress;
+  final double? vibrance;
+  final double? sharpen;
+  final int? mattePx;
+
+  const ToneOverrides({
+    this.gamma,
+    this.shadowBoost,
+    this.highlightCompress,
+    this.vibrance,
+    this.sharpen,
+    this.mattePx,
+  });
+
+  static Future<ToneOverrides> default_() =>
+      RustLib.instance.api.crateApiToneOverridesDefault();
+
+  @override
+  int get hashCode =>
+      gamma.hashCode ^
+      shadowBoost.hashCode ^
+      highlightCompress.hashCode ^
+      vibrance.hashCode ^
+      sharpen.hashCode ^
+      mattePx.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ToneOverrides &&
+          runtimeType == other.runtimeType &&
+          gamma == other.gamma &&
+          shadowBoost == other.shadowBoost &&
+          highlightCompress == other.highlightCompress &&
+          vibrance == other.vibrance &&
+          sharpen == other.sharpen &&
+          mattePx == other.mattePx;
 }
 
 /// Incremental upload progress emitted from Rust to Flutter.

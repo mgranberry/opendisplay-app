@@ -32,6 +32,91 @@ pub use crate::lab::{
     DitherLabMethodInfo, DitherLabParams, DitherLabRenderRequest, DitherLabRenderResponse,
 };
 pub use crate::lan::{LanDiscoveredTag, LanUploadRequest};
+pub use crate::prefs::StudioAppPrefs;
+pub use crate::preview_store::{
+    LastSentPreviewMeta, LastSentPreviewRecord, SaveLastSentPreviewRequest,
+};
+
+/// FRB DTO for one named Studio tone preset (`od-photo` SSOT).
+#[derive(Clone, Debug, PartialEq)]
+pub struct StudioTonePresetInfo {
+    pub id: String,
+    pub name: String,
+    pub summary: String,
+    pub exposure: f64,
+    pub contrast: f64,
+    pub auto_contrast: bool,
+    pub saturation: f64,
+    pub gamma: f64,
+    pub shadow_boost: f64,
+    pub highlight_compress: f64,
+    pub vibrance: f64,
+    pub sharpen: f64,
+    pub matte_px: u16,
+}
+
+/// Optional Guy-Sie-grade OKLab tone overrides threaded identically across
+/// preview and upload requests so preview == uploaded pixels byte-for-byte.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct ToneOverrides {
+    pub(crate) gamma: Option<f64>,
+    pub(crate) shadow_boost: Option<f64>,
+    pub(crate) highlight_compress: Option<f64>,
+    pub(crate) vibrance: Option<f64>,
+    pub(crate) sharpen: Option<f64>,
+    pub(crate) matte_px: Option<u16>,
+}
+
+/// Returns all named Studio tone presets from `od-photo` SSOT.
+#[flutter_rust_bridge::frb(sync)]
+pub fn list_tone_presets() -> Vec<StudioTonePresetInfo> {
+    od_photo::all_tone_presets()
+        .iter()
+        .map(|p| StudioTonePresetInfo {
+            id: p.id.to_owned(),
+            name: p.name.to_owned(),
+            summary: p.summary.to_owned(),
+            exposure: p.exposure,
+            contrast: p.contrast,
+            auto_contrast: p.auto_contrast,
+            saturation: p.saturation,
+            gamma: p.gamma,
+            shadow_boost: p.shadow_boost,
+            highlight_compress: p.highlight_compress,
+            vibrance: p.vibrance,
+            sharpen: p.sharpen,
+            matte_px: p.matte_px,
+        })
+        .collect()
+}
+
+/// Persists the latest sent preview RGBA + metadata to SQLite + disk and warms
+/// the in-memory LRU and `PreviewSourceCache`.
+pub fn save_last_sent_preview(
+    req: SaveLastSentPreviewRequest,
+) -> Result<LastSentPreviewMeta, String> {
+    crate::preview_store::save_last_sent_preview(req)
+}
+
+/// Loads the latest sent preview for `device_key` (hot from LRU or disk+SQLite).
+pub fn load_last_sent_preview(device_key: String) -> Result<Option<LastSentPreviewRecord>, String> {
+    crate::preview_store::load_last_sent_preview(device_key)
+}
+
+/// Lists metadata for all persisted last-sent previews ordered by `sent_at_ms DESC`.
+pub fn list_last_sent_previews() -> Result<Vec<LastSentPreviewMeta>, String> {
+    crate::preview_store::list_last_sent_previews()
+}
+
+/// Loads persisted OpenDisplay Studio app preferences from SQLite `app_prefs`.
+pub fn get_app_prefs() -> Result<StudioAppPrefs, String> {
+    crate::prefs::get_app_prefs()
+}
+
+/// Validates and persists OpenDisplay Studio app preferences to SQLite `app_prefs`.
+pub fn set_app_prefs(prefs: StudioAppPrefs) -> Result<StudioAppPrefs, String> {
+    crate::prefs::set_app_prefs(prefs)
+}
 
 /// Device summary returned by Rust discovery (`OD-42`).
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -65,6 +150,12 @@ pub struct PreviewRequest {
     /// Optional tone-map knee (`od_photo::RenderSettings::tone`, `>= 0.0`).
     /// When `None`, uses the per-scheme default.
     pub tone_map_knee: Option<f64>,
+    pub gamma: Option<f64>,
+    pub shadow_boost: Option<f64>,
+    pub highlight_compress: Option<f64>,
+    pub vibrance: Option<f64>,
+    pub sharpen: Option<f64>,
+    pub matte_px: Option<u16>,
     /// Optional DBS iterative refinement override (`od_photo::RenderSettings::refine_dithering`).
     /// When `Some(false)`, skips slow iterative DBS refinement for fast interactive previews.
     /// When `Some(true)` or `None` on color panels, runs full DBS refinement.
@@ -100,6 +191,12 @@ pub struct EncodedPreviewRequest {
     /// Optional tone-map knee (`od_photo::RenderSettings::tone`, `>= 0.0`).
     /// When `None`, uses the per-scheme default.
     pub tone_map_knee: Option<f64>,
+    pub gamma: Option<f64>,
+    pub shadow_boost: Option<f64>,
+    pub highlight_compress: Option<f64>,
+    pub vibrance: Option<f64>,
+    pub sharpen: Option<f64>,
+    pub matte_px: Option<u16>,
     /// Optional DBS iterative refinement override (`od_photo::RenderSettings::refine_dithering`).
     /// When `Some(false)`, skips slow iterative DBS refinement for fast interactive previews.
     /// When `Some(true)` or `None` on color panels, runs full DBS refinement.
@@ -418,6 +515,7 @@ pub(crate) fn resolve_render_settings(
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_preview_render_settings(
     scheme: ColorScheme,
@@ -429,6 +527,33 @@ pub(crate) fn resolve_preview_render_settings(
     auto_contrast: bool,
     refine_dithering: Option<bool>,
     dbs_max_passes: Option<u32>,
+) -> RenderSettings {
+    resolve_preview_render_settings_with_tone(
+        scheme,
+        algorithm,
+        contrast,
+        exposure,
+        saturation,
+        tone_map_knee,
+        auto_contrast,
+        refine_dithering,
+        dbs_max_passes,
+        ToneOverrides::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_preview_render_settings_with_tone(
+    scheme: ColorScheme,
+    algorithm: DitherAlgorithm,
+    contrast: f64,
+    exposure: f64,
+    saturation: f64,
+    tone_map_knee: Option<f64>,
+    auto_contrast: bool,
+    refine_dithering: Option<bool>,
+    dbs_max_passes: Option<u32>,
+    tone_overrides: ToneOverrides,
 ) -> RenderSettings {
     let mut settings = resolve_render_settings(
         scheme,
@@ -452,6 +577,24 @@ pub(crate) fn resolve_preview_render_settings(
     }
     if (contrast - 1.0).abs() > f64::EPSILON {
         settings.contrast = contrast;
+    }
+    if let Some(gamma) = tone_overrides.gamma {
+        settings.gamma = gamma;
+    }
+    if let Some(shadow_boost) = tone_overrides.shadow_boost {
+        settings.shadow_boost = shadow_boost;
+    }
+    if let Some(highlight_compress) = tone_overrides.highlight_compress {
+        settings.highlight_compress = highlight_compress;
+    }
+    if let Some(vibrance) = tone_overrides.vibrance {
+        settings.vibrance = vibrance;
+    }
+    if let Some(sharpen) = tone_overrides.sharpen {
+        settings.sharpen = sharpen;
+    }
+    if let Some(matte_px) = tone_overrides.matte_px {
+        settings.matte_px = matte_px;
     }
     settings
 }
@@ -566,7 +709,7 @@ pub fn render_preview_rgba(req: PreviewRequest) -> Result<PreviewResponse, Strin
         Some(name) => DisplayPalette::builtin_by_name(name).map_err(|e| e.to_string())?,
         None => DisplayPalette::builtin(scheme).map_err(|e| e.to_string())?,
     };
-    let settings = resolve_preview_render_settings(
+    let settings = resolve_preview_render_settings_with_tone(
         scheme,
         algorithm,
         req.contrast,
@@ -576,6 +719,14 @@ pub fn render_preview_rgba(req: PreviewRequest) -> Result<PreviewResponse, Strin
         req.auto_contrast,
         req.refine_dithering,
         req.dbs_max_passes,
+        ToneOverrides {
+            gamma: req.gamma,
+            shadow_boost: req.shadow_boost,
+            highlight_compress: req.highlight_compress,
+            vibrance: req.vibrance,
+            sharpen: req.sharpen,
+            matte_px: req.matte_px,
+        },
     );
 
     let (cached_arc, out_handle): (Option<Arc<Vec<u8>>>, Option<u64>) = if req.rgba.is_empty() {
@@ -672,7 +823,7 @@ pub fn render_preview_encoded(req: EncodedPreviewRequest) -> Result<PreviewRespo
         fit,
         background_rgb: [255, 255, 255],
     };
-    let settings = resolve_preview_render_settings(
+    let settings = resolve_preview_render_settings_with_tone(
         scheme,
         algorithm,
         req.contrast,
@@ -682,6 +833,14 @@ pub fn render_preview_encoded(req: EncodedPreviewRequest) -> Result<PreviewRespo
         req.auto_contrast,
         req.refine_dithering,
         req.dbs_max_passes,
+        ToneOverrides {
+            gamma: req.gamma,
+            shadow_boost: req.shadow_boost,
+            highlight_compress: req.highlight_compress,
+            vibrance: req.vibrance,
+            sharpen: req.sharpen,
+            matte_px: req.matte_px,
+        },
     );
     let (norm, rendered) = dither_image_bytes(
         &req.bytes,
@@ -1447,6 +1606,12 @@ pub struct SmartCropEncodedPreviewRequest {
     pub saturation: f64,
     pub auto_contrast: bool,
     pub tone_map_knee: Option<f64>,
+    pub gamma: Option<f64>,
+    pub shadow_boost: Option<f64>,
+    pub highlight_compress: Option<f64>,
+    pub vibrance: Option<f64>,
+    pub sharpen: Option<f64>,
+    pub matte_px: Option<u16>,
     pub refine_dithering: Option<bool>,
     pub dbs_max_passes: Option<u32>,
 }
@@ -1635,7 +1800,7 @@ pub fn smart_crop_render_encoded(
         saliency_framing: req.saliency_framing,
         background_rgb: [255, 255, 255],
     };
-    let settings = resolve_preview_render_settings(
+    let settings = resolve_preview_render_settings_with_tone(
         scheme,
         algorithm,
         req.contrast,
@@ -1645,6 +1810,14 @@ pub fn smart_crop_render_encoded(
         req.auto_contrast,
         req.refine_dithering,
         req.dbs_max_passes,
+        ToneOverrides {
+            gamma: req.gamma,
+            shadow_boost: req.shadow_boost,
+            highlight_compress: req.highlight_compress,
+            vibrance: req.vibrance,
+            sharpen: req.sharpen,
+            matte_px: req.matte_px,
+        },
     );
     let (norm, rendered) = dither_smart_crop_bytes(
         &req.bytes,
@@ -1710,6 +1883,12 @@ mod tests {
             saturation: 1.0,
             auto_contrast: false,
             tone_map_knee: None,
+            gamma: None,
+            shadow_boost: None,
+            highlight_compress: None,
+            vibrance: None,
+            sharpen: None,
+            matte_px: None,
             refine_dithering: None,
             dbs_max_passes: None,
             source_handle: None,
@@ -1835,6 +2014,12 @@ mod tests {
             saturation: 1.0,
             auto_contrast: false,
             tone_map_knee: Some(0.0),
+            gamma: None,
+            shadow_boost: None,
+            highlight_compress: None,
+            vibrance: None,
+            sharpen: None,
+            matte_px: None,
             refine_dithering: None,
             dbs_max_passes: None,
             source_handle: None,
@@ -1856,6 +2041,12 @@ mod tests {
             saturation: 1.35,
             auto_contrast: false,
             tone_map_knee: Some(0.6),
+            gamma: None,
+            shadow_boost: None,
+            highlight_compress: None,
+            vibrance: None,
+            sharpen: None,
+            matte_px: None,
             refine_dithering: None,
             dbs_max_passes: None,
             source_handle: None,
@@ -1877,6 +2068,12 @@ mod tests {
             saturation: 1.0,
             auto_contrast: false,
             tone_map_knee: Some(0.0),
+            gamma: None,
+            shadow_boost: None,
+            highlight_compress: None,
+            vibrance: None,
+            sharpen: None,
+            matte_px: None,
             refine_dithering: None,
             dbs_max_passes: None,
             source_handle: None,
@@ -1898,6 +2095,12 @@ mod tests {
             saturation: 1.0,
             auto_contrast: false,
             tone_map_knee: Some(-0.25),
+            gamma: None,
+            shadow_boost: None,
+            highlight_compress: None,
+            vibrance: None,
+            sharpen: None,
+            matte_px: None,
             refine_dithering: None,
             dbs_max_passes: None,
             source_handle: None,
@@ -2014,6 +2217,12 @@ mod tests {
             saturation: 1.0,
             auto_contrast: false,
             tone_map_knee: None,
+            gamma: None,
+            shadow_boost: None,
+            highlight_compress: None,
+            vibrance: None,
+            sharpen: None,
+            matte_px: None,
             refine_dithering: Some(false),
             dbs_max_passes: None,
             source_handle: None,
@@ -2035,6 +2244,12 @@ mod tests {
             saturation: 1.0,
             auto_contrast: true,
             tone_map_knee: None,
+            gamma: None,
+            shadow_boost: None,
+            highlight_compress: None,
+            vibrance: None,
+            sharpen: None,
+            matte_px: None,
             refine_dithering: Some(false),
             dbs_max_passes: None,
             source_handle: None,
@@ -2060,6 +2275,12 @@ mod tests {
             saturation: 1.0,
             auto_contrast: true,
             tone_map_knee: None,
+            gamma: None,
+            shadow_boost: None,
+            highlight_compress: None,
+            vibrance: None,
+            sharpen: None,
+            matte_px: None,
             refine_dithering: Some(true),
             dbs_max_passes: Some(2),
             source_handle: None,
@@ -2081,6 +2302,12 @@ mod tests {
             saturation: 1.0,
             auto_contrast: false,
             tone_map_knee: None,
+            gamma: None,
+            shadow_boost: None,
+            highlight_compress: None,
+            vibrance: None,
+            sharpen: None,
+            matte_px: None,
             refine_dithering: Some(false),
             dbs_max_passes: None,
             source_handle: None,
@@ -2101,6 +2328,12 @@ mod tests {
             saturation: 1.0,
             auto_contrast: false,
             tone_map_knee: None,
+            gamma: None,
+            shadow_boost: None,
+            highlight_compress: None,
+            vibrance: None,
+            sharpen: None,
+            matte_px: None,
             refine_dithering: Some(false),
             dbs_max_passes: None,
             source_handle: None,
@@ -2160,6 +2393,12 @@ mod tests {
             saturation: 1.35,
             auto_contrast: true,
             tone_map_knee: Some(0.5),
+            gamma: Some(1.18),
+            shadow_boost: Some(0.35),
+            highlight_compress: Some(0.20),
+            vibrance: Some(1.25),
+            sharpen: Some(0.45),
+            matte_px: Some(2),
             refine_dithering: None,
             dbs_max_passes: None,
             source_handle: None,
@@ -2181,6 +2420,12 @@ mod tests {
                 saturation: 1.35,
                 tone_map_knee: 0.5,
                 auto_contrast: true,
+                gamma: Some(1.18),
+                shadow_boost: Some(0.35),
+                highlight_compress: Some(0.20),
+                vibrance: Some(1.25),
+                sharpen: Some(0.45),
+                matte_px: Some(2),
                 algorithm: "floyd_steinberg".to_owned(),
                 refresh_mode: "full".to_owned(),
                 lab_method: None,
@@ -2312,6 +2557,12 @@ mod tests {
             saturation: 1.2,
             auto_contrast: false,
             tone_map_knee: Some(0.25),
+            gamma: None,
+            shadow_boost: None,
+            highlight_compress: None,
+            vibrance: None,
+            sharpen: None,
+            matte_px: None,
             refine_dithering: Some(false),
             dbs_max_passes: None,
             source_handle: None,
@@ -2335,6 +2586,12 @@ mod tests {
             saturation: 1.2,
             auto_contrast: false,
             tone_map_knee: Some(0.25),
+            gamma: None,
+            shadow_boost: None,
+            highlight_compress: None,
+            vibrance: None,
+            sharpen: None,
+            matte_px: None,
             refine_dithering: Some(false),
             dbs_max_passes: None,
             source_handle: Some(handle),
@@ -2365,6 +2622,12 @@ mod tests {
             saturation: 1.0,
             auto_contrast: false,
             tone_map_knee: None,
+            gamma: None,
+            shadow_boost: None,
+            highlight_compress: None,
+            vibrance: None,
+            sharpen: None,
+            matte_px: None,
             refine_dithering: Some(false),
             dbs_max_passes: None,
             source_handle: Some(handle),
@@ -2385,6 +2648,12 @@ mod tests {
             saturation: 1.0,
             auto_contrast: false,
             tone_map_knee: None,
+            gamma: None,
+            shadow_boost: None,
+            highlight_compress: None,
+            vibrance: None,
+            sharpen: None,
+            matte_px: None,
             refine_dithering: Some(false),
             dbs_max_passes: None,
             source_handle: Some(u64::MAX),

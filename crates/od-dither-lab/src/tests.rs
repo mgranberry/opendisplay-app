@@ -1,7 +1,7 @@
 use od_imaging::ColorScheme;
+use od_photo::tone::{linear_srgb_to_oklab, srgb_u8_to_linear_lut};
 use od_photo::DisplayPalette;
 
-use crate::color::{linear_rgb_to_oklab, srgb_u8_to_linear_lut};
 use crate::preprocess::preprocess_rgba;
 use crate::{all_methods, run_experiment, LabError, LabMethod, LabTuneParams};
 
@@ -159,12 +159,12 @@ fn vibrance_protects_saturated_red_more_than_muted_blue() {
     let lut = srgb_u8_to_linear_lut();
 
     let chroma = |px: &[u8]| {
-        let lab = linear_rgb_to_oklab(
+        let (_l, a, b) = linear_srgb_to_oklab(
             lut[usize::from(px[0])],
             lut[usize::from(px[1])],
             lut[usize::from(px[2])],
         );
-        (lab[1] * lab[1] + lab[2] * lab[2]).sqrt()
+        a.hypot(b)
     };
 
     let red_before = chroma(&rgba[0..4]);

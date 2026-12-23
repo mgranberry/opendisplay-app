@@ -816,6 +816,8 @@ pub fn init_tag_cache_from_store_path(store_path: &str) {
         cache.cache_file_path = Some(cache_path);
         cache.load_snapshots_from_disk();
     }
+    drop(cache);
+    crate::studio_db::init_studio_db_from_store_path(store_path);
 }
 
 /// Returns the active bridge [`SharedDeviceVault`] if initialized via

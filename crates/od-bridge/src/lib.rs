@@ -22,5 +22,8 @@ pub mod lab;
 pub mod lan;
 pub mod lease;
 pub mod mirror_store;
+pub mod prefs;
 pub(crate) mod prepare;
+pub mod preview_store;
 pub mod progress;
+pub(crate) mod studio_db;

@@ -90,6 +90,12 @@ pub(crate) struct UploadImageSettings {
     pub(crate) saturation: f32,
     pub(crate) tone_map_knee: f32,
     pub(crate) auto_contrast: bool,
+    pub(crate) gamma: Option<f64>,
+    pub(crate) shadow_boost: Option<f64>,
+    pub(crate) highlight_compress: Option<f64>,
+    pub(crate) vibrance: Option<f64>,
+    pub(crate) sharpen: Option<f64>,
+    pub(crate) matte_px: Option<u16>,
     pub(crate) algorithm: String,
     pub(crate) refresh_mode: String,
     pub(crate) lab_method: Option<String>,
@@ -135,6 +141,17 @@ impl UploadImageSettings {
             self.tone_map_knee
         } else {
             0.0
+        }
+    }
+
+    pub(crate) fn tone_overrides(&self) -> crate::api::ToneOverrides {
+        crate::api::ToneOverrides {
+            gamma: self.gamma,
+            shadow_boost: self.shadow_boost,
+            highlight_compress: self.highlight_compress,
+            vibrance: self.vibrance,
+            sharpen: self.sharpen,
+            matte_px: self.matte_px,
         }
     }
 
@@ -187,6 +204,7 @@ impl UploadImageSettings {
             }
             _ => 0,
         };
+        let tone = self.tone_overrides();
         ImageSettingsKey {
             rotation_deg: self.normalized_rotation(),
             fit_mode: fit_code,
@@ -195,6 +213,12 @@ impl UploadImageSettings {
             saturation_bits: self.normalized_saturation().to_bits(),
             tone_map_knee_bits: self.normalized_tone_map_knee().to_bits(),
             auto_contrast: self.auto_contrast,
+            gamma_bits: tone.gamma.unwrap_or(1.0).to_bits(),
+            shadow_boost_bits: tone.shadow_boost.unwrap_or(0.0).to_bits(),
+            highlight_compress_bits: tone.highlight_compress.unwrap_or(0.0).to_bits(),
+            vibrance_bits: tone.vibrance.unwrap_or(1.0).to_bits(),
+            sharpen_bits: tone.sharpen.unwrap_or(0.0).to_bits(),
+            matte_px: tone.matte_px.unwrap_or(0),
             algorithm: algo_code,
             refresh_mode: refresh_code,
             source_len,
@@ -435,7 +459,7 @@ pub(crate) fn dither_upload_source(
         });
     }
     let tone_knee = f64::from(settings.normalized_tone_map_knee());
-    let render_settings = crate::api::resolve_preview_render_settings(
+    let render_settings = crate::api::resolve_preview_render_settings_with_tone(
         scheme,
         settings.parsed_algorithm(),
         settings.normalized_contrast(),
@@ -445,6 +469,7 @@ pub(crate) fn dither_upload_source(
         settings.auto_contrast,
         None,
         None,
+        settings.tone_overrides(),
     );
     let rendered = match source {
         UploadImageSource::Fixture(_) => unreachable!(),
@@ -938,6 +963,12 @@ mod tests {
             saturation: 1.0,
             tone_map_knee: 0.0,
             auto_contrast: false,
+            gamma: None,
+            shadow_boost: None,
+            highlight_compress: None,
+            vibrance: None,
+            sharpen: None,
+            matte_px: None,
             algorithm: "ordered".to_owned(),
             refresh_mode: "full".to_owned(),
             lab_method: None,

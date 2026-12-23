@@ -1470,6 +1470,7 @@ dependencies = [
  "od-imaging",
  "od-photo",
  "od-proto",
+ "rusqlite",
  "serde",
  "serde_json",
  "tokio",
