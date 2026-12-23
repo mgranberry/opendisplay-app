@@ -11,6 +11,7 @@ mod fast_dbs;
 mod fisher_rao;
 pub mod preprocess;
 mod simplex;
+mod superdither;
 
 #[cfg(test)]
 mod tests;
@@ -38,6 +39,8 @@ pub enum LabMethod {
     FisherRaoManifold,
     /// Fast `f32` separable `c_pe` correlation + active-set dirty tracking + edge-preserving DBS.
     FastEdgeDbs,
+    /// Superdither v1: Sobolev + Weber-Fechner + Yule-Nielsen 5-site DBS with metameric tunneling.
+    SuperditherV1,
 }
 
 impl LabMethod {
@@ -49,6 +52,7 @@ impl LabMethod {
             Self::EdgeAlignedDiffusion => "edge_aligned_diffusion",
             Self::FisherRaoManifold => "fisher_rao_manifold",
             Self::FastEdgeDbs => "fast_edge_dbs",
+            Self::SuperditherV1 => "superdither_v1",
         }
     }
 
@@ -60,6 +64,7 @@ impl LabMethod {
             "edge_aligned_diffusion" => Ok(Self::EdgeAlignedDiffusion),
             "fisher_rao_manifold" => Ok(Self::FisherRaoManifold),
             "fast_edge_dbs" => Ok(Self::FastEdgeDbs),
+            "superdither_v1" => Ok(Self::SuperditherV1),
             other => Err(LabError::UnknownMethod(other.to_owned())),
         }
     }
@@ -112,6 +117,11 @@ const ALL_METHODS: &[LabMethodInfo] = &[
         id: LabMethod::FastEdgeDbs.id(),
         name: "Fast Edge DBS",
         summary: "Separable f32 correlation DBS with active-set dirty tracking and edge-preserving luminance weight.",
+    },
+    LabMethodInfo {
+        id: LabMethod::SuperditherV1.id(),
+        name: "Superdither v1",
+        summary: "Sobolev + Weber-Fechner + Yule-Nielsen DBS",
     },
 ];
 
@@ -318,6 +328,22 @@ pub fn run_experiment(
             let res = build_render_result(width, height, palette, method, params, canonical)?;
             let notes = format!(
                 "fast active-set edge DBS (passes={}, w={:.2})",
+                params.dbs_passes, params.edge_weight
+            );
+            (res, notes)
+        }
+        LabMethod::SuperditherV1 => {
+            let canonical = superdither::dither_superdither_v1(
+                w,
+                h,
+                &pre,
+                palette,
+                params.edge_weight,
+                params.dbs_passes,
+            );
+            let res = build_render_result(width, height, palette, method, params, canonical)?;
+            let notes = format!(
+                "Superdither v1 Sobolev+WF+YN DBS (passes={}, w={:.2})",
                 params.dbs_passes, params.edge_weight
             );
             (res, notes)

@@ -19,6 +19,7 @@ flowchart TD
     Lib -->|"EdgeAlignedDiffusion"| Edge["src/edge_diffusion.rs (Structure Tensor + Edge-Steered Diffusion)"]
     Lib -->|"FisherRaoManifold"| Fisher["src/fisher_rao.rs (Entropic Mirror-Descent on Simplex)"]
     Lib -->|"FastEdgeDbs"| FastDbs["src/fast_dbs.rs (Separable c_pe + Active-Set Edge DBS)"]
+    Lib -->|"SuperditherV1"| Superdither["src/superdither.rs + src/superdither/ (Sobolev + Weber-Fechner + Yule-Nielsen DBS)"]
 
     Edge -->|"local gamut simplex"| Simplex
     Fisher -->|"initial weights & blue-noise rounding"| Simplex
@@ -27,6 +28,7 @@ flowchart TD
     Edge -->|"linear opponent coords"| Color
     Fisher -->|"linear opponent coords"| Color
     FastDbs -->|"linear opponent coords"| Color
+    Superdither -->|"blue-noise rank & sRGB LUT"| Color
     Pre -->|"OKLab conversions"| Color
 ```
 
@@ -42,6 +44,7 @@ flowchart TD
 | 2-D Sobel structure-tensor coherence estimation and edge-aligned serpentine error diffusion | [src/edge_diffusion.rs](src/edge_diffusion.rs) (`compute_structure_field`, `dither_edge_aligned`) | Stateless | None | `lib.rs` and `fast_dbs.rs`; steers error weights along edge tangents weighted by `edge_weight * coherence` |
 | Fisher-Rao entropic mirror-descent on the ink probability simplex with separable HVS Gaussian blur | [src/fisher_rao.rs](src/fisher_rao.rs) (`dither_fisher_rao`) | Stateless | None | `lib.rs`; initializes from `simplex::simplex_weight_field` and rounds with `simplex::blue_noise_rank` |
 | Fast `f32` separable-correlation Direct Binary Search with active-set dirty tracking and edge-preserving luminance weight | [src/fast_dbs.rs](src/fast_dbs.rs) (`dither_fast_edge_dbs`) | Stateless | None | `lib.rs`; initializes from `edge_diffusion::dither_edge_aligned` and refines for `params.dbs_passes` passes |
+| Superdither v1: measured linear XYZ / S-CIELAB opponent palette, 4-tet R–G MBVT + edge-modulated blue-noise warm-start, Weber-Fechner metric tensor, exact O(1) Sobolev kernel collapse, 5-site Yule-Nielsen (`n = 1.25`) dot-gain model, and 2-phase strip-parallel DBS with Pass 2+ metameric pair tunneling | [src/superdither.rs](src/superdither.rs) + [src/superdither/](src/superdither/) (`dither_superdither_v1`, `SuperditherPalette`, `run_warm_start`, `SuperditherKernels`, `run_strip_parallel_dbs`) | Stateless | None | `lib.rs`; consumes `DisplayPalette`, `blue_noise::blue_noise_rank`, and `color::srgb_u8_to_linear_lut` |
 
 ## Stateful Lifecycles
 
@@ -51,7 +54,9 @@ All algorithms in `od-dither-lab` are pure and stateless aside from two process-
 
 | Invariant | Enforcement | Evidence | Gaps / Notes |
 | --- | --- | --- | --- |
-| Every method is deterministic and produces canonical indices strictly within `palette.provenance().scheme` active ink bounds | `PaletteModel::active_indices` + bounds check in `color::build_render_result` | Unit tests in [src/tests.rs](src/tests.rs) covering all 5 methods across `spectra_7_3_6color_v2`, `ideal_bwry`, and `ideal_mono` | None |
+| Every method is deterministic and produces canonical indices strictly within `palette.provenance().scheme` active ink bounds | `PaletteModel::active_indices` + bounds check in `color::build_render_result` | Unit tests in [src/tests.rs](src/tests.rs) covering all 6 methods across `spectra_7_3_6color_v2`, `ideal_bwry`, and `ideal_mono` | None |
+| O(1) Sobolev gradient kernel toggle `ΔE` matches direct full evaluation of `‖p_1 * e_1‖^2 + λ_g ‖∇(p_1 * e_1)‖^2` to `< 1e-4` | Exact rank-2 separable Sobolev kernel collapse in [src/superdither/kernels.rs](src/superdither/kernels.rs) | `superdither_sobolev_o1_delta_matches_direct_energy` in [src/tests.rs](src/tests.rs) | None |
+| 5-site 4-connected Yule-Nielsen (`n = 1.25`) dot-gain forward model reproduces exact solid and 2×2 checkerboard reflectances | Symmetric excess LUT `d_yn` with `α_h = α_v = 0.25` in [src/superdither/palette.rs](src/superdither/palette.rs) | `superdither_5site_dot_gain_reproduces_solid_and_checkerboard` in [src/tests.rs](src/tests.rs) | None |
 | OKLab midtone gamma pins `0.0` and `1.0` and lifts midtones monotonically for `gamma > 1.0` | Formula `L.clamp(0.0, 1.0).powf(1.0 / gamma)` in [src/preprocess.rs](src/preprocess.rs) | `gamma_pins_endpoints_and_lifts_midtones_monotonically` in [src/tests.rs](src/tests.rs) | None |
 | Skin-safe vibrance boosts muted cool hues more than already-saturated reds/oranges | Hue- and chroma-attenuated boost in [src/preprocess.rs](src/preprocess.rs) | `vibrance_protects_saturated_red_more_than_muted_blue` in [src/tests.rs](src/tests.rs) | None |
 | Gallery matte border produces pure paper-white pixels on all four border edges | Matte compositing after inner tone processing in [src/preprocess.rs](src/preprocess.rs) | `matte_border_produces_pure_white_frame` in [src/tests.rs](src/tests.rs) | None |

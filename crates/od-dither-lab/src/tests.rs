@@ -23,7 +23,7 @@ fn make_gradient_rgba(width: u16, height: u16) -> Vec<u8> {
 #[test]
 fn all_methods_round_trip_ids() {
     let infos = all_methods();
-    assert_eq!(infos.len(), 5);
+    assert_eq!(infos.len(), 6);
     let mut seen = std::collections::HashSet::new();
     for info in infos {
         assert!(seen.insert(info.id), "duplicate method id {}", info.id);

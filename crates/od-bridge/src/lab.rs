@@ -271,7 +271,8 @@ mod tests {
     #[test]
     fn list_methods_and_render_with_cached_source_handle() {
         let methods = dither_lab_list_methods();
-        assert_eq!(methods.len(), 5);
+        assert_eq!(methods.len(), 6);
+        assert!(methods.iter().any(|m| m.id == "superdither_v1"));
 
         let w = 24u16;
         let h = 16u16;
