@@ -6,19 +6,23 @@ publish = false
 
 [features]
 default = []
-esp32c3 = ["esp-hal/esp32c3", "esp-rtos/esp32c3", "esp-radio/esp32c3", "esp-rom-sys/esp32c3"]
-crypto-ecdh = ["od-crypto-rust/ecdh"]
-# Fine-grained hardware crypto capability gates (OD-184):
-# Each board enables only the crypto peripherals its silicon actually has and uses.
-hw-aes = []
-hw-sha = []
-hw-ecc = []
+# Chip feature selects exact silicon crypto capabilities automatically (`OD-193`):
+# ESP32-C3 uses HW TRNG + HW AES-128 + HW SHA-256 (zero `aes` or `sha2` crates in flash)
+# plus software P-256 (since ESP32-C3 has no ECC peripheral; ECC-equipped chips such as
+# ESP32-C2/C5/C6/H2 omit `sw-p256` and use `EspHwEcc` instead).
+esp32c3 = [
+    "esp-hal/esp32c3",
+    "esp-rtos/esp32c3",
+    "esp-radio/esp32c3",
+    "esp-rom-sys/esp32c3",
+    "od-crypto-rust/sw-p256",
+]
 
 [dependencies]
-od-crypto-rust = { path = "../../crates/od-crypto-rust" }
-od-device = { path = "../../crates/od-device", features = ["epd"] }
-od-device-ble = { path = "../../crates/od-device-ble" }
-od-ota = { path = "../../crates/od-ota" }
+od-crypto-rust = { path = "../../crates/od-crypto-rust", default-features = false }
+od-device = { path = "../../crates/od-device", default-features = false, features = ["epd"] }
+od-device-ble = { path = "../../crates/od-device-ble", default-features = false }
+od-ota = { path = "../../crates/od-ota", default-features = false }
 od-proto = { path = "../../crates/od-proto" }
 embassy-time = "0.5"
 embedded-hal = "1.0"
@@ -28,3 +32,7 @@ esp-rtos = { version = "=0.5.0", features = ["embassy", "esp-radio", "esp-alloc"
 esp-radio = { version = "=1.0.0-rc.0", features = ["ble", "unstable"] }
 esp-rom-sys = "=0.1.6"
 nb = "1"
+static_cell = "2"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("esp32c2", "esp32c5", "esp32c6", "esp32h2"))'] }

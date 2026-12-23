@@ -6,7 +6,7 @@
 //! zero heap allocation, borrowing the caller's shared [`DirectInflater`] and
 //! flash staging scratch buffer while active.
 
-use od_ota::sha256::{OtaHasher, Sha256, SHA256_LEN};
+use od_ota::sha256::{OtaHasher, SHA256_LEN};
 #[cfg(feature = "ota-rodie")]
 use od_ota::wire::{
     decode_command, encode_abort_ok, encode_data_ack, encode_error_reply, encode_finish_ok,
@@ -222,12 +222,12 @@ pub trait OtaSink {
     /// Abort an in-progress OTA session (best-effort cleanup).
     async fn abort(&mut self) {}
 
-    /// Optional hardware-accelerated SHA-256 engine for OTA image verification (`OD-184`).
+    /// Streaming SHA-256 engine for OTA image verification (`OD-184`, `OD-193`).
     ///
-    /// Defaults to `None` (uses [`OtaReceiver`]'s built-in pure-Rust [`Sha256`]).
-    fn ota_hasher(&mut self) -> Option<&mut dyn OtaHasher> {
-        None
-    }
+    /// Board OTA sinks provide their platform SHA-256 engine (`EspHwSha256` on ESP32\*,
+    /// `od_crypto_rust::sha256::Sha256` on nRF52840 / host tests) so `od-device`
+    /// never embeds a duplicate or fallback software `Sha256` struct.
+    fn ota_hasher(&mut self) -> &mut dyn OtaHasher;
 
     /// Flush any staged bytes in `stage` to the inactive flash slot and verify
     /// readback **without** marking the inactive slot pending for trial boot (`OD-138`).
@@ -260,43 +260,46 @@ pub trait OtaSink {
 
     /// Deterministic 32-byte identity hash for the currently running image (slot 0).
     ///
-    /// Board OTA sinks should override this using [`build_identity_hash`] or
-    /// [`build_identity_hash_with_header`] with a build-unique identity (`OD_BUILD_IDENTITY`)
-    /// and/or running flash image header bytes so post-reboot hash verification detects
-    /// every firmware update (`OD-138`).
+    /// Board OTA sinks override this using [`build_identity_hash_with_header_using`]
+    /// with a build-unique identity (`OD_BUILD_IDENTITY`) and/or running flash image
+    /// header bytes so post-reboot hash verification detects every firmware update (`OD-138`).
     fn running_image_hash(&self) -> [u8; SHA256_LEN] {
-        build_identity_hash(self.target(), env!("CARGO_PKG_VERSION").as_bytes())
+        [0u8; SHA256_LEN]
     }
 }
 
-/// Computes a deterministic 32-byte slot-0 identity hash from target + build identity (`OD-138`).
-pub fn build_identity_hash(target: Option<OtaTarget>, build_identity: &[u8]) -> [u8; SHA256_LEN] {
-    build_identity_hash_with_header(target, build_identity, &[])
-}
-
 /// Computes a deterministic 32-byte slot-0 identity hash from target + build identity
-/// + optional running flash image header bytes (`OD-138`).
-pub fn build_identity_hash_with_header(
+/// + optional running flash image header bytes over any [`OtaHasher`] (`OD-138`, `OD-193`).
+pub fn build_identity_hash_with_header_using(
+    hasher: &mut dyn OtaHasher,
     target: Option<OtaTarget>,
     build_identity: &[u8],
     header: &[u8],
 ) -> [u8; SHA256_LEN] {
-    let mut h = Sha256::new();
-    h.update(b"rodie-active:");
+    hasher.reset();
+    hasher.update(b"rodie-active:");
     let target_byte = target.map_or(0u8, |t| t as u8);
-    h.update(&[target_byte]);
-    h.update(b":");
-    h.update(build_identity);
+    hasher.update(&[target_byte]);
+    hasher.update(b":");
+    hasher.update(build_identity);
     if !header.is_empty() {
-        h.update(b":");
-        h.update(header);
+        hasher.update(b":");
+        hasher.update(header);
     }
-    h.finalize()
+    hasher.finalize()
 }
 
 /// Default no-op OTA sink for targets that have not wired flash-slot updates yet.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NoopOtaSink;
+
+impl OtaHasher for NoopOtaSink {
+    fn reset(&mut self) {}
+    fn update(&mut self, _data: &[u8]) {}
+    fn finalize(&mut self) -> [u8; SHA256_LEN] {
+        [0u8; SHA256_LEN]
+    }
+}
 
 impl OtaSink for NoopOtaSink {
     fn target(&self) -> Option<OtaTarget> {
@@ -305,6 +308,10 @@ impl OtaSink for NoopOtaSink {
 
     fn slot_size(&self) -> u32 {
         0
+    }
+
+    fn ota_hasher(&mut self) -> &mut dyn OtaHasher {
+        self
     }
 
     async fn begin(&mut self, _total_len: u32) -> Result<(), OtaErrorCode> {
@@ -344,7 +351,6 @@ pub struct OtaReceiver {
     total_len: u32,
     written_len: u32,
     expected_sha256: [u8; SHA256_LEN],
-    sha256: Sha256,
     next_seq: u8,
     ack_every: u8,
     unacked: u8,
@@ -367,7 +373,6 @@ impl OtaReceiver {
             total_len: 0,
             written_len: 0,
             expected_sha256: [0u8; SHA256_LEN],
-            sha256: Sha256::new(),
             next_seq: 0,
             ack_every: OTA_DEFAULT_ACK_EVERY,
             unacked: 0,
@@ -466,11 +471,7 @@ impl OtaReceiver {
                 self.total_len = req.total_len;
                 self.written_len = 0;
                 self.expected_sha256 = req.sha256;
-                if let Some(hasher) = sink.ota_hasher() {
-                    hasher.reset();
-                } else {
-                    self.sha256 = Sha256::new();
-                }
+                sink.ota_hasher().reset();
                 self.next_seq = 0;
                 self.unacked = 0;
 
@@ -561,11 +562,7 @@ impl OtaReceiver {
                         reply_buf,
                     );
                 }
-                let digest = if let Some(hasher) = sink.ota_hasher() {
-                    hasher.finalize()
-                } else {
-                    self.sha256.clone().finalize()
-                };
+                let digest = sink.ota_hasher().finalize();
                 if digest != self.expected_sha256 {
                     self.active = false;
                     inflater.reset();
@@ -617,11 +614,7 @@ impl OtaReceiver {
         if next_len > self.total_len {
             return Err(OtaErrorCode::LengthMismatch);
         }
-        if let Some(hasher) = sink.ota_hasher() {
-            hasher.update(data);
-        } else {
-            self.sha256.update(data);
-        }
+        sink.ota_hasher().update(data);
         sink.write_chunk(self.written_len, data, stage).await?;
         self.written_len = next_len;
         Ok(())
@@ -1125,6 +1118,7 @@ mod tests {
     use core::future::Future;
     use core::pin::pin;
     use core::task::{Context, Poll, Waker};
+    use od_crypto_rust::sha256::Sha256;
     fn sha256(data: &[u8]) -> [u8; SHA256_LEN] {
         let mut h = Sha256::new();
         h.update(data);
@@ -1150,6 +1144,7 @@ mod tests {
         len: usize,
         finished: bool,
         aborted: bool,
+        hasher: Sha256,
     }
 
     impl MemOtaSink {
@@ -1160,6 +1155,7 @@ mod tests {
                 len: 0,
                 finished: false,
                 aborted: false,
+                hasher: Sha256::new(),
             }
         }
     }
@@ -1171,6 +1167,10 @@ mod tests {
 
         fn slot_size(&self) -> u32 {
             self.buf.len() as u32
+        }
+
+        fn ota_hasher(&mut self) -> &mut dyn OtaHasher {
+            &mut self.hasher
         }
 
         async fn begin(&mut self, total_len: u32) -> Result<(), OtaErrorCode> {
@@ -1450,8 +1450,8 @@ mod tests {
             async fn abort(&mut self) {
                 self.inner.abort().await;
             }
-            fn ota_hasher(&mut self) -> Option<&mut dyn OtaHasher> {
-                Some(&mut self.hasher)
+            fn ota_hasher(&mut self) -> &mut dyn OtaHasher {
+                &mut self.hasher
             }
         }
 
@@ -1829,6 +1829,7 @@ mod tests {
             erase_pending: bool,
             next_erase: u32,
             inner: &'a RefCell<TrackingFlash>,
+            hasher: Sha256,
         }
         impl GuardedFakeOtaSink<'_> {
             async fn wait_for_erase(&mut self) -> Result<(), OtaErrorCode> {
@@ -1868,6 +1869,9 @@ mod tests {
             }
             fn slot_size(&self) -> u32 {
                 32
+            }
+            fn ota_hasher(&mut self) -> &mut dyn OtaHasher {
+                &mut self.hasher
             }
             async fn begin(&mut self, _total_len: u32) -> Result<(), OtaErrorCode> {
                 let Some(gen_id) = self.guard.try_acquire(self.owner_tag) else {
@@ -1950,6 +1954,7 @@ mod tests {
             erase_pending: false,
             next_erase: 0,
             inner: &flash,
+            hasher: Sha256::new(),
         };
         let mut thread_sink = GuardedFakeOtaSink {
             tag: "thread",
@@ -1959,6 +1964,7 @@ mod tests {
             erase_pending: false,
             next_erase: 0,
             inner: &flash,
+            hasher: Sha256::new(),
         };
         let mut ble_rx = OtaReceiver::default();
         let mut thread_rx = OtaReceiver::default();
@@ -2191,6 +2197,7 @@ mod tests {
             erase_pending: false,
             next_erase: 0,
             inner: &flash2,
+            hasher: Sha256::new(),
         };
         let mut ble_sink2 = GuardedFakeOtaSink {
             tag: "ble",
@@ -2200,6 +2207,7 @@ mod tests {
             erase_pending: false,
             next_erase: 0,
             inner: &flash2,
+            hasher: Sha256::new(),
         };
         let mut thread_rx2 = OtaReceiver::default();
         let mut ble_rx2 = OtaReceiver::default();
@@ -2590,6 +2598,7 @@ mod kani_proofs {
         fail_write: bool,
         aborts: u8,
         writes: u8,
+        hasher: od_crypto_rust::sha256::Sha256,
     }
 
     impl OtaSink for KaniOtaSink {
@@ -2598,6 +2607,9 @@ mod kani_proofs {
         }
         fn slot_size(&self) -> u32 {
             self.slot_size
+        }
+        fn ota_hasher(&mut self) -> &mut dyn OtaHasher {
+            &mut self.hasher
         }
         async fn begin(&mut self, _total_len: u32) -> Result<(), OtaErrorCode> {
             if self.fail_begin {
@@ -2686,6 +2698,7 @@ mod kani_proofs {
             fail_write: false,
             aborts: 0,
             writes: 0,
+            hasher: od_crypto_rust::sha256::Sha256::new(),
         };
         let mut inflater = KaniNoopInflater;
         let mut stage = [0u8; 8];
@@ -2776,6 +2789,7 @@ mod kani_proofs {
             fail_write,
             aborts: 0,
             writes: 0,
+            hasher: od_crypto_rust::sha256::Sha256::new(),
         };
         let mut inflater = KaniNoopInflater;
         let mut stage = [0u8; 8];
@@ -2996,19 +3010,43 @@ mod loom_tests {
 #[cfg(test)]
 mod build_identity_hash_tests {
     use super::*;
+    use od_crypto_rust::sha256::Sha256;
 
     #[test]
     fn od138_build_identity_hash_is_deterministic_and_unique() {
-        let h1 = build_identity_hash(Some(OtaTarget::Nrf52840), b"od-device-nrf52:0.1.0:abc123");
-        let h2 = build_identity_hash(Some(OtaTarget::Nrf52840), b"od-device-nrf52:0.1.0:abc123");
-        let h3 = build_identity_hash(Some(OtaTarget::Nrf52840), b"od-device-nrf52:0.1.0:def456");
-        let h4 = build_identity_hash(Some(OtaTarget::Esp32C3), b"od-device-nrf52:0.1.0:abc123");
-        let h5 = build_identity_hash_with_header(
+        let mut h = Sha256::new();
+        let h1 = build_identity_hash_with_header_using(
+            &mut h,
+            Some(OtaTarget::Nrf52840),
+            b"od-device-nrf52:0.1.0:abc123",
+            &[],
+        );
+        let h2 = build_identity_hash_with_header_using(
+            &mut h,
+            Some(OtaTarget::Nrf52840),
+            b"od-device-nrf52:0.1.0:abc123",
+            &[],
+        );
+        let h3 = build_identity_hash_with_header_using(
+            &mut h,
+            Some(OtaTarget::Nrf52840),
+            b"od-device-nrf52:0.1.0:def456",
+            &[],
+        );
+        let h4 = build_identity_hash_with_header_using(
+            &mut h,
+            Some(OtaTarget::Esp32C3),
+            b"od-device-nrf52:0.1.0:abc123",
+            &[],
+        );
+        let h5 = build_identity_hash_with_header_using(
+            &mut h,
             Some(OtaTarget::Esp32C3),
             b"od-device-xteink-x4:0.1.0:abc123",
             b"\xE9\x04\x02\x20",
         );
-        let h6 = build_identity_hash_with_header(
+        let h6 = build_identity_hash_with_header_using(
+            &mut h,
             Some(OtaTarget::Esp32C3),
             b"od-device-xteink-x4:0.1.0:abc123",
             b"\xE9\x04\x02\x21",

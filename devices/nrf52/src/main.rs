@@ -609,13 +609,16 @@ async fn main(spawner: Spawner) {
             slot.assume_init_mut()
         }
     };
+    let (crypto, rng) = od_nrf::crypto::init(mpsl, p.RNG, Irqs);
+    #[cfg(not(feature = "ble"))]
+    let _ = rng;
     let flash_region = NrfFlashRegion::new(
         shared_flash,
         core::ptr::addr_of!(_od_storage_start) as u32..core::ptr::addr_of!(_od_storage_end) as u32,
     )
     .ok();
     // Reuse `epd_stage` as boot-only scratch to encode the default EN04 config before panel init.
-    let mut boot_cfg = app::boot_config_async(flash_region, epd_stage).await;
+    let mut boot_cfg = app::boot_config_async(flash_region, epd_stage, crypto).await;
     usb_println!("stage 4: gpio+rail");
     Timer::after_millis(20).await;
     let power_cfg = DevicePowerConfig::from_blob(boot_cfg.current_config());
@@ -950,41 +953,11 @@ async fn main(spawner: Spawner) {
     );
     Timer::after_millis(20).await;
 
-    static RNG_CELL: StaticCell<rng::Rng<'static, embassy_nrf::mode::Async>> = StaticCell::new();
-    let rng = RNG_CELL.init(rng::Rng::new(p.RNG, Irqs));
-
-    // Harvest a hardware TRNG seed for auth challenges before `nrf-sdc` takes `rng`.
-    {
-        let mut auth_seed = [0u8; 32];
-        rng.blocking_fill_bytes(&mut auth_seed);
-        boot_cfg.set_auth_seed(auth_seed);
-    }
-
-    // Bring up MPSL-arbitrated nRF52840 hardware AES-128 ECB and verify parity vs SW AES (`OD-184`).
-    {
-        static HW_AES: StaticCell<od_nrf::crypto::NrfHwAes<'static>> = StaticCell::new();
-        let hw_aes = HW_AES.init(od_nrf::crypto::NrfHwAes::new(mpsl));
-        let ok = od_nrf::crypto::verify_block_cipher128_matches_software(hw_aes);
-        defmt::info!(
-            "crypto: nrf52840 hw-aes (mpsl ecb) vs sw-aes parity {}",
-            if ok { "PASS" } else { "FAIL" }
-        );
-        usb_println!(
-            "crypto: nrf52840 hw-aes (mpsl ecb) vs sw-aes parity {}",
-            if ok { "PASS" } else { "FAIL" }
-        );
-        if ok {
-            boot_cfg.set_hw_aes(hw_aes);
-        }
-    }
-
     #[cfg(feature = "thread")]
     let thread_radio = {
-        let mut ot_seed = [0u8; 32];
-        rng.blocking_fill_bytes(&mut ot_seed);
         let radio_p = nrf_802154::RadioPeripherals::new(p.EGU0, p.TIMER2, p.RTC2);
         let radio = nrf_802154::Radio::new(p.RADIO, radio_p, Irqs, mpsl);
-        (radio, ot_seed)
+        (radio, crypto.domain_seed(0x3C))
     };
 
     #[cfg(feature = "ble")]

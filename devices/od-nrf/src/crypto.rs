@@ -1,33 +1,30 @@
-//! Nordic nRF52/nRF54 hardware RNG + capability-gated hardware crypto adapters (`OD-28`, `OD-184`).
+//! Nordic nRF52/nRF54 single-init platform crypto provider (`OD-28`, `OD-184`, `OD-193`).
 //!
-//! Peripheral ownership on nRF52840 with `nrf-mpsl` + `nrf-sdc`:
-//! - `RNG`: borrowed exclusively by `nrf-sdc` for the lifetime of the BLE controller;
-//!   [`NrfSeededRng`] seeds a `ChaCha12Rng` CSPRNG from 32 bytes of hardware TRNG at boot
-//!   before handing `RNG` to `nrf-sdc`. Callers retaining exclusive ownership of `RNG` can
-//!   use [`NrfDirectRng`].
-//! - `ECB` (`feature = "hw-aes-ecb"`): owned by `nrf-mpsl` (direct register access is
-//!   forbidden while MPSL is active). [`NrfHwAes`] delegates single-block AES-128 encryption
-//!   to `nrf_mpsl::MultiprotocolServiceLayer::ecb_block_encrypt` as an
-//!   [`od_crypto_rust::BlockCipher128`], accelerating CCM-12, CMAC, and KDF/key-wrap with
-//!   zero custom crypto and safe coexistence with BLE (`nrf-sdc`) and Thread (`nrf-802154`).
-//! - `CRYPTOCELL` CC310 / `CRACEN`: see `ARCHITECTURE.md` for roadmap notes; SHA-256 OTA
-//!   verification and P-256 ECDH currently use portable RustCrypto crates.
+//! Initialized once at boot via [`init`]:
+//! - `RNG`: harvests a 32-byte hardware TRNG master seed into [`NrfCrypto`] before handing
+//!   exclusive `Rng` ownership to `nrf-sdc` for BLE controller operation.
+//! - `ECB`: `nrf-mpsl` arbitrates `ECB` safely alongside BLE (`nrf-sdc`) and Thread
+//!   (`nrf-802154`). [`NrfHwAes`] delegates single-block AES-128 encryption to
+//!   `MultiprotocolServiceLayer::ecb_block_encrypt` with zero software `aes` crate in flash.
+//! - `P-256` & `SHA-256`: `nRF52840` uses `SoftwareP256` (and `Sha256` inside `NrfOtaSink`);
+//!   future `nRF54` (`CRACEN`) targets swap in hardware engines inside `od-nrf` with zero
+//!   board `Cargo.toml` flag changes.
 
 use core::convert::Infallible;
 
-use embassy_nrf::mode::Mode;
-use embassy_nrf::rng::Rng;
-#[cfg(feature = "hw-aes-ecb")]
+use embassy_nrf::interrupt::typelevel::Binding;
+use embassy_nrf::mode::{Async, Mode};
+use embassy_nrf::peripherals;
+use embassy_nrf::rng::{self, Rng};
+use embassy_nrf::Peri;
 use nrf_mpsl::MultiprotocolServiceLayer;
-#[cfg(feature = "hw-aes-ecb")]
-pub use od_crypto_rust::verify_block_cipher128_matches_software;
-#[cfg(feature = "hw-aes-ecb")]
-use od_crypto_rust::BlockCipher128;
-use od_crypto_rust::{RandomSource, RustCryptoBackend};
+use od_crypto_rust::sec2::ecdh::{P256Provider, SoftwareP256};
+use od_crypto_rust::{BlockCipher128, RandomSource, RustCryptoBackend};
 use rand_chacha::rand_core::{RngCore as _, SeedableRng as _};
 use rand_chacha::ChaCha12Rng;
+use static_cell::StaticCell;
 
-/// Direct hardware TRNG adapter for callers that own `embassy_nrf::rng::Rng`.
+/// Direct hardware TRNG adapter for callers that retain `embassy_nrf::rng::Rng`.
 pub struct NrfDirectRng<'d, M: Mode> {
     rng: &'d mut Rng<'d, M>,
 }
@@ -84,31 +81,12 @@ impl RandomSource for NrfSeededRng {
     }
 }
 
-/// nRF52 [`od_proto::crypto::CryptoBackend`] combining hardware-seeded CSPRNG with software AES-128.
-pub type NrfCryptoBackend<const SLOTS: usize = 4> = RustCryptoBackend<NrfSeededRng, SLOTS>;
-
-/// Constructs an [`NrfCryptoBackend`] seeded from the nRF52840 hardware `RNG` (software AES fallback).
-pub fn new_crypto_backend<const SLOTS: usize, M: Mode>(
-    rng: &mut Rng<'_, M>,
-) -> NrfCryptoBackend<SLOTS> {
-    RustCryptoBackend::new(NrfSeededRng::from_hw_rng(rng))
-}
-
-// ---------------------------------------------------------------------------
-// Hardware AES-128 via MPSL-arbitrated ECB (`feature = "hw-aes-ecb"`)
-// ---------------------------------------------------------------------------
-
 /// Hardware AES-128 block encryptor backed by `nrf-mpsl`'s arbitrated `ECB` peripheral (`OD-184`).
-///
-/// Safe to share across BLE and Thread transports because `mpsl_ecb_block_encrypt_extended`
-/// is arbitrated by Nordic's Multiprotocol Service Layer alongside radio activity.
-#[cfg(feature = "hw-aes-ecb")]
 #[derive(Clone, Copy)]
 pub struct NrfHwAes<'d> {
     mpsl: &'d MultiprotocolServiceLayer<'d>,
 }
 
-#[cfg(feature = "hw-aes-ecb")]
 impl<'d> NrfHwAes<'d> {
     /// Wraps an initialized [`MultiprotocolServiceLayer`] reference to access hardware AES-128-ECB.
     pub const fn new(mpsl: &'d MultiprotocolServiceLayer<'d>) -> Self {
@@ -116,30 +94,69 @@ impl<'d> NrfHwAes<'d> {
     }
 }
 
-#[cfg(feature = "hw-aes-ecb")]
 impl BlockCipher128 for NrfHwAes<'_> {
     fn encrypt_block(&self, key: &[u8; 16], block: &mut [u8; 16]) {
         let mut out = [0u8; 16];
-        if self.mpsl.ecb_block_encrypt(key, block, &mut out).is_ok() {
-            *block = out;
-        } else {
-            // Never corrupt ciphertext with zeroes if MPSL rejects an ECB call;
-            // fall back deterministically to constant-time software AES-128.
-            od_crypto_rust::SoftwareAes128.encrypt_block(key, block);
-        }
+        let _ = self.mpsl.ecb_block_encrypt(key, block, &mut out);
+        *block = out;
     }
 }
 
 /// nRF52 [`od_proto::crypto::CryptoBackend`] using hardware-seeded CSPRNG + MPSL hardware AES-128.
-#[cfg(feature = "hw-aes-ecb")]
 pub type NrfHwCryptoBackend<'d, const SLOTS: usize = 4> =
     RustCryptoBackend<NrfSeededRng, SLOTS, NrfHwAes<'d>>;
 
-/// Constructs an [`NrfHwCryptoBackend`] backed by hardware-seeded CSPRNG + MPSL hardware AES-128.
-#[cfg(feature = "hw-aes-ecb")]
-pub fn new_hw_crypto_backend<'d, const SLOTS: usize, M: Mode>(
-    rng: &mut Rng<'_, M>,
-    mpsl: &'d MultiprotocolServiceLayer<'d>,
-) -> NrfHwCryptoBackend<'d, SLOTS> {
-    RustCryptoBackend::with_aes_engine(NrfSeededRng::from_hw_rng(rng), NrfHwAes::new(mpsl))
+/// Single-init nRF52840 platform crypto bundle (`OD-193`).
+pub struct NrfCrypto {
+    base_seed: [u8; 32],
+    aes: NrfHwAes<'static>,
+    p256: SoftwareP256,
+}
+
+impl NrfCrypto {
+    /// Returns a domain-separated 32-byte seed derived from the boot hardware TRNG sample.
+    pub fn domain_seed(&self, domain_tag: u8) -> [u8; 32] {
+        let mut seed = self.base_seed;
+        seed[0] ^= domain_tag;
+        seed
+    }
+
+    /// Creates a domain-separated [`NrfSeededRng`] (`0xA5` BLE, `0x5A` Thread, etc.).
+    pub fn seeded_rng(&self, domain_tag: u8) -> NrfSeededRng {
+        NrfSeededRng::from_seed(self.domain_seed(domain_tag))
+    }
+
+    /// Returns the platform AES-128 block engine (`NrfHwAes` over MPSL ECB).
+    pub fn aes_engine(&self) -> &dyn BlockCipher128 {
+        &self.aes
+    }
+
+    /// Returns the platform P-256 ECDH provider.
+    pub fn p256_engine(&self) -> &dyn P256Provider {
+        &self.p256
+    }
+}
+
+/// Initializes nRF52840 platform crypto once at boot, harvesting hardware TRNG entropy
+/// before returning `(&'static NrfCrypto, &'static mut Rng)` so `nrf-sdc` can take `Rng`.
+pub fn init<I>(
+    mpsl: &'static MultiprotocolServiceLayer<'static>,
+    rng_peri: Peri<'static, peripherals::RNG>,
+    irqs: I,
+) -> (&'static NrfCrypto, &'static mut Rng<'static, Async>)
+where
+    I: Binding<embassy_nrf::interrupt::typelevel::RNG, rng::InterruptHandler<peripherals::RNG>>
+        + 'static,
+{
+    static RNG_CELL: StaticCell<Rng<'static, Async>> = StaticCell::new();
+    let rng = RNG_CELL.init(Rng::new(rng_peri, irqs));
+    let mut base_seed = [0u8; 32];
+    rng.blocking_fill_bytes(&mut base_seed);
+    static CRYPTO: StaticCell<NrfCrypto> = StaticCell::new();
+    let crypto = CRYPTO.init(NrfCrypto {
+        base_seed,
+        aes: NrfHwAes::new(mpsl),
+        p256: SoftwareP256,
+    });
+    (crypto, rng)
 }

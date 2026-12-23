@@ -11,7 +11,9 @@ use od_proto::crypto::CRYPTO_KEY_LEN;
 use zeroize::Zeroize;
 
 use crate::sec2::aes128_cmac_with_engine;
-use crate::{BlockCipher128, SoftwareAes128};
+use crate::BlockCipher128;
+#[cfg(feature = "sw-aes")]
+use crate::SoftwareAes128;
 
 /// Default firmware placeholder device ID used by v1 `0x0050` auth.
 pub const V1_DEFAULT_DEVICE_ID: [u8; 4] = [0x00, 0x00, 0x00, 0x01];
@@ -32,6 +34,7 @@ pub fn aes128_ecb_block_with_engine<A: BlockCipher128 + ?Sized>(
 
 /// Encrypts a single 16-byte block with AES-128-ECB (v1 KDF finalization step only)
 /// using [`SoftwareAes128`].
+#[cfg(feature = "sw-aes")]
 pub fn aes128_ecb_block(key: &[u8; CRYPTO_KEY_LEN], block: &[u8; 16]) -> [u8; 16] {
     aes128_ecb_block_with_engine(&SoftwareAes128, key, block)
 }
@@ -75,6 +78,7 @@ pub fn derive_session_key_with_engine<A: BlockCipher128 + ?Sized>(
 }
 
 /// Derives the per-session AES-128 key for v1 `0x0050` auth using [`SoftwareAes128`].
+#[cfg(feature = "sw-aes")]
 pub fn derive_session_key(
     master_key: &[u8; CRYPTO_KEY_LEN],
     client_nonce: &[u8; 16],
@@ -108,6 +112,7 @@ pub fn derive_session_id_with_engine<A: BlockCipher128 + ?Sized>(
 }
 
 /// Derives the 8-byte v1 session ID using [`SoftwareAes128`].
+#[cfg(feature = "sw-aes")]
 pub fn derive_session_id(
     session_key: &[u8; CRYPTO_KEY_LEN],
     client_nonce: &[u8; 16],
@@ -133,6 +138,7 @@ pub fn challenge_response_with_engine<A: BlockCipher128 + ?Sized>(
 }
 
 /// Computes the client challenge response for v1 `0x0050` step 2 using [`SoftwareAes128`].
+#[cfg(feature = "sw-aes")]
 pub fn challenge_response(
     master_key: &[u8; CRYPTO_KEY_LEN],
     server_nonce: &[u8; 16],
@@ -161,6 +167,7 @@ pub fn server_proof_with_engine<A: BlockCipher128 + ?Sized>(
 }
 
 /// Computes the device mutual-auth proof for v1 `0x0050` step 2 using [`SoftwareAes128`].
+#[cfg(feature = "sw-aes")]
 pub fn server_proof(
     session_key: &[u8; CRYPTO_KEY_LEN],
     server_nonce: &[u8; 16],

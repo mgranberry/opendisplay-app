@@ -84,6 +84,12 @@ impl od_device::control::BoardCrypto for LockedControl<'_> {
         }
         true
     }
+    fn aes_engine(&self) -> &dyn od_device::control::BlockCipher128 {
+        &od_crypto_rust::SoftwareAes128
+    }
+    fn p256_engine(&self) -> &dyn od_device::control::P256Provider {
+        &od_crypto_rust::sec2::ecdh::SoftwareP256
+    }
 }
 
 impl DeviceControl for LockedControl<'_> {
@@ -232,7 +238,14 @@ fn tcp_auth_missing_rng_fails_closed_with_error_status() {
         display: DisplayConfiguration,
         config: &'a [u8],
     }
-    impl od_device::control::BoardCrypto for NoRngControl<'_> {}
+    impl od_device::control::BoardCrypto for NoRngControl<'_> {
+        fn aes_engine(&self) -> &dyn od_device::control::BlockCipher128 {
+            &od_crypto_rust::SoftwareAes128
+        }
+        fn p256_engine(&self) -> &dyn od_device::control::P256Provider {
+            &od_crypto_rust::sec2::ecdh::SoftwareP256
+        }
+    }
     impl DeviceControl for NoRngControl<'_> {
         type Crypto = Self;
         fn board_crypto(&self) -> &Self::Crypto {

@@ -248,6 +248,7 @@ pub(crate) async fn seal_and_notify_or_teardown<
 
 /// Best-effort sealed notification used only when a durable reboot obligation
 /// (e.g. `OtaAction::RebootAfterReply`) must proceed even if final reply delivery fails.
+#[cfg(feature = "ota-rodie")]
 #[inline(never)]
 pub(crate) async fn seal_and_notify_best_effort<P: ConfigPersistence>(
     command: &Characteristic<heapless::Vec<u8, CHARACTERISTIC_CAPACITY>>,
@@ -361,7 +362,7 @@ pub(crate) async fn stream_config_read<const FRAME: usize, S: DisplaySink, P: Co
 
 #[cfg(test)]
 mod tests {
-    use od_device::control::SoftwareAes128;
+    use od_crypto_rust::SoftwareAes128;
     use od_device::security::{ConnectionSecurity, DeviceSecurityConfig, ReplyProtection};
 
     #[test]

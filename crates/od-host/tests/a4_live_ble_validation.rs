@@ -418,7 +418,7 @@ fn a4_live_ble_locked_board_validation() {
             let mut empty = [];
             let mut tag = [0u8; od_proto::crypto::CRYPTO_TAG_LEN];
             od_crypto_rust::ccm_seal_in_place(
-                &od_device::control::SoftwareAes128,
+                &od_crypto_rust::SoftwareAes128,
                 &cli_auth.session_keys.k_h2d,
                 &od_proto::crypto::sec2_nonce(false, ctr),
                 &[wire::OD_SEC2_VERSION as u8, 0x00, cmd_lo],

@@ -8,6 +8,21 @@ pub const CRYPTO_TAG_LEN: usize = crate::generated::wire_constants::ENCRYPTION_T
 pub const CRYPTO_NONCE_LEN: usize = 13;
 /// Symmetric key length in bytes.
 pub const CRYPTO_KEY_LEN: usize = 16;
+/// FIPS 180-4 SHA-256 digest length in bytes.
+pub const SHA256_LEN: usize = 32;
+
+/// Object-safe streaming SHA-256 engine trait for software or hardware digesting.
+pub trait Sha256Hasher {
+    /// Resets the hasher to the initial FIPS 180-4 state for a new stream.
+    fn reset(&mut self);
+
+    /// Absorbs `data` into the running SHA-256 digest.
+    fn update(&mut self, data: &[u8]);
+
+    /// Completes the SHA-256 digest, returns the 32-byte output, and resets internal state
+    /// for subsequent streams.
+    fn finalize(&mut self) -> [u8; SHA256_LEN];
+}
 
 /// Caller-owned key slot selector.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

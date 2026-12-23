@@ -40,6 +40,12 @@ impl od_device::control::BoardCrypto for FakePersistentControl {
     fn fill_auth_random(&mut self, dest: &mut [u8]) -> bool {
         self.rng.fill_random(dest).is_ok()
     }
+    fn aes_engine(&self) -> &dyn od_device::control::BlockCipher128 {
+        &od_crypto_rust::SoftwareAes128
+    }
+    fn p256_engine(&self) -> &dyn od_device::control::P256Provider {
+        &od_crypto_rust::sec2::ecdh::SoftwareP256
+    }
     fn sec2_claim_mode(&self) -> bool {
         self.claim_mode
     }
@@ -151,7 +157,7 @@ fn live_p256_sec2_claim_commits_reloads_and_mutual_auths_with_matching_keys() {
         claim_mode: true,
     };
     let mut scratch = [0xA5u8; 512];
-    let mut dev = LiveSec2Session::new(uid, dflags, timeout_s, None, frag_max);
+    let mut dev = LiveSec2Session::new_unclaimed(uid, dflags, timeout_s, frag_max);
     dev.set_claim_mode(true);
 
     // A13: when busy_for_commit is true (active upload/OTA/config write), claim is rejected
@@ -239,7 +245,7 @@ fn live_p256_sec2_claim_commits_reloads_and_mutual_auths_with_matching_keys() {
 
     // Retry with working store succeeds and commits cleanly.
     control.fail_commit = false;
-    let mut dev = LiveSec2Session::new(uid, dflags, timeout_s, None, frag_max);
+    let mut dev = LiveSec2Session::new_unclaimed(uid, dflags, timeout_s, frag_max);
     dev.set_claim_mode(true);
     let cli_kp = EphemeralKeyPair::generate(&mut cli_rng).unwrap();
     let cli_qc = cli_kp.public_xy();
@@ -313,7 +319,8 @@ fn live_p256_sec2_claim_commits_reloads_and_mutual_auths_with_matching_keys() {
     assert!(dev.session_keys().is_none());
 
     // Reload fresh LiveSec2Session from persisted store and run live P-256 0x0056 AUTH.
-    let mut dev_after = LiveSec2Session::new(
+    let mut dev_after = LiveSec2Session::new_with_engine(
+        &od_crypto_rust::SoftwareAes128,
         uid,
         dflags,
         sec.session_timeout_seconds(),
@@ -370,7 +377,7 @@ fn live_p256_sec2_claim_commits_reloads_and_mutual_auths_with_matching_keys() {
 
     // Post-handshake SEC2 sealed application record (SECTION 10):
     // Seal H->D CMD_DIRECT_WRITE_START, open on device, seal D->H ACK, open with od_proto::crypto::open_sec2_record.
-    let aes = od_device::control::SoftwareAes128;
+    let aes = od_crypto_rust::SoftwareAes128;
     let h2d_ctr = 1u32;
     let mut h2d_frame = Vec::new();
     h2d_frame.extend_from_slice(&(wire::CMD_DIRECT_WRITE_START as u16).to_be_bytes());
@@ -519,7 +526,7 @@ fn serve_tcp_connection_completes_sec2_auth_and_sealed_application_command_via_b
     impl od_device::control::BlockCipher128 for CountingAes {
         fn encrypt_block(&self, key: &[u8; 16], block: &mut [u8; 16]) {
             self.0.set(self.0.get() + 1);
-            od_device::control::SoftwareAes128.encrypt_block(key, block);
+            od_crypto_rust::SoftwareAes128.encrypt_block(key, block);
         }
     }
 
@@ -536,6 +543,9 @@ fn serve_tcp_connection_completes_sec2_auth_and_sealed_application_command_via_b
         }
         fn aes_engine(&self) -> &dyn od_device::control::BlockCipher128 {
             &self.aes
+        }
+        fn p256_engine(&self) -> &dyn od_device::control::P256Provider {
+            &od_crypto_rust::sec2::ecdh::SoftwareP256
         }
         fn sec2_uid(&self) -> [u8; 8] {
             self.uid
@@ -737,7 +747,7 @@ fn serve_tcp_connection_completes_sec2_auth_and_sealed_application_command_via_b
     let mut empty_ct = [];
     let mut tag = [0u8; od_proto::crypto::CRYPTO_TAG_LEN];
     od_crypto_rust::ccm_seal_in_place(
-        &od_device::control::SoftwareAes128,
+        &od_crypto_rust::SoftwareAes128,
         &cli_auth.session_keys.k_h2d,
         &od_proto::crypto::sec2_nonce(false, 1),
         &[
@@ -831,7 +841,7 @@ fn udp_session_completes_sec2_auth_multi_chunk_config_read_and_upload_via_board_
     impl od_device::control::BlockCipher128 for CountingAes {
         fn encrypt_block(&self, key: &[u8; 16], block: &mut [u8; 16]) {
             self.0.set(self.0.get() + 1);
-            od_device::control::SoftwareAes128.encrypt_block(key, block);
+            od_crypto_rust::SoftwareAes128.encrypt_block(key, block);
         }
     }
 
@@ -848,6 +858,9 @@ fn udp_session_completes_sec2_auth_multi_chunk_config_read_and_upload_via_board_
         }
         fn aes_engine(&self) -> &dyn od_device::control::BlockCipher128 {
             &self.aes
+        }
+        fn p256_engine(&self) -> &dyn od_device::control::P256Provider {
+            &od_crypto_rust::sec2::ecdh::SoftwareP256
         }
         fn sec2_uid(&self) -> [u8; 8] {
             self.uid
@@ -1163,7 +1176,7 @@ fn udp_session_completes_sec2_auth_multi_chunk_config_read_and_upload_via_board_
         let mut empty = [];
         let mut tag = [0u8; od_proto::crypto::CRYPTO_TAG_LEN];
         od_crypto_rust::ccm_seal_in_place(
-            &od_device::control::SoftwareAes128,
+            &od_crypto_rust::SoftwareAes128,
             &cli_auth.session_keys.k_h2d,
             &od_proto::crypto::sec2_nonce(false, ctr),
             &[wire::OD_SEC2_VERSION as u8, 0x00, cmd_lo],
@@ -1343,6 +1356,12 @@ fn a14_a15_claim_window_lifecycle_and_non_zero_uid_agreement() {
     impl od_device::control::BoardCrypto for ClaimWindowControl {
         fn fill_auth_random(&mut self, dest: &mut [u8]) -> bool {
             self.rng.fill_random(dest).is_ok()
+        }
+        fn aes_engine(&self) -> &dyn od_device::control::BlockCipher128 {
+            &od_crypto_rust::SoftwareAes128
+        }
+        fn p256_engine(&self) -> &dyn od_device::control::P256Provider {
+            &od_crypto_rust::sec2::ecdh::SoftwareP256
         }
         fn sec2_uid(&self) -> [u8; 8] {
             self.uid
@@ -2369,7 +2388,7 @@ fn a4_live_tcp_locked_board_validation() {
         let mut empty = [];
         let mut tag = [0u8; od_proto::crypto::CRYPTO_TAG_LEN];
         od_crypto_rust::ccm_seal_in_place(
-            &od_device::control::SoftwareAes128,
+            &od_crypto_rust::SoftwareAes128,
             &cli_auth.session_keys.k_h2d,
             &od_proto::crypto::sec2_nonce(false, ctr),
             &[wire::OD_SEC2_VERSION as u8, 0x00, cmd_lo],

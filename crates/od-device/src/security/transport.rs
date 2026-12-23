@@ -304,6 +304,12 @@ mod tests {
             cfg: [u8; 16],
         }
         impl BoardCrypto for BusyOtaControl {
+            fn aes_engine(&self) -> &dyn crate::control::BlockCipher128 {
+                crate::control::NoopBoardCrypto.aes_engine()
+            }
+            fn p256_engine(&self) -> &dyn crate::control::P256Provider {
+                crate::control::NoopBoardCrypto.p256_engine()
+            }
             fn sec2_claim_window_s(&self) -> u16 {
                 if self.claim_open {
                     60
@@ -348,7 +354,8 @@ mod tests {
             }
         }
 
-        let mut sec2 = super::super::sec2_live::LiveSec2Session::new([0x11; 8], 0, 30, None, 100);
+        let mut sec2 =
+            super::super::sec2_live::LiveSec2Session::new_unclaimed([0x11; 8], 0, 30, 100);
         let mut ctrl = BusyOtaControl {
             claim_open: true,
             commit_calls: 0,

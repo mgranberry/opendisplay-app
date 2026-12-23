@@ -1501,8 +1501,9 @@ fn compressed_ota_crossing_4k_stage_interrupted_then_display_upload_then_fresh_o
     use core::future::Future;
     use core::pin::pin;
     use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+    use od_crypto_rust::sha256::Sha256;
     use od_device::ota::{OtaAction, OtaReceiver, OtaSink};
-    use od_ota::sha256::Sha256;
+    use od_ota::sha256::OtaHasher;
     use od_ota::wire::{
         decode_reply, encode_abort, encode_data, encode_finish, encode_start, OtaErrorCode,
         OtaReply, OtaStartRequest, OtaTarget, OTA_FLAG_ZLIB,
@@ -1564,6 +1565,7 @@ fn compressed_ota_crossing_4k_stage_interrupted_then_display_upload_then_fresh_o
         flushes: usize,
         finished: bool,
         aborted: bool,
+        hasher: Sha256,
     }
     impl PagedMemOtaSink {
         fn new() -> Self {
@@ -1575,6 +1577,7 @@ fn compressed_ota_crossing_4k_stage_interrupted_then_display_upload_then_fresh_o
                 flushes: 0,
                 finished: false,
                 aborted: false,
+                hasher: Sha256::new(),
             }
         }
         fn flush_page(&mut self, stage: &mut [u8]) -> Result<(), OtaErrorCode> {
@@ -1598,6 +1601,9 @@ fn compressed_ota_crossing_4k_stage_interrupted_then_display_upload_then_fresh_o
         }
         fn slot_size(&self) -> u32 {
             self.flash.len() as u32
+        }
+        fn ota_hasher(&mut self) -> &mut dyn OtaHasher {
+            &mut self.hasher
         }
         async fn begin(&mut self, total_len: u32) -> Result<(), OtaErrorCode> {
             self.total_len = total_len as usize;

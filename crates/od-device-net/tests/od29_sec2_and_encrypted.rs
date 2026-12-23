@@ -65,7 +65,7 @@ struct CountingAes(std::rc::Rc<core::cell::Cell<usize>>);
 impl od_device::control::BlockCipher128 for CountingAes {
     fn encrypt_block(&self, key: &[u8; 16], block: &mut [u8; 16]) {
         self.0.set(self.0.get() + 1);
-        od_device::control::SoftwareAes128.encrypt_block(key, block);
+        od_crypto_rust::SoftwareAes128.encrypt_block(key, block);
     }
 }
 
@@ -85,6 +85,9 @@ impl od_device::control::BoardCrypto for TestLockedControl<'_> {
     }
     fn aes_engine(&self) -> &dyn od_device::control::BlockCipher128 {
         &self.aes
+    }
+    fn p256_engine(&self) -> &dyn od_device::control::P256Provider {
+        &od_crypto_rust::sec2::ecdh::SoftwareP256
     }
 }
 impl DeviceControl for TestLockedControl<'_> {
@@ -327,7 +330,7 @@ fn sec2_claim_commits_security_config_restarts_and_reopens_with_mutual_auth() {
     let mut cli_backend: RustCryptoBackend<SeqRng, 4> = RustCryptoBackend::new(SeqRng(2));
 
     // 1. Fragmented 0x0055 CLAIM handshake through Sec2SessionDispatcher.
-    let mut dev = Sec2SessionDispatcher::new(uid, dflags, timeout_s, None, frag_max);
+    let mut dev = Sec2SessionDispatcher::new_unclaimed(uid, dflags, timeout_s, frag_max);
     dev.set_claim_mode(true);
     let mut cli = Sec2ClaimClient::new(uid, qc, nc);
 
@@ -494,7 +497,14 @@ fn sec2_claim_commits_security_config_restarts_and_reopens_with_mutual_auth() {
         fail_commit: bool,
         commits: usize,
     }
-    impl od_device::control::BoardCrypto for PersistentFakeControl {}
+    impl od_device::control::BoardCrypto for PersistentFakeControl {
+        fn aes_engine(&self) -> &dyn od_device::control::BlockCipher128 {
+            &od_crypto_rust::SoftwareAes128
+        }
+        fn p256_engine(&self) -> &dyn od_device::control::P256Provider {
+            &od_crypto_rust::sec2::ecdh::SoftwareP256
+        }
+    }
     impl DeviceControl for PersistentFakeControl {
         type Crypto = Self;
         fn board_crypto(&self) -> &Self::Crypto {
@@ -583,7 +593,8 @@ fn sec2_claim_commits_security_config_restarts_and_reopens_with_mutual_auth() {
     assert_eq!(parsed_sec.session_timeout_seconds(), timeout_s);
 
     // 3. Reopen after restart with a fresh Sec2SessionDispatcher loaded from durable store.
-    let mut dev_after = Sec2SessionDispatcher::new(
+    let mut dev_after = Sec2SessionDispatcher::new_with_engine(
+        &od_crypto_rust::SoftwareAes128,
         uid,
         dflags,
         reloaded_sec.session_timeout_seconds(),

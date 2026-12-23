@@ -22,9 +22,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 
 use embedded_io_async::{ErrorType, Read, Write};
+use od_crypto_rust::SoftwareAes128;
 use od_device::control::{
     BlockCipher128, BoardCrypto, ControlCommitError, DeviceControl, DeviceIdentConfig,
-    SoftwareAes128,
 };
 use od_device::ota::NoopOtaSink;
 use od_device::security::DeviceSecurityConfig;
@@ -127,6 +127,10 @@ impl BoardCrypto for LiveTestControl {
 
     fn aes_engine(&self) -> &dyn BlockCipher128 {
         &SoftwareAes128
+    }
+
+    fn p256_engine(&self) -> &dyn od_device::control::P256Provider {
+        &od_crypto_rust::sec2::ecdh::SoftwareP256
     }
 
     fn sec2_uid(&self) -> [u8; 8] {

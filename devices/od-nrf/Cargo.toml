@@ -6,18 +6,18 @@ publish = false
 
 [features]
 default = ["nrf52840"]
-crypto-ecdh = ["od-crypto-rust/ecdh"]
-# Hardware crypto capability gates (OD-184):
-# - hw-aes-ecb: nRF52840 hardware AES-128-ECB via `nrf_mpsl::MultiprotocolServiceLayer::ecb_block_encrypt`
-# (Future CC310 / nRF54 CRACEN roadmap notes live in ARCHITECTURE.md.)
-hw-aes-ecb = []
 ota = ["dep:embassy-boot", "dep:od-ota"]
+# Chip feature selects exact silicon crypto capabilities automatically (`OD-193`):
+# nRF52840 uses HW TRNG + MPSL HW AES-128-ECB (zero software `aes` crate in flash),
+# plus RustCrypto SHA-256 and P-256 until nRF54 `CRACEN`.
 nrf52840 = [
     "embassy-nrf/nrf52840",
     "embassy-nrf/time-driver-rtc1",
     "embassy-nrf/gpiote",
     "nrf-mpsl/nrf52840",
     "nrf-sdc/nrf52840",
+    "od-crypto-rust/sw-sha256",
+    "od-crypto-rust/sw-p256",
 ]
 
 [dependencies]
@@ -30,8 +30,9 @@ embedded-storage = "0.3"
 embedded-storage-async = "0.4"
 nrf-mpsl = { version = "=0.4.0", default-features = false }
 nrf-sdc = { version = "=0.4.0", default-features = false, features = ["peripheral"] }
-od-crypto-rust = { path = "../../crates/od-crypto-rust" }
-od-device = { path = "../../crates/od-device", features = ["epd"] }
-od-device-ble = { path = "../../crates/od-device-ble" }
+od-crypto-rust = { path = "../../crates/od-crypto-rust", default-features = false }
+od-device = { path = "../../crates/od-device", default-features = false, features = ["epd"] }
+od-device-ble = { path = "../../crates/od-device-ble", default-features = false }
 od-ota = { path = "../../crates/od-ota", default-features = false, optional = true }
 rand_chacha = { version = "0.3", default-features = false }
+static_cell = "2"

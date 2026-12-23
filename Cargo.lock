@@ -1482,12 +1482,14 @@ version = "0.1.0"
 dependencies = [
  "aes",
  "ccm",
+ "cipher",
  "cmac",
  "od-proto",
  "p256",
  "rand_core",
  "serde",
  "serde_json",
+ "sha2",
  "subtle",
  "zeroize",
 ]
@@ -1578,7 +1580,6 @@ name = "od-ota"
 version = "0.1.0"
 dependencies = [
  "od-proto",
- "sha2",
 ]
 
 [[package]]

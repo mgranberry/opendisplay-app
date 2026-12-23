@@ -493,6 +493,72 @@ fn ecdh_rejects_bad_points_and_ephemeral_keypair_agrees() {
     assert_eq!(z_ab, z_ba);
 }
 
+#[cfg(feature = "sw-p256")]
+#[test]
+fn od193_provider_ephemeral_keypair_routes_through_p256_provider_and_scrubs_candidate() {
+    use core::cell::Cell;
+    use od_crypto_rust::sec2::ecdh::{
+        EcdhError, P256Provider, ProviderEphemeralKeyPair, SoftwareP256,
+    };
+
+    struct CountingP256 {
+        pubs: Cell<usize>,
+        agrees: Cell<usize>,
+    }
+
+    impl P256Provider for CountingP256 {
+        fn is_valid_point(&self, pub_xy: &[u8; 64]) -> bool {
+            SoftwareP256.is_valid_point(pub_xy)
+        }
+        fn public_from_scalar(&self, scalar: &[u8; 32]) -> Result<[u8; 64], EcdhError> {
+            self.pubs.set(self.pubs.get() + 1);
+            SoftwareP256.public_from_scalar(scalar)
+        }
+        fn agree_with_scalar(
+            &self,
+            scalar: &[u8; 32],
+            peer_xy: &[u8; 64],
+        ) -> Result<[u8; 32], EcdhError> {
+            self.agrees.set(self.agrees.get() + 1);
+            SoftwareP256.agree_with_scalar(scalar, peer_xy)
+        }
+    }
+
+    let provider = CountingP256 {
+        pubs: Cell::new(0),
+        agrees: Cell::new(0),
+    };
+
+    // Zero scalar candidate must be rejected with InvalidScalar and scrubbed in place.
+    let mut bad_candidate = [0u8; 32];
+    assert_eq!(
+        ProviderEphemeralKeyPair::from_scalar_candidate(&mut bad_candidate, &provider).unwrap_err(),
+        EcdhError::InvalidScalar
+    );
+    assert_eq!(provider.pubs.get(), 1);
+
+    // Valid scalar candidate must be scrubbed from caller stack while agreeing identically.
+    let mut cand_a = [0x42u8; 32];
+    let kp_a = ProviderEphemeralKeyPair::from_scalar_candidate(&mut cand_a, &provider).unwrap();
+    assert_eq!(
+        cand_a, [0u8; 32],
+        "caller candidate buffer must be scrubbed"
+    );
+
+    let mut rng = StubRng {
+        next: 19,
+        fail: false,
+    };
+    let kp_b = ProviderEphemeralKeyPair::generate(&provider, &mut rng).unwrap();
+    let pub_a = kp_a.public_xy();
+    let pub_b = kp_b.public_xy();
+    let z_ab = kp_a.agree(&provider, &pub_b).unwrap();
+    let z_ba = kp_b.agree(&provider, &pub_a).unwrap();
+    assert_eq!(z_ab, z_ba);
+    assert_eq!(provider.pubs.get(), 3);
+    assert_eq!(provider.agrees.get(), 2);
+}
+
 #[test]
 fn kdf_and_key_wrap_route_through_custom_block_cipher128() {
     use core::cell::Cell;

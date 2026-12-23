@@ -452,8 +452,7 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
         let Some((ble_sink, mut thread_sink)) = sink_pool.try_split() else {
             od_nrf::power::reboot();
         };
-        let ble_auth_rng = persistence.hooks.crypto.auth_rng.take();
-        let hw_aes = persistence.hooks.crypto.hw_aes;
+        let crypto = persistence.hooks.crypto.crypto;
         let persistence_mutex = embassy_sync::mutex::Mutex::<
             embassy_sync::blocking_mutex::raw::NoopRawMutex,
             _,
@@ -464,10 +463,7 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
             NrfBleHooks {
                 active_config: active_blob,
                 has_wake_source,
-                crypto: NrfBoardCrypto {
-                    auth_rng: ble_auth_rng,
-                    hw_aes,
-                },
+                crypto: NrfBoardCrypto::new(crypto, 0xA5),
             },
         );
         let ble_fut = od_device_ble::run_with_device_and_ota::<FRAME_CAPACITY, _, _, _, _>(
@@ -488,17 +484,12 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
             Some((radio, seed, tcfg, thread_device))
         });
         if let Some((radio, seed, tcfg, thread_device)) = thread_start {
-            let mut auth_seed = seed;
-            auth_seed[0] ^= 0x5A;
             let mut thread_control = NrfThreadControl {
                 mutex: &persistence_mutex,
                 hooks: NrfBleHooks {
                     active_config: active_blob,
                     has_wake_source,
-                    crypto: NrfBoardCrypto {
-                        auth_rng: Some(od_nrf::crypto::NrfSeededRng::from_seed(auth_seed)),
-                        hw_aes,
-                    },
+                    crypto: NrfBoardCrypto::new(crypto, 0x5A),
                 },
                 ident: od_device::control::DeviceIdentConfig {
                     display: app_cfg.display,
@@ -654,23 +645,18 @@ pub async fn run_thread_only<'d, SPI, DC, RST, BUSY, PWR, P>(
     }
 
     let has_wake_source = persistence.hooks.has_wake_source;
-    let hw_aes = persistence.hooks.crypto.hw_aes;
+    let crypto = persistence.hooks.crypto.crypto;
     let ready_flag = core::sync::atomic::AtomicBool::new(false);
     let persistence_mutex = embassy_sync::mutex::Mutex::<
         embassy_sync::blocking_mutex::raw::NoopRawMutex,
         _,
     >::new(persistence);
-    let mut auth_seed = thread_radio.1;
-    auth_seed[0] ^= 0x5A;
     let mut control = NrfThreadControl {
         mutex: &persistence_mutex,
         hooks: NrfBleHooks {
             active_config: active_blob,
             has_wake_source,
-            crypto: NrfBoardCrypto {
-                auth_rng: Some(od_nrf::crypto::NrfSeededRng::from_seed(auth_seed)),
-                hw_aes,
-            },
+            crypto: NrfBoardCrypto::new(crypto, 0x5A),
         },
         ident: od_device::control::DeviceIdentConfig {
             display,

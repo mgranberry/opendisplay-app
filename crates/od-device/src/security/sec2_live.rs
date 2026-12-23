@@ -8,7 +8,7 @@
 use od_crypto_rust::handshake::{
     encode_sec2_fragments, Sec2ClaimOutcome, SEC2_FRAG_HDR_LEN, SEC2_MAX_BODY_LEN,
 };
-use od_crypto_rust::sec2::ecdh::EphemeralKeyPair;
+use od_crypto_rust::sec2::ecdh::ProviderEphemeralKeyPair;
 use od_crypto_rust::sec2::{POINT_LEN, UID_LEN};
 use od_crypto_rust::{ccm_open_in_place, ccm_seal_in_place, RandomSource, RustCryptoBackend};
 use od_proto::crypto::{open_sec2_h2d_with, seal_sec2_d2h_with, Sec2RecordError, CRYPTO_KEY_LEN};
@@ -228,8 +228,10 @@ impl Drop for LiveSec2Session {
 
 impl LiveSec2Session {
     /// Creates a new live SEC2 session with the given device identity, flags,
-    /// default session timeout, optional claimed device key, and fragment ceiling.
-    pub fn new(
+    /// default session timeout, optional claimed device key, and fragment ceiling
+    /// using an explicit [`BlockCipher128`] engine for `K_ext` derivation.
+    pub fn new_with_engine(
+        aes_engine: &dyn BlockCipher128,
         uid: [u8; UID_LEN],
         dflags: u8,
         session_timeout_s: u16,
@@ -238,11 +240,35 @@ impl LiveSec2Session {
     ) -> Self {
         let clamped_frag = frag_max.min(SINGLE_REPLY_CAP);
         Self {
-            dispatcher: Sec2SessionDispatcher::new(
+            dispatcher: Sec2SessionDispatcher::new_with_engine(
+                aes_engine,
                 uid,
                 dflags,
                 session_timeout_s,
                 existing_k_dev,
+                clamped_frag,
+            ),
+            session_keys: None,
+            rx_counter: 0,
+            tx_counter: 0,
+            bad_tags: 0,
+            pending_claim_gen: None,
+        }
+    }
+
+    /// Creates an unclaimed live SEC2 session (`existing_k_dev == None`) without invoking AES.
+    pub fn new_unclaimed(
+        uid: [u8; UID_LEN],
+        dflags: u8,
+        session_timeout_s: u16,
+        frag_max: usize,
+    ) -> Self {
+        let clamped_frag = frag_max.min(SINGLE_REPLY_CAP);
+        Self {
+            dispatcher: Sec2SessionDispatcher::new_unclaimed(
+                uid,
+                dflags,
+                session_timeout_s,
                 clamped_frag,
             ),
             session_keys: None,
@@ -466,17 +492,32 @@ impl LiveSec2Session {
                 _ => {}
             }
         }
-        let mut rng =
-            FnRandomSource(|dest: &mut [u8]| control.board_crypto_mut().fill_auth_random(dest));
-        let Ok(keypair) = EphemeralKeyPair::generate(&mut rng) else {
+        let mut keypair_opt = None;
+        for _ in 0..16 {
+            let mut candidate = [0u8; 32];
+            if !control.board_crypto_mut().fill_auth_random(&mut candidate) {
+                return (LiveSec2Outcome::RngUnavailable, None);
+            }
+            if let Ok(kp) = ProviderEphemeralKeyPair::from_scalar_candidate(
+                &mut candidate,
+                control.board_crypto().p256_engine(),
+            ) {
+                keypair_opt = Some(kp);
+                break;
+            }
+        }
+        let Some(keypair) = keypair_opt else {
             return (LiveSec2Outcome::RngUnavailable, None);
         };
         let qd: [u8; POINT_LEN] = keypair.public_xy();
         let mut nd = [0u8; 16];
         let mut k_new = [0u8; CRYPTO_KEY_LEN];
-        if rng.fill_random(&mut nd).is_err() || rng.fill_random(&mut k_new).is_err() {
+        if !control.board_crypto_mut().fill_auth_random(&mut nd)
+            || !control.board_crypto_mut().fill_auth_random(&mut k_new)
+        {
             return (LiveSec2Outcome::RngUnavailable, None);
         }
+        let p256_engine = control.board_crypto().p256_engine();
         let mut key_capture = RustCryptoBackend::<_, 4, &dyn BlockCipher128>::with_aes_engine(
             FnRandomSource(|dest: &mut [u8]| {
                 dest.fill(0);
@@ -494,7 +535,7 @@ impl LiveSec2Session {
             qd,
             nd,
             k_new,
-            |peer_xy| keypair.agree(peer_xy).map_err(|_| ()),
+            |peer_xy| keypair.agree(p256_engine, peer_xy).map_err(|_| ()),
             |frag| {
                 if frag.len() < SEC2_FRAG_HDR_LEN
                     || frag.len() - SEC2_FRAG_HDR_LEN > SEC2_MAX_BODY_LEN
@@ -634,7 +675,7 @@ mod kani_proofs {
         let k_d2h: [u8; CRYPTO_KEY_LEN] = kani::any();
         kani::assume(k_h2d[0] != 0 || k_d2h[0] != 0);
 
-        let mut sess = LiveSec2Session::new(uid, 0, 60, None, 64);
+        let mut sess = LiveSec2Session::new_unclaimed(uid, 0, 60, 64);
         sess.install_keys(k_h2d, k_d2h);
         sess.tx_counter = kani::any();
         assert!(sess.is_active());

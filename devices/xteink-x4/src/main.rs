@@ -419,8 +419,8 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
         }
         WAKE_QUEUE.lock(|q| hooks.drain_queue(&mut q.borrow_mut()));
         #[cfg(feature = "sleep-diagnostics")]
-        let ble_headroom_us = esp_radio::ble::od_until_guard_us()
-            .map(|us| u32::try_from(us).unwrap_or(u32::MAX));
+        let ble_headroom_us =
+            esp_radio::ble::od_until_guard_us().map(|us| u32::try_from(us).unwrap_or(u32::MAX));
         #[cfg(not(feature = "sleep-diagnostics"))]
         let ble_headroom_us = None;
         let plan = if opportunistic {
@@ -453,9 +453,7 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
                     || app::TELEMETRY.is_any_transfer_active())
             {
                 let start = Instant::now();
-                sleep_reporter
-                    .begin_measurement()
-                    .map(|conv| (conv, start))
+                sleep_reporter.begin_measurement().map(|conv| (conv, start))
             } else {
                 None
             };
@@ -494,9 +492,7 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
                 previous_usb = usb_high;
             }
             let usb_aux = if usb_high { 0x80 } else { 0 };
-            let pwr_level_high = pwr_btn
-                .as_ref()
-                .map_or(pwr_inverted, |btn| btn.is_high());
+            let pwr_level_high = pwr_btn.as_ref().map_or(pwr_inverted, |btn| btn.is_high());
             let outcome = poller.poll(
                 pwr_level_high,
                 pwr_inverted,
@@ -611,9 +607,7 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
                         app::TELEMETRY.update_usb_powered(usb_high);
                         HookOutcome::Completed
                     } else if let (Some(adc), Some(pin)) = (adc1.as_mut(), batt_pin.as_mut()) {
-                        let res = pin
-                            .read_mv(adc, batt_en.as_mut(), batt_inverted)
-                            .await;
+                        let res = pin.read_mv(adc, batt_en.as_mut(), batt_inverted).await;
                         if let Some(adc_mv) = res {
                             let scaled_mv = app::TELEMETRY.scale_adc_mv(adc_mv);
                             let settled_mv = app::TELEMETRY.record_battery_sample(
@@ -645,9 +639,7 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
                     sleep_reporter.record(sleep_diagnostics::Probe::Temperature, hook_start);
                     HookOutcome::Completed
                 }
-                _ => hooks
-                    .callback(hook_id)
-                    .map_or(HookOutcome::None, |cb| cb()),
+                _ => hooks.callback(hook_id).map_or(HookOutcome::None, |cb| cb()),
             };
             let elapsed_us = u32::try_from(hook_start.elapsed().as_micros()).unwrap_or(u32::MAX);
             hooks.record_completion(hook_id, now_ms, elapsed_us, outcome);
@@ -739,26 +731,7 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
         .wdt
         .set_timeout(MwdtStage::Stage0, HalDuration::from_secs(WDT_TIMEOUT_SECS));
     timer.wdt.enable();
-    let hw_aes: &'static od_esp32::crypto::EspHwAes<'static> = {
-        static HW_AES: StaticCell<od_esp32::crypto::EspHwAes<'static>> = StaticCell::new();
-        let hw = HW_AES.init(od_esp32::crypto::EspHwAes::new(peripherals.AES));
-        let ok = od_esp32::crypto::verify_block_cipher128_matches_software(hw);
-        esp_println::println!(
-            "crypto: esp32c3 hw-aes vs sw-aes parity {}",
-            if ok { "PASS" } else { "FAIL" }
-        );
-        hw
-    };
-    let hw_sha: &'static od_esp32::crypto::EspHwSha256<'static> = {
-        static HW_SHA: StaticCell<od_esp32::crypto::EspHwSha256<'static>> = StaticCell::new();
-        let hw = HW_SHA.init(od_esp32::crypto::EspHwSha256::new(peripherals.SHA));
-        let ok = od_esp32::crypto::verify_hw_sha256_matches_software(hw);
-        esp_println::println!(
-            "crypto: esp32c3 hw-sha256 vs sw-sha256 parity {}",
-            if ok { "PASS" } else { "FAIL" }
-        );
-        hw
-    };
+    let crypto = od_esp32::crypto::init(peripherals.AES, peripherals.SHA);
     let (deep_sleep, cpu_pd) =
         od_esp32::power::start_rtos_with_auto_light_sleep(timer.timer0, peripherals.LPWR);
     let mut wdt = timer.wdt;
@@ -838,7 +811,7 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
         }
     };
     // Reuse `epd_stage` as boot-only scratch to encode the default X4 config before panel init.
-    let boot_cfg = app::boot_config(flash_region, epd_stage);
+    let boot_cfg = app::boot_config(flash_region, epd_stage, crypto);
     let power_cfg = DevicePowerConfig::from_blob(boot_cfg.current_config());
     app::TELEMETRY.apply_config(&power_cfg);
 
@@ -892,7 +865,8 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
             enable_pin,
             button_pin,
         } => {
-            let latch = (!reserved_pins[..reserved_len].contains(&enable_pin)).then_some(enable_pin);
+            let latch =
+                (!reserved_pins[..reserved_len].contains(&enable_pin)).then_some(enable_pin);
             if let Some(p) = latch {
                 push_reserved(&mut reserved_pins, &mut reserved_len, p);
             }
@@ -1073,9 +1047,7 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
     // Resolve SPI2 + EPD control pins dynamically from `pin_pool`.
     let sck_pin = pin_pool[display_bus.sck as usize].take().unwrap();
     let mosi_pin = pin_pool[display_bus.mosi as usize].take().unwrap();
-    let miso_pin = display_bus
-        .miso
-        .and_then(|p| pin_pool[p as usize].take());
+    let miso_pin = display_bus.miso.and_then(|p| pin_pool[p as usize].take());
 
     let spi_base = match Spi::new(
         peripherals.SPI2,
@@ -1160,7 +1132,10 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
             push_reserved(&mut reserved_pins, &mut reserved_len, input.pin);
             extra_buttons[extra_button_count] = Some(ExtraDigitalButton {
                 id: input.id,
-                pin: Input::new(pin, InputConfig::default().with_pull(to_esp_pull(input.pull))),
+                pin: Input::new(
+                    pin,
+                    InputConfig::default().with_pull(to_esp_pull(input.pull)),
+                ),
                 inverted: input.inverted,
                 pressed: false,
                 count: 0,
@@ -1286,8 +1261,6 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
                 controller,
                 #[cfg(feature = "wifi")]
                 peripherals.WIFI,
-                hw_aes,
-                hw_sha,
                 epd_spi,
                 epd_spi2,
                 epd_dc,

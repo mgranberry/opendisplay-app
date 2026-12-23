@@ -10,7 +10,7 @@ use esp_bootloader_esp_idf::partitions::{
 use esp_hal::flash::{Config as FlashConfig, Flash};
 use esp_hal::peripherals::FLASH;
 use od_device::ota::{
-    build_identity_hash_with_header, confirm_partitioned_ota_with_retries, OtaBootState,
+    build_identity_hash_with_header_using, confirm_partitioned_ota_with_retries, OtaBootState,
     OtaConfirmOutcome, OtaPartitionLayout, OtaPartitionSummary, OtaSink, OtaSlotGuard,
     OtaSlotLease, OTA_CONFIRM_MAX_ATTEMPTS,
 };
@@ -24,7 +24,8 @@ const BUILD_IDENTITY: &[u8] = env!("OD_BUILD_IDENTITY").as_bytes();
 
 fn inspect_partition_layout() -> Result<OtaPartitionLayout, ()> {
     let mut pt_buf = [0u8; PARTITION_TABLE_MAX_LEN];
-    let mut flash = Flash::new(unsafe { FLASH::steal() }, FlashConfig::default()).map_err(|_| ())?;
+    let mut flash =
+        Flash::new(unsafe { FLASH::steal() }, FlashConfig::default()).map_err(|_| ())?;
     // Validate partition table magic + MD5 checksum before classifying the OTA layout,
     // so a corrupted table read returns Err(()) (retryable Failed) rather than FactoryOnly.
     let pt = read_partition_table(&mut flash, &mut pt_buf).map_err(|_| ())?;
@@ -90,16 +91,17 @@ pub struct EspOtaSink {
     stage_len: usize,
     stage_base: u32,
     staged_ready: bool,
-    hw_sha: Option<od_esp32::crypto::EspHwSha256Ref<'static, 'static>>,
+    hw_sha: od_esp32::crypto::EspHwSha256Ref<'static, 'static>,
 }
 
 impl EspOtaSink {
-    /// Probe the partition table to discover the inactive OTA slot size.
+    /// Probe the partition table to discover the inactive OTA slot size and compute
+    /// `running_hash` via hardware SHA-256 (`OD-193`: zero software `sha2` in flash).
     /// If no OTA partition table is present, `slot_size` is `0` (`Unsupported`).
     pub fn probe_for_transport(
         slot_guard: &'static OtaSlotGuard,
         transport_tag: u8,
-        hw_sha: Option<&'static od_esp32::crypto::EspHwSha256<'static>>,
+        mut hw_sha: od_esp32::crypto::EspHwSha256Ref<'static, 'static>,
     ) -> Self {
         let mut slot_size = 0u32;
         let mut header_buf = [0u8; 256];
@@ -120,7 +122,8 @@ impl EspOtaSink {
                 }
             }
         }
-        let running_hash = build_identity_hash_with_header(
+        let running_hash = build_identity_hash_with_header_using(
+            &mut hw_sha,
             Some(OtaTarget::Esp32C3),
             BUILD_IDENTITY,
             &header_buf[..header_len],
@@ -135,7 +138,7 @@ impl EspOtaSink {
             stage_len: 0,
             stage_base: 0,
             staged_ready: false,
-            hw_sha: hw_sha.map(od_esp32::crypto::EspHwSha256::as_ota_hasher),
+            hw_sha,
         }
     }
 
@@ -413,9 +416,7 @@ impl OtaSink for EspOtaSink {
         reset_log::progress(Phase::Idle, 0);
     }
 
-    fn ota_hasher(&mut self) -> Option<&mut dyn od_ota::sha256::OtaHasher> {
-        self.hw_sha
-            .as_mut()
-            .map(|h| h as &mut dyn od_ota::sha256::OtaHasher)
+    fn ota_hasher(&mut self) -> &mut dyn od_ota::sha256::OtaHasher {
+        &mut self.hw_sha
     }
 }

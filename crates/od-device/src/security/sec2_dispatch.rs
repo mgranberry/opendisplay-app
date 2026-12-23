@@ -294,22 +294,19 @@ impl Sec2SessionDispatcher {
         }
     }
 
-    /// Creates a dispatcher for a device with `uid`, `dflags`, and default timeout.
-    pub fn new(
+    /// Creates an unclaimed dispatcher (`existing_k_dev == None`) without invoking AES.
+    pub const fn new_unclaimed(
         uid: [u8; UID_LEN],
         dflags: u8,
         session_timeout_s: u16,
-        existing_k_dev: Option<&[u8; CRYPTO_KEY_LEN]>,
         frag_max: usize,
     ) -> Self {
-        Self::new_with_engine(
-            &od_crypto_rust::SoftwareAes128,
-            uid,
-            dflags,
-            session_timeout_s,
-            existing_k_dev,
+        Self {
+            reassembler: Sec2Reassembler::new(),
+            claim: Sec2ClaimDevice::new(uid, dflags, session_timeout_s),
+            auth: None,
             frag_max,
-        )
+        }
     }
 
     /// Enables or disables physical/gesture claim mode (`0x0055`).

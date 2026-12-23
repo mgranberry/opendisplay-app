@@ -12,7 +12,7 @@
 
 use core::fmt;
 
-use od_crypto_rust::{ct_eq, v1, BlockCipher128, SoftwareAes128};
+use od_crypto_rust::{ct_eq, v1, BlockCipher128};
 use od_proto::config::FlexEnvelope;
 use od_proto::crypto::{
     CryptoBackend, CryptoOpenError, KeySlot, CRYPTO_KEY_LEN, CRYPTO_NONCE_LEN, CRYPTO_TAG_LEN,
@@ -370,17 +370,26 @@ impl DeviceAuthSession {
             return None;
         }
         let payload = &frame[2..];
+        // Pass `crypto.aes_engine()` in both steps so Step 1 never forces a separate
+        // `SoftwareAes128` monomorphization of `handle_authenticate_with_rng_and_engine`.
         let outcome = if payload.is_empty() {
-            // Step 1: only needs hardware TRNG, never AES.
+            let mut rng_buf = [0u8; 16];
+            let has_rng = crypto.fill_auth_random(&mut rng_buf);
             self.handle_authenticate_with_rng_and_engine(
-                &SoftwareAes128,
-                |dest| crypto.fill_auth_random(dest),
+                crypto.aes_engine(),
+                |dest| {
+                    if has_rng && dest.len() == 16 {
+                        dest.copy_from_slice(&rng_buf);
+                        true
+                    } else {
+                        false
+                    }
+                },
                 payload,
                 now_ms,
                 out,
             )
         } else {
-            // Step 2: executes v1 KDF / CMAC / ECB over the board's BlockCipher128.
             self.handle_authenticate_with_rng_and_engine(
                 crypto.aes_engine(),
                 |_| false,
@@ -389,38 +398,6 @@ impl DeviceAuthSession {
                 out,
             )
         };
-        match outcome {
-            AuthStepOutcome::ChallengeIssued(n)
-            | AuthStepOutcome::Rejected(n)
-            | AuthStepOutcome::Authenticated { reply_len: n, .. } => Some(n),
-        }
-    }
-
-    /// Dispatches a `CMD_AUTHENTICATE` (`0x0050`) frame through the shared session
-    /// handler used by BLE, TCP, and UDP (`A1`).
-    ///
-    /// Returns `Some(reply_len)` when `frame` is an auth command and a reply was
-    /// written into `out`, or `None` if `frame` should proceed to normal dispatch.
-    pub fn dispatch_auth_frame(
-        &mut self,
-        frame: &[u8],
-        now_ms: u64,
-        fill_random: impl FnOnce(&mut [u8]) -> bool,
-        out: &mut [u8; 23],
-    ) -> Option<usize> {
-        if frame.len() < 2
-            || frame[0] != (wire::CMD_AUTHENTICATE >> 8) as u8
-            || frame[1] != (wire::CMD_AUTHENTICATE & 0xFF) as u8
-        {
-            return None;
-        }
-        let outcome = self.handle_authenticate_with_rng_and_engine(
-            &SoftwareAes128,
-            fill_random,
-            &frame[2..],
-            now_ms,
-            out,
-        );
         match outcome {
             AuthStepOutcome::ChallengeIssued(n)
             | AuthStepOutcome::Rejected(n)
@@ -455,21 +432,6 @@ impl DeviceAuthSession {
             return Err(e);
         }
         Ok(outcome)
-    }
-
-    /// Handles a `CMD_AUTHENTICATE` (`0x0050`) payload (everything after the 2-byte opcode).
-    ///
-    /// - Empty payload (`len == 0`): Step 1 — issues a 16-byte random server nonce + 4-byte device ID.
-    /// - 32-byte payload (`client_nonce[16] || challenge_response[16]`): Step 2 — verifies MAC,
-    ///   derives session key + session ID, and returns the 16-byte mutual-auth server proof.
-    pub fn handle_authenticate<B: CryptoBackend>(
-        &mut self,
-        backend: &mut B,
-        payload: &[u8],
-        now_ms: u64,
-        out: &mut [u8],
-    ) -> Result<AuthStepOutcome, B::Error> {
-        self.handle_authenticate_with_engine(backend, &SoftwareAes128, payload, now_ms, out)
     }
 
     fn handle_authenticate_with_rng_and_engine<A: BlockCipher128 + ?Sized>(
@@ -813,7 +775,13 @@ mod tests {
 
         // Step 1: Challenge.
         let AuthStepOutcome::ChallengeIssued(len) = sess
-            .handle_authenticate(&mut backend, &[], 1_000, &mut out)
+            .handle_authenticate_with_engine(
+                &mut backend,
+                &od_crypto_rust::SoftwareAes128,
+                &[],
+                1_000,
+                &mut out,
+            )
             .unwrap()
         else {
             panic!("expected challenge");
@@ -828,7 +796,13 @@ mod tests {
         bad_payload[..16].copy_from_slice(&client_nonce);
         bad_payload[16..].fill(0xFF);
         let AuthStepOutcome::Rejected(rlen) = sess
-            .handle_authenticate(&mut backend, &bad_payload, 1_100, &mut out)
+            .handle_authenticate_with_engine(
+                &mut backend,
+                &od_crypto_rust::SoftwareAes128,
+                &bad_payload,
+                1_100,
+                &mut out,
+            )
             .unwrap()
         else {
             panic!("expected rejection");
@@ -839,7 +813,13 @@ mod tests {
 
         // Re-issue Step 1 and complete Step 2 with valid MAC.
         let AuthStepOutcome::ChallengeIssued(_) = sess
-            .handle_authenticate(&mut backend, &[], 2_000, &mut out)
+            .handle_authenticate_with_engine(
+                &mut backend,
+                &od_crypto_rust::SoftwareAes128,
+                &[],
+                2_000,
+                &mut out,
+            )
             .unwrap()
         else {
             panic!("expected challenge");
@@ -855,7 +835,13 @@ mod tests {
             reply_len,
             session_key,
         } = sess
-            .handle_authenticate(&mut backend, &good_payload, 2_100, &mut out)
+            .handle_authenticate_with_engine(
+                &mut backend,
+                &od_crypto_rust::SoftwareAes128,
+                &good_payload,
+                2_100,
+                &mut out,
+            )
             .unwrap()
         else {
             panic!("expected authenticated");
@@ -952,7 +938,13 @@ mod tests {
         let req1_len = V1AuthClient::encode_challenge_request(&mut req1).unwrap();
         let mut chal_reply = [0u8; 32];
         let AuthStepOutcome::ChallengeIssued(chal_len) = dev_session
-            .handle_authenticate(&mut dev_backend, &req1[2..req1_len], 1_000, &mut chal_reply)
+            .handle_authenticate_with_engine(
+                &mut dev_backend,
+                &od_crypto_rust::SoftwareAes128,
+                &req1[2..req1_len],
+                1_000,
+                &mut chal_reply,
+            )
             .unwrap()
         else {
             panic!("expected challenge");
@@ -965,8 +957,9 @@ mod tests {
             .unwrap();
         let mut reject_reply = [0u8; 32];
         let AuthStepOutcome::Rejected(rej_len) = dev_session
-            .handle_authenticate(
+            .handle_authenticate_with_engine(
                 &mut dev_backend,
+                &od_crypto_rust::SoftwareAes128,
                 &bad_req2[2..bad_req2_len],
                 1_100,
                 &mut reject_reply,
@@ -989,7 +982,13 @@ mod tests {
 
         // 3. Quint `challenge` + `finishAuth(right)` authorizes pipe start.
         let AuthStepOutcome::ChallengeIssued(chal_len) = dev_session
-            .handle_authenticate(&mut dev_backend, &[], 2_000, &mut chal_reply)
+            .handle_authenticate_with_engine(
+                &mut dev_backend,
+                &od_crypto_rust::SoftwareAes128,
+                &[],
+                2_000,
+                &mut chal_reply,
+            )
             .unwrap()
         else {
             panic!("expected challenge");
@@ -1004,8 +1003,9 @@ mod tests {
             reply_len,
             session_key,
         } = dev_session
-            .handle_authenticate(
+            .handle_authenticate_with_engine(
                 &mut dev_backend,
+                &od_crypto_rust::SoftwareAes128,
                 &req2[2..req2_len],
                 2_100,
                 &mut proof_reply,

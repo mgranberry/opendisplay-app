@@ -9,7 +9,9 @@ use core::fmt;
 use od_proto::crypto::{CRYPTO_KEY_LEN, CRYPTO_NONCE_LEN, CRYPTO_TAG_LEN};
 use zeroize::Zeroize;
 
-use crate::{ccm_open_in_place, ccm_seal_in_place, cmac_parts, BlockCipher128, SoftwareAes128};
+#[cfg(feature = "sw-aes")]
+use crate::SoftwareAes128;
+use crate::{ccm_open_in_place, ccm_seal_in_place, cmac_parts, BlockCipher128};
 
 /// SEC2 protocol version byte embedded in transcripts.
 pub const SEC2_VERSION: u8 = 0x02;
@@ -66,6 +68,7 @@ pub fn aes128_cmac_with_engine<A: BlockCipher128 + ?Sized>(
 }
 
 /// Computes AES-128-CMAC (RFC 4493) over `msg` using [`SoftwareAes128`].
+#[cfg(feature = "sw-aes")]
 pub fn aes128_cmac(key: &[u8; CRYPTO_KEY_LEN], msg: &[u8]) -> [u8; 16] {
     aes128_cmac_with_engine(&SoftwareAes128, key, msg)
 }
@@ -83,6 +86,7 @@ pub fn extract_with_engine<A: BlockCipher128 + ?Sized>(
 
 /// SP 800-56C two-step extraction using [`SoftwareAes128`]: `PRK = CMAC(salt, Z)`.
 /// Passing `None` uses the 16-byte all-zero salt (claim flow).
+#[cfg(feature = "sw-aes")]
 pub fn extract(salt: Option<&[u8; CRYPTO_KEY_LEN]>, z: &[u8; 32]) -> [u8; 16] {
     extract_with_engine(&SoftwareAes128, salt, z)
 }
@@ -123,6 +127,7 @@ pub fn kdf_with_engine<A: BlockCipher128 + ?Sized>(
 
 /// `KDF(K_in, Label, Context) = CMAC(K_in, 0x01 || Label || 0x00 || Context || 0x00 0x80)`
 /// using [`SoftwareAes128`].
+#[cfg(feature = "sw-aes")]
 pub fn kdf(
     k_in: &[u8; CRYPTO_KEY_LEN],
     label: &str,
@@ -172,6 +177,7 @@ pub fn key_hierarchy_with_engine<A: BlockCipher128 + ?Sized>(
 
 /// Derives `K_ext`, `K_conf`, `K_lan`, and `K_v1_derived` from `K_dev` and `uid`
 /// using [`SoftwareAes128`].
+#[cfg(feature = "sw-aes")]
 pub fn key_hierarchy(k_dev: &[u8; CRYPTO_KEY_LEN], uid: &[u8; UID_LEN]) -> KeyHierarchy {
     key_hierarchy_with_engine(&SoftwareAes128, k_dev, uid)
 }
@@ -191,6 +197,7 @@ pub fn k_v1_at_rest_with_engine<A: BlockCipher128 + ?Sized>(
 }
 
 /// `0x27` key at rest (`SECURITY_V2.md` §10.2) using [`SoftwareAes128`].
+#[cfg(feature = "sw-aes")]
 pub fn k_v1_at_rest(
     k_dev: &[u8; CRYPTO_KEY_LEN],
     uid: &[u8; UID_LEN],
@@ -236,6 +243,7 @@ pub fn session_keys_with_engine<A: BlockCipher128 + ?Sized>(
 
 /// Derives `k_h2d`, `k_d2h`, and `sid` from `prk` and a valid 178- or 179-byte transcript
 /// using [`SoftwareAes128`].
+#[cfg(feature = "sw-aes")]
 pub fn session_keys(
     prk: &[u8; CRYPTO_KEY_LEN],
     transcript: &[u8],
@@ -257,6 +265,7 @@ pub fn commitment_with_engine<A: BlockCipher128 + ?Sized>(
 
 /// `Cd = CMAC(Nd, "OD2/commit" || uid || Qd || Qc)` (`SECURITY_V2.md` §8.3)
 /// using [`SoftwareAes128`].
+#[cfg(feature = "sw-aes")]
 pub fn commitment(
     nd: &[u8; 16],
     uid: &[u8; UID_LEN],
@@ -281,6 +290,7 @@ pub fn code_raw_with_engine<A: BlockCipher128 + ?Sized>(
 
 /// `CMAC(Nc, "OD2/code" || uid || Qc || Qd || Nd)` (`SECURITY_V2.md` §8.4)
 /// using [`SoftwareAes128`].
+#[cfg(feature = "sw-aes")]
 pub fn code_raw(
     nc: &[u8; 16],
     uid: &[u8; UID_LEN],
@@ -368,6 +378,7 @@ pub fn wrap_claim_key_with_engine<A: BlockCipher128 + ?Sized>(
 
 /// Wraps a 16-byte `K_new` with `k_wrap` using [`SoftwareAes128`], returning
 /// `ciphertext(16) || tag(12)` (`W`).
+#[cfg(feature = "sw-aes")]
 pub fn wrap_claim_key(
     k_wrap: &[u8; CRYPTO_KEY_LEN],
     uid: &[u8; UID_LEN],
@@ -400,6 +411,7 @@ pub fn unwrap_claim_key_with_engine<A: BlockCipher128 + ?Sized>(
 
 /// Unwraps `W` (`ciphertext(16) || tag(12)`) with `k_wrap` using [`SoftwareAes128`],
 /// returning `K_new` or `None` on bad tag.
+#[cfg(feature = "sw-aes")]
 pub fn unwrap_claim_key(
     k_wrap: &[u8; CRYPTO_KEY_LEN],
     uid: &[u8; UID_LEN],
@@ -408,18 +420,26 @@ pub fn unwrap_claim_key(
     unwrap_claim_key_with_engine(&SoftwareAes128, k_wrap, uid, wrapped)
 }
 
-#[cfg(feature = "ecdh")]
 pub mod ecdh {
-    //! P-256 ECDH primitives for SEC2 (`SECURITY_V2.md` §2).
+    //! P-256 ECDH primitives and pluggable hardware ECC seam for SEC2 (`SECURITY_V2.md` §2).
+    //!
+    //! Targets with hardware P-256 accelerators (`ESP32-C2/C5/C6/H2` `ECC`, `nRF54` `CRACEN`,
+    //! SoluM `EFR32BG22` `CRYPTOACC`) implement [`P256Provider`] directly with `sw-p256`
+    //! disabled so zero software `p256` code enters flash.
 
     use core::fmt;
 
+    #[cfg(feature = "sw-p256")]
     use p256::elliptic_curve::sec1::ToEncodedPoint;
+    #[cfg(feature = "sw-p256")]
     use p256::{EncodedPoint, PublicKey, SecretKey};
     use zeroize::Zeroize;
 
     use super::POINT_LEN;
     use crate::RandomSource;
+
+    /// Maximum RNG scalar rejection retries before failing closed (`P(retry) < 2^-32` on P-256).
+    const MAX_SCALAR_GEN_ATTEMPTS: usize = 32;
 
     /// Error returned by P-256 ECDH operations.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -432,6 +452,149 @@ pub mod ecdh {
         Rng(E),
     }
 
+    /// Pluggable NIST P-256 (`secp256r1`) ECDH provider (`OD-193`).
+    pub trait P256Provider {
+        /// Returns `true` iff `pub_xy` (`X || Y`, big-endian) is a valid on-curve P-256 point.
+        fn is_valid_point(&self, pub_xy: &[u8; POINT_LEN]) -> bool;
+
+        /// Derives the 64-byte uncompressed public point (`X || Y`, big-endian) from a
+        /// 32-byte big-endian scalar `1 <= d < n`.
+        fn public_from_scalar(&self, scalar: &[u8; 32]) -> Result<[u8; POINT_LEN], EcdhError>;
+
+        /// Validates `peer_xy` and computes the 32-byte big-endian ECDH shared secret `Z`
+        /// (affine x-coordinate of `scalar * peer_xy`).
+        fn agree_with_scalar(
+            &self,
+            scalar: &[u8; 32],
+            peer_xy: &[u8; POINT_LEN],
+        ) -> Result<[u8; 32], EcdhError>;
+    }
+
+    impl P256Provider for &dyn P256Provider {
+        fn is_valid_point(&self, pub_xy: &[u8; POINT_LEN]) -> bool {
+            (**self).is_valid_point(pub_xy)
+        }
+
+        fn public_from_scalar(&self, scalar: &[u8; 32]) -> Result<[u8; POINT_LEN], EcdhError> {
+            (**self).public_from_scalar(scalar)
+        }
+
+        fn agree_with_scalar(
+            &self,
+            scalar: &[u8; 32],
+            peer_xy: &[u8; POINT_LEN],
+        ) -> Result<[u8; 32], EcdhError> {
+            (**self).agree_with_scalar(scalar, peer_xy)
+        }
+    }
+
+    /// Single-use ephemeral P-256 key pair compatible with any [`P256Provider`];
+    /// zeroizes its 32-byte scalar on [`Drop`] and consumes itself on [`agree`](Self::agree).
+    pub struct ProviderEphemeralKeyPair {
+        scalar: [u8; 32],
+        public_xy: [u8; POINT_LEN],
+    }
+
+    impl fmt::Debug for ProviderEphemeralKeyPair {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("ProviderEphemeralKeyPair(<redacted>)")
+        }
+    }
+
+    impl Drop for ProviderEphemeralKeyPair {
+        fn drop(&mut self) {
+            self.scalar.zeroize();
+        }
+    }
+
+    impl ProviderEphemeralKeyPair {
+        /// Generates a fresh ephemeral P-256 key pair using `rng` and `provider`.
+        pub fn generate<R: RandomSource, P: P256Provider + ?Sized>(
+            provider: &P,
+            rng: &mut R,
+        ) -> Result<Self, EcdhError<R::Error>> {
+            Self::generate_with(|dest| rng.fill_random(dest), provider)
+        }
+
+        /// Generates a fresh ephemeral P-256 key pair using a closure RNG and `provider`
+        /// (allowing callers whose RNG and [`P256Provider`] live on the same struct to
+        /// sample randomness and compute `Qd` without overlapping borrows).
+        pub fn generate_with<E, P: P256Provider + ?Sized>(
+            mut fill_random: impl FnMut(&mut [u8]) -> Result<(), E>,
+            provider: &P,
+        ) -> Result<Self, EcdhError<E>> {
+            let mut scalar = [0u8; 32];
+            for _ in 0..MAX_SCALAR_GEN_ATTEMPTS {
+                fill_random(&mut scalar).map_err(EcdhError::Rng)?;
+                if let Ok(public_xy) = provider.public_from_scalar(&scalar) {
+                    return Ok(Self { scalar, public_xy });
+                }
+            }
+            scalar.zeroize();
+            Err(EcdhError::InvalidScalar)
+        }
+
+        /// Attempts to construct an ephemeral P-256 key pair from a 32-byte random scalar
+        /// candidate using `provider`, unconditionally scrubbing `scalar` in place via
+        /// [`Zeroize`] before returning.
+        pub fn from_scalar_candidate<P: P256Provider + ?Sized>(
+            scalar: &mut [u8; 32],
+            provider: &P,
+        ) -> Result<Self, EcdhError> {
+            let mut owned = *scalar;
+            scalar.zeroize();
+            match provider.public_from_scalar(&owned) {
+                Ok(public_xy) => Ok(Self {
+                    scalar: owned,
+                    public_xy,
+                }),
+                Err(e) => {
+                    owned.zeroize();
+                    Err(e)
+                }
+            }
+        }
+
+        /// Returns the 64-byte wire public key (`X || Y`, big-endian, no `0x04` prefix).
+        pub const fn public_xy(&self) -> [u8; POINT_LEN] {
+            self.public_xy
+        }
+
+        /// Consumes this ephemeral key pair to compute the 32-byte shared secret `Z`.
+        pub fn agree<P: P256Provider + ?Sized>(
+            self,
+            provider: &P,
+            peer_xy: &[u8; POINT_LEN],
+        ) -> Result<[u8; 32], EcdhError> {
+            provider.agree_with_scalar(&self.scalar, peer_xy)
+        }
+    }
+
+    /// Pure-Rust P-256 ECDH provider backed by RustCrypto `p256` (`feature = "sw-p256"`).
+    #[cfg(feature = "sw-p256")]
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct SoftwareP256;
+
+    #[cfg(feature = "sw-p256")]
+    impl P256Provider for SoftwareP256 {
+        fn is_valid_point(&self, pub_xy: &[u8; POINT_LEN]) -> bool {
+            is_valid_point(pub_xy)
+        }
+
+        fn public_from_scalar(&self, scalar: &[u8; 32]) -> Result<[u8; POINT_LEN], EcdhError> {
+            public_from_scalar(scalar)
+        }
+
+        fn agree_with_scalar(
+            &self,
+            scalar: &[u8; 32],
+            peer_xy: &[u8; POINT_LEN],
+        ) -> Result<[u8; 32], EcdhError> {
+            agree_with_scalar(scalar, peer_xy)
+        }
+    }
+
+    #[cfg(feature = "sw-p256")]
     fn decode_peer_point(pub_xy: &[u8; POINT_LEN]) -> Result<PublicKey, EcdhError> {
         let mut sec1 = [0u8; 1 + POINT_LEN];
         sec1[0] = 0x04;
@@ -440,6 +603,7 @@ pub mod ecdh {
         PublicKey::from_sec1_bytes(point.as_bytes()).map_err(|_| EcdhError::BadPoint)
     }
 
+    #[cfg(feature = "sw-p256")]
     fn encode_public_xy(pk: &PublicKey) -> [u8; POINT_LEN] {
         let ep = pk.to_encoded_point(false);
         let bytes = ep.as_bytes();
@@ -451,17 +615,20 @@ pub mod ecdh {
     }
 
     /// Returns `true` iff `pub_xy` (`X || Y`) is a valid on-curve P-256 point (`X < p, Y < p`).
+    #[cfg(feature = "sw-p256")]
     pub fn is_valid_point(pub_xy: &[u8; POINT_LEN]) -> bool {
         decode_peer_point(pub_xy).is_ok()
     }
 
     /// Derives the 64-byte public key `X || Y` from a 32-byte big-endian scalar.
+    #[cfg(feature = "sw-p256")]
     pub fn public_from_scalar(scalar: &[u8; 32]) -> Result<[u8; POINT_LEN], EcdhError> {
         let sk = SecretKey::from_slice(scalar).map_err(|_| EcdhError::InvalidScalar)?;
         Ok(encode_public_xy(&sk.public_key()))
     }
 
     /// Computes P-256 ECDH shared secret `Z` (32-byte big-endian x-coordinate).
+    #[cfg(feature = "sw-p256")]
     pub fn agree_with_scalar(
         scalar: &[u8; 32],
         peer_xy: &[u8; POINT_LEN],
@@ -475,16 +642,19 @@ pub mod ecdh {
     }
 
     /// Single-use ephemeral P-256 key pair; consumed on [`agree`](Self::agree) and zeroized on drop.
+    #[cfg(feature = "sw-p256")]
     pub struct EphemeralKeyPair {
         secret: SecretKey,
     }
 
+    #[cfg(feature = "sw-p256")]
     impl fmt::Debug for EphemeralKeyPair {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             f.write_str("EphemeralKeyPair(<redacted>)")
         }
     }
 
+    #[cfg(feature = "sw-p256")]
     impl EphemeralKeyPair {
         /// Generates a fresh ephemeral P-256 key pair using `rng`.
         pub fn generate<R: RandomSource>(rng: &mut R) -> Result<Self, EcdhError<R::Error>> {

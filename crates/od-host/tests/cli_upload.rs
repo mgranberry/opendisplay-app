@@ -569,6 +569,7 @@ fn cli_tcp_loopback_ota_compressed_and_target_rejection() {
         target: OtaTarget,
         written: Arc<Mutex<Vec<u8>>>,
         finished: Arc<Mutex<bool>>,
+        hasher: od_crypto_rust::sha256::Sha256,
     }
 
     impl OtaSink for MemOtaSink {
@@ -577,6 +578,9 @@ fn cli_tcp_loopback_ota_compressed_and_target_rejection() {
         }
         fn slot_size(&self) -> u32 {
             64 * 1024
+        }
+        fn ota_hasher(&mut self) -> &mut dyn od_ota::sha256::OtaHasher {
+            &mut self.hasher
         }
         async fn begin(&mut self, _total_len: u32) -> Result<(), OtaErrorCode> {
             self.written.lock().unwrap().clear();
@@ -622,6 +626,7 @@ fn cli_tcp_loopback_ota_compressed_and_target_rejection() {
                 target: OtaTarget::Nrf52840,
                 written: Arc::clone(&written_srv),
                 finished: Arc::clone(&finished_srv),
+                hasher: od_crypto_rust::sha256::Sha256::new(),
             };
             let mut cfg_writer = ConfigWriteReassembler::new();
             let mut scratch = [0u8; 4096];

@@ -49,7 +49,14 @@ struct RecordingControl {
     config_blob: Vec<u8>,
 }
 
-impl od_device::control::BoardCrypto for RecordingControl {}
+impl od_device::control::BoardCrypto for RecordingControl {
+    fn aes_engine(&self) -> &dyn od_device::control::BlockCipher128 {
+        &od_crypto_rust::SoftwareAes128
+    }
+    fn p256_engine(&self) -> &dyn od_device::control::P256Provider {
+        &od_crypto_rust::sec2::ecdh::SoftwareP256
+    }
+}
 
 impl DeviceControl for RecordingControl {
     type Crypto = Self;

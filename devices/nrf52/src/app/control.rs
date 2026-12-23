@@ -42,26 +42,33 @@ pub fn sec2_uid() -> [u8; 8] {
     [lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]]
 }
 
-/// Shared nRF52 board cryptography & SEC2 claim-window provider (`OD-29`, `OD-184`).
+/// Shared nRF52 board cryptography & SEC2 claim-window provider (`OD-29`, `OD-184`, `OD-193`).
 pub(super) struct NrfBoardCrypto {
-    pub(super) auth_rng: Option<od_nrf::crypto::NrfSeededRng>,
-    pub(super) hw_aes: Option<&'static od_nrf::crypto::NrfHwAes<'static>>,
+    pub(super) crypto: &'static od_nrf::crypto::NrfCrypto,
+    pub(super) auth_rng: od_nrf::crypto::NrfSeededRng,
+}
+
+impl NrfBoardCrypto {
+    pub(super) fn new(crypto: &'static od_nrf::crypto::NrfCrypto, domain_tag: u8) -> Self {
+        Self {
+            crypto,
+            auth_rng: crypto.seeded_rng(domain_tag),
+        }
+    }
 }
 
 impl BoardCrypto for NrfBoardCrypto {
     fn fill_auth_random(&mut self, dest: &mut [u8]) -> bool {
-        let Some(rng) = self.auth_rng.as_mut() else {
-            return false;
-        };
-        rng.fill_bytes(dest);
+        self.auth_rng.fill_bytes(dest);
         true
     }
 
     fn aes_engine(&self) -> &dyn od_device::control::BlockCipher128 {
-        match self.hw_aes {
-            Some(hw) => hw,
-            None => &od_device::control::SoftwareAes128,
-        }
+        self.crypto.aes_engine()
+    }
+
+    fn p256_engine(&self) -> &dyn od_device::control::P256Provider {
+        self.crypto.p256_engine()
     }
 
     fn sec2_uid(&self) -> [u8; 8] {
@@ -192,7 +199,11 @@ pub(super) struct NrfConfigPersistence<'d> {
 }
 
 impl<'d> NrfConfigPersistence<'d> {
-    async fn boot(mut flash: Option<NrfFlashRegion<'d>>, default_blob: &[u8]) -> Self {
+    async fn boot(
+        mut flash: Option<NrfFlashRegion<'d>>,
+        default_blob: &[u8],
+        crypto: &'static od_nrf::crypto::NrfCrypto,
+    ) -> Self {
         static ACTIVE_CONFIG_BUF: StaticCell<[u8; MAX_PERSISTED_CONFIG_LEN]> = StaticCell::new();
         let config_buf = {
             let slot = ACTIVE_CONFIG_BUF.uninit();
@@ -253,10 +264,7 @@ impl<'d> NrfConfigPersistence<'d> {
             hooks: NrfBleHooks {
                 active_config,
                 has_wake_source: false,
-                crypto: NrfBoardCrypto {
-                    auth_rng: None,
-                    hw_aes: None,
-                },
+                crypto: NrfBoardCrypto::new(crypto, 0xA5),
             },
         }
     }
@@ -497,22 +505,12 @@ impl BootConfig<'_> {
     pub fn set_has_wake_source(&mut self, has_wake_source: bool) {
         self.persistence.hooks.has_wake_source = has_wake_source;
     }
-
-    pub fn set_auth_seed(&mut self, seed: [u8; 32]) {
-        let mut ble_seed = seed;
-        ble_seed[0] ^= 0xA5;
-        self.persistence.hooks.crypto.auth_rng =
-            Some(od_nrf::crypto::NrfSeededRng::from_seed(ble_seed));
-    }
-
-    pub fn set_hw_aes(&mut self, hw_aes: &'static od_nrf::crypto::NrfHwAes<'static>) {
-        self.persistence.hooks.crypto.hw_aes = Some(hw_aes);
-    }
 }
 
 pub async fn boot_config_async<'d>(
     flash: Option<NrfFlashRegion<'d>>,
     default_scratch: &mut [u8],
+    crypto: &'static od_nrf::crypto::NrfCrypto,
 ) -> BootConfig<'d> {
     let default_len = match build_en04_config(default_scratch) {
         Ok(len) => len,
@@ -521,6 +519,7 @@ pub async fn boot_config_async<'d>(
             0
         }
     };
-    let persistence = NrfConfigPersistence::boot(flash, &default_scratch[..default_len]).await;
+    let persistence =
+        NrfConfigPersistence::boot(flash, &default_scratch[..default_len], crypto).await;
     BootConfig { persistence }
 }

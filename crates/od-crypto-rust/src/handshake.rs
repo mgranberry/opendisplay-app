@@ -15,7 +15,9 @@ use od_proto::generated::wire_constants::{self as wire, CommandOpcode};
 use od_proto::response::{DecodeError, Response, ResponseDecoder, SessionPhase};
 
 use crate::sec2::{self, SessionKeys, POINT_LEN, UID_LEN};
-use crate::{ct_eq, v1, BlockCipher128, SoftwareAes128};
+#[cfg(feature = "sw-aes")]
+use crate::SoftwareAes128;
+use crate::{ct_eq, v1, BlockCipher128};
 
 /// Key slot holding the active v1 session key or SEC2 H->D directional key.
 pub const H2D_KEY_SLOT: KeySlot = KeySlot(0);
@@ -187,6 +189,7 @@ impl V1AuthClient {
     }
 
     /// Processes the Step 1 challenge reply and encodes the 34-byte Step 2 request.
+    #[cfg(feature = "sw-aes")]
     pub fn handle_challenge<B: CryptoBackend>(
         &mut self,
         backend: &mut B,
@@ -239,6 +242,7 @@ impl V1AuthClient {
     }
 
     /// Deterministic variant of [`Self::handle_challenge`] for vector and replay tests.
+    #[cfg(feature = "sw-aes")]
     pub fn handle_challenge_with_nonce<E>(
         &mut self,
         client_nonce: [u8; 16],
@@ -305,6 +309,7 @@ impl V1AuthClient {
 
     /// Processes the Step 2 reply, verifies mutual-auth proof when present, and returns
     /// the derived [`V1SessionState`] (caller installs `session_key` into [`H2D_KEY_SLOT`]).
+    #[cfg(feature = "sw-aes")]
     pub fn verify_proof<E>(&mut self, reply: &[u8]) -> Result<V1SessionState, HandshakeError<E>> {
         self.verify_proof_with_engine(&SoftwareAes128, reply)
     }
@@ -548,6 +553,7 @@ impl Sec2ClaimDevice {
 
     /// Handles `CLAIM_BEGIN` (`sub_op = 0x01`) body `[version:1][frag_max:1][Qc:64]`.
     /// Writes 81-byte D->H body `[dflags:1][Qd:64][Cd:16]` into `out`.
+    #[cfg(feature = "sw-aes")]
     pub fn handle_begin<E>(
         &mut self,
         body: &[u8],
@@ -615,6 +621,7 @@ impl Sec2ClaimDevice {
 
     /// Handles `CLAIM_NONCE` (`sub_op = 0x02`) body `[Nc:16]`.
     /// Writes 44-byte D->H body `[Nd:16][W:28]` into `out` and returns the 6-digit display code.
+    #[cfg(feature = "sw-aes")]
     pub fn handle_nonce<E>(
         &mut self,
         body: &[u8],
@@ -780,6 +787,7 @@ impl Sec2ClaimClient {
 
     /// Processes `CLAIM_NONCE` D->H body (44 B), verifies `Cd`, unwraps `K_new`,
     /// encodes `CLAIM_CONFIRM` H->D body (16 B = `tag_c`), and returns `(len, code)`.
+    #[cfg(feature = "sw-aes")]
     pub fn handle_nonce_reply<E>(
         &mut self,
         reply_body: &[u8],
@@ -851,6 +859,7 @@ impl Sec2AuthDevice {
         }
     }
 
+    #[cfg(feature = "sw-aes")]
     pub fn new(
         uid: [u8; UID_LEN],
         dflags: u8,
@@ -901,6 +910,7 @@ impl Sec2AuthDevice {
 
     /// Handles `AUTH_HELLO` (`sub_op = 0x01`) body (82 B): `[version:1][frag_max:1][Qc:64][Nc:16]`.
     /// Writes 81-byte D->H body `[dflags:1][Qd:64][Nd:16]` into `out`.
+    #[cfg(feature = "sw-aes")]
     pub fn handle_hello<E>(
         &mut self,
         body: &[u8],
@@ -969,6 +979,7 @@ impl Sec2AuthClient {
         }
     }
 
+    #[cfg(feature = "sw-aes")]
     pub fn new(
         uid: [u8; UID_LEN],
         k_dev: &[u8; CRYPTO_KEY_LEN],
@@ -1028,6 +1039,7 @@ impl Sec2AuthClient {
     }
 
     /// Processes `AUTH_HELLO` D->H body (81 B) and encodes `AUTH_FINISH` H->D body (16 B = `tag_c`).
+    #[cfg(feature = "sw-aes")]
     pub fn handle_hello_reply<E>(
         &mut self,
         reply_body: &[u8],
@@ -1284,6 +1296,13 @@ mod kani_proofs {
     /// and fail-closed state machine rejection before hello/begin (without invoking AES).
     #[kani::proof]
     fn proof_sec2_key_slot_separation_and_fail_closed_gates() {
+        struct UnreachableAes;
+        impl BlockCipher128 for UnreachableAes {
+            fn encrypt_block(&self, _key: &[u8; CRYPTO_KEY_LEN], _block: &mut [u8; 16]) {
+                panic!("fail-closed handshake gates must reject before invoking AES");
+            }
+        }
+
         assert!(H2D_KEY_SLOT.0 == 0);
         assert!(D2H_KEY_SLOT.0 == 1);
         assert!(H2D_KEY_SLOT != D2H_KEY_SLOT);
@@ -1293,7 +1312,8 @@ mod kani_proofs {
         let mut claim_dev = Sec2ClaimDevice::new(uid, 0, 30);
         let begin_body = [0x02u8; 65];
         let mut reply_out = [0u8; 96];
-        let res = claim_dev.handle_begin(
+        let res = claim_dev.handle_begin_with_engine(
+            &UnreachableAes,
             &begin_body,
             [0u8; 64],
             [0u8; 16],
@@ -1308,7 +1328,11 @@ mod kani_proofs {
 
         // ClaimDevice rejects handle_nonce and handle_confirm while Idle.
         assert!(matches!(
-            claim_dev.handle_nonce::<()>(&[0u8; 16], &mut reply_out),
+            claim_dev.handle_nonce_with_engine::<_, ()>(
+                &UnreachableAes,
+                &[0u8; 16],
+                &mut reply_out
+            ),
             Err(HandshakeError::InvalidState)
         ));
         assert!(matches!(
@@ -1320,7 +1344,7 @@ mod kani_proofs {
         let mut v1_client = V1AuthClient::new([0xAA; 16]);
         let proof_reply = [0x00u8, 0x50, 0x00];
         assert!(matches!(
-            v1_client.verify_proof::<()>(&proof_reply),
+            v1_client.verify_proof_with_engine::<_, ()>(&UnreachableAes, &proof_reply),
             Err(HandshakeError::InvalidState)
         ));
         kani::cover!(true, "sec2_slot_and_gates");

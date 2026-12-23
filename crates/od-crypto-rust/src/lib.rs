@@ -8,18 +8,23 @@
 
 pub mod handshake;
 pub mod sec2;
+pub mod sha256;
 pub mod v1;
 
 use core::fmt;
 
-use aes::cipher::consts::{U1, U16};
-use aes::cipher::{
-    BlockBackend, BlockCipher, BlockClosure, BlockEncrypt, BlockSizeUser, ParBlocksSizeUser,
-};
+#[cfg(feature = "sw-aes")]
 use aes::Aes128;
-use ccm::aead::{AeadInPlace, KeyInit};
+use ccm::aead::AeadInPlace;
+#[cfg(feature = "sw-aes")]
+use ccm::aead::KeyInit;
 use ccm::consts::{U12, U13};
 use ccm::Ccm;
+use cipher::consts::{U1, U16};
+use cipher::inout::InOut;
+use cipher::{
+    Block, BlockBackend, BlockCipher, BlockClosure, BlockEncrypt, BlockSizeUser, ParBlocksSizeUser,
+};
 use cmac::digest::InnerInit;
 use cmac::{Cmac, CmacCore, Mac};
 use od_proto::crypto::{
@@ -37,9 +42,11 @@ pub trait BlockCipher128 {
 }
 
 /// Default pure-Rust constant-time AES-128 block encryptor (`aes::Aes128`).
+#[cfg(feature = "sw-aes")]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SoftwareAes128;
 
+#[cfg(feature = "sw-aes")]
 impl BlockCipher128 for SoftwareAes128 {
     fn encrypt_block(&self, key: &[u8; CRYPTO_KEY_LEN], block: &mut [u8; 16]) {
         let cipher = Aes128::new(key.into());
@@ -168,10 +175,7 @@ impl<A: BlockCipher128 + ?Sized> ParBlocksSizeUser for KeyedBlockCipher<'_, A> {
 }
 
 impl<A: BlockCipher128 + ?Sized> BlockBackend for KeyedBlockCipher<'_, A> {
-    fn proc_block(
-        &mut self,
-        mut block: aes::cipher::inout::InOut<'_, '_, aes::cipher::Block<Self>>,
-    ) {
+    fn proc_block(&mut self, mut block: InOut<'_, '_, Block<Self>>) {
         let mut raw = [0u8; 16];
         raw.copy_from_slice(block.get_in());
         self.engine.encrypt_block(&self.key, &mut raw);
@@ -234,9 +238,10 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && bool::from(a.ct_eq(b))
 }
 
-/// Verifies on-chip that a [`BlockCipher128`] implementation (e.g. hardware AES-128)
+/// Verifies in host/integration tests that a [`BlockCipher128`] implementation
 /// produces bit-for-bit identical AES-128-CCM-12 seal/open and AES-128-CMAC output
 /// compared to pure-Rust [`SoftwareAes128`] on the pinned v1 vector (`OD-184`).
+#[cfg(feature = "sw-aes")]
 pub fn verify_block_cipher128_matches_software<A: BlockCipher128 + ?Sized>(hw: &A) -> bool {
     const KEY: [u8; CRYPTO_KEY_LEN] = [
         0x39, 0xf1, 0x68, 0x31, 0xc2, 0x60, 0x7a, 0xb5, 0x9e, 0xc8, 0x69, 0xde, 0xa5, 0x41, 0x87,
@@ -280,11 +285,21 @@ pub fn verify_block_cipher128_matches_software<A: BlockCipher128 + ?Sized>(hw: &
 
 /// Pure-Rust `no_std` [`CryptoBackend`] backed by RustCrypto AES-128-CCM-12 and AES-128-CMAC.
 ///
-/// Defaults to [`SoftwareAes128`], and accepts any hardware [`BlockCipher128`] accelerator
-/// (e.g. ESP32-C3 `esp_hal::aes::Aes`) via [`with_aes_engine`](Self::with_aes_engine).
+/// Defaults to [`SoftwareAes128`] when `feature = "sw-aes"` is enabled, and accepts any
+/// hardware [`BlockCipher128`] accelerator via [`with_aes_engine`](Self::with_aes_engine).
 /// Key material is stored exclusively inside `slots`, redacted in `Debug`, and zeroized on
 /// clear or drop.
+#[cfg(feature = "sw-aes")]
 pub struct RustCryptoBackend<R, const SLOTS: usize = 4, A = SoftwareAes128> {
+    rng: R,
+    aes: A,
+    slots: [Option<[u8; CRYPTO_KEY_LEN]>; SLOTS],
+}
+
+/// Pure-Rust `no_std` [`CryptoBackend`] backed by RustCrypto AES-128-CCM-12 and AES-128-CMAC
+/// over a caller-supplied hardware [`BlockCipher128`] engine (`not(feature = "sw-aes")`).
+#[cfg(not(feature = "sw-aes"))]
+pub struct RustCryptoBackend<R, const SLOTS: usize, A> {
     rng: R,
     aes: A,
     slots: [Option<[u8; CRYPTO_KEY_LEN]>; SLOTS],
@@ -306,6 +321,7 @@ impl<R, const SLOTS: usize, A> Drop for RustCryptoBackend<R, SLOTS, A> {
     }
 }
 
+#[cfg(feature = "sw-aes")]
 impl<R, const SLOTS: usize> RustCryptoBackend<R, SLOTS, SoftwareAes128> {
     /// Creates a new backend with all key slots empty using software AES-128.
     pub const fn new(rng: R) -> Self {

@@ -7,9 +7,9 @@ use core::cell::RefCell;
 use core::future::Future;
 use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 use od_crypto_rust::handshake::{V1AuthClient, V1SessionState};
-use od_crypto_rust::{RandomSource, RustCryptoBackend};
+use od_crypto_rust::{RandomSource, RustCryptoBackend, SoftwareAes128};
 use od_device::command_dispatch::PreparedReply;
-use od_device::control::{BoardCrypto, DeviceControl, DeviceIdentConfig, SoftwareAes128};
+use od_device::control::{BoardCrypto, DeviceControl, DeviceIdentConfig};
 use od_device::security::{
     ConnectionIngress, ConnectionSecurity, DeviceSecurityConfig, ReplyProtection,
 };
@@ -55,6 +55,12 @@ impl BoardCrypto for TestCrypto {
             *b = self.rng;
         }
         true
+    }
+    fn aes_engine(&self) -> &dyn od_device::control::BlockCipher128 {
+        &od_crypto_rust::SoftwareAes128
+    }
+    fn p256_engine(&self) -> &dyn od_device::control::P256Provider {
+        &od_crypto_rust::sec2::ecdh::SoftwareP256
     }
 }
 

@@ -272,7 +272,8 @@ where
         {
             let crypto = persistence.board_crypto();
             let frag_max = usize::from(connection.raw().att_mtu().saturating_sub(3)).min(98);
-            ConnectionSecurity::new_with_sec2_params(
+            ConnectionSecurity::new_with_sec2_params_and_engine(
+                od_device::control::BoardCrypto::aes_engine(crypto),
                 sec_cfg,
                 od_device::control::BoardCrypto::sec2_uid(crypto),
                 od_device::control::BoardCrypto::sec2_dflags(crypto),
@@ -1747,6 +1748,12 @@ mod tests {
                 }
                 true
             }
+            fn aes_engine(&self) -> &dyn od_device::control::BlockCipher128 {
+                &od_crypto_rust::SoftwareAes128
+            }
+            fn p256_engine(&self) -> &dyn od_device::control::P256Provider {
+                &od_crypto_rust::sec2::ecdh::SoftwareP256
+            }
             fn sec2_uid(&self) -> [u8; 8] {
                 self.uid
             }
@@ -2010,6 +2017,7 @@ mod tests {
 
         struct CountingOtaSink {
             aborts: usize,
+            hasher: od_crypto_rust::sha256::Sha256,
         }
         impl OtaSink for CountingOtaSink {
             fn target(&self) -> Option<od_ota::wire::OtaTarget> {
@@ -2017,6 +2025,9 @@ mod tests {
             }
             fn slot_size(&self) -> u32 {
                 4096
+            }
+            fn ota_hasher(&mut self) -> &mut dyn od_ota::sha256::OtaHasher {
+                &mut self.hasher
             }
             async fn begin(&mut self, _total_size: u32) -> Result<(), od_ota::wire::OtaErrorCode> {
                 Ok(())
@@ -2123,7 +2134,10 @@ mod tests {
 
         // Start an OTA transfer so ota_rx.is_active() is true.
         let mut ota_rx = OtaReceiver::default();
-        let mut ota_sink = CountingOtaSink { aborts: 0 };
+        let mut ota_sink = CountingOtaSink {
+            aborts: 0,
+            hasher: od_crypto_rust::sha256::Sha256::new(),
+        };
         let mut cfg_writer = ConfigWriteReassembler::new();
         let mut scratch = [0u8; 256];
         let mut ota_reply = [0u8; 32];

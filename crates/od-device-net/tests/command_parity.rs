@@ -14,6 +14,7 @@ use std::collections::VecDeque;
 
 use embedded_io_async::{ErrorType, Read, Write};
 use futures::executor::block_on;
+use od_crypto_rust::sha256::Sha256;
 use od_device::command_dispatch::{
     finalize_ota_action, guard_busy_upload_frame, CommandOutcome, TransferScratch,
 };
@@ -33,7 +34,6 @@ use od_device_net::session::{
     dispatch_frame, serve_tcp_connection, FrameOutcome, NetTransferTracker, UdpSession, UdpStep,
     DEFAULT_TCP_PIPE_LIMITS,
 };
-use od_ota::sha256::Sha256;
 use od_ota::wire::{OtaErrorCode, OtaTarget, CMD_OTA_DATA, CMD_OTA_FINISH, CMD_OTA_START};
 use od_proto::generated::wire_constants as wire;
 use od_proto::identity::FirmwareTarget;
@@ -119,6 +119,12 @@ impl BoardCrypto for ParityControl {
         }
         true
     }
+    fn aes_engine(&self) -> &dyn od_device::control::BlockCipher128 {
+        &od_crypto_rust::SoftwareAes128
+    }
+    fn p256_engine(&self) -> &dyn od_device::control::P256Provider {
+        &od_crypto_rust::sec2::ecdh::SoftwareP256
+    }
 }
 
 impl DeviceControl for ParityControl {
@@ -182,6 +188,7 @@ struct RecordingOtaSink {
     received: Vec<u8>,
     finished: bool,
     aborted: usize,
+    hasher: Sha256,
 }
 
 impl RecordingOtaSink {
@@ -191,6 +198,7 @@ impl RecordingOtaSink {
             received: Vec::new(),
             finished: false,
             aborted: 0,
+            hasher: Sha256::new(),
         }
     }
 }
@@ -202,6 +210,10 @@ impl OtaSink for RecordingOtaSink {
 
     fn slot_size(&self) -> u32 {
         self.slot_size
+    }
+
+    fn ota_hasher(&mut self) -> &mut dyn od_ota::sha256::OtaHasher {
+        &mut self.hasher
     }
 
     async fn begin(&mut self, _total_len: u32) -> Result<(), OtaErrorCode> {

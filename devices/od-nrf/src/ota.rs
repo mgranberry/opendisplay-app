@@ -9,12 +9,13 @@ use embassy_sync::blocking_mutex::raw::{CriticalSectionRawMutex, NoopRawMutex};
 use embassy_sync::mutex::Mutex;
 use embassy_sync::signal::Signal;
 use embedded_storage_async::nor_flash::{NorFlash, ReadNorFlash};
+use od_crypto_rust::sha256::Sha256;
 use od_device::ota::{
-    build_identity_hash, confirm_ota_async_with_retries, OtaBootState, OtaConfirmOutcome,
-    OtaEraseRequest, OtaEraseResponse, OtaSink, OtaSlotGuard, OtaSlotLease,
+    build_identity_hash_with_header_using, confirm_ota_async_with_retries, OtaBootState,
+    OtaConfirmOutcome, OtaEraseRequest, OtaEraseResponse, OtaSink, OtaSlotGuard, OtaSlotLease,
     OTA_CONFIRM_MAX_ATTEMPTS,
 };
-use od_ota::sha256::SHA256_LEN;
+use od_ota::sha256::{OtaHasher, SHA256_LEN};
 use od_ota::wire::{OtaErrorCode, OtaTarget};
 
 /// NVMC / QSPI erase sector size (4 KiB); DFU slots are erased one sector ahead of writes.
@@ -137,6 +138,7 @@ pub struct NrfOtaSink<'a, DFU, STATE, H> {
     next_erase: u32,
     erase_pending: bool,
     staged_ready: bool,
+    sha256: Sha256,
     _hooks: PhantomData<H>,
 }
 
@@ -168,6 +170,7 @@ where
             next_erase: 0,
             erase_pending: false,
             staged_ready: false,
+            sha256: Sha256::new(),
             _hooks: PhantomData,
         }
     }
@@ -259,8 +262,13 @@ where
         self.slot_size
     }
 
+    fn ota_hasher(&mut self) -> &mut dyn OtaHasher {
+        &mut self.sha256
+    }
+
     fn running_image_hash(&self) -> [u8; SHA256_LEN] {
-        build_identity_hash(self.target(), self.build_identity)
+        let mut h = Sha256::new();
+        build_identity_hash_with_header_using(&mut h, self.target(), self.build_identity, &[])
     }
 
     async fn begin(&mut self, total_len: u32) -> Result<(), OtaErrorCode> {

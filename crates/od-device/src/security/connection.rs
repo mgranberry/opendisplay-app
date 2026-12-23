@@ -189,12 +189,14 @@ pub struct ConnectionSecurity {
 }
 
 impl ConnectionSecurity {
-    /// Creates a v1-only connection security instance (used in pure v1 unit/Kani tests).
+    /// Creates an unclaimed / v1 connection security instance (used in unit/Kani tests
+    /// and transports without an initial claimed SEC2 device key; production transports
+    /// initialize from [`Self::new_from_control`] or [`Self::new_with_sec2_params_and_engine`]).
     pub fn new(cfg: DeviceSecurityConfig) -> Self {
         Self {
             auth: DeviceAuthSession::new(cfg),
             #[cfg(feature = "sec2-ecdh")]
-            sec2: LiveSec2Session::new([0u8; 8], 0, 30, None, 100),
+            sec2: LiveSec2Session::new_unclaimed([0u8; 8], 0, 30, 100),
             #[cfg(feature = "sec2-ecdh")]
             frag_max: 100,
             #[cfg(feature = "sec2-ecdh")]
@@ -220,9 +222,11 @@ impl ConnectionSecurity {
     }
 
     /// Creates a connection security instance with explicit SEC2 parameters constructed
-    /// in place (avoiding an extra stack copy of `LiveSec2Session` in async futures).
+    /// in place (avoiding an extra stack copy of `LiveSec2Session` in async futures)
+    /// using an explicit [`BlockCipher128`] engine.
     #[cfg(feature = "sec2-ecdh")]
-    pub fn new_with_sec2_params(
+    pub fn new_with_sec2_params_and_engine(
+        aes_engine: &dyn crate::control::BlockCipher128,
         cfg: DeviceSecurityConfig,
         uid: [u8; 8],
         dflags: u8,
@@ -231,7 +235,14 @@ impl ConnectionSecurity {
     ) -> Self {
         let existing_key = cfg.is_locked().then_some(&cfg.encryption_key);
         let timeout_s = (cfg.session_timeout_ms() / 1000).min(u16::MAX as u64) as u16;
-        let mut sec2 = LiveSec2Session::new(uid, dflags, timeout_s, existing_key, frag_max);
+        let mut sec2 = LiveSec2Session::new_with_engine(
+            aes_engine,
+            uid,
+            dflags,
+            timeout_s,
+            existing_key,
+            frag_max,
+        );
         sec2.set_claim_mode(claim_mode);
         Self {
             auth: DeviceAuthSession::new(cfg),

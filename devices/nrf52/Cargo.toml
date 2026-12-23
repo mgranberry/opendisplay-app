@@ -24,7 +24,7 @@ thread = [
 od-device = { path = "../../crates/od-device", default-features = false, features = ["bounded-inflate", "epd", "sec2-ecdh"] }
 od-device-ble = { path = "../../crates/od-device-ble", default-features = false, features = ["bonding", "sec2-ecdh"] }
 od-device-net = { path = "../../crates/od-device-net", features = ["sec2-ecdh"], optional = true }
-od-nrf = { path = "../od-nrf", features = ["nrf52840", "hw-aes-ecb", "ota"] }
+od-nrf = { path = "../od-nrf", features = ["nrf52840", "ota"] }
 od-ota = { path = "../../crates/od-ota", default-features = false }
 od-proto = { path = "../../crates/od-proto" }
 cortex-m = "0.7"

@@ -718,8 +718,9 @@ fn replay_trace(trace_name: &str, states: &[ModelState]) -> Result<(), String> {
                 let mut req = [0u8; 4];
                 let req_len = V1AuthClient::encode_challenge_request(&mut req).unwrap();
                 let mut chal = [0u8; 32];
-                match auth_dev.handle_authenticate(
+                match auth_dev.handle_authenticate_with_engine(
                     &mut dev_backend,
+                    &od_crypto_rust::SoftwareAes128,
                     &req[2..req_len],
                     now_ms,
                     &mut chal,
@@ -750,8 +751,9 @@ fn replay_trace(trace_name: &str, states: &[ModelState]) -> Result<(), String> {
                     .handle_challenge(&mut cli_backend, chal, &mut proof)
                     .unwrap();
                 let mut out = [0u8; 32];
-                match auth_dev.handle_authenticate(
+                match auth_dev.handle_authenticate_with_engine(
                     &mut dev_backend,
+                    &od_crypto_rust::SoftwareAes128,
                     &proof[2..proof_len],
                     now_ms + 10,
                     &mut out,
@@ -760,7 +762,13 @@ fn replay_trace(trace_name: &str, states: &[ModelState]) -> Result<(), String> {
                         // Re-issue challenge so a subsequent valid proof in the same trace works.
                         let mut c_out = [0u8; 32];
                         if let Ok(AuthStepOutcome::ChallengeIssued(n)) = auth_dev
-                            .handle_authenticate(&mut dev_backend, &[], now_ms + 20, &mut c_out)
+                            .handle_authenticate_with_engine(
+                                &mut dev_backend,
+                                &od_crypto_rust::SoftwareAes128,
+                                &[],
+                                now_ms + 20,
+                                &mut c_out,
+                            )
                         {
                             last_challenge_reply = Some(c_out[..n].to_vec());
                         }
@@ -778,8 +786,14 @@ fn replay_trace(trace_name: &str, states: &[ModelState]) -> Result<(), String> {
             "verified" => {
                 if last_challenge_reply.is_none() {
                     let mut c_out = [0u8; 32];
-                    if let Ok(AuthStepOutcome::ChallengeIssued(n)) =
-                        auth_dev.handle_authenticate(&mut dev_backend, &[], now_ms, &mut c_out)
+                    if let Ok(AuthStepOutcome::ChallengeIssued(n)) = auth_dev
+                        .handle_authenticate_with_engine(
+                            &mut dev_backend,
+                            &od_crypto_rust::SoftwareAes128,
+                            &[],
+                            now_ms,
+                            &mut c_out,
+                        )
                     {
                         last_challenge_reply = Some(c_out[..n].to_vec());
                     }
@@ -791,8 +805,9 @@ fn replay_trace(trace_name: &str, states: &[ModelState]) -> Result<(), String> {
                     .handle_challenge(&mut cli_backend, chal, &mut proof)
                     .unwrap();
                 let mut out = [0u8; 32];
-                match auth_dev.handle_authenticate(
+                match auth_dev.handle_authenticate_with_engine(
                     &mut dev_backend,
+                    &od_crypto_rust::SoftwareAes128,
                     &proof[2..proof_len],
                     now_ms + 10,
                     &mut out,

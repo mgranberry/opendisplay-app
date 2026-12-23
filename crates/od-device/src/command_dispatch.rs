@@ -79,7 +79,7 @@
 //!
 //! ```
 //! use od_device::command_dispatch::PreparedReply;
-//! use od_device::control::SoftwareAes128;
+//! use od_device::control::{BoardCrypto, NoopBoardCrypto};
 //! use od_device::security::{ConnectionSecurity, DeviceSecurityConfig, ReplyProtection, SealedReply};
 //!
 //! fn send_only_sealed(reply: SealedReply<'_>) -> usize {
@@ -91,7 +91,7 @@
 //! let prepared = PreparedReply::new(&raw);
 //! let mut out = [0u8; 16];
 //! let sealed = sec
-//!     .seal_prepared_reply(&SoftwareAes128, ReplyProtection::Plain, prepared, 0, &mut out)
+//!     .seal_prepared_reply(NoopBoardCrypto.aes_engine(), ReplyProtection::Plain, prepared, 0, &mut out)
 //!     .expect("plain seal fits");
 //! assert_eq!(send_only_sealed(sealed), 2);
 //! ```

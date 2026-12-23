@@ -18,6 +18,30 @@ const OWNER_APIS: [&str; 3] = [
 ];
 const EXCEPTIONS_FILE: &str = "tools/deicide/exceptions.txt";
 const RULE: &str = "OD159-GATT";
+const CRYPTO_RULE: &str = "OD193-CRYPTO";
+
+const FORBIDDEN_FLAG_MANIFESTS: [&str; 7] = [
+    "crates/od-ota/Cargo.toml",
+    "crates/od-device/Cargo.toml",
+    "crates/od-device-ble/Cargo.toml",
+    "crates/od-device-net/Cargo.toml",
+    "devices/nrf52/Cargo.toml",
+    "devices/xiao-nrf52/Cargo.toml",
+    "devices/xteink-x4/Cargo.toml",
+];
+
+const FORBIDDEN_SCATTERED_CRYPTO_FLAGS: [&str; 10] = [
+    "sw-aes",
+    "sw-sha256",
+    "sw-p256",
+    "hw-aes",
+    "hw-sha",
+    "hw-ecc",
+    "hw-aes-ecb",
+    "dep:aes",
+    "dep:sha2",
+    "dep:p256",
+];
 
 #[derive(Debug, PartialEq, Eq)]
 struct Finding {
@@ -159,6 +183,242 @@ fn calls(source: &str) -> syn::Result<RawNotifyCalls> {
     Ok(visitor)
 }
 
+#[derive(Default)]
+struct ForbiddenEmbeddedCryptoRefs(Vec<(usize, usize, String)>);
+
+fn is_forbidden_embedded_crypto_ident(ident: &syn::Ident, forbid_sw_sha: bool) -> bool {
+    ident == "SoftwareAes128"
+        || ident == "verify_block_cipher128_matches_software"
+        || ident == "verify_hw_aes_matches_software"
+        || ident == "verify_hw_sha256_matches_software"
+        || (forbid_sw_sha && ident == "Sha256")
+}
+
+impl ForbiddenEmbeddedCryptoRefs {
+    fn check_ident(&mut self, ident: &syn::Ident, forbid_sw_sha: bool) {
+        if is_forbidden_embedded_crypto_ident(ident, forbid_sw_sha) {
+            let start = ident.span().start();
+            self.0
+                .push((start.line, start.column + 1, ident.to_string()));
+        }
+    }
+}
+
+struct EmbeddedCryptoVisitor {
+    forbid_sw_sha: bool,
+    hits: ForbiddenEmbeddedCryptoRefs,
+}
+
+impl<'ast> Visit<'ast> for EmbeddedCryptoVisitor {
+    fn visit_item_mod(&mut self, item: &'ast ItemMod) {
+        if !test_only(&item.attrs) {
+            visit::visit_item_mod(self, item);
+        }
+    }
+
+    fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
+        if !test_only(&item.attrs) {
+            visit::visit_item_fn(self, item);
+        }
+    }
+
+    fn visit_item_impl(&mut self, item: &'ast syn::ItemImpl) {
+        if !test_only(&item.attrs) {
+            visit::visit_item_impl(self, item);
+        }
+    }
+
+    fn visit_path(&mut self, path: &'ast syn::Path) {
+        // Allow `esp_hal::sha::Sha256` marker type while rejecting `od_crypto_rust::sha256::Sha256`
+        // or `sha2::Sha256` on hardware-SHA targets (`od-esp32`, `xteink-x4`).
+        let is_esp_hal_sha = path.segments.iter().any(|seg| {
+            seg.ident == "esp_hal"
+                || seg.ident == "sha"
+                    && path.segments.len() >= 2
+                    && path.segments[0].ident == "esp_hal"
+        });
+        if !is_esp_hal_sha {
+            if let Some(last) = path.segments.last() {
+                self.hits.check_ident(&last.ident, self.forbid_sw_sha);
+            }
+        }
+        visit::visit_path(self, path);
+    }
+
+    fn visit_use_tree(&mut self, tree: &'ast syn::UseTree) {
+        fn walk_use(
+            tree: &syn::UseTree,
+            under_esp_hal: bool,
+            forbid_sw_sha: bool,
+            hits: &mut ForbiddenEmbeddedCryptoRefs,
+        ) {
+            match tree {
+                syn::UseTree::Path(p) => {
+                    let next_esp = under_esp_hal || p.ident == "esp_hal";
+                    walk_use(&p.tree, next_esp, forbid_sw_sha, hits);
+                }
+                syn::UseTree::Name(n) => {
+                    if !under_esp_hal {
+                        hits.check_ident(&n.ident, forbid_sw_sha);
+                    }
+                }
+                syn::UseTree::Rename(r) => {
+                    if !under_esp_hal {
+                        hits.check_ident(&r.ident, forbid_sw_sha);
+                    }
+                }
+                syn::UseTree::Group(g) => {
+                    for item in &g.items {
+                        walk_use(item, under_esp_hal, forbid_sw_sha, hits);
+                    }
+                }
+                syn::UseTree::Glob(_) => {}
+            }
+        }
+        walk_use(tree, false, self.forbid_sw_sha, &mut self.hits);
+    }
+}
+
+fn scan_embedded_crypto_dir(
+    root: &Path,
+    dir: &Path,
+    findings: &mut Vec<Finding>,
+) -> Result<(), String> {
+    let mut entries = fs::read_dir(dir)
+        .map_err(|err| format!("{}: {err}", dir.display()))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| err.to_string())?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let path = entry.path();
+        let ty = entry.file_type().map_err(|err| err.to_string())?;
+        if ty.is_dir() {
+            if !matches!(
+                entry.file_name().to_str(),
+                Some("generated" | "vendor" | "target" | "build")
+            ) {
+                scan_embedded_crypto_dir(root, &path, findings)?;
+            }
+        } else if ty.is_file() && path.extension().is_some_and(|ext| ext == "rs") {
+            let rel_path = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let forbid_sw_sha = rel_path.starts_with("devices/od-esp32/")
+                || rel_path.starts_with("devices/xteink-x4/");
+            let source =
+                fs::read_to_string(&path).map_err(|err| format!("{}: {err}", path.display()))?;
+            let ast =
+                syn::parse_file(&source).map_err(|err| format!("{}: {err}", path.display()))?;
+            let mut visitor = EmbeddedCryptoVisitor {
+                forbid_sw_sha,
+                hits: ForbiddenEmbeddedCryptoRefs::default(),
+            };
+            visitor.visit_file(&ast);
+            for (line, column, symbol) in visitor.hits.0 {
+                findings.push(Finding {
+                    rule: CRYPTO_RULE,
+                    rel_path: rel_path.clone(),
+                    line,
+                    column,
+                    message: format!(
+                        "forbidden software crypto / on-chip self-test reference `{symbol}` in embedded target; select hardware crypto at compile time inside the platform crate."
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_crypto_manifests(root: &Path, findings: &mut Vec<Finding>) -> Result<(), String> {
+    for rel in FORBIDDEN_FLAG_MANIFESTS {
+        let path = root.join(rel);
+        if !path.is_file() {
+            continue;
+        }
+        let text = fs::read_to_string(&path).map_err(|err| format!("{}: {err}", path.display()))?;
+        let mut in_dev_deps = false;
+        for (idx, raw_line) in text.lines().enumerate() {
+            let line_no = idx + 1;
+            let code = raw_line.split('#').next().unwrap_or("").trim();
+            if code.starts_with('[') && code.ends_with(']') {
+                in_dev_deps = code.contains("dev-dependencies");
+                continue;
+            }
+            if in_dev_deps || code.is_empty() {
+                continue;
+            }
+            for flag in FORBIDDEN_SCATTERED_CRYPTO_FLAGS {
+                let q = format!("\"{flag}\"");
+                let slash = format!("/{flag}\"");
+                let lhs = format!("{flag} =");
+                let lhs_nospace = format!("{flag}=");
+                if let Some(col) = code
+                    .find(&q)
+                    .or_else(|| code.find(&slash))
+                    .or_else(|| code.starts_with(&lhs).then_some(0))
+                    .or_else(|| code.starts_with(&lhs_nospace).then_some(0))
+                {
+                    findings.push(Finding {
+                        rule: CRYPTO_RULE,
+                        rel_path: rel.to_string(),
+                        line: line_no,
+                        column: col + 1,
+                        message: format!(
+                            "crypto implementation flag `{flag}` is forbidden outside `crates/od-crypto-rust` and platform chip features (`od-nrf`, `od-esp32`)."
+                        ),
+                    });
+                }
+            }
+            if rel == "devices/xteink-x4/Cargo.toml"
+                && code.starts_with("esp-bootloader-esp-idf")
+                && (!code.contains("default-features = false") || code.contains("\"validation\""))
+            {
+                findings.push(Finding {
+                    rule: CRYPTO_RULE,
+                    rel_path: rel.to_string(),
+                    line: line_no,
+                    column: 1,
+                    message: "`esp-bootloader-esp-idf` on `xteink-x4` must set `default-features = false` without `validation` so software `sha2` stays out of flash.".to_string(),
+                });
+            }
+        }
+    }
+
+    for (rel, forbidden) in [
+        ("devices/od-nrf/Cargo.toml", &["sw-aes"][..]),
+        ("devices/od-esp32/Cargo.toml", &["sw-aes", "sw-sha256"][..]),
+    ] {
+        let path = root.join(rel);
+        if !path.is_file() {
+            continue;
+        }
+        let text = fs::read_to_string(&path).map_err(|err| format!("{}: {err}", path.display()))?;
+        for (idx, raw_line) in text.lines().enumerate() {
+            let line_no = idx + 1;
+            let code = raw_line.split('#').next().unwrap_or("");
+            for flag in forbidden {
+                let needle_a = format!("\"{flag}\"");
+                let needle_b = format!("/{flag}\"");
+                if let Some(col) = code.find(&needle_a).or_else(|| code.find(&needle_b)) {
+                    findings.push(Finding {
+                        rule: CRYPTO_RULE,
+                        rel_path: rel.to_string(),
+                        line: line_no,
+                        column: col + 1,
+                        message: format!(
+                            "platform manifest enables software `{flag}` where silicon hardware acceleration exists."
+                        ),
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn scan(root: &Path, dir: &Path, owner: &Path, findings: &mut Vec<Finding>) -> Result<(), String> {
     let mut entries = fs::read_dir(dir)
         .map_err(|err| format!("{}: {err}", dir.display()))?
@@ -232,6 +492,21 @@ fn check(root: &Path) -> Result<Vec<String>, String> {
 
     let mut raw_findings = Vec::new();
     scan(root, &source, &owner, &mut raw_findings)?;
+    let devices_dir = root.join("devices");
+    if devices_dir.is_dir() {
+        let mut crate_dirs = fs::read_dir(&devices_dir)
+            .map_err(|err| format!("{}: {err}", devices_dir.display()))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|err| err.to_string())?;
+        crate_dirs.sort_by_key(|e| e.file_name());
+        for entry in crate_dirs {
+            let src_dir = entry.path().join("src");
+            if src_dir.is_dir() {
+                scan_embedded_crypto_dir(root, &src_dir, &mut raw_findings)?;
+            }
+        }
+    }
+    check_crypto_manifests(root, &mut raw_findings)?;
 
     let mut diagnostics = Vec::new();
     for finding in raw_findings {
@@ -406,5 +681,67 @@ mod tests {
         )
         .unwrap();
         assert!(check(&root.0).unwrap_err().contains("malformed exception"));
+    }
+
+    #[test]
+    fn od193_rejects_embedded_software_crypto_and_scattered_cargo_flags() {
+        let root = temp_repo("od193");
+        fs::write(root.0.join(SOURCE).join(OWNER), OWNER_FIXTURE).unwrap();
+
+        let nrf_src = root.0.join("devices/nrf52/src");
+        let esp_src = root.0.join("devices/od-esp32/src");
+        fs::create_dir_all(&nrf_src).unwrap();
+        fs::create_dir_all(&esp_src).unwrap();
+
+        // Clean hardware-only embedded code + dev-only software test passes.
+        fs::write(
+            nrf_src.join("main.rs"),
+            "fn boot() {} #[cfg(test)] mod tests { use od_crypto_rust::SoftwareAes128; }",
+        )
+        .unwrap();
+        fs::write(
+            esp_src.join("crypto.rs"),
+            "fn hw() { let _ = esp_hal::sha::Sha256::default(); }",
+        )
+        .unwrap();
+        fs::create_dir_all(root.0.join("crates/od-device")).unwrap();
+        fs::write(
+            root.0.join("crates/od-device/Cargo.toml"),
+            "[dependencies]\nod-crypto-rust = { path = \"../od-crypto-rust\", default-features = false }\n[dev-dependencies]\nod-crypto-rust = { path = \"../od-crypto-rust\", features = [\"sw-aes\"] }\n",
+        )
+        .unwrap();
+        assert!(check(&root.0).unwrap().is_empty());
+
+        // 1. SoftwareAes128 or boot self-test in non-test embedded source is rejected.
+        fs::write(
+            nrf_src.join("main.rs"),
+            "fn boot() { let _ = od_crypto_rust::SoftwareAes128; od_nrf::verify_block_cipher128_matches_software(); }",
+        )
+        .unwrap();
+        let findings = check(&root.0).unwrap();
+        assert_eq!(findings.len(), 2);
+        assert!(findings.iter().all(|f| f.contains("OD193-CRYPTO")));
+        fs::write(nrf_src.join("main.rs"), "fn boot() {}").unwrap();
+
+        // 2. Software Sha256 on ESP32 hardware-SHA target is rejected.
+        fs::write(
+            esp_src.join("crypto.rs"),
+            "use od_crypto_rust::sha256::Sha256;",
+        )
+        .unwrap();
+        let findings = check(&root.0).unwrap();
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].contains("Sha256"));
+        fs::write(esp_src.join("crypto.rs"), "fn hw() {}").unwrap();
+
+        // 3. Scattered sw-* / hw-* flags in od-device or board Cargo.toml are rejected.
+        fs::write(
+            root.0.join("crates/od-device/Cargo.toml"),
+            "[features]\nsw-aes = [\"od-crypto-rust/sw-aes\"]\n",
+        )
+        .unwrap();
+        let findings = check(&root.0).unwrap();
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].contains("`sw-aes`"));
     }
 }

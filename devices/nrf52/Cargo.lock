@@ -1480,12 +1480,13 @@ dependencies = [
 name = "od-crypto-rust"
 version = "0.1.0"
 dependencies = [
- "aes",
  "ccm",
+ "cipher",
  "cmac",
  "od-proto",
  "p256",
  "rand_core 0.6.4",
+ "sha2",
  "subtle",
  "zeroize",
 ]
@@ -1592,6 +1593,7 @@ dependencies = [
  "od-device-ble",
  "od-ota",
  "rand_chacha 0.3.1",
+ "static_cell",
 ]
 
 [[package]]
@@ -1599,7 +1601,6 @@ name = "od-ota"
 version = "0.1.0"
 dependencies = [
  "od-proto",
- "sha2",
 ]
 
 [[package]]

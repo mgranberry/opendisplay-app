@@ -11,20 +11,24 @@ use od_proto::generated::wire_constants as wire;
 use od_proto::identity::{DeviceIdentity, DisplayIdentity, FirmwareTarget, IdentityTail};
 use od_proto::response::{ConfigReadChunk, EncodeError, ResponseEncoder};
 
-pub use od_crypto_rust::{BlockCipher128, SoftwareAes128};
+pub use od_crypto_rust::sec2::ecdh::P256Provider;
+pub use od_crypto_rust::BlockCipher128;
 
 /// Narrow board-level cryptography and identity capability trait shared across
 /// BLE (`ConfigPersistence`) and IP (`DeviceControl`) adapters so each board
-/// wires its hardware TRNG, AES accelerator, and SEC2 identity in one place.
+/// wires its initialized platform crypto singleton (TRNG, AES-128, P-256 ECC)
+/// and SEC2 identity in one place (`OD-193`).
 pub trait BoardCrypto {
     /// Fill `dest` with cryptographically strong random bytes (`A1`).
     fn fill_auth_random(&mut self, _dest: &mut [u8]) -> bool {
         false
     }
-    /// Returns the board's AES-128 block cipher engine (hardware or software).
-    fn aes_engine(&self) -> &dyn BlockCipher128 {
-        &SoftwareAes128
-    }
+
+    /// Returns the board's AES-128 block cipher engine.
+    fn aes_engine(&self) -> &dyn BlockCipher128;
+
+    /// Returns the board's NIST P-256 ECDH provider.
+    fn p256_engine(&self) -> &dyn P256Provider;
     /// 8-byte SEC2 device identifier (`UID`).
     fn sec2_uid(&self) -> [u8; 8] {
         [0; 8]
@@ -89,7 +93,46 @@ pub trait BoardCrypto {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NoopBoardCrypto;
 
-impl BoardCrypto for NoopBoardCrypto {}
+struct FailClosedNoopAes;
+
+impl BlockCipher128 for FailClosedNoopAes {
+    fn encrypt_block(&self, _key: &[u8; 16], _block: &mut [u8; 16]) {
+        panic!("NoopBoardCrypto cannot encrypt without a configured BoardCrypto::aes_engine");
+    }
+}
+
+struct FailClosedNoopP256;
+
+impl P256Provider for FailClosedNoopP256 {
+    fn is_valid_point(&self, _pub_xy: &[u8; 64]) -> bool {
+        false
+    }
+
+    fn public_from_scalar(
+        &self,
+        _scalar: &[u8; 32],
+    ) -> Result<[u8; 64], od_crypto_rust::sec2::ecdh::EcdhError> {
+        Err(od_crypto_rust::sec2::ecdh::EcdhError::InvalidScalar)
+    }
+
+    fn agree_with_scalar(
+        &self,
+        _scalar: &[u8; 32],
+        _peer_xy: &[u8; 64],
+    ) -> Result<[u8; 32], od_crypto_rust::sec2::ecdh::EcdhError> {
+        Err(od_crypto_rust::sec2::ecdh::EcdhError::BadPoint)
+    }
+}
+
+impl BoardCrypto for NoopBoardCrypto {
+    fn aes_engine(&self) -> &dyn BlockCipher128 {
+        &FailClosedNoopAes
+    }
+
+    fn p256_engine(&self) -> &dyn P256Provider {
+        &FailClosedNoopP256
+    }
+}
 
 impl<B: BoardCrypto + ?Sized> BoardCrypto for &mut B {
     fn fill_auth_random(&mut self, dest: &mut [u8]) -> bool {
@@ -98,6 +141,10 @@ impl<B: BoardCrypto + ?Sized> BoardCrypto for &mut B {
 
     fn aes_engine(&self) -> &dyn BlockCipher128 {
         (**self).aes_engine()
+    }
+
+    fn p256_engine(&self) -> &dyn P256Provider {
+        (**self).p256_engine()
     }
 
     fn sec2_uid(&self) -> [u8; 8] {
@@ -732,6 +779,12 @@ mod tests {
 
         struct DummyCrypto;
         impl BoardCrypto for DummyCrypto {
+            fn aes_engine(&self) -> &dyn BlockCipher128 {
+                NoopBoardCrypto.aes_engine()
+            }
+            fn p256_engine(&self) -> &dyn P256Provider {
+                NoopBoardCrypto.p256_engine()
+            }
             fn claim_window(&self) -> Option<&BoardClaimWindow> {
                 Some(&HANDLE)
             }

@@ -4,17 +4,24 @@ version.workspace = true
 edition.workspace = true
 
 [features]
-default = []
-# Enable P-256 ECDH primitives (used by SEC2 claim and auth handshakes).
-ecdh = ["dep:p256"]
+default = ["sw-aes", "sw-sha256", "sw-p256"]
+# Pure-Rust software primitives (default on host; enabled selectively by platform crates
+# ONLY for primitives lacking silicon hardware acceleration on a given MCU).
+sw-aes = ["dep:aes"]
+sw-sha256 = ["dep:sha2"]
+sw-p256 = ["dep:p256"]
+# Backwards-compatible alias for host/test callers.
+ecdh = ["sw-p256"]
 
 [dependencies]
 od-proto = { path = "../od-proto" }
-aes = { version = "0.8.4", default-features = false }
+aes = { version = "0.8.4", default-features = false, optional = true }
 ccm = { version = "0.5.0", default-features = false }
+cipher = { version = "0.4.4", default-features = false }
 cmac = { version = "0.7.2", default-features = false }
 p256 = { version = "0.13.2", default-features = false, features = ["ecdh", "arithmetic"], optional = true }
 rand_core = { version = "0.6.4", default-features = false }
+sha2 = { version = "0.10.9", default-features = false, optional = true }
 subtle = { version = "2.6.1", default-features = false }
 zeroize = { version = "1.9.2", default-features = false }
 

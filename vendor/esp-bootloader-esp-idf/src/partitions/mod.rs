@@ -16,6 +16,7 @@ const PARTITION_TABLE_OFFSET: u32 =
 const RAW_ENTRY_LEN: usize = 32;
 
 mod entry;
+#[cfg(feature = "validation")]
 mod image;
 #[cfg(feature = "embedded-storage")]
 mod nor_flash;

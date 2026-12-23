@@ -9,7 +9,7 @@
 //! 4. **Confirmation** (`IMG_MGMT_ID_STATE` write `confirm: true` -> [`OtaSink::confirm_running_image`])
 //! 5. **Forced rollback** (`OS_MGMT_ID_RESET` without confirmation while booted in trial)
 
-use od_ota::sha256::{Sha256, SHA256_LEN};
+use od_ota::sha256::SHA256_LEN;
 use od_ota::smp::{
     decode_smp_request, encode_error_response, encode_ok_response, encode_state_response,
     encode_upload_response, SmpCommand, SmpErrorCode, SmpHeader, SmpImageSlotInfo, SmpOp,
@@ -40,7 +40,6 @@ pub struct SmpOtaReceiver {
     expected_sha: [u8; SHA256_LEN],
     expected_sha_len: u8,
     staged_sha: [u8; SHA256_LEN],
-    sha256: Sha256,
     fw_version: &'static str,
 }
 
@@ -59,7 +58,6 @@ impl SmpOtaReceiver {
             expected_sha: [0u8; SHA256_LEN],
             expected_sha_len: 0,
             staged_sha: [0u8; SHA256_LEN],
-            sha256: Sha256::new(),
             fw_version,
         }
     }
@@ -370,11 +368,7 @@ impl SmpOtaReceiver {
                 self.expected_sha[..n].copy_from_slice(&sha[..n]);
                 self.expected_sha_len = n as u8;
             }
-            if let Some(hasher) = sink.ota_hasher() {
-                hasher.reset();
-            } else {
-                self.sha256 = Sha256::new();
-            }
+            sink.ota_hasher().reset();
         } else if self.phase != SmpUploadPhase::Uploading {
             // Idempotent duplicate of final chunk after completion.
             if matches!(
@@ -410,11 +404,7 @@ impl SmpOtaReceiver {
             return Self::err_reply(hdr, SmpErrorCode::Inval, reply_buf);
         }
         if !req.data.is_empty() {
-            if let Some(hasher) = sink.ota_hasher() {
-                hasher.update(req.data);
-            } else {
-                self.sha256.update(req.data);
-            }
+            sink.ota_hasher().update(req.data);
             if let Err(code) = sink.write_chunk(self.written_len, req.data, stage).await {
                 self.abort_if_active(sink).await;
                 return Self::err_reply(hdr, map_ota_error(code), reply_buf);
@@ -424,11 +414,7 @@ impl SmpOtaReceiver {
 
         // Complete upload: verify SHA-256 and flush staged flash WITHOUT marking pending!
         if self.written_len == self.total_len {
-            let digest = if let Some(hasher) = sink.ota_hasher() {
-                hasher.finalize()
-            } else {
-                self.sha256.clone().finalize()
-            };
+            let digest = sink.ota_hasher().finalize();
             if self.expected_sha_len > 0 {
                 let n = usize::from(self.expected_sha_len);
                 if digest[..n] != self.expected_sha[..n] {
@@ -541,6 +527,8 @@ mod tests {
     use core::future::Future;
     use core::pin::pin;
     use core::task::{Context, Poll, Waker};
+    use od_crypto_rust::sha256::Sha256;
+    use od_ota::sha256::OtaHasher;
     use od_ota::smp::{
         encode_erase_request, encode_reset_request, encode_state_read_request,
         encode_state_write_request, encode_upload_request, SmpUploadRequest, SMP_VERSION_2,
@@ -575,6 +563,7 @@ mod tests {
         marked_pending: bool,
         confirm_calls: u32,
         erase_calls: u32,
+        hasher: Sha256,
     }
 
     impl<'a> MockSmpSink<'a> {
@@ -594,6 +583,7 @@ mod tests {
                 marked_pending: false,
                 confirm_calls: 0,
                 erase_calls: 0,
+                hasher: Sha256::new(),
             }
         }
     }
@@ -605,6 +595,10 @@ mod tests {
 
         fn slot_size(&self) -> u32 {
             self.buf.len() as u32
+        }
+
+        fn ota_hasher(&mut self) -> &mut dyn OtaHasher {
+            &mut self.hasher
         }
 
         async fn begin(&mut self, total_len: u32) -> Result<(), OtaErrorCode> {

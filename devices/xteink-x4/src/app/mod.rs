@@ -23,10 +23,10 @@ use od_proto::identity::FirmwareTarget;
 use od_proto::inflate::BoundedZlibInflater;
 use static_cell::{ConstStaticCell, StaticCell};
 
+use control::X4ConfigPersistence;
 pub use control::{boot_config, BootConfig, CLAIM_WINDOW};
 #[cfg(feature = "wifi")]
 use control::{SharedWifiControl, X4BleHooks};
-use control::{X4BoardCrypto, X4ConfigPersistence};
 
 /// SSD1677 (`EP426_800x480`) fast refresh mode (`0xAE`, mode 3, name `"fast"`):
 /// identical init + RAM write (`0x24`) to `EP426_800X480` mode 0 (`"full"`),
@@ -417,8 +417,6 @@ pub async fn run(
     spawner: embassy_executor::Spawner,
     controller: X4Controller,
     #[cfg(feature = "wifi")] wifi_periph: esp_hal::peripherals::WIFI<'static>,
-    hw_aes: &'static od_esp32::crypto::EspHwAes<'static>,
-    hw_sha: &'static od_esp32::crypto::EspHwSha256<'static>,
     spi: X4SpiDevice,
     spi2: Option<X4SpiDevice>,
     dc: esp_hal::gpio::Output<'static>,
@@ -428,10 +426,8 @@ pub async fn run(
     stage: &'static mut [u8],
     boot: &'static mut BootConfig<'static>,
 ) {
-    let crypto = X4BoardCrypto {
-        hw_aes: Some(hw_aes),
-    };
-    boot.persistence.hooks.crypto = crypto;
+    let crypto = boot.persistence.hooks.crypto;
+    let hw_sha = crypto.crypto.sha256();
     let active_slice = boot.current_config();
     // ESP32-C3 advertised BLE MAC from esp-hal (matches esp-radio BT address).
     let mut mac = [0u8; 6];
@@ -573,11 +569,7 @@ pub async fn run(
                             board: app_cfg.board,
                         },
                     },
-                    ota_sink: crate::ota::EspOtaSink::probe_for_transport(
-                        ota_slot,
-                        2,
-                        Some(hw_sha),
-                    ),
+                    ota_sink: crate::ota::EspOtaSink::probe_for_transport(ota_slot, 2, hw_sha),
                 };
                 match wifi_server_task(wifi_inputs) {
                     Ok(token) => spawner.spawn(token),
@@ -591,7 +583,7 @@ pub async fn run(
             device,
             sink: ble_sink,
             persistence: ble_persistence,
-            ota_sink: crate::ota::EspOtaSink::probe_for_transport(ota_slot, 1, Some(hw_sha)),
+            ota_sink: crate::ota::EspOtaSink::probe_for_transport(ota_slot, 1, hw_sha),
         }) {
             Ok(token) => spawner.spawn(token),
             Err(err) => {
@@ -607,7 +599,7 @@ pub async fn run(
         device,
         sink,
         persistence: &mut boot.persistence,
-        ota_sink: crate::ota::EspOtaSink::probe_for_transport(ota_slot, 1, Some(hw_sha)),
+        ota_sink: crate::ota::EspOtaSink::probe_for_transport(ota_slot, 1, hw_sha),
     }) {
         Ok(token) => spawner.spawn(token),
         Err(err) => {

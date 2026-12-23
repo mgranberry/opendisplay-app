@@ -5,13 +5,13 @@ use std::io::Write;
 use std::net::{IpAddr, Shutdown, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
+use od_crypto_rust::sha256::Sha256;
 use od_host::lan::{encode_lan_frame, LAN_HEADER_LEN, LAN_MAX_PAYLOAD};
 use od_host::sec2_client::{
     parse_encryption_key_hex, sec2_authenticate_async, Sec2ClientSession, Sec2FrameLink,
     SEC2_H2D_OVERHEAD,
 };
 use od_host::zlib::ZlibRsEncoder;
-use od_ota::sha256::Sha256;
 use od_ota::wire::{
     decode_reply, encode_abort, encode_data, encode_finish, encode_start, is_ota_reply_frame,
     OtaReply, OtaStartRequest, OtaTarget, OTA_FLAG_ZLIB,

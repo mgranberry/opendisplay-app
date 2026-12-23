@@ -165,7 +165,7 @@ std = [
     "dep:md-5",
 ]
 unstable-hal = ["esp-hal/requires-unstable"]
-validation = []
+validation = ["dep:sha2"]
 
 [lib]
 name = "esp_bootloader_esp_idf"
@@ -214,6 +214,7 @@ default-features = false
 
 [dependencies.sha2]
 version = "0.11"
+optional = true
 default-features = false
 
 [dependencies.strum]

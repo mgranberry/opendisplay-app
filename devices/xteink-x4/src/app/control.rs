@@ -43,23 +43,24 @@ pub fn sec2_uid() -> [u8; 8] {
 }
 
 /// Single board-level crypto adapter shared across X4 BLE-only, concurrent BLE,
-/// and concurrent Wi-Fi persistence/control structs.
+/// and concurrent Wi-Fi persistence/control structs (`OD-193`).
 #[derive(Clone, Copy)]
 pub(super) struct X4BoardCrypto {
-    pub(super) hw_aes: Option<&'static od_esp32::crypto::EspHwAes<'static>>,
+    pub(super) crypto: &'static od_esp32::crypto::EspCrypto,
 }
 
 impl BoardCrypto for X4BoardCrypto {
     fn fill_auth_random(&mut self, dest: &mut [u8]) -> bool {
-        od_esp32::crypto::EspRngSource::new().fill_bytes(dest);
+        self.crypto.fill_random(dest);
         true
     }
 
     fn aes_engine(&self) -> &dyn od_device::control::BlockCipher128 {
-        match self.hw_aes {
-            Some(hw) => hw,
-            None => &od_device::control::SoftwareAes128,
-        }
+        self.crypto.aes_engine()
+    }
+
+    fn p256_engine(&self) -> &dyn od_device::control::P256Provider {
+        self.crypto.p256_engine()
     }
 
     fn sec2_uid(&self) -> [u8; 8] {
@@ -499,6 +500,7 @@ impl BootConfig<'_> {
 pub fn boot_config(
     flash: Option<EspFlashRegion<'static>>,
     default_scratch: &mut [u8],
+    crypto: &'static od_esp32::crypto::EspCrypto,
 ) -> &'static mut BootConfig<'static> {
     static ACTIVE_CONFIG_BUF: StaticCell<[u8; MAX_PERSISTED_CONFIG_LEN]> = StaticCell::new();
     let config_buf = {
@@ -517,7 +519,7 @@ pub fn boot_config(
             store: PersistentConfigStore::new(),
             hooks: X4BleHooks {
                 active_config: &[],
-                crypto: X4BoardCrypto { hw_aes: None },
+                crypto: X4BoardCrypto { crypto },
             },
             boot_loaded: false,
             ota_settled: false,

@@ -91,6 +91,14 @@ impl od_device::control::BoardCrypto for TestControl {
         true
     }
 
+    fn aes_engine(&self) -> &dyn od_device::control::BlockCipher128 {
+        &od_crypto_rust::SoftwareAes128
+    }
+
+    fn p256_engine(&self) -> &dyn od_device::control::P256Provider {
+        &od_crypto_rust::sec2::ecdh::SoftwareP256
+    }
+
     fn sec2_uid(&self) -> [u8; 8] {
         self.uid
     }

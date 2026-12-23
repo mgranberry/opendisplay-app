@@ -16,7 +16,14 @@ struct TestControl {
     display: DisplayConfiguration,
 }
 
-impl od_device::control::BoardCrypto for TestControl {}
+impl od_device::control::BoardCrypto for TestControl {
+    fn aes_engine(&self) -> &dyn od_device::control::BlockCipher128 {
+        &od_crypto_rust::SoftwareAes128
+    }
+    fn p256_engine(&self) -> &dyn od_device::control::P256Provider {
+        &od_crypto_rust::sec2::ecdh::SoftwareP256
+    }
+}
 
 impl DeviceControl for TestControl {
     type Crypto = Self;
@@ -328,7 +335,14 @@ fn t12_low_battery_rejects_all_display_starts_over_tcp_and_udp_while_allowing_re
     struct LowBatteryControl {
         display: DisplayConfiguration,
     }
-    impl od_device::control::BoardCrypto for LowBatteryControl {}
+    impl od_device::control::BoardCrypto for LowBatteryControl {
+        fn aes_engine(&self) -> &dyn od_device::control::BlockCipher128 {
+            &od_crypto_rust::SoftwareAes128
+        }
+        fn p256_engine(&self) -> &dyn od_device::control::P256Provider {
+            &od_crypto_rust::sec2::ecdh::SoftwareP256
+        }
+    }
     impl DeviceControl for LowBatteryControl {
         type Crypto = Self;
         fn board_crypto(&self) -> &Self::Crypto {
@@ -561,7 +575,14 @@ fn t6_ip_config_commit_enforces_real_sink_validate_config_commit() {
         display: DisplayConfiguration,
         commits: usize,
     }
-    impl od_device::control::BoardCrypto for CommitCountingControl {}
+    impl od_device::control::BoardCrypto for CommitCountingControl {
+        fn aes_engine(&self) -> &dyn od_device::control::BlockCipher128 {
+            &od_crypto_rust::SoftwareAes128
+        }
+        fn p256_engine(&self) -> &dyn od_device::control::P256Provider {
+            &od_crypto_rust::sec2::ecdh::SoftwareP256
+        }
+    }
     impl DeviceControl for CommitCountingControl {
         type Crypto = Self;
         fn board_crypto(&self) -> &Self::Crypto {
@@ -690,16 +711,17 @@ fn t6_ip_config_commit_enforces_real_sink_validate_config_commit() {
 
 #[test]
 fn t14_failed_final_ota_reply_still_returns_reboot_after_successful_finish() {
+    use od_crypto_rust::sha256::Sha256;
     use od_device::control::TransferTransport;
     use od_device::ota::{OtaReceiver, OtaSink};
     use od_device::storage::ConfigWriteReassembler;
     use od_device_net::session::{dispatch_frame, FrameOutcome, NetTransferTracker};
-    use od_ota::sha256::Sha256;
     use od_ota::wire::{OtaErrorCode, OtaTarget, CMD_OTA_DATA, CMD_OTA_FINISH, CMD_OTA_START};
 
     struct FakeOtaSink {
         finished: bool,
         aborted: bool,
+        hasher: Sha256,
     }
     impl OtaSink for FakeOtaSink {
         fn target(&self) -> Option<OtaTarget> {
@@ -707,6 +729,9 @@ fn t14_failed_final_ota_reply_still_returns_reboot_after_successful_finish() {
         }
         fn slot_size(&self) -> u32 {
             4096
+        }
+        fn ota_hasher(&mut self) -> &mut dyn od_ota::sha256::OtaHasher {
+            &mut self.hasher
         }
         async fn begin(&mut self, _total_len: u32) -> Result<(), OtaErrorCode> {
             Ok(())
@@ -731,7 +756,14 @@ fn t14_failed_final_ota_reply_still_returns_reboot_after_successful_finish() {
     struct AllowWriteControl {
         display: DisplayConfiguration,
     }
-    impl od_device::control::BoardCrypto for AllowWriteControl {}
+    impl od_device::control::BoardCrypto for AllowWriteControl {
+        fn aes_engine(&self) -> &dyn od_device::control::BlockCipher128 {
+            &od_crypto_rust::SoftwareAes128
+        }
+        fn p256_engine(&self) -> &dyn od_device::control::P256Provider {
+            &od_crypto_rust::sec2::ecdh::SoftwareP256
+        }
+    }
     impl DeviceControl for AllowWriteControl {
         type Crypto = Self;
         fn board_crypto(&self) -> &Self::Crypto {
@@ -791,6 +823,7 @@ fn t14_failed_final_ota_reply_still_returns_reboot_after_successful_finish() {
     let mut ota_sink = FakeOtaSink {
         finished: false,
         aborted: false,
+        hasher: Sha256::new(),
     };
     let mut config_writer = ConfigWriteReassembler::new();
     let mut ota_rx = OtaReceiver::default();
@@ -1038,6 +1071,12 @@ fn a1_locked_tcp_completes_v1_auth_and_isolates_reconnect() {
                 self.rng_seed = self.rng_seed.wrapping_add(1);
             }
             true
+        }
+        fn aes_engine(&self) -> &dyn od_device::control::BlockCipher128 {
+            &od_crypto_rust::SoftwareAes128
+        }
+        fn p256_engine(&self) -> &dyn od_device::control::P256Provider {
+            &od_crypto_rust::sec2::ecdh::SoftwareP256
         }
     }
     impl DeviceControl for LockedControl<'_> {
