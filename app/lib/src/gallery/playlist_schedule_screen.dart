@@ -12,6 +12,7 @@ class PlaylistScheduleScreen extends StatelessWidget {
     super.key,
     required this.runtime,
     required this.playlistId,
+    this.onAddPhoto,
     this.availableIntervals = const [
       Duration(minutes: 1),
       Duration(minutes: 5),
@@ -22,6 +23,7 @@ class PlaylistScheduleScreen extends StatelessWidget {
 
   final PlaylistRuntime runtime;
   final String playlistId;
+  final Future<void> Function()? onAddPhoto;
   final List<Duration> availableIntervals;
 
   @override
@@ -70,6 +72,7 @@ class PlaylistScheduleScreen extends StatelessWidget {
               playlist: playlist,
               selectedAssetId: primaryLane?.selectedAssetId,
               activeSlotAssetId: primaryLane?.activeSlot?.assetId,
+              onAddPhoto: onAddPhoto,
             ),
             const SizedBox(height: 12),
             _DeliveryHistoryCard(
@@ -193,17 +196,17 @@ class _PlatformCapabilityCard extends StatelessWidget {
               Container(
                 key: const Key('playlist-unsupported-transports'),
                 width: double.infinity,
-                padding: const EdgeInsets.all(12),
+                padding: const EdgeInsets.all(10),
                 decoration: BoxDecoration(
-                  color: theme.colorScheme.errorContainer,
+                  color: theme.colorScheme.surfaceContainerHighest,
                   borderRadius: BorderRadius.circular(8),
                 ),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      'Unsupported transports on ${capabilities.platformLabel}:',
-                      style: theme.textTheme.labelLarge,
+                      'Not used on ${capabilities.platformLabel}:',
+                      style: theme.textTheme.labelMedium,
                     ),
                     const SizedBox(height: 4),
                     for (final t in unsupported)
@@ -363,12 +366,14 @@ class _ManualSelectionCard extends StatelessWidget {
     required this.playlist,
     required this.selectedAssetId,
     required this.activeSlotAssetId,
+    this.onAddPhoto,
   });
 
   final PlaylistRuntime runtime;
   final PlaylistDefinition playlist;
   final String? selectedAssetId;
   final String? activeSlotAssetId;
+  final Future<void> Function()? onAddPhoto;
 
   @override
   Widget build(BuildContext context) {
@@ -380,23 +385,48 @@ class _ManualSelectionCard extends StatelessWidget {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text('Gallery assets', style: theme.textTheme.titleMedium),
-            const SizedBox(height: 8),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
+            Row(
               children: [
-                for (final assetId in playlist.assetIds)
-                  ChoiceChip(
-                    key: Key('playlist-asset-$assetId'),
-                    label: Text(
-                      assetId == activeSlotAssetId ? '$assetId (active)' : assetId,
-                    ),
-                    selected: assetId == selectedAssetId,
-                    onSelected: (_) => runtime.selectAsset(playlist.id, assetId),
+                Expanded(
+                  child: Text(
+                    'Gallery assets',
+                    style: theme.textTheme.titleMedium,
+                  ),
+                ),
+                if (onAddPhoto != null)
+                  OutlinedButton.icon(
+                    key: const Key('playlist-add-photo-button'),
+                    onPressed: () => onAddPhoto!.call(),
+                    icon: const Icon(Icons.add_photo_alternate_outlined, size: 16),
+                    label: const Text('Add Photo'),
                   ),
               ],
             ),
+            const SizedBox(height: 8),
+            if (playlist.assetIds.isEmpty)
+              Text(
+                'No photos in this playlist yet.',
+                style: theme.textTheme.bodySmall,
+              )
+            else
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  for (final assetId in playlist.assetIds)
+                    ChoiceChip(
+                      key: Key('playlist-asset-$assetId'),
+                      label: Text(
+                        assetId == activeSlotAssetId
+                            ? '$assetId (active)'
+                            : assetId,
+                      ),
+                      selected: assetId == selectedAssetId,
+                      onSelected: (_) =>
+                          runtime.selectAsset(playlist.id, assetId),
+                    ),
+                ],
+              ),
           ],
         ),
       ),
@@ -496,16 +526,9 @@ class _AdapterVerificationCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final physical = records
-        .where((r) => r.evidenceKind == VerificationEvidenceKind.physical)
-        .toList(growable: false);
-    final simulator = records
-        .where((r) => r.evidenceKind == VerificationEvidenceKind.simulator)
-        .toList(growable: false);
-    final scripted = records
-        .where((r) => r.evidenceKind == VerificationEvidenceKind.scripted)
-        .toList(growable: false);
-
+    final physical = records.where((r) => r.evidenceKind == VerificationEvidenceKind.physical).length;
+    final simulator = records.where((r) => r.evidenceKind == VerificationEvidenceKind.simulator).length;
+    final scripted = records.where((r) => r.evidenceKind == VerificationEvidenceKind.scripted).length;
     return Card(
       key: const Key('playlist-verification-card'),
       child: Padding(
@@ -516,9 +539,7 @@ class _AdapterVerificationCard extends StatelessWidget {
             Text('Adapter send verification', style: theme.textTheme.titleMedium),
             const SizedBox(height: 8),
             Text(
-              'Physical: ${physical.length} · '
-              'Simulator: ${simulator.length} · '
-              'Scripted: ${scripted.length}',
+              'Physical: $physical · Simulator: $simulator · Scripted: $scripted',
               key: const Key('playlist-verification-counts'),
               style: theme.textTheme.bodyMedium,
             ),

@@ -6,11 +6,13 @@ class DeviceVaultDetailSheet extends StatefulWidget {
     required this.fleet,
     required this.entry,
     this.onClaimSucceeded,
+    this.onSendPhoto,
   });
 
   final FleetController fleet;
   final FleetTagEntry entry;
   final ValueChanged<FleetTagEntry>? onClaimSucceeded;
+  final VoidCallback? onSendPhoto;
 
   @override
   State<DeviceVaultDetailSheet> createState() => _DeviceVaultDetailSheetState();
@@ -172,6 +174,22 @@ class _DeviceVaultDetailSheetState extends State<DeviceVaultDetailSheet> {
                   ],
                 ),
                 const SizedBox(height: 12),
+                if (widget.onSendPhoto != null) ...[
+                  FilledButton.icon(
+                    key: ValueKey('vault_send_photo_button_$hw'),
+                    onPressed: () {
+                      Navigator.of(context).pop();
+                      widget.onSendPhoto!();
+                    },
+                    style: FilledButton.styleFrom(
+                      backgroundColor: StudioColors.terracotta,
+                      foregroundColor: Colors.white,
+                    ),
+                    icon: const Icon(Icons.send_rounded, size: 17),
+                    label: const Text('Send Photo'),
+                  ),
+                  const SizedBox(height: 12),
+                ],
                 if (telemetry.isStale) ...[
                   Container(
                     key: ValueKey('stale_telemetry_banner_$hw'),

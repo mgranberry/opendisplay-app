@@ -59,7 +59,7 @@ class _OfflineStudioBridge implements StudioBridge {
 
 void main() {
   testWidgets(
-    'OD-129 mobile (<768 px) renders 4-destination NavigationBar and mock flows',
+    'Mobile (<768 px) renders 3-tab NavigationBar (Studio, Displays, Automate) + top-bar Settings gear',
     (tester) async {
       tester.view.physicalSize = const Size(390, 844);
       tester.view.devicePixelRatio = 1.0;
@@ -79,21 +79,21 @@ void main() {
 
       expect(find.byType(NavigationBar), findsOneWidget);
       expect(find.text('Studio'), findsOneWidget);
+      expect(find.text('Displays'), findsOneWidget);
+      expect(find.text('Automate'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('studio_settings_gear_button')),
+        findsOneWidget,
+      );
       expect(find.text('Scan for Displays'), findsOneWidget);
-      expect(find.text('Send Test Pattern'), findsNothing);
-      expect(find.text('My Tags'), findsOneWidget);
-      expect(find.text('Widgets & Mirror'), findsOneWidget);
-      expect(find.text('Settings'), findsOneWidget);
 
-      // Navigate to My Tags -> virtual preview tags are removed.
-      await tester.tap(find.text('My Tags'));
+      // Navigate to Displays.
+      await tester.tap(find.text('Displays'));
       await tester.pumpAndSettle();
       expect(find.text('Add & Claim New Tag'), findsOneWidget);
-      expect(find.text('Living Room Desk'), findsNothing);
-      expect(find.text('Kitchen Fridge Tag'), findsNothing);
 
-      // Navigate to Widgets & Mirror -> exercises SegmentedButton and Slider.
-      await tester.tap(find.text('Widgets & Mirror'));
+      // Navigate to Automate -> Notifications tab exercises SegmentedButton and Slider.
+      await tester.tap(find.text('Automate'));
       await tester.pumpAndSettle();
       expect(find.text('Mirror Notifications'), findsOneWidget);
       expect(find.byType(SegmentedButton<MirrorPrivacyFilter>), findsOneWidget);
@@ -107,10 +107,12 @@ void main() {
       );
       expect(find.byType(StudioLabeledSlider), findsNWidgets(3));
 
-      // Navigate to Settings -> distinct ValueKey resets scroll cleanly to top.
-      await tester.tap(find.text('Settings'));
+      // Tap top-bar Settings gear -> opens real Rust-backed SettingsScreen.
+      await tester.tap(
+        find.byKey(const ValueKey('studio_settings_gear_button')),
+      );
       await tester.pumpAndSettle();
-      expect(find.text('Studio Preferences'), findsOneWidget);
+      expect(find.text('Studio Preferences (Rust SQLite)'), findsOneWidget);
 
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump();
@@ -118,7 +120,7 @@ void main() {
   );
 
   testWidgets(
-    'OD-129 narrow mobile (360x640) and tag search filter without overflow',
+    'Narrow mobile (360x640) renders Displays search filter and Settings without overflow',
     (tester) async {
       tester.view.physicalSize = const Size(360, 640);
       tester.view.devicePixelRatio = 1.0;
@@ -136,17 +138,17 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      await tester.tap(find.text('My Tags'));
+      await tester.tap(find.text('Displays'));
       await tester.pumpAndSettle();
       await tester.enterText(find.byType(TextField).first, 'Kitchen');
       await tester.pumpAndSettle();
-      expect(find.text('Kitchen Fridge Tag'), findsNothing);
-      expect(find.text('Living Room Desk'), findsNothing);
       expect(find.text('Scan for Displays'), findsOneWidget);
 
-      await tester.tap(find.text('Settings'));
+      await tester.tap(
+        find.byKey(const ValueKey('studio_settings_gear_button')),
+      );
       await tester.pumpAndSettle();
-      expect(find.text('Studio Preferences'), findsOneWidget);
+      expect(find.text('Studio Preferences (Rust SQLite)'), findsOneWidget);
 
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump();
@@ -154,7 +156,7 @@ void main() {
   );
 
   testWidgets(
-    'OD-129 exact desktop breakpoint (768x600) renders NavigationRail without overflow',
+    'Exact desktop breakpoint (768x600) renders NavigationRail without overflow',
     (tester) async {
       tester.view.physicalSize = const Size(768, 600);
       tester.view.devicePixelRatio = 1.0;
@@ -173,13 +175,13 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.byType(NavigationRail), findsOneWidget);
-      await tester.tap(find.text('Widget Studio'));
+      await tester.tap(find.text('Automate'));
       await tester.pumpAndSettle();
-      expect(find.text('Android Widget Mirroring'), findsOneWidget);
+      expect(find.byKey(const ValueKey('automate_view')), findsOneWidget);
 
       await tester.tap(find.text('Settings'));
       await tester.pumpAndSettle();
-      expect(find.text('Studio Preferences'), findsOneWidget);
+      expect(find.text('Studio Preferences (Rust SQLite)'), findsOneWidget);
 
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump();
@@ -187,7 +189,7 @@ void main() {
   );
 
   testWidgets(
-    'OD-129 desktop (>=768 px) renders top bar, 6-item NavigationRail, and Quick Panel Presets',
+    'Desktop (>=768 px) renders top bar and 4-item NavigationRail',
     (tester) async {
       tester.view.physicalSize = const Size(1280, 800);
       tester.view.devicePixelRatio = 1.0;
@@ -207,25 +209,15 @@ void main() {
 
       expect(find.byType(NavigationRail), findsOneWidget);
       expect(find.text('OpenDisplay Studio'), findsOneWidget);
-      expect(find.text('Add / Claim Tag'), findsOneWidget);
-      expect(find.text('Fleet Status (0 Connected)'), findsOneWidget);
-      expect(find.text('Quick Panel Presets'), findsNothing);
+      expect(find.text('Add Display'), findsOneWidget);
+      expect(find.text('Displays (0 Connected)'), findsOneWidget);
 
-      expect(find.text('Photo Studio'), findsAtLeastNWidgets(1));
-      expect(find.text('Widget Studio'), findsOneWidget);
-      expect(find.text('Notification Mirror'), findsOneWidget);
-      expect(find.text('Tag Manager'), findsOneWidget);
-      expect(find.text('Presets & Profiles'), findsOneWidget);
+      expect(find.text('Studio'), findsOneWidget);
+      expect(find.text('Displays'), findsOneWidget);
+      expect(find.text('Automate'), findsOneWidget);
       expect(find.text('Settings'), findsOneWidget);
 
-      // Switch to Presets & Profiles.
-      await tester.tap(find.text('Presets & Profiles'));
-      await tester.pumpAndSettle();
-      expect(find.text('Sample Photo Presets'), findsOneWidget);
-      expect(find.text('Warm Portrait'), findsOneWidget);
-
-      // Switch to Notification Mirror.
-      await tester.tap(find.text('Notification Mirror'));
+      await tester.tap(find.text('Automate'));
       await tester.pumpAndSettle();
       expect(find.text('Mirror Notifications'), findsOneWidget);
 

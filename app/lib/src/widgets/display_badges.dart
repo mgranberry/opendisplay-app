@@ -157,9 +157,35 @@ const Set<String> kFahrenheitCountryCodes = {
   'MH',
 };
 
-/// Returns `true` when the active system locale (or [countryCodeOverride])
-/// defaults to Fahrenheit (`°F`).
-bool prefersFahrenheit({String? countryCodeOverride}) {
+/// Active temperature unit preference synced from Rust SQLite `app_prefs`:
+/// `'system'`, `'f'`, or `'c'`.
+final ValueNotifier<String> studioTemperatureUnit = ValueNotifier<String>(
+  'system',
+);
+
+/// Updates the process-wide temperature unit preference (`'system'`, `'f'`, `'c'`).
+void setStudioTemperatureUnit(String unit) {
+  final normalized = switch (unit.trim().toLowerCase()) {
+    'f' || 'fahrenheit' => 'f',
+    'c' || 'celsius' => 'c',
+    _ => 'system',
+  };
+  if (studioTemperatureUnit.value != normalized) {
+    studioTemperatureUnit.value = normalized;
+  }
+}
+
+/// Returns `true` when Fahrenheit (`°F`) should be used according to
+/// [temperatureUnitOverride] / [studioTemperatureUnit] or the system locale.
+bool prefersFahrenheit({
+  String? countryCodeOverride,
+  String? temperatureUnitOverride,
+}) {
+  final pref = (temperatureUnitOverride ?? studioTemperatureUnit.value)
+      .trim()
+      .toLowerCase();
+  if (pref == 'f') return true;
+  if (pref == 'c') return false;
   final code =
       (countryCodeOverride ?? PlatformDispatcher.instance.locale.countryCode)
           ?.trim()
@@ -168,30 +194,46 @@ bool prefersFahrenheit({String? countryCodeOverride}) {
   return kFahrenheitCountryCodes.contains(code);
 }
 
-/// Returns `'°F'` or `'°C'` according to the system locale.
-String temperatureUnitLabel({String? countryCodeOverride}) =>
-    prefersFahrenheit(countryCodeOverride: countryCodeOverride) ? '°F' : '°C';
+/// Returns `'°F'` or `'°C'` according to the active preference or locale.
+String temperatureUnitLabel({
+  String? countryCodeOverride,
+  String? temperatureUnitOverride,
+}) =>
+    prefersFahrenheit(
+      countryCodeOverride: countryCodeOverride,
+      temperatureUnitOverride: temperatureUnitOverride,
+    )
+    ? '°F'
+    : '°C';
 
-/// Converts a Celsius reading to the locale's preferred temperature scale.
+/// Converts a Celsius reading to the active preferred temperature scale.
 double convertTemperatureFromCelsius(
   double tempC, {
   String? countryCodeOverride,
+  String? temperatureUnitOverride,
 }) {
-  if (prefersFahrenheit(countryCodeOverride: countryCodeOverride)) {
+  if (prefersFahrenheit(
+    countryCodeOverride: countryCodeOverride,
+    temperatureUnitOverride: temperatureUnitOverride,
+  )) {
     return (tempC * 9.0 / 5.0) + 32.0;
   }
   return tempC;
 }
 
 /// Formats an integer or fractional Celsius device temperature into the
-/// locale's preferred unit (`°F` for US/Fahrenheit locales, `°C` elsewhere).
+/// active preferred unit (`°F` or `°C`).
 String formatDeviceTemperature(
   num? tempC, {
   String? countryCodeOverride,
+  String? temperatureUnitOverride,
   int fractionDigits = 0,
 }) {
   if (tempC == null) return '—';
-  final useF = prefersFahrenheit(countryCodeOverride: countryCodeOverride);
+  final useF = prefersFahrenheit(
+    countryCodeOverride: countryCodeOverride,
+    temperatureUnitOverride: temperatureUnitOverride,
+  );
   final value = useF ? (tempC.toDouble() * 9.0 / 5.0) + 32.0 : tempC.toDouble();
   final unit = useF ? '°F' : '°C';
   final formatted = fractionDigits <= 0

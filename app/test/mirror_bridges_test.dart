@@ -490,12 +490,7 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    final mirrorNav = find.text('Notification Mirror');
-    if (mirrorNav.evaluate().isNotEmpty) {
-      await tester.tap(mirrorNav.first);
-    } else {
-      await tester.tap(find.text('Widgets & Mirror').first);
-    }
+    await tester.tap(find.text('Automate').first);
     await tester.pumpAndSettle();
 
     // Preview notification -> inline preview appears, Studio intake stays untouched.
@@ -506,8 +501,9 @@ void main() {
       await Future<void>.delayed(const Duration(milliseconds: 50));
     });
     await tester.pumpAndSettle();
-    await tester.drag(find.byType(ListView).first, const Offset(0, 600));
+    await tester.drag(find.byType(ListView).first, const Offset(0, 900));
     await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('Open in Studio'));
     expect(find.text('Open in Studio'), findsOneWidget);
     expect(intake.selectedBytes, isNull);
 

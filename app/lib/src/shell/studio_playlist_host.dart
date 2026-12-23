@@ -1,0 +1,148 @@
+import 'dart:io' show Directory, Platform;
+
+import 'package:flutter/foundation.dart' show kIsWeb;
+
+import '../ble/universal_ble_adapter.dart';
+import '../gallery/file_gallery_asset_store.dart';
+import '../gallery/gallery_asset_store.dart';
+import '../gallery/gallery_settings.dart';
+import '../gallery/playlist_models.dart';
+import '../gallery/playlist_runtime.dart';
+import '../gallery/playlist_scheduler.dart';
+import '../gallery/playlist_transport.dart';
+import '../intake/image_intake.dart';
+
+/// Owns the durable file-backed [PlaylistRuntime] and [FileGalleryAssetStore]
+/// lifecycle for `StudioShellPage`, keeping `app/lib/main.dart` thin.
+class StudioPlaylistHost {
+  StudioPlaylistHost({
+    required this.platformConfig,
+    required this.ble,
+    required this.intake,
+  });
+
+  final StudioPlatformConfig platformConfig;
+  final BleBridgeController ble;
+  final ImageIntakeController intake;
+
+  PlaylistRuntime? _runtime;
+  RustTargetLeaseAdmissionGate? _admissionGate;
+  FileGalleryAssetStore? _fileAssetStore;
+
+  String _resolveDataDir() {
+    final configured = platformConfig.playlistStatePath;
+    if (configured != null && configured.isNotEmpty) {
+      final idx = configured.lastIndexOf('/');
+      if (idx > 0) return configured.substring(0, idx);
+    }
+    if (!kIsWeb) {
+      final envHome =
+          Platform.environment['XDG_DATA_HOME'] ?? Platform.environment['HOME'];
+      if (envHome != null && envHome.isNotEmpty) {
+        return '$envHome/.local/share/opendisplay_studio';
+      }
+      return '${Directory.systemTemp.path}/opendisplay_studio';
+    }
+    return 'opendisplay_studio';
+  }
+
+  PlaylistRuntime ensureRuntime() {
+    final existing = _runtime;
+    if (existing != null && !existing.isDisposed) return existing;
+
+    final dataDir = _resolveDataDir();
+    final statePath =
+        platformConfig.playlistStatePath ?? '$dataDir/playlist_schedule_v1.json';
+    const clock = SystemPlaylistClock();
+    final store = kIsWeb
+        ? InMemoryPlaylistStateStore()
+        : FilePlaylistStateStore(filePath: statePath);
+    final GalleryAssetStore assetStore = kIsWeb
+        ? InMemoryGalleryAssetStore()
+        : (_fileAssetStore ??= FileGalleryAssetStore(
+            directoryPath: '$dataDir/gallery_assets',
+          ));
+
+    final gate = RustTargetLeaseAdmissionGate();
+    _admissionGate = gate;
+    final transport = PlatformAdapterPlaylistTransport(
+      capabilities: platformConfig,
+      transportKind: kIsWeb
+          ? PlaylistTransportKind.webBluetooth
+          : PlaylistTransportKind.ble,
+      evidenceKind: VerificationEvidenceKind.physical,
+      delegate: BleControllerPlaylistTransport(ble: ble),
+      clock: clock,
+    );
+    final targetProfiles = <String, TargetDisplayProfile>{};
+    for (final tag in ble.visibleTags) {
+      final cfg = ble.cachedConfigFor(tag.deviceKey);
+      final wire = cfg?.colorSchemeWire ?? 0;
+      targetProfiles[tag.deviceKey] = TargetDisplayProfile(
+        targetId: tag.deviceKey,
+        width: cfg?.panelWidth ?? 800,
+        height: cfg?.panelHeight ?? 480,
+        colorSchemeWire: wire,
+        supportsColor: wire != 0 && wire != 5 && wire != 6,
+      );
+    }
+    final scheduler = PlaylistScheduler(
+      assetStore: assetStore,
+      transport: transport,
+      admissionGate: gate,
+      clock: clock,
+      stateStore: store,
+      targetProfiles: targetProfiles,
+    );
+    if (scheduler.playlistOf('studio-default') == null) {
+      scheduler.registerPlaylist(
+        PlaylistDefinition(
+          id: 'studio-default',
+          name: 'Studio Schedule',
+          assetIds: _fileAssetStore?.retainedAssetIds ?? const [],
+          targetIds: targetProfiles.keys.toList(),
+          interval: const Duration(minutes: 15),
+          playbackMode: PlaylistPlaybackMode.manual,
+        ),
+      );
+    }
+    final runtime = PlaylistRuntime(
+      scheduler: scheduler,
+      clock: clock,
+      capabilities: platformConfig,
+      adapterTransport: transport,
+      bindWidgetsLifecycle: false,
+    );
+    _runtime = runtime;
+    return runtime;
+  }
+
+  /// Picks a photo via [ImageIntakeController] and retains it durably on disk.
+  Future<bool> pickAndAddPhoto() async {
+    await intake.pickSingle(retention: ImageRetentionMode.playlist);
+    final bytes = intake.selectedBytes;
+    if (bytes == null || bytes.isEmpty) return false;
+    final runtime = ensureRuntime();
+    final playlist = runtime.scheduler.playlistOf('studio-default');
+    if (playlist == null) return false;
+    final assetId =
+        'photo_${DateTime.now().millisecondsSinceEpoch}_${bytes.length}';
+    _fileAssetStore?.retainBytes(
+      assetId: assetId,
+      bytes: bytes,
+      playlistId: playlist.id,
+      mimeType: intake.selectedItem?.mimeType ?? 'image/png',
+    );
+    runtime.updatePlaylist(
+      playlist.copyWith(assetIds: [...playlist.assetIds, assetId]),
+    );
+    return true;
+  }
+
+  void dispose() {
+    _runtime?.dispose();
+    _runtime = null;
+    _admissionGate?.dispose();
+    _admissionGate = null;
+  }
+}

@@ -11,20 +11,19 @@ const List<StudioDestination> kMobileDestinations = [
   StudioDestination.studio,
   StudioDestination.tags,
   StudioDestination.mirror,
-  StudioDestination.settings,
 ];
 
 const List<StudioDestination> kDesktopDestinations = [
   StudioDestination.studio,
-  StudioDestination.widgets,
-  StudioDestination.mirror,
   StudioDestination.tags,
-  StudioDestination.presets,
+  StudioDestination.mirror,
   StudioDestination.settings,
 ];
 
-/// Adaptive warm-paper Material 3 navigation shell (`NavigationBar` on mobile,
-/// top app bar + extended `NavigationRail` + pinned Quick Panel Presets on desktop/web).
+/// Adaptive warm-paper Material 3 navigation shell:
+/// - Mobile (`< 768 px`): 3 crisp bottom tabs (`Studio`, `Displays`, `Automate`)
+///   plus a top-bar Settings gear icon.
+/// - Desktop (`>= 768 px`): top bar + extended `NavigationRail`.
 class StudioShell extends StatefulWidget {
   const StudioShell({
     super.key,
@@ -40,6 +39,7 @@ class StudioShell extends StatefulWidget {
     required this.onSearchChanged,
     required this.onAddClaimTag,
     required this.onActiveTagTap,
+    this.onOpenSettings,
     this.isScanning = false,
     this.onScanPressed,
     this.body,
@@ -61,6 +61,7 @@ class StudioShell extends StatefulWidget {
   final ValueChanged<String> onSearchChanged;
   final VoidCallback onAddClaimTag;
   final VoidCallback onActiveTagTap;
+  final VoidCallback? onOpenSettings;
   final bool isScanning;
   final VoidCallback? onScanPressed;
   final Widget? body;
@@ -93,10 +94,9 @@ class _StudioShellState extends State<StudioShell> {
     super.dispose();
   }
 
-  static ({IconData icon, IconData selectedIcon, String label}) _mobileMeta(
-    StudioDestination dest, {
-    required bool isGroupedMirrorOnMobile,
-  }) {
+  static ({IconData icon, IconData selectedIcon, String label}) _tabMeta(
+    StudioDestination dest,
+  ) {
     return switch (dest) {
       StudioDestination.studio => (
         icon: Icons.photo_outlined,
@@ -104,26 +104,15 @@ class _StudioShellState extends State<StudioShell> {
         label: 'Studio',
       ),
       StudioDestination.tags => (
-        icon: Icons.sell_outlined,
-        selectedIcon: Icons.sell,
-        label: 'My Tags',
+        icon: Icons.devices_other_outlined,
+        selectedIcon: Icons.devices_other,
+        label: 'Displays',
       ),
-      StudioDestination.widgets => (
-        icon: Icons.widgets_outlined,
-        selectedIcon: Icons.widgets,
-        label: 'Widgets',
+      StudioDestination.widgets || StudioDestination.mirror => (
+        icon: Icons.auto_awesome_outlined,
+        selectedIcon: Icons.auto_awesome,
+        label: 'Automate',
       ),
-      StudioDestination.mirror => isGroupedMirrorOnMobile
-          ? (
-              icon: Icons.widgets_outlined,
-              selectedIcon: Icons.widgets,
-              label: 'Widgets & Mirror',
-            )
-          : (
-              icon: Icons.notifications_none_outlined,
-              selectedIcon: Icons.notifications,
-              label: 'Mirror',
-            ),
       StudioDestination.settings => (
         icon: Icons.settings_outlined,
         selectedIcon: Icons.settings,
@@ -132,44 +121,7 @@ class _StudioShellState extends State<StudioShell> {
       StudioDestination.presets => (
         icon: Icons.tune_outlined,
         selectedIcon: Icons.tune,
-        label: 'Presets',
-      ),
-    };
-  }
-
-  static ({IconData icon, IconData selectedIcon, String label}) _desktopMeta(
-    StudioDestination dest,
-  ) {
-    return switch (dest) {
-      StudioDestination.studio => (
-        icon: Icons.photo_outlined,
-        selectedIcon: Icons.photo,
-        label: 'Photo Studio',
-      ),
-      StudioDestination.widgets => (
-        icon: Icons.widgets_outlined,
-        selectedIcon: Icons.widgets,
-        label: 'Widget Studio',
-      ),
-      StudioDestination.mirror => (
-        icon: Icons.notifications_none_outlined,
-        selectedIcon: Icons.notifications,
-        label: 'Notification Mirror',
-      ),
-      StudioDestination.tags => (
-        icon: Icons.sell_outlined,
-        selectedIcon: Icons.sell,
-        label: 'Tag Manager',
-      ),
-      StudioDestination.presets => (
-        icon: Icons.tune_outlined,
-        selectedIcon: Icons.tune,
-        label: 'Presets & Profiles',
-      ),
-      StudioDestination.settings => (
-        icon: Icons.settings_outlined,
-        selectedIcon: Icons.settings,
-        label: 'Settings',
+        label: 'Studio',
       ),
     };
   }
@@ -213,23 +165,30 @@ class _StudioShellState extends State<StudioShell> {
         ),
         actions: [
           if (widget.onScanPressed != null)
+            IconButton(
+              tooltip: widget.isScanning
+                  ? 'Stop scanning'
+                  : 'Scan for displays',
+              onPressed: widget.onScanPressed,
+              icon: widget.isScanning
+                  ? const SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: StudioColors.terracotta,
+                      ),
+                    )
+                  : const Icon(Icons.radar_rounded),
+            ),
+          if (widget.onOpenSettings != null)
             Padding(
               padding: const EdgeInsets.only(right: 6),
               child: IconButton(
-                tooltip: widget.isScanning
-                    ? 'Stop scanning'
-                    : 'Scan for displays',
-                onPressed: widget.onScanPressed,
-                icon: widget.isScanning
-                    ? const SizedBox(
-                        width: 18,
-                        height: 18,
-                        child: CircularProgressIndicator(
-                          strokeWidth: 2,
-                          color: StudioColors.terracotta,
-                        ),
-                      )
-                    : const Icon(Icons.radar_rounded),
+                key: const ValueKey('studio_settings_gear_button'),
+                tooltip: 'Settings',
+                onPressed: widget.onOpenSettings,
+                icon: const Icon(Icons.settings_outlined),
               ),
             ),
         ],
@@ -250,22 +209,9 @@ class _StudioShellState extends State<StudioShell> {
             destinations: [
               for (final d in destinations)
                 NavigationDestination(
-                  icon: Icon(
-                    _mobileMeta(
-                      d,
-                      isGroupedMirrorOnMobile: nav.isGroupedMirrorOnMobile,
-                    ).icon,
-                  ),
-                  selectedIcon: Icon(
-                    _mobileMeta(
-                      d,
-                      isGroupedMirrorOnMobile: nav.isGroupedMirrorOnMobile,
-                    ).selectedIcon,
-                  ),
-                  label: _mobileMeta(
-                    d,
-                    isGroupedMirrorOnMobile: nav.isGroupedMirrorOnMobile,
-                  ).label,
+                  icon: Icon(_tabMeta(d).icon),
+                  selectedIcon: Icon(_tabMeta(d).selectedIcon),
+                  label: _tabMeta(d).label,
                 ),
             ],
           ),
@@ -292,16 +238,16 @@ class _StudioShellState extends State<StudioShell> {
               children: [
                 NavigationRail(
                   extended: true,
-                  minExtendedWidth: 236,
+                  minExtendedWidth: 224,
                   selectedIndex: nav.selectedIndex,
                   onDestinationSelected: (idx) =>
                       widget.onDestinationChanged(destinations[idx]),
                   destinations: [
                     for (final d in destinations)
                       NavigationRailDestination(
-                        icon: Icon(_desktopMeta(d).icon),
-                        selectedIcon: Icon(_desktopMeta(d).selectedIcon),
-                        label: Text(_desktopMeta(d).label),
+                        icon: Icon(_tabMeta(d).icon),
+                        selectedIcon: Icon(_tabMeta(d).selectedIcon),
+                        label: Text(_tabMeta(d).label),
                       ),
                   ],
                   trailing: Expanded(
@@ -316,7 +262,7 @@ class _StudioShellState extends State<StudioShell> {
                           alignment: Alignment.bottomLeft,
                           child: Padding(
                             padding: const EdgeInsets.fromLTRB(12, 8, 12, 16),
-                            child: _QuickPanelPresetsCard(
+                            child: _QuickPanelCard(
                               title: widget.quickPresetTitle!,
                               subtitle: widget.quickPresetSubtitle!,
                               onTap: widget.onActiveTagTap,
@@ -374,7 +320,7 @@ class _StudioShellState extends State<StudioShell> {
                   controller: _searchController,
                   onChanged: widget.onSearchChanged,
                   decoration: const InputDecoration(
-                    hintText: 'Search tags or presets...',
+                    hintText: 'Search displays...',
                     prefixIcon: Icon(Icons.search, size: 18),
                   ),
                 ),
@@ -399,7 +345,7 @@ class _StudioShellState extends State<StudioShell> {
           OutlinedButton.icon(
             onPressed: widget.onAddClaimTag,
             icon: const Icon(Icons.add, size: 17),
-            label: const Text('Add / Claim Tag'),
+            label: const Text('Add Display'),
           ),
           if (showFleet) ...[
             const SizedBox(width: 8),
@@ -420,7 +366,7 @@ class _StudioShellState extends State<StudioShell> {
                   ),
                   const SizedBox(width: 6),
                   Text(
-                    'Fleet Status (${widget.connectedFleetCount} Connected)',
+                    'Displays (${widget.connectedFleetCount} Connected)',
                     style: const TextStyle(
                       fontSize: 12,
                       fontWeight: FontWeight.w500,
@@ -431,24 +377,14 @@ class _StudioShellState extends State<StudioShell> {
               ),
             ),
           ],
-          const SizedBox(width: 10),
-          const CircleAvatar(
-            radius: 15,
-            backgroundColor: StudioColors.terracottaSoft,
-            child: Icon(
-              Icons.person_outline,
-              size: 17,
-              color: StudioColors.terracotta,
-            ),
-          ),
         ],
       ),
     );
   }
 }
 
-class _QuickPanelPresetsCard extends StatelessWidget {
-  const _QuickPanelPresetsCard({
+class _QuickPanelCard extends StatelessWidget {
+  const _QuickPanelCard({
     required this.title,
     required this.subtitle,
     required this.onTap,
@@ -461,7 +397,7 @@ class _QuickPanelPresetsCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return SizedBox(
-      width: 212,
+      width: 200,
       child: Card(
         child: InkWell(
           borderRadius: BorderRadius.circular(StudioRadii.card),
@@ -473,7 +409,7 @@ class _QuickPanelPresetsCard extends StatelessWidget {
               mainAxisSize: MainAxisSize.min,
               children: [
                 const Text(
-                  'Quick Panel Presets',
+                  'Active Display',
                   style: TextStyle(
                     fontSize: 11,
                     fontWeight: FontWeight.w600,
@@ -484,7 +420,7 @@ class _QuickPanelPresetsCard extends StatelessWidget {
                 Row(
                   children: [
                     const Icon(
-                      Icons.sell_outlined,
+                      Icons.tablet_outlined,
                       size: 16,
                       color: StudioColors.terracotta,
                     ),

@@ -8,6 +8,7 @@ import '../android/companion_device_bridge.dart';
 import '../ble/universal_ble_adapter.dart';
 import '../intake/image_intake.dart';
 import '../rust/ble.dart' as frb_ble;
+import '../shell/last_sent_preview_store.dart' show LastSentPreviewStore;
 import '../theme/studio_theme.dart';
 import '../widgets/display_studio_card.dart';
 import '../widgets/studio_primitives.dart';
@@ -45,6 +46,7 @@ class DisplayCardViewCallbacks {
     required this.onSendToSelectedTag,
     required this.onDismissReport,
     this.onOpenLoupe,
+    this.onOpenEditor,
     this.allowGalleryInput = true,
   });
 
@@ -60,6 +62,8 @@ class DisplayCardViewCallbacks {
   final VoidCallback onSendToSelectedTag;
   final ValueChanged<frb_ble.TransferSessionReport> onDismissReport;
   final VoidCallback? onOpenLoupe;
+  final void Function(frb_ble.DiscoveredDisplay tag, {bool autoPickOnEmpty})?
+  onOpenEditor;
 
   Widget buildCard(frb_ble.DiscoveredDisplay tag) {
     final selected = ble.selectedTag;
@@ -67,7 +71,9 @@ class DisplayCardViewCallbacks {
     final cfg = ble.cachedConfigFor(tag.deviceKey);
     final isProbingThis = ble.isProbing && ble.probingDeviceKey == tag.deviceKey;
     final isUploadingThis = ble.isUploadingDevice(tag.deviceKey);
-    final lastSent = lastSentPreviews[tag.deviceKey];
+    final lastSent =
+        lastSentPreviews[tag.deviceKey] ??
+        lastSentPreviews[LastSentPreviewStore.canonicalKey(tag.deviceKey)];
     final report = ble.reportForDevice(tag.deviceKey);
     final matchingReport =
         (report != null && !dismissedReportJobIds.contains(report.jobId))
@@ -124,7 +130,11 @@ class DisplayCardViewCallbacks {
         if (!isSelected) {
           ble.selectTag(tag);
         }
-        unawaited(intake.pickSingle());
+        if (onOpenEditor != null) {
+          onOpenEditor!(tag, autoPickOnEmpty: true);
+        } else {
+          unawaited(intake.pickSingle());
+        }
       },
       onPickMultiple: () {
         if (!allowGalleryInput) return;
@@ -135,6 +145,12 @@ class DisplayCardViewCallbacks {
       },
       onOpenLoupe: isSelected && intake.selectedBytes != null
           ? onOpenLoupe
+          : null,
+      onOpenEditor: onOpenEditor != null
+          ? () {
+              if (!isSelected) ble.selectTag(tag);
+              onOpenEditor!(tag, autoPickOnEmpty: false);
+            }
           : null,
       onRotate: () => unawaited(intake.rotateClockwise()),
       onToggleFitMode: () => unawaited(

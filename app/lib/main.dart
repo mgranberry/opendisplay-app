@@ -1,14 +1,10 @@
 // ignore_for_file: deprecated_member_use
 import 'dart:async';
-import 'dart:io' show Directory, Platform;
 import 'dart:typed_data';
-import 'dart:ui' as ui;
 
-import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 
 import 'src/android/android_mirror_feature.dart';
-import 'src/android/android_mirror_screens.dart';
 import 'src/android/background_mirror_runner.dart';
 import 'src/android/mirror_dispatcher.dart';
 import 'src/android/mirror_rules.dart';
@@ -17,34 +13,25 @@ import 'src/android/quick_send_bridge.dart';
 import 'src/android/quick_send_coordinator.dart';
 import 'src/android/widget_layout_composer.dart';
 import 'src/android/widget_mirror_bridge.dart';
-import 'src/battery/battery_soc.dart';
 import 'src/ble/universal_ble_adapter.dart';
 import 'src/bridge/studio_bridge.dart';
-import 'src/gallery/gallery_asset_store.dart';
-import 'src/gallery/gallery_settings.dart';
-import 'src/gallery/playlist_models.dart';
-import 'src/gallery/playlist_runtime.dart';
-import 'src/gallery/playlist_schedule_screen.dart';
-import 'src/gallery/playlist_scheduler.dart';
-import 'src/gallery/playlist_transport.dart';
+import 'src/bridge/studio_prefs_controller.dart';
+import 'src/editor/photo_editor_screen.dart';
 import 'src/intake/image_intake.dart';
-import 'src/lab/dither_lab_screen.dart';
 import 'src/mock/studio_mocks.dart';
-import 'src/rust/api.dart' as frb;
+import 'src/platform/studio_platform_config.dart';
 import 'src/rust/ble.dart' as frb_ble;
+import 'src/screens/automate_screen.dart';
 import 'src/screens/display_screen_widgets.dart';
-import 'src/screens/photo_studio_screen.dart';
-import 'src/screens/presets_screen.dart';
 import 'src/screens/settings_screen.dart';
 import 'src/screens/studio_screen.dart';
 import 'src/screens/tags_screen.dart';
+import 'src/shell/last_sent_preview_store.dart';
 import 'src/shell/preview_image_cache.dart';
+import 'src/shell/studio_playlist_host.dart';
 import 'src/shell/studio_shell.dart';
-import 'src/studio/photo_studio_models.dart';
 import 'src/theme/studio_theme.dart';
 import 'src/widgets/display_badges.dart';
-import 'src/widgets/dither_loupe_controller.dart';
-import 'src/widgets/split_curtain_dither_loupe.dart';
 
 /// Top-level headless entrypoint invoked by Android's `MirrorBackgroundService`.
 @pragma('vm:entry-point')
@@ -68,6 +55,8 @@ class OpenDisplayStudioApp extends StatelessWidget {
     this.bleController,
     this.intakeController,
     this.mockStore,
+    this.prefsController,
+    this.lastSentPreviewStore,
     this.autoDiscoverOnBoot,
     this.quickSendDriver,
     this.notificationMirrorDriver,
@@ -82,6 +71,8 @@ class OpenDisplayStudioApp extends StatelessWidget {
   final BleBridgeController? bleController;
   final ImageIntakeController? intakeController;
   final StudioMockStore? mockStore;
+  final StudioPrefsController? prefsController;
+  final LastSentPreviewStore? lastSentPreviewStore;
   final bool? autoDiscoverOnBoot;
   final QuickSendDriver? quickSendDriver;
   final NotificationMirrorDriver? notificationMirrorDriver;
@@ -102,6 +93,8 @@ class OpenDisplayStudioApp extends StatelessWidget {
         bleController: bleController,
         intakeController: intakeController,
         mockStore: mockStore,
+        prefsController: prefsController,
+        lastSentPreviewStore: lastSentPreviewStore,
         autoDiscoverOnBoot: autoDiscoverOnBoot,
         quickSendDriver: quickSendDriver,
         notificationMirrorDriver: notificationMirrorDriver,
@@ -122,6 +115,8 @@ class StudioShellPage extends StatefulWidget {
     this.bleController,
     this.intakeController,
     this.mockStore,
+    this.prefsController,
+    this.lastSentPreviewStore,
     this.autoDiscoverOnBoot,
     this.quickSendDriver,
     this.notificationMirrorDriver,
@@ -136,6 +131,8 @@ class StudioShellPage extends StatefulWidget {
   final BleBridgeController? bleController;
   final ImageIntakeController? intakeController;
   final StudioMockStore? mockStore;
+  final StudioPrefsController? prefsController;
+  final LastSentPreviewStore? lastSentPreviewStore;
   final bool? autoDiscoverOnBoot;
   final QuickSendDriver? quickSendDriver;
   final NotificationMirrorDriver? notificationMirrorDriver;
@@ -157,11 +154,14 @@ class _StudioShellPageState extends State<StudioShellPage>
   late final bool _ownsIntake;
   late final StudioMockStore _mocks;
   late final bool _ownsMocks;
+  late final StudioPrefsController _prefs;
+  late final bool _ownsPrefs;
+  late final LastSentPreviewStore _lastSentStore;
+  late final bool _ownsLastSentStore;
+  late final StudioPlaylistHost _playlistHost;
 
   AndroidMirrorFeature? _androidMirror;
   QuickSendCoordinator? _quickSendCoordinator;
-  PlaylistRuntime? _playlistRuntime;
-  RustTargetLeaseAdmissionGate? _playlistAdmissionGate;
 
   late StudioDestination _destination;
   int _colorModeWire = 0xFF;
@@ -170,22 +170,14 @@ class _StudioShellPageState extends State<StudioShellPage>
   late final PreviewImageSlot _controllerPreviewSlot;
   late final PreviewImageSlot _blePreviewSlot;
   final Set<BigInt> _dismissedReportJobIds = {};
-  final Map<String, LastSentPreview> _lastSentPreviews = {};
   bool _isForeground = true;
 
   @override
   void initState() {
     super.initState();
-    _controllerPreviewSlot = PreviewImageSlot(
-      onUpdated: () {
-        if (mounted) setState(() {});
-      },
-    );
-    _blePreviewSlot = PreviewImageSlot(
-      onUpdated: () {
-        if (mounted) setState(() {});
-      },
-    );
+    _controllerPreviewSlot = PreviewImageSlot(onUpdated: _safeSetState);
+    _blePreviewSlot = PreviewImageSlot(onUpdated: _safeSetState);
+
     _platformConfig =
         widget.platformConfig ?? StudioPlatformConfig.forCurrentPlatform();
     _capabilities = widget.capabilities ?? _platformConfig.capabilities;
@@ -216,10 +208,24 @@ class _StudioShellPageState extends State<StudioShellPage>
     _mocks = widget.mockStore ?? StudioMockStore();
     _mocks.addListener(_onMocksChanged);
 
+    _ownsPrefs = widget.prefsController == null;
+    _prefs = widget.prefsController ?? StudioPrefsController();
+    _prefs.addListener(_safeSetState);
+
+    _ownsLastSentStore = widget.lastSentPreviewStore == null;
+    _lastSentStore = widget.lastSentPreviewStore ?? LastSentPreviewStore();
+    _lastSentStore.addListener(_safeSetState);
+
+    _playlistHost = StudioPlaylistHost(
+      platformConfig: _platformConfig,
+      ble: _ble,
+      intake: _intake,
+    );
+
     unawaited(_controller.initialize());
-    if (_capabilities.galleryInput) {
-      unawaited(_intake.initialize());
-    }
+    if (_ownsPrefs) unawaited(_prefs.load());
+    if (_ownsLastSentStore) unawaited(_lastSentStore.loadAll());
+    if (_capabilities.galleryInput) unawaited(_intake.initialize());
     unawaited(_ble.loadRememberedDevices());
 
     if (_capabilities.hasAnyMirrorSource) {
@@ -261,9 +267,7 @@ class _StudioShellPageState extends State<StudioShellPage>
           intake: _intake,
           onShowSnack: _showSnack,
           onNavigateToStudio: () {
-            if (mounted) {
-              setState(() => _destination = StudioDestination.studio);
-            }
+            if (mounted) setState(() => _destination = StudioDestination.studio);
           },
           onSendToSelectedTag: ({String trigger = 'quick_send'}) =>
               _sendToSelectedTag(trigger: trigger),
@@ -272,7 +276,6 @@ class _StudioShellPageState extends State<StudioShellPage>
     }
 
     WidgetsBinding.instance.addObserver(this);
-
     final autoDiscover =
         widget.autoDiscoverOnBoot ??
         _platformConfig.autoDiscoverOnBoot ??
@@ -282,24 +285,20 @@ class _StudioShellPageState extends State<StudioShellPage>
     }
   }
 
+  void _safeSetState() {
+    if (mounted) setState(() {});
+  }
+
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.hidden) {
       _isForeground = false;
-      _androidMirror?.onLifecycleChanged(
-        state,
-        activeDestination: _destination,
-      );
-      if (_ble.isScanning) {
-        unawaited(_ble.stopScan());
-      }
+      _androidMirror?.onLifecycleChanged(state, activeDestination: _destination);
+      if (_ble.isScanning) unawaited(_ble.stopScan());
     } else if (state == AppLifecycleState.detached) {
       _isForeground = false;
-      _androidMirror?.onLifecycleChanged(
-        state,
-        activeDestination: _destination,
-      );
+      _androidMirror?.onLifecycleChanged(state, activeDestination: _destination);
       unawaited(_ble.retireAll('engine_detached', newStatus: null));
     } else if (state == AppLifecycleState.resumed) {
       final wasForeground = _isForeground;
@@ -324,7 +323,7 @@ class _StudioShellPageState extends State<StudioShellPage>
 
   void _onMocksChanged() {
     _androidMirror?.onMocksChanged();
-    if (mounted) setState(() {});
+    _safeSetState();
   }
 
   ({int width, int height, int colorSchemeWire})? _resolvedBleTarget() {
@@ -374,17 +373,13 @@ class _StudioShellPageState extends State<StudioShellPage>
     );
   }
 
-  static String _schemeLabel(int wire) => colorSchemeLabel(wire);
-
   void _onBleChanged() {
     final selectedKey = _ble.selectedTag?.deviceKey;
     if (selectedKey != _lastSelectedTagKey) {
       _lastSelectedTagKey = selectedKey;
       _selectedDriveMode = null;
       _colorModeWire = 0xFF;
-      if (selectedKey != null) {
-        _androidMirror?.onSelectedTagChanged();
-      }
+      if (selectedKey != null) _androidMirror?.onSelectedTagChanged();
     }
     final target = _resolvedBleTarget();
     if (target != null) {
@@ -397,7 +392,7 @@ class _StudioShellPageState extends State<StudioShellPage>
       );
     }
     _quickSendCoordinator?.syncTile();
-    if (mounted) setState(() {});
+    _safeSetState();
   }
 
   void _onIntakeChanged() {
@@ -440,9 +435,7 @@ class _StudioShellPageState extends State<StudioShellPage>
     await _intake.setAlgorithm(MirrorRenderProfile.algorithm);
     await _intake.setAutoContrast(MirrorRenderProfile.autoContrast);
     await _intake.loadInMemoryImage(png, id: id);
-    if (mounted) {
-      setState(() => _destination = StudioDestination.studio);
-    }
+    if (mounted) setState(() => _destination = StudioDestination.studio);
   }
 
   void _onDriveModeChanged(int? modeIdx) {
@@ -483,110 +476,38 @@ class _StudioShellPageState extends State<StudioShellPage>
     setState(() => _dismissedReportJobIds.add(report.jobId));
   }
 
-  Future<void> _openDitherLoupeModal() async {
-    final bytes = _intake.selectedBytes;
-    if (!mounted || bytes == null) return;
-    final target = _resolvedBleTarget();
-    final width = target?.width ?? _intake.targetWidth;
-    final height = target?.height ?? _intake.targetHeight;
-    final schemeWire = _colorModeWire == 0xFF
-        ? (target?.colorSchemeWire ?? _intake.targetColorSchemeWire)
-        : _colorModeWire;
-
-    final loupeController = DitherLoupeController(
-      panelWidth: width,
-      panelHeight: height,
-      colorSchemeWire: schemeWire,
-      debounce: const Duration(milliseconds: 16),
-      initialParams: DitherLoupeParams(
-        exposure: _intake.exposure,
-        contrast: _intake.contrast,
-        saturation: _intake.saturation,
-        toneMapKnee: _intake.toneMapKnee,
-        algorithm: _intake.algorithm,
-        autoContrast: _intake.autoContrast,
-        rotationDeg: _intake.rotationDeg,
-        fitMode: _intake.fitMode,
-      ),
-    );
-    unawaited(loupeController.setEncodedSource(bytes));
-
-    try {
-      await showDialog<void>(
-        context: context,
-        builder: (dialogContext) {
-          return Dialog.fullscreen(
-            backgroundColor: StudioColors.canvas,
-            child: Scaffold(
-              backgroundColor: StudioColors.canvas,
-              appBar: AppBar(
-                title: const Text('Dither Loupe'),
-                leading: IconButton(
-                  icon: const Icon(Icons.close),
-                  onPressed: () => Navigator.of(dialogContext).pop(),
-                ),
-                actions: [
-                  TextButton(
-                    onPressed: () {
-                      final p = loupeController.params;
-                      unawaited(
-                        _intake.setToneAdjustments(
-                          exposure: p.exposure,
-                          contrast: p.contrast,
-                          saturation: p.saturation,
-                          toneMapKnee: p.toneMapKnee,
-                          algorithm: p.algorithm,
-                          autoContrast: p.autoContrast,
-                        ),
-                      );
-                      Navigator.of(dialogContext).pop();
-                    },
-                    child: const Text('Apply'),
-                  ),
-                ],
-              ),
-              body: SingleChildScrollView(
-                padding: const EdgeInsets.all(16),
-                child: SplitCurtainDitherLoupe(controller: loupeController),
-              ),
-            ),
-          );
-        },
-      );
-    } finally {
-      loupeController.dispose();
-    }
-  }
-
-  Future<bool> _sendPreparedRequest(
-    PreparedStudioSendRequest request, {
-    ui.Image? capturedImage,
-    frb.PreviewResponse? capturedPreview,
-    ({int width, int height, int colorSchemeWire})? target,
+  Future<bool> _sendToSelectedTag({
+    String trigger = 'foreground',
+    String refreshModeOverride = 'full',
   }) async {
+    final photo = _intake.selectedBytes;
+    final tag = _ble.selectedTag;
+    if (photo == null || tag == null) return false;
+
+    final capturedImage = _blePreviewSlot.image?.clone();
+    final capturedPreview = _intake.preview;
+    final target = _resolvedBleTarget();
     try {
       final report = await _ble.sendTestPattern(
-        deviceKeyOverride: request.deviceKey,
-        refreshMode: request.refreshMode,
-        algorithm: request.algorithm,
-        colorSchemeWire: request.colorSchemeWire,
-        driveMode: request.driveMode,
-        encodedImage: request.encodedImage,
-        rotationDeg: request.rotationDeg,
-        fitMode: request.fitMode,
-        contrast: request.contrast,
-        exposure: request.exposure,
-        saturation: request.saturation,
-        toneMapKnee: request.toneMapKnee,
-        autoContrast: request.autoContrast,
-        trigger: request.trigger,
+        deviceKeyOverride: tag.deviceKey,
+        refreshMode: refreshModeOverride,
+        algorithm: _intake.algorithm,
+        colorSchemeWire: _colorModeWire,
+        driveMode: _selectedDriveMode,
+        encodedImage: photo,
+        rotationDeg: _intake.rotationDeg,
+        fitMode: _intake.fitMode,
+        contrast: _intake.contrast,
+        exposure: _intake.exposure,
+        saturation: _intake.saturation,
+        toneMapKnee: _intake.toneMapKnee,
+        autoContrast: _intake.autoContrast,
+        trigger: trigger,
       );
       final completed = report != null && report.outcome == 'completed';
-      if (mounted && completed && capturedImage != null) {
-        final prev = _lastSentPreviews.remove(request.deviceKey);
-        prev?.image.dispose();
-        _lastSentPreviews[request.deviceKey] = LastSentPreview(
-          image: capturedImage,
+      if (completed) {
+        await _lastSentStore.recordSent(
+          deviceKey: tag.deviceKey,
           width:
               capturedPreview?.width ??
               (report.panelWidth > 0 ? report.panelWidth : target?.width ?? 800),
@@ -597,10 +518,14 @@ class _StudioShellPageState extends State<StudioShellPage>
                   : target?.height ?? 480),
           colorSchemeWire:
               capturedPreview?.colorSchemeWire ?? report.colorSchemeWire,
-          algorithm: request.algorithm,
-          paletteId: capturedPreview?.paletteId,
+          algorithm: _intake.algorithm,
+          paletteId:
+              capturedPreview?.paletteId ??
+              colorSchemeLabel(report.colorSchemeWire),
+          fingerprintHex: capturedPreview?.fingerprintHex ?? '',
+          previewRgba: capturedPreview?.previewRgba,
+          decodedImage: capturedImage,
         );
-        setState(() {});
       } else {
         capturedImage?.dispose();
       }
@@ -611,305 +536,109 @@ class _StudioShellPageState extends State<StudioShellPage>
     }
   }
 
-  Future<bool> _sendToSelectedTag({
-    String trigger = 'foreground',
-    String refreshModeOverride = 'full',
-    String? fitModeOverride,
-    double? contrastOverride,
+  Future<void> _addPhotoToPlaylist() async {
+    if (await _playlistHost.pickAndAddPhoto()) {
+      _showSnack('Added photo to playlist');
+    }
+  }
+
+  Future<void> _openPhotoEditor(
+    frb_ble.DiscoveredDisplay tag, {
+    bool autoPickOnEmpty = false,
   }) async {
-    final photo = _intake.selectedBytes;
-    final tag = _ble.selectedTag;
-    if (photo == null || tag == null) return false;
-
-    final capturedImage = _blePreviewSlot.image?.clone();
-    final capturedPreview = _intake.preview;
-    final target = _resolvedBleTarget();
-    final cfg = _ble.selectedTagConfig;
-    final driveModeOverride = refreshModeOverride == 'full'
-        ? (fitModeOverride != null ? 0 : _selectedDriveMode)
-        : (cfg?.driveModes
-                  .where((m) => m.supported && m.name == refreshModeOverride)
-                  .firstOrNull
-                  ?.modeIndex ??
-              _selectedDriveMode);
-
-    final request = PreparedStudioSendRequest(
-      deviceKey: tag.deviceKey,
-      encodedImage: photo,
-      refreshMode: refreshModeOverride,
-      algorithm: _intake.algorithm,
-      colorSchemeWire: _colorModeWire,
-      driveMode: driveModeOverride,
-      rotationDeg: _intake.rotationDeg,
-      fitMode: fitModeOverride ?? _intake.fitMode,
-      contrast: contrastOverride ?? _intake.contrast,
-      exposure: _intake.exposure,
-      saturation: _intake.saturation,
-      toneMapKnee: _intake.toneMapKnee,
-      autoContrast: _intake.autoContrast,
-      trigger: trigger,
-    );
-    return _sendPreparedRequest(
-      request,
-      capturedImage: capturedImage,
-      capturedPreview: capturedPreview,
-      target: target,
-    );
-  }
-
-  String _resolvePlaylistStorePath() {
-    final configured = _platformConfig.playlistStatePath;
-    if (configured != null && configured.isNotEmpty) return configured;
-    if (!kIsWeb) {
-      final envHome =
-          Platform.environment['XDG_DATA_HOME'] ?? Platform.environment['HOME'];
-      if (envHome != null && envHome.isNotEmpty) {
-        return '$envHome/.local/share/opendisplay_studio/playlist_schedule_v1.json';
-      }
-      return '${Directory.systemTemp.path}/opendisplay_studio/playlist_schedule_v1.json';
-    }
-    return 'playlist_schedule_v1.json';
-  }
-
-  PlaylistRuntime _ensurePlaylistRuntime() {
-    final existing = _playlistRuntime;
-    if (existing != null && !existing.isDisposed) return existing;
-
-    final clock = const SystemPlaylistClock();
-    final store = kIsWeb
-        ? InMemoryPlaylistStateStore()
-        : FilePlaylistStateStore(filePath: _resolvePlaylistStorePath());
-    final gate = RustTargetLeaseAdmissionGate();
-    _playlistAdmissionGate = gate;
-    final transport = PlatformAdapterPlaylistTransport(
-      capabilities: _platformConfig,
-      transportKind: kIsWeb
-          ? PlaylistTransportKind.webBluetooth
-          : PlaylistTransportKind.ble,
-      evidenceKind: VerificationEvidenceKind.physical,
-      delegate: BleControllerPlaylistTransport(ble: _ble),
-      clock: clock,
-    );
-    final targetProfiles = <String, TargetDisplayProfile>{};
-    for (final tag in _ble.visibleTags) {
-      final cfg = _ble.cachedConfigFor(tag.deviceKey);
-      final wire = cfg?.colorSchemeWire ?? 0;
-      targetProfiles[tag.deviceKey] = TargetDisplayProfile(
-        targetId: tag.deviceKey,
-        width: cfg?.panelWidth ?? 800,
-        height: cfg?.panelHeight ?? 480,
-        colorSchemeWire: wire,
-        supportsColor: wire != 0 && wire != 5 && wire != 6,
-      );
-    }
-    final scheduler = PlaylistScheduler(
-      assetStore: InMemoryGalleryAssetStore(),
-      transport: transport,
-      admissionGate: gate,
-      clock: clock,
-      stateStore: store,
-      targetProfiles: targetProfiles,
-    );
-    if (scheduler.playlistOf('studio-default') == null) {
-      scheduler.registerPlaylist(
-        PlaylistDefinition(
-          id: 'studio-default',
-          name: 'Studio Schedule',
-          assetIds: const [],
-          targetIds: targetProfiles.keys.toList(),
-          interval: const Duration(minutes: 15),
-          playbackMode: PlaylistPlaybackMode.manual,
-        ),
-      );
-    }
-    final runtime = PlaylistRuntime(
-      scheduler: scheduler,
-      clock: clock,
-      capabilities: _platformConfig,
-      adapterTransport: transport,
-      bindWidgetsLifecycle: false,
-    );
-    _playlistRuntime = runtime;
-    return runtime;
-  }
-
-  List<PhotoStudioPanelOption> _buildPhotoStudioPanels() {
-    final tags = _ble.visibleTags;
-    if (tags.isEmpty) return const [];
-    return [
-      for (final tag in tags)
-        () {
-          final cfg = _ble.cachedConfigFor(tag.deviceKey);
-          final w = cfg?.panelWidth ?? 800;
-          final h = cfg?.panelHeight ?? 480;
-          final wire = cfg?.colorSchemeWire ?? 0;
-          final pct =
-              estimateBatteryPercent(
-                batteryMv: tag.batteryMv,
-                capacityEstimatorWire: cfg?.capacityEstimatorWire ?? 0,
-              ) ??
-              100;
-          return PhotoStudioPanelOption(
-            id: tag.deviceKey,
-            name: cfg?.friendlyName ?? tag.localName ?? tag.deviceKey,
-            panelLabel: '${colorSchemeLabel(wire)} $w×$h',
-            width: w,
-            height: h,
-            colorSchemeWire: wire,
-            batteryPct: pct,
-            connected:
-                _ble.isHeard(tag.deviceKey) ||
-                _ble.isLanReachable(tag.deviceKey),
-          );
-        }(),
-    ];
-  }
-
-  Future<void> _openPhotoWorkbench() async {
     if (!mounted) return;
-    final livePanels = _buildPhotoStudioPanels();
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => PhotoEditorScreen(
+          ble: _ble,
+          intake: _intake,
+          initialDeviceKey: tag.deviceKey,
+          initialPrefs: _prefs.prefs,
+          autoPickOnEmpty: autoPickOnEmpty,
+          onSendCompleted: ({
+            required String deviceKey,
+            required int width,
+            required int height,
+            required int colorSchemeWire,
+            required String algorithm,
+            required String paletteId,
+            required String fingerprintHex,
+            required Uint8List? previewRgba,
+          }) => _lastSentStore.recordSent(
+            deviceKey: deviceKey,
+            width: width,
+            height: height,
+            colorSchemeWire: colorSchemeWire,
+            algorithm: algorithm,
+            paletteId: paletteId,
+            fingerprintHex: fingerprintHex,
+            previewRgba: previewRgba,
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _openSettingsPage() async {
+    if (!mounted) return;
     await Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (routeContext) => Scaffold(
-          appBar: AppBar(title: const Text('Photo Studio Workbench')),
-          body: PhotoStudioScreen(
-            panels: livePanels.isNotEmpty ? livePanels : null,
-            bridge: widget.bridge ?? RustStudioBridge(),
-            onBack: () => Navigator.of(routeContext).pop(),
-            onSendToTag: (req) async {
-              final bytes = _intake.selectedBytes;
-              if (bytes == null) {
-                return PhotoStudioSendResult(
-                  summaryMessage:
-                      'Select a photo to send to ${req.panel.name}.',
-                );
-              }
-              final ov = req.galleryOverrides;
-              final report = await _ble.sendTestPattern(
-                deviceKeyOverride: req.panel.id,
-                refreshMode: 'full',
-                algorithm: req.algorithm,
-                colorSchemeWire: req.palette.colorSchemeWire,
-                encodedImage: bytes,
-                rotationDeg: ov.rotationDeg ?? 0,
-                fitMode: ov.fitMode ?? 'cover',
-                contrast: ov.contrast ?? 1.0,
-                exposure: ov.exposure ?? 1.0,
-                saturation: ov.saturation ?? 1.0,
-                toneMapKnee: ov.toneMapKnee ?? 0.0,
-                trigger: 'photo_workbench',
-              );
-              return PhotoStudioSendResult(
-                summaryMessage: report != null && report.outcome == 'completed'
-                    ? 'Sent to ${req.panel.name}'
-                    : (report?.error ?? 'Send ${report?.outcome ?? "failed"}'),
-              );
-            },
+          appBar: AppBar(title: const Text('Settings')),
+          body: SettingsScreen(
+            wide: MediaQuery.sizeOf(routeContext).width >= 820,
+            controller: _controller,
+            ble: _ble,
+            decodedPreview: _controllerPreviewSlot.image,
+            prefsController: _prefs,
+            onShowSnack: _showSnack,
           ),
         ),
       ),
     );
   }
 
-  Future<void> _openPlaylistSchedule() async {
-    if (!mounted) return;
-    final runtime = _ensurePlaylistRuntime();
-    await Navigator.of(context).push(
-      MaterialPageRoute<void>(
-        builder: (_) => Scaffold(
-          appBar: AppBar(title: const Text('Playlists & Schedules')),
-          body: PlaylistScheduleScreen(
-            runtime: runtime,
-            playlistId: 'studio-default',
-          ),
-        ),
-      ),
-    );
-  }
-
-  Future<void> _openDitherLab() async {
-    if (!mounted) return;
-    await Navigator.of(context).push(
-      MaterialPageRoute<void>(
-        builder: (_) => Scaffold(
-          appBar: AppBar(title: const Text('Dither Lab')),
-          body: DitherLabScreen(ble: _ble, intake: _intake),
-        ),
-      ),
-    );
+  void _jumpToStudioForDisplay(String deviceKey) {
+    final tag = _ble.visibleTags
+        .where((t) => t.deviceKey == deviceKey)
+        .firstOrNull;
+    if (tag != null) _ble.selectTag(tag);
+    setState(() => _destination = StudioDestination.studio);
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _quickSendCoordinator?.dispose();
-    _quickSendCoordinator = null;
     _androidMirror?.dispose();
-    _androidMirror = null;
-    _playlistRuntime?.dispose();
-    _playlistRuntime = null;
-    _playlistAdmissionGate?.dispose();
-    _playlistAdmissionGate = null;
-
-    _controller.removeListener(_onControllerChanged);
-    _controller.dispose();
+    _playlistHost.dispose();
+    _controller
+      ..removeListener(_onControllerChanged)
+      ..dispose();
     _ble.removeListener(_onBleChanged);
-    if (_ownsBle) {
-      _ble.dispose();
-    }
+    if (_ownsBle) _ble.dispose();
     _intake.removeListener(_onIntakeChanged);
-    if (_ownsIntake) {
-      _intake.dispose();
-    }
+    if (_ownsIntake) _intake.dispose();
     _mocks.removeListener(_onMocksChanged);
-    if (_ownsMocks) {
-      _mocks.dispose();
-    }
-
+    if (_ownsMocks) _mocks.dispose();
+    _prefs.removeListener(_safeSetState);
+    if (_ownsPrefs) _prefs.dispose();
+    _lastSentStore.removeListener(_safeSetState);
+    if (_ownsLastSentStore) _lastSentStore.dispose();
     _controllerPreviewSlot.dispose();
     _blePreviewSlot.dispose();
-    for (final entry in _lastSentPreviews.values) {
-      entry.image.dispose();
-    }
-    _lastSentPreviews.clear();
     super.dispose();
-  }
-
-  String? _activeTagLabel() {
-    final live = _ble.selectedTag;
-    if (live == null) return null;
-    final cfg = _ble.selectedTagConfig;
-    final name = live.localName ?? live.deviceKey;
-    if (cfg != null && cfg.panelWidth > 0) {
-      return '$name · ${_schemeLabel(cfg.colorSchemeWire)}';
-    }
-    return name;
-  }
-
-  bool _activeTagConnected() {
-    if (_ble.selectedTag != null) {
-      return _ble.selectedTagConfig != null || _ble.isUploading;
-    }
-    return false;
-  }
-
-  String? _quickPresetTitle() {
-    final live = _ble.selectedTag;
-    if (live == null) return null;
-    return live.localName ?? live.deviceKey;
-  }
-
-  String? _quickPresetSubtitle() {
-    final cfg = _ble.selectedTagConfig;
-    if (cfg != null && cfg.panelWidth > 0) {
-      return '${_schemeLabel(cfg.colorSchemeWire)}, ${cfg.panelWidth}×${cfg.panelHeight} px';
-    }
-    return null;
   }
 
   @override
   Widget build(BuildContext context) {
-    final connectedCount = _ble.visibleTags.length;
+    final live = _ble.selectedTag;
+    final cfg = _ble.selectedTagConfig;
+    final activeLabel = live == null
+        ? null
+        : (cfg != null && cfg.panelWidth > 0
+              ? '${live.localName ?? live.deviceKey} · ${colorSchemeLabel(cfg.colorSchemeWire)}'
+              : (live.localName ?? live.deviceKey));
     final cardCallbacks = DisplayCardViewCallbacks(
       ble: _ble,
       intake: _intake,
@@ -918,11 +647,12 @@ class _StudioShellPageState extends State<StudioShellPage>
       selectedDriveMode: _selectedDriveMode,
       decodedBlePreview: _blePreviewSlot.image,
       dismissedReportJobIds: _dismissedReportJobIds,
-      lastSentPreviews: _lastSentPreviews,
+      lastSentPreviews: _lastSentStore.previews,
       onDriveModeChanged: _onDriveModeChanged,
       onSendToSelectedTag: () => unawaited(_sendToSelectedTag()),
       onDismissReport: _onDismissReport,
-      onOpenLoupe: () => unawaited(_openDitherLoupeModal()),
+      onOpenEditor: (tag, {bool autoPickOnEmpty = false}) =>
+          unawaited(_openPhotoEditor(tag, autoPickOnEmpty: autoPickOnEmpty)),
     );
 
     return StudioShell(
@@ -932,21 +662,22 @@ class _StudioShellPageState extends State<StudioShellPage>
         setState(() => _destination = next);
         _androidMirror?.onDestinationSelected(next);
       },
-      activeTagLabel: _activeTagLabel(),
-      activeTagConnected: _activeTagConnected(),
-      quickPresetTitle: _quickPresetTitle(),
-      quickPresetSubtitle: _quickPresetSubtitle(),
-      connectedFleetCount: connectedCount,
+      activeTagLabel: activeLabel,
+      activeTagConnected: live != null && (cfg != null || _ble.isUploading),
+      quickPresetTitle: live?.localName ?? live?.deviceKey,
+      quickPresetSubtitle: cfg != null && cfg.panelWidth > 0
+          ? '${colorSchemeLabel(cfg.colorSchemeWire)}, ${cfg.panelWidth}×${cfg.panelHeight} px'
+          : null,
+      connectedFleetCount: _ble.visibleTags.length,
       searchQuery: _mocks.searchQuery,
       onSearchChanged: _mocks.setSearchQuery,
       isScanning: _ble.isScanning,
-      onScanPressed: () {
-        if (_ble.isScanning) {
-          unawaited(_ble.stopScan());
-        } else {
-          unawaited(_ble.discoverAndPrefetchConfigs(requestPermissions: true));
-        }
-      },
+      onOpenSettings: () => unawaited(_openSettingsPage()),
+      onScanPressed: () => unawaited(
+        _ble.isScanning
+            ? _ble.stopScan()
+            : _ble.discoverAndPrefetchConfigs(requestPermissions: true),
+      ),
       onAddClaimTag: () {
         setState(() => _destination = StudioDestination.tags);
         if (!_ble.isScanning) {
@@ -958,12 +689,9 @@ class _StudioShellPageState extends State<StudioShellPage>
       bodyBuilder: (context, nav) {
         final width = MediaQuery.sizeOf(context).width;
         return switch (nav.effectiveDestination) {
-          StudioDestination.studio => StudioScreen(
+          StudioDestination.studio || StudioDestination.presets => StudioScreen(
             ble: _ble,
             cardCallbacks: cardCallbacks,
-            onOpenPhotoWorkbench: () => unawaited(_openPhotoWorkbench()),
-            onOpenPlaylistSchedule: () => unawaited(_openPlaylistSchedule()),
-            onOpenDitherLab: () => unawaited(_openDitherLab()),
           ),
           StudioDestination.tags => TagsScreen(
             ble: _ble,
@@ -971,34 +699,22 @@ class _StudioShellPageState extends State<StudioShellPage>
             searchQuery: _mocks.searchQuery,
             onSearchChanged: _mocks.setSearchQuery,
             showInlineSearch: width < 920,
+            onSendPhotoToDisplay: _jumpToStudioForDisplay,
           ),
-          StudioDestination.widgets => _androidMirror != null
-              ? AndroidMirrorScreenHost(
-                  feature: _androidMirror!,
-                  mode: AndroidMirrorScreenMode.widgetsOnly,
-                  onOpenPreviewInStudio: _openMirrorPreviewInStudio,
-                )
-              : StudioScreen(ble: _ble, cardCallbacks: cardCallbacks),
-          StudioDestination.mirror => _androidMirror != null
-              ? AndroidMirrorScreenHost(
-                  feature: _androidMirror!,
-                  mode: nav.isGroupedMirrorOnMobile
-                      ? AndroidMirrorScreenMode.grouped
-                      : AndroidMirrorScreenMode.notificationsOnly,
-                  onOpenPreviewInStudio: _openMirrorPreviewInStudio,
-                )
-              : StudioScreen(ble: _ble, cardCallbacks: cardCallbacks),
-          StudioDestination.presets => const PresetsScreen(),
+          StudioDestination.widgets || StudioDestination.mirror => AutomateScreen(
+            playlistRuntime: _playlistHost.ensureRuntime(),
+            playlistId: 'studio-default',
+            androidMirror: _androidMirror,
+            onOpenPreviewInStudio: _openMirrorPreviewInStudio,
+            onAddPlaylistPhoto:
+                _capabilities.galleryInput ? _addPhotoToPlaylist : null,
+          ),
           StudioDestination.settings => SettingsScreen(
             wide: width >= 820,
             controller: _controller,
             ble: _ble,
             decodedPreview: _controllerPreviewSlot.image,
-            showWidgetMirrorToggle: _capabilities.widgetMirror,
-            widgetMirrorEnabled: _mocks.widgetMirrorEnabled,
-            onWidgetMirrorEnabledChanged: _androidMirror != null
-                ? _androidMirror!.setWidgetsEnabled
-                : _mocks.setWidgetMirrorEnabled,
+            prefsController: _prefs,
             onShowSnack: _showSnack,
           ),
         };

@@ -14,7 +14,7 @@ import 'package:opendisplay_studio/src/gallery/playlist_schedule_screen.dart';
 import 'package:opendisplay_studio/src/platform/studio_platform_config.dart';
 import 'package:opendisplay_studio/src/rust/api.dart' as frb;
 import 'package:opendisplay_studio/src/screens/fleet_screen.dart';
-import 'package:opendisplay_studio/src/screens/photo_studio_screen.dart';
+import 'package:opendisplay_studio/src/editor/photo_editor_screen.dart';
 import 'package:opendisplay_studio/src/widgets/display_badges.dart';
 import 'package:opendisplay_studio/src/widgets/dither_loupe_controller.dart';
 
@@ -193,15 +193,21 @@ void main() {
     });
 
     testWidgets(
-      'OpenDisplayStudioApp reaches PhotoStudioScreen, PlaylistScheduleScreen, and FleetScreen',
+      'OpenDisplayStudioApp reaches Automate/Playlists, PhotoEditorScreen, and Displays/FleetScreen',
       (tester) async {
         final tmpDir = Directory.systemTemp.createTempSync('od_main_reach_');
         addTearDown(() => tmpDir.deleteSync(recursive: true));
 
         final ble = BleBridgeController(
           driver: UniversalBlePlatformDriver(),
+          simulated: true,
         );
         addTearDown(ble.dispose);
+        ble.addLanEndpoint(
+          host: '192.168.1.42',
+          port: 2446,
+          name: 'Living Room Frame',
+        );
 
         await tester.binding.setSurfaceSize(const Size(1280, 900));
         addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -217,14 +223,8 @@ void main() {
         );
         await tester.pump();
 
-        // 1) Reach PlaylistScheduleScreen backed by FilePlaylistStateStore.
-        expect(
-          find.byKey(const ValueKey('open_playlist_schedule_button')),
-          findsOneWidget,
-        );
-        await tester.tap(
-          find.byKey(const ValueKey('open_playlist_schedule_button')),
-        );
+        // 1) Reach PlaylistScheduleScreen via Tab 3 Automate backed by FilePlaylistStateStore.
+        await tester.tap(find.text('Automate'));
         await tester.pumpAndSettle();
         expect(find.byType(PlaylistScheduleScreen), findsOneWidget);
         expect(
@@ -232,29 +232,33 @@ void main() {
           isTrue,
         );
 
-        // Pop back to Studio.
-        await tester.pageBack();
-        await tester.pumpAndSettle();
-
-        // 2) Reach PhotoStudioScreen.
-        expect(
-          find.byKey(const ValueKey('open_photo_studio_workbench_button')),
-          findsOneWidget,
-        );
-        await tester.tap(
-          find.byKey(const ValueKey('open_photo_studio_workbench_button')),
-        );
+        // 2) Return to Studio, add a display, and reach unified PhotoEditorScreen via Adjust.
+        await tester.tap(find.text('Studio'));
+        await tester.pump(const Duration(milliseconds: 200));
+        await tester.runAsync(() async {
+          await ble.loadRememberedDevices();
+          ble.addLanEndpoint(
+            host: '192.168.1.42',
+            port: 2446,
+            name: 'Living Room Frame',
+          );
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+        });
+        await tester.pump(const Duration(milliseconds: 200));
+        final adjustBtn = find.text('Adjust');
+        expect(adjustBtn, findsOneWidget);
+        await tester.tap(adjustBtn);
         await tester.pump(const Duration(milliseconds: 50));
         await tester.pump(const Duration(milliseconds: 300));
-        expect(find.byType(PhotoStudioScreen), findsOneWidget);
+        expect(find.byType(PhotoEditorScreen), findsOneWidget);
 
         // Pop back to Studio.
         await tester.pageBack();
         await tester.pump(const Duration(milliseconds: 600));
         await tester.pump(const Duration(milliseconds: 600));
 
-        // 3) Reach FleetScreen via Tag Manager destination.
-        await tester.tap(find.text('Tag Manager'));
+        // 3) Reach FleetScreen via Displays destination.
+        await tester.tap(find.text('Displays'));
         await tester.pump(const Duration(milliseconds: 200));
         expect(find.byType(FleetScreen), findsOneWidget);
       },

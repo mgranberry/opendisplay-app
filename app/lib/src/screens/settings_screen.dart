@@ -7,12 +7,14 @@ import 'package:flutter/services.dart';
 
 import '../ble/universal_ble_adapter.dart';
 import '../bridge/studio_bridge.dart';
+import '../bridge/studio_prefs_controller.dart';
+import '../editor/photo_editor_controller.dart' show kStandardDitherMethods;
 import '../theme/studio_theme.dart';
 import '../widgets/physical_epaper_preview.dart';
 import '../widgets/studio_primitives.dart';
 
-/// Settings and developer virtual scripted device screen.
-/// Platform-agnostic, zero Android imports.
+/// Real Rust-persisted Studio Settings + Diagnostics + Virtual Scripted Device.
+/// Zero dead/placeholder toggles.
 class SettingsScreen extends StatelessWidget {
   const SettingsScreen({
     super.key,
@@ -20,9 +22,7 @@ class SettingsScreen extends StatelessWidget {
     required this.controller,
     required this.ble,
     required this.decodedPreview,
-    required this.showWidgetMirrorToggle,
-    required this.widgetMirrorEnabled,
-    required this.onWidgetMirrorEnabledChanged,
+    required this.prefsController,
     required this.onShowSnack,
   });
 
@@ -30,96 +30,185 @@ class SettingsScreen extends StatelessWidget {
   final StudioUploadController controller;
   final BleBridgeController ble;
   final ui.Image? decodedPreview;
-  final bool showWidgetMirrorToggle;
-  final bool widgetMirrorEnabled;
-  final ValueChanged<bool> onWidgetMirrorEnabledChanged;
+  final StudioPrefsController prefsController;
   final ValueChanged<String> onShowSnack;
 
   @override
   Widget build(BuildContext context) {
-    return ListView(
-      key: const ValueKey('settings_view'),
-      padding: const EdgeInsets.all(16),
-      children: [
-        StudioCardSection(
-          title: 'Studio Preferences',
-          child: Column(
-            children: [
-              const ListTile(
-                contentPadding: EdgeInsets.zero,
-                leading: Icon(Icons.palette_outlined),
-                title: Text('Theme'),
-                subtitle: Text('Warm Paper (Material 3 Light)'),
+    return ListenableBuilder(
+      listenable: prefsController,
+      builder: (context, _) {
+        final prefs = prefsController.prefs;
+        return ListView(
+          key: const ValueKey('settings_view'),
+          padding: const EdgeInsets.all(16),
+          children: [
+            StudioCardSection(
+              title: 'Studio Preferences (Rust SQLite)',
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    'Temperature Unit',
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                      color: StudioColors.charcoal,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  SegmentedButton<String>(
+                    key: const ValueKey('settings_temp_unit_segmented'),
+                    segments: const [
+                      ButtonSegment(value: 'system', label: Text('System')),
+                      ButtonSegment(value: 'f', label: Text('°F')),
+                      ButtonSegment(value: 'c', label: Text('°C')),
+                    ],
+                    selected: {prefs.temperatureUnit},
+                    onSelectionChanged: (sel) {
+                      if (sel.isNotEmpty) {
+                        unawaited(
+                          prefsController.setTemperatureUnit(sel.first),
+                        );
+                      }
+                    },
+                  ),
+                  const Divider(height: 22),
+                  const Text(
+                    'Default Dither Method',
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                      color: StudioColors.charcoal,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: [
+                      for (final alg in kStandardDitherMethods)
+                        ChoiceChip(
+                          key: ValueKey('settings_dither_${alg.id}'),
+                          label: Text(alg.name),
+                          selected: prefs.defaultDitherMethod == alg.id,
+                          onSelected: (_) => unawaited(
+                            prefsController.setDefaultDitherMethod(alg.id),
+                          ),
+                        ),
+                    ],
+                  ),
+                  const Divider(height: 22),
+                  Row(
+                    children: [
+                      const Expanded(
+                        child: Text(
+                          'Default DBS Passes',
+                          style: TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w600,
+                            color: StudioColors.charcoal,
+                          ),
+                        ),
+                      ),
+                      Text(
+                        '${prefs.defaultDbsPasses}',
+                        key: const ValueKey('settings_dbs_passes_value'),
+                        style: const TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w700,
+                          color: StudioColors.terracotta,
+                        ),
+                      ),
+                    ],
+                  ),
+                  Slider(
+                    key: const ValueKey('settings_dbs_passes_slider'),
+                    value: prefs.defaultDbsPasses.clamp(0, 10).toDouble(),
+                    min: 0,
+                    max: 10,
+                    divisions: 10,
+                    activeColor: StudioColors.terracotta,
+                    onChanged: (v) => unawaited(
+                      prefsController.setDefaultDbsPasses(v.round()),
+                    ),
+                  ),
+                  SwitchListTile(
+                    key: const ValueKey('settings_show_telemetry_switch'),
+                    contentPadding: EdgeInsets.zero,
+                    dense: true,
+                    title: const Text('Show Telemetry Charts'),
+                    subtitle: const Text(
+                      'Display persisted battery and temperature sparklines',
+                    ),
+                    value: prefs.showTelemetryCharts,
+                    onChanged: (v) =>
+                        unawaited(prefsController.setShowTelemetryCharts(v)),
+                  ),
+                  if (ble.lastReport != null) ...[
+                    const Divider(height: 16),
+                    ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      leading: const Icon(
+                        Icons.copy_all_outlined,
+                        color: StudioColors.terracotta,
+                      ),
+                      title: const Text(
+                        'Copy Last Transfer Report (JSON)',
+                        style: TextStyle(
+                          fontSize: 14,
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                      subtitle: Text(
+                        'Last upload: ${ble.lastReport!.outcome} · ${ble.lastReport!.e2EUs} µs',
+                        style: const TextStyle(fontSize: 12),
+                      ),
+                      onTap: () {
+                        final json = ble.exportLastReportJson();
+                        if (json != null) {
+                          unawaited(
+                            Clipboard.setData(ClipboardData(text: json)),
+                          );
+                          onShowSnack('Transfer report copied to clipboard');
+                        }
+                      },
+                    ),
+                  ],
+                ],
               ),
-              if (showWidgetMirrorToggle) ...[
-                const Divider(height: 8),
-                SwitchListTile(
-                  contentPadding: EdgeInsets.zero,
-                  title: const Text('Android Widget Mirroring'),
-                  subtitle: const Text(
-                    'Cast home-screen widgets to paired e-paper tags',
-                  ),
-                  value: widgetMirrorEnabled,
-                  onChanged: onWidgetMirrorEnabledChanged,
-                ),
-              ],
-              if (ble.lastReport != null) ...[
-                const Divider(height: 8),
-                ListTile(
-                  contentPadding: EdgeInsets.zero,
-                  leading: const Icon(
-                    Icons.copy_all_outlined,
-                    color: StudioColors.terracotta,
-                  ),
-                  title: const Text(
-                    'Copy Last Transfer Report (JSON)',
-                    style: TextStyle(fontSize: 14, fontWeight: FontWeight.w500),
-                  ),
-                  subtitle: Text(
-                    'Last upload: ${ble.lastReport!.outcome} · ${ble.lastReport!.e2EUs} µs',
-                    style: const TextStyle(fontSize: 12),
-                  ),
-                  onTap: () {
-                    final json = ble.exportLastReportJson();
-                    if (json != null) {
-                      unawaited(Clipboard.setData(ClipboardData(text: json)));
-                      onShowSnack('Transfer report copied to clipboard');
-                    }
-                  },
-                ),
-              ],
+            ),
+            const SizedBox(height: 16),
+            const Text(
+              'Virtual Scripted Device (Diagnostics)',
+              style: TextStyle(
+                fontSize: 13,
+                fontWeight: FontWeight.w600,
+                color: StudioColors.mutedInk,
+              ),
+            ),
+            const SizedBox(height: 8),
+            if (wide)
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Expanded(flex: 3, child: _buildDeviceListCard()),
+                  const SizedBox(width: 16),
+                  Expanded(flex: 4, child: _buildPreviewCard()),
+                  const SizedBox(width: 16),
+                  Expanded(flex: 3, child: _buildTransferCard()),
+                ],
+              )
+            else ...[
+              _buildDeviceListCard(),
+              const SizedBox(height: 12),
+              _buildPreviewCard(),
+              const SizedBox(height: 12),
+              _buildTransferCard(),
             ],
-          ),
-        ),
-        const SizedBox(height: 16),
-        const Text(
-          'Virtual Scripted Device (Developer)',
-          style: TextStyle(
-            fontSize: 13,
-            fontWeight: FontWeight.w600,
-            color: StudioColors.mutedInk,
-          ),
-        ),
-        const SizedBox(height: 8),
-        if (wide)
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Expanded(flex: 3, child: _buildDeviceListCard()),
-              const SizedBox(width: 16),
-              Expanded(flex: 4, child: _buildPreviewCard()),
-              const SizedBox(width: 16),
-              Expanded(flex: 3, child: _buildTransferCard()),
-            ],
-          )
-        else ...[
-          _buildDeviceListCard(),
-          const SizedBox(height: 12),
-          _buildPreviewCard(),
-          const SizedBox(height: 12),
-          _buildTransferCard(),
-        ],
-      ],
+          ],
+        );
+      },
     );
   }
 
@@ -133,7 +222,7 @@ class SettingsScreen extends StatelessWidget {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             const Text(
-              'Tags',
+              'Scripted Targets',
               style: TextStyle(fontWeight: FontWeight.w600, fontSize: 15),
             ),
             const SizedBox(height: 10),
@@ -147,7 +236,7 @@ class SettingsScreen extends StatelessWidget {
               )
             else if (devices.isEmpty)
               const Text(
-                'No tags discovered',
+                'No targets discovered',
                 style: TextStyle(color: StudioColors.mutedInk),
               )
             else
@@ -272,45 +361,6 @@ class SettingsScreen extends StatelessWidget {
                   color: StudioColors.mutedInk,
                 ),
               ),
-            const SizedBox(height: 10),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: [
-                for (final alg in const [
-                  'burkes',
-                  'ordered',
-                  'floyd_steinberg',
-                  'dizzy',
-                ])
-                  ChoiceChip(
-                    label: Text(alg),
-                    selected: controller.algorithm == alg,
-                    onSelected: (_) =>
-                        unawaited(controller.setAlgorithm(alg)),
-                  ),
-              ],
-            ),
-            const SizedBox(height: 8),
-            Row(
-              children: [
-                const Text('Contrast', style: TextStyle(fontSize: 12)),
-                Expanded(
-                  child: Slider(
-                    value: controller.contrast.clamp(0.8, 1.6),
-                    min: 0.8,
-                    max: 1.6,
-                    divisions: 8,
-                    activeColor: StudioColors.terracotta,
-                    onChanged: (v) => unawaited(controller.setContrast(v)),
-                  ),
-                ),
-                Text(
-                  controller.contrast.toStringAsFixed(2),
-                  style: const TextStyle(fontSize: 12),
-                ),
-              ],
-            ),
           ],
         ),
       ),

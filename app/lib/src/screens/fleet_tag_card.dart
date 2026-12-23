@@ -17,31 +17,40 @@ class _FleetTagCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final telemetry = entry.telemetry;
-    final lastSent = cardCallbacks.lastSentPreviews[entry.deviceKey];
-    final batteryLabel = telemetry.latestBatteryPercent != null
-        ? '${telemetry.latestBatteryPercent}% Battery'
-        : telemetry.latestBatteryMv != null
-        ? '${telemetry.latestBatteryMv}mV'
-        : 'Battery —';
-    final tempLabel = telemetry.latestTemperatureC != null
-        ? formatDeviceTemperature(telemetry.latestTemperatureC)
-        : null;
-    final statusParts = <String>[
-      entry.connected ? 'Active' : 'Offline',
-      batteryLabel,
-      ?tempLabel,
-      if (entry.lanReachable)
-        entry.lanTransportLabel
-      else if (entry.bleReachable)
-        'BLE',
-    ];
+    return ValueListenableBuilder<String>(
+      valueListenable: studioTemperatureUnit,
+      builder: (context, tempPref, _) {
+        final telemetry = entry.telemetry;
+        final lastSent = cardCallbacks.lastSentPreviews[entry.deviceKey];
+        final batteryLabel = telemetry.latestBatteryPercent != null
+            ? '${telemetry.latestBatteryPercent}% Battery'
+            : telemetry.latestBatteryMv != null
+            ? '${telemetry.latestBatteryMv}mV'
+            : 'Battery —';
+        final tempLabel = telemetry.latestTemperatureC != null
+            ? formatDeviceTemperature(
+                telemetry.latestTemperatureC,
+                temperatureUnitOverride: tempPref,
+              )
+            : null;
+        final statusParts = <String>[
+          entry.connected ? 'Active' : 'Offline',
+          batteryLabel,
+          ?tempLabel,
+          if (entry.lanReachable)
+            entry.lanTransportLabel
+          else if (entry.bleReachable)
+            'BLE',
+        ];
 
-    return Card(
-      key: ValueKey('fleet_tag_card_${entry.hardwareKey}'),
-      child: Padding(
-        padding: const EdgeInsets.all(14),
-        child: Column(
+        return Card(
+          key: ValueKey('fleet_tag_card_${entry.hardwareKey}'),
+          child: InkWell(
+            borderRadius: BorderRadius.circular(StudioRadii.card),
+            onTap: onOpenTelemetryVault,
+            child: Padding(
+              padding: const EdgeInsets.all(14),
+              child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Row(
@@ -212,6 +221,9 @@ class _FleetTagCard extends StatelessWidget {
           ],
         ),
       ),
+      ),
+    );
+      },
     );
   }
 }

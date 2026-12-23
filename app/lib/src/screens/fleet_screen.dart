@@ -32,6 +32,7 @@ class FleetScreen extends StatefulWidget {
     required this.onSearchChanged,
     required this.showInlineSearch,
     this.fleetController,
+    this.onSendPhotoToDisplay,
   });
 
   final BleBridgeController ble;
@@ -40,6 +41,7 @@ class FleetScreen extends StatefulWidget {
   final ValueChanged<String> onSearchChanged;
   final bool showInlineSearch;
   final FleetController? fleetController;
+  final ValueChanged<String>? onSendPhotoToDisplay;
 
   @override
   State<FleetScreen> createState() => _FleetScreenState();
@@ -319,6 +321,9 @@ class _FleetScreenState extends State<FleetScreen> {
         fleet: _fleet,
         entry: entry,
         onClaimSucceeded: (tag) => widget.ble.claimTag(tag.deviceKey),
+        onSendPhoto: widget.onSendPhotoToDisplay != null
+            ? () => widget.onSendPhotoToDisplay!(entry.deviceKey)
+            : null,
       ),
     );
   }

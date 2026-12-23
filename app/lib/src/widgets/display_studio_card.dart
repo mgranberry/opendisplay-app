@@ -62,6 +62,7 @@ class DisplayStudioCard extends StatefulWidget {
     required this.onPickPhoto,
     this.onPickMultiple,
     this.onOpenLoupe,
+    this.onOpenEditor,
     required this.onRotate,
     required this.onToggleFitMode,
     required this.onToggleAutoContrast,
@@ -109,6 +110,7 @@ class DisplayStudioCard extends StatefulWidget {
   final VoidCallback onPickPhoto;
   final VoidCallback? onPickMultiple;
   final VoidCallback? onOpenLoupe;
+  final VoidCallback? onOpenEditor;
   final VoidCallback onRotate;
   final VoidCallback onToggleFitMode;
   final ValueChanged<bool> onToggleAutoContrast;

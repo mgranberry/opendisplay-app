@@ -200,7 +200,7 @@ class _ClaimPill extends StatelessWidget {
     final label =
         claimState == FleetClaimState.claimed &&
             authProtocol == FleetAuthProtocol.sec2Ecdh
-        ? 'SEC2 Claimed'
+        ? 'Claimed (SEC2)'
         : claimState.label;
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),

@@ -17,6 +17,7 @@ class TagsScreen extends StatelessWidget {
     required this.onSearchChanged,
     required this.showInlineSearch,
     this.fleetController,
+    this.onSendPhotoToDisplay,
   });
 
   final BleBridgeController ble;
@@ -25,6 +26,7 @@ class TagsScreen extends StatelessWidget {
   final ValueChanged<String> onSearchChanged;
   final bool showInlineSearch;
   final FleetController? fleetController;
+  final ValueChanged<String>? onSendPhotoToDisplay;
 
   @override
   Widget build(BuildContext context) {
@@ -35,6 +37,7 @@ class TagsScreen extends StatelessWidget {
       onSearchChanged: onSearchChanged,
       showInlineSearch: showInlineSearch,
       fleetController: fleetController,
+      onSendPhotoToDisplay: onSendPhotoToDisplay,
     );
   }
 }

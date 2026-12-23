@@ -238,6 +238,12 @@ class _ControllableBleController extends BleBridgeController {
     double saturation = 1.0,
     double toneMapKnee = 0.0,
     bool autoContrast = false,
+    double? gamma,
+    double? shadowBoost,
+    double? highlightCompress,
+    double? vibrance,
+    double? sharpen,
+    int? mattePx,
     String trigger = 'foreground',
     String? labMethod,
     frb_lab.DitherLabParams? labParams,
@@ -652,24 +658,24 @@ void main() {
     expect(portableNarrow.visibleDestinations, [
       StudioDestination.studio,
       StudioDestination.tags,
-      StudioDestination.settings,
+      StudioDestination.mirror,
     ]);
     expect(portableNarrow.title, 'OpenDisplay');
 
     final portableWide = StudioNavigationResolver.resolve(
-      destination: StudioDestination.presets,
+      destination: StudioDestination.settings,
       capabilities: const StudioCapabilities.portable(),
       isDesktop: true,
     );
     expect(portableWide.visibleDestinations, [
       StudioDestination.studio,
       StudioDestination.tags,
-      StudioDestination.presets,
+      StudioDestination.mirror,
       StudioDestination.settings,
     ]);
-    expect(portableWide.effectiveDestination, StudioDestination.presets);
+    expect(portableWide.effectiveDestination, StudioDestination.settings);
 
-    // 2. Wide-only presets on narrow resolves to Studio (not Mirror!).
+    // 2. Legacy presets destination resolves cleanly to Studio.
     final presetsOnNarrow = StudioNavigationResolver.resolve(
       destination: StudioDestination.presets,
       capabilities: const StudioCapabilities.android(),
@@ -679,7 +685,7 @@ void main() {
     expect(presetsOnNarrow.selectedIndex, 0);
     expect(presetsOnNarrow.title, 'OpenDisplay');
 
-    // 3. Widgets on narrow with both Android sources groups into Mirror tab.
+    // 3. Widgets maps into Automate (mirror destination) across narrow and wide.
     final widgetsOnAndroidNarrow = StudioNavigationResolver.resolve(
       destination: StudioDestination.widgets,
       capabilities: const StudioCapabilities.android(),
@@ -687,52 +693,29 @@ void main() {
     );
     expect(widgetsOnAndroidNarrow.effectiveDestination, StudioDestination.mirror);
     expect(widgetsOnAndroidNarrow.isGroupedMirrorOnMobile, isTrue);
-    expect(widgetsOnAndroidNarrow.title, 'Widgets & Mirror');
+    expect(widgetsOnAndroidNarrow.title, 'Automate');
 
-    // 4. Only notificationMirror enabled: restoring Widgets falls back to Studio.
+    // 4. Only notificationMirror enabled: Automate title stays consistent.
     const notifOnly = StudioCapabilities(
       notificationMirror: true,
       widgetMirror: false,
     );
-    final restoreWidgetsNotifOnly = StudioNavigationResolver.resolve(
-      destination: StudioDestination.widgets,
-      capabilities: notifOnly,
-      isDesktop: true,
-    );
-    expect(restoreWidgetsNotifOnly.effectiveDestination, StudioDestination.studio);
-    expect(restoreWidgetsNotifOnly.visibleDestinations, [
-      StudioDestination.studio,
-      StudioDestination.mirror,
-      StudioDestination.tags,
-      StudioDestination.presets,
-      StudioDestination.settings,
-    ]);
-
     final notifOnlyNarrow = StudioNavigationResolver.resolve(
       destination: StudioDestination.mirror,
       capabilities: notifOnly,
       isDesktop: false,
     );
     expect(notifOnlyNarrow.isGroupedMirrorOnMobile, isFalse);
-    expect(notifOnlyNarrow.title, 'Notification Mirror');
+    expect(notifOnlyNarrow.title, 'Automate');
 
-    // 5. Only widgetMirror enabled: restoring Mirror falls back to Studio.
-    const widgetOnly = StudioCapabilities(
-      notificationMirror: false,
-      widgetMirror: true,
-    );
-    final restoreMirrorWidgetOnly = StudioNavigationResolver.resolve(
-      destination: StudioDestination.mirror,
-      capabilities: widgetOnly,
+    // 5. Displays tab resolves cleanly.
+    final displaysNarrow = StudioNavigationResolver.resolve(
+      destination: StudioDestination.tags,
+      capabilities: const StudioCapabilities.android(),
       isDesktop: false,
     );
-    expect(restoreMirrorWidgetOnly.effectiveDestination, StudioDestination.studio);
-    expect(restoreMirrorWidgetOnly.visibleDestinations, [
-      StudioDestination.studio,
-      StudioDestination.tags,
-      StudioDestination.widgets,
-      StudioDestination.settings,
-    ]);
+    expect(displaysNarrow.title, 'Displays');
+    expect(displaysNarrow.selectedIndex, 1);
   });
 
   testWidgets(
@@ -823,11 +806,15 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // Narrow: Studio, My Tags, Settings only; zero Mirror/Widgets routes.
+      // Narrow: 3 bottom tabs (Studio, Displays, Automate) + top-bar Settings gear.
       expect(find.byType(NavigationBar), findsOneWidget);
       expect(find.text('Studio'), findsOneWidget);
-      expect(find.text('My Tags'), findsOneWidget);
-      expect(find.text('Settings'), findsOneWidget);
+      expect(find.text('Displays'), findsOneWidget);
+      expect(find.text('Automate'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('studio_settings_gear_button')),
+        findsOneWidget,
+      );
       expect(find.text('Widgets & Mirror'), findsNothing);
       expect(find.text('Widget Studio'), findsNothing);
       expect(find.text('Notification Mirror'), findsNothing);
@@ -852,19 +839,24 @@ void main() {
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
       await tester.pumpAndSettle();
 
-      // Settings must NOT show hidden Android Widget Mirroring toggle.
-      await tester.tap(find.text('Settings'));
+      // Settings gear opens Rust-backed preferences with zero dead Android toggles.
+      await tester.tap(
+        find.byKey(const ValueKey('studio_settings_gear_button')),
+      );
       await tester.pumpAndSettle();
-      expect(find.text('Studio Preferences'), findsOneWidget);
+      expect(find.text('Studio Preferences (Rust SQLite)'), findsOneWidget);
       expect(find.text('Android Widget Mirroring'), findsNothing);
+      await tester.pageBack();
+      await tester.pumpAndSettle();
 
-      // Wide: Photo Studio, Tag Manager, Presets & Profiles, Settings only.
+      // Wide: Studio, Displays, Automate, Settings rail.
       tester.view.physicalSize = const Size(1280, 800);
       await tester.pumpAndSettle();
       expect(find.byType(NavigationRail), findsOneWidget);
-      expect(find.text('Photo Studio'), findsOneWidget);
-      expect(find.text('Tag Manager'), findsOneWidget);
-      expect(find.text('Presets & Profiles'), findsOneWidget);
+      expect(find.text('Studio'), findsOneWidget);
+      expect(find.text('Displays'), findsOneWidget);
+      expect(find.text('Automate'), findsOneWidget);
+      expect(find.text('Settings'), findsOneWidget);
       expect(find.text('Widget Studio'), findsNothing);
       expect(find.text('Notification Mirror'), findsNothing);
 
@@ -919,32 +911,29 @@ void main() {
       await intake.rotateClockwise();
       expect(intake.rotationDeg, 90);
 
-      // Select wide-only Presets & Profiles.
-      await tester.tap(find.text('Presets & Profiles'));
+      // Select Automate on desktop.
+      await tester.tap(find.text('Automate'));
       await tester.pumpAndSettle();
-      expect(find.byKey(const ValueKey('presets_view')), findsOneWidget);
-      expect(find.text('Sample Photo Presets'), findsOneWidget);
+      expect(find.byKey(const ValueKey('automate_view')), findsOneWidget);
 
-      // Narrow to 767 px: body, title, and nav bar ALL agree on Studio fallback.
+      // Narrow to 767 px: body, title, and nav bar ALL agree on Automate.
       tester.view.physicalSize = const Size(767, 800);
       await tester.pumpAndSettle();
       expect(find.byType(NavigationBar), findsOneWidget);
       final navBar = tester.widget<NavigationBar>(find.byType(NavigationBar));
-      expect(navBar.selectedIndex, 0);
-      expect(find.text('OpenDisplay'), findsOneWidget);
-      expect(find.byKey(const ValueKey('studio_view')), findsOneWidget);
-      expect(find.byKey(const ValueKey('presets_view')), findsNothing);
+      expect(navBar.selectedIndex, 2);
+      expect(find.text('Automate'), findsAtLeastNWidgets(1));
+      expect(find.byKey(const ValueKey('automate_view')), findsOneWidget);
 
-      // Widen back to 768 px: semantic destination `presets` is restored!
+      // Widen back to 768 px: photo state survives!
       tester.view.physicalSize = const Size(768, 800);
       await tester.pumpAndSettle();
       expect(find.byType(NavigationRail), findsOneWidget);
-      expect(find.byKey(const ValueKey('presets_view')), findsOneWidget);
       expect(intake.rotationDeg, 90);
       expect(intake.selectedBytes, isNotNull);
 
       // Tag search survives narrow <-> wide transition.
-      await tester.tap(find.text('Tag Manager'));
+      await tester.tap(find.text('Displays'));
       await tester.pumpAndSettle();
       tester.view.physicalSize = const Size(767, 800);
       await tester.pumpAndSettle();
@@ -1004,14 +993,8 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // Restored Widgets falls back safely to Studio.
-      expect(find.byKey(const ValueKey('studio_view')), findsOneWidget);
-      expect(find.text('Widgets & Mirror'), findsNothing);
-      expect(find.text('Mirror'), findsOneWidget);
-
-      // Navigate to Mirror: permission denied still offers setup!
-      await tester.tap(find.text('Mirror'));
-      await tester.pumpAndSettle();
+      // Restored Widgets maps into Automate (Notifications tab) and offers setup when denied.
+      expect(find.byKey(const ValueKey('automate_view')), findsOneWidget);
       expect(find.byKey(const ValueKey('mirror_view')), findsOneWidget);
       expect(find.text('Grant Access'), findsOneWidget);
       await tester.tap(find.text('Grant Access'));
@@ -1387,8 +1370,8 @@ void main() {
       final tag1Gate = Completer<String>();
       ble.delayedUploads[tag1.deviceKey] = tag1Gate;
 
-      // Navigate to Tags before playlist tick fires.
-      await tester.tap(find.text('My Tags'));
+      // Navigate to Displays before playlist tick fires.
+      await tester.tap(find.text('Displays'));
       await tester.pumpAndSettle();
       expect(find.byKey(const ValueKey('tags_view')), findsOneWidget);
 
@@ -1397,7 +1380,7 @@ void main() {
 
       // Resize across 768 px while Tag 1 is still delayed.
       tester.view.physicalSize = const Size(1024, 800);
-      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 200));
       expect(find.byKey(const ValueKey('tags_view')), findsOneWidget);
 
       // Cancel ONLY Tag 1's delayed attempt.

@@ -11,10 +11,6 @@ enum StudioDestination {
 
 /// Platform feature capabilities used to compose Studio navigation, screens,
 /// and optional foreground workers without scattering platform checks through UI.
-///
-/// A supported feature whose runtime permission is denied remains `true` here so
-/// the user retains a route to setup; an unsupported feature is `false` so no
-/// route, controller, subscription, storage read, or timer is created for it.
 class StudioCapabilities {
   const StudioCapabilities({
     this.notificationMirror = false,
@@ -106,34 +102,26 @@ class ResolvedNavigation {
   final bool isGroupedMirrorOnMobile;
 }
 
-/// Pure destination resolver ensuring navigation items, app-bar title, and
-/// visible body always agree across capability sets, resizes, and route restores.
+/// Pure destination resolver for the 3-tab mobile shell (`Studio`, `Displays`,
+/// `Automate` + top-bar Settings gear) and responsive desktop rail.
 abstract final class StudioNavigationResolver {
   static List<StudioDestination> visibleDestinations({
     required StudioCapabilities capabilities,
     required bool isDesktop,
   }) {
     if (isDesktop) {
-      return [
+      return const [
         StudioDestination.studio,
-        if (capabilities.widgetMirror) StudioDestination.widgets,
-        if (capabilities.notificationMirror) StudioDestination.mirror,
         StudioDestination.tags,
-        if (capabilities.presets) StudioDestination.presets,
+        StudioDestination.mirror,
         StudioDestination.settings,
       ];
     }
 
-    return [
+    return const [
       StudioDestination.studio,
       StudioDestination.tags,
-      if (capabilities.hasBothMirrorSources)
-        StudioDestination.mirror
-      else if (capabilities.notificationMirror)
-        StudioDestination.mirror
-      else if (capabilities.widgetMirror)
-        StudioDestination.widgets,
-      StudioDestination.settings,
+      StudioDestination.mirror,
     ];
   }
 
@@ -152,19 +140,16 @@ abstract final class StudioNavigationResolver {
     StudioDestination effective;
     if (visible.contains(destination)) {
       effective = destination;
-    } else if (isGroupedMirrorOnMobile &&
-        destination == StudioDestination.widgets) {
+    } else if (destination == StudioDestination.widgets) {
       effective = StudioDestination.mirror;
+    } else if (destination == StudioDestination.settings && !isDesktop) {
+      effective = StudioDestination.settings;
     } else {
       effective = StudioDestination.studio;
     }
 
     final selectedIndex = visible.indexOf(effective);
-    final title = _titleFor(
-      effective,
-      isDesktop: isDesktop,
-      isGroupedMirrorOnMobile: isGroupedMirrorOnMobile,
-    );
+    final title = _titleFor(effective, isDesktop: isDesktop);
 
     return ResolvedNavigation(
       requestedDestination: destination,
@@ -177,19 +162,13 @@ abstract final class StudioNavigationResolver {
     );
   }
 
-  static String _titleFor(
-    StudioDestination dest, {
-    required bool isDesktop,
-    required bool isGroupedMirrorOnMobile,
-  }) {
+  static String _titleFor(StudioDestination dest, {required bool isDesktop}) {
     return switch (dest) {
       StudioDestination.studio =>
         isDesktop ? 'OpenDisplay Studio' : 'OpenDisplay',
-      StudioDestination.tags => isDesktop ? 'Tag Manager' : 'My Tags',
-      StudioDestination.widgets => 'Widget Studio',
-      StudioDestination.mirror =>
-        isGroupedMirrorOnMobile ? 'Widgets & Mirror' : 'Notification Mirror',
-      StudioDestination.presets => 'Presets & Profiles',
+      StudioDestination.tags => 'Displays',
+      StudioDestination.widgets || StudioDestination.mirror => 'Automate',
+      StudioDestination.presets => 'Studio',
       StudioDestination.settings => 'Settings',
     };
   }

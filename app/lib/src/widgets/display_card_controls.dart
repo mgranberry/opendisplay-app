@@ -14,8 +14,9 @@ extension _DisplayCardControls on _DisplayStudioCardState {
           Row(
             children: [
               InkWell(
+                key: ValueKey('display_adjust_button_${widget.tag.deviceKey}'),
                 borderRadius: BorderRadius.circular(StudioRadii.pill),
-                onTap: _toggleControlsExpanded,
+                onTap: widget.onOpenEditor ?? _toggleControlsExpanded,
                 child: Container(
                   padding: const EdgeInsets.symmetric(
                     horizontal: 14,
@@ -53,19 +54,21 @@ extension _DisplayCardControls on _DisplayStudioCardState {
                               : StudioColors.charcoal,
                         ),
                       ),
-                      const SizedBox(width: 4),
-                      AnimatedRotation(
-                        turns: _controlsExpanded ? 0.5 : 0.0,
-                        duration: const Duration(milliseconds: 220),
-                        curve: Curves.easeOutCubic,
-                        child: Icon(
-                          Icons.expand_more_rounded,
-                          size: 18,
-                          color: _controlsExpanded
-                              ? StudioColors.terracotta
-                              : StudioColors.charcoal,
+                      if (widget.onOpenEditor == null) ...[
+                        const SizedBox(width: 4),
+                        AnimatedRotation(
+                          turns: _controlsExpanded ? 0.5 : 0.0,
+                          duration: const Duration(milliseconds: 220),
+                          curve: Curves.easeOutCubic,
+                          child: Icon(
+                            Icons.expand_more_rounded,
+                            size: 18,
+                            color: _controlsExpanded
+                                ? StudioColors.terracotta
+                                : StudioColors.charcoal,
+                          ),
                         ),
-                      ),
+                      ],
                     ],
                   ),
                 ),
