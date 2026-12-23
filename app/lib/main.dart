@@ -28,6 +28,7 @@ import 'src/gallery/playlist_schedule_screen.dart';
 import 'src/gallery/playlist_scheduler.dart';
 import 'src/gallery/playlist_transport.dart';
 import 'src/intake/image_intake.dart';
+import 'src/lab/dither_lab_screen.dart';
 import 'src/mock/studio_mocks.dart';
 import 'src/rust/api.dart' as frb;
 import 'src/rust/ble.dart' as frb_ble;
@@ -826,6 +827,18 @@ class _StudioShellPageState extends State<StudioShellPage>
     );
   }
 
+  Future<void> _openDitherLab() async {
+    if (!mounted) return;
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => Scaffold(
+          appBar: AppBar(title: const Text('Dither Lab')),
+          body: DitherLabScreen(ble: _ble, intake: _intake),
+        ),
+      ),
+    );
+  }
+
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
@@ -950,6 +963,7 @@ class _StudioShellPageState extends State<StudioShellPage>
             cardCallbacks: cardCallbacks,
             onOpenPhotoWorkbench: () => unawaited(_openPhotoWorkbench()),
             onOpenPlaylistSchedule: () => unawaited(_openPlaylistSchedule()),
+            onOpenDitherLab: () => unawaited(_openDitherLab()),
           ),
           StudioDestination.tags => TagsScreen(
             ble: _ble,

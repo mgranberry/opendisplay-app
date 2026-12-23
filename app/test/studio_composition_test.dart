@@ -22,6 +22,7 @@ import 'package:opendisplay_studio/src/mock/studio_mocks.dart';
 import 'package:opendisplay_studio/src/platform/studio_platform_config.dart';
 import 'package:opendisplay_studio/src/rust/api.dart' as frb;
 import 'package:opendisplay_studio/src/rust/ble.dart' as frb_ble;
+import 'package:opendisplay_studio/src/rust/lab.dart' as frb_lab;
 import 'package:opendisplay_studio/src/shell/studio_shell.dart';
 
 // ---------------------------------------------------------------------------
@@ -238,6 +239,8 @@ class _ControllableBleController extends BleBridgeController {
     double toneMapKnee = 0.0,
     bool autoContrast = false,
     String trigger = 'foreground',
+    String? labMethod,
+    frb_lab.DitherLabParams? labParams,
   }) async {
     final key = deviceKeyOverride ?? _selected?.deviceKey ?? 'unknown';
     sentRequests.add((

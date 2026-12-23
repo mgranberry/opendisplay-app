@@ -13,6 +13,7 @@ import 'package:opendisplay_studio/src/ble/remembered_device_store.dart';
 import 'package:opendisplay_studio/src/ble/universal_ble_adapter.dart';
 import 'package:opendisplay_studio/src/mock/studio_mocks.dart';
 import 'package:opendisplay_studio/src/rust/ble.dart' as frb_ble;
+import 'package:opendisplay_studio/src/rust/lab.dart' as frb_lab;
 import 'package:opendisplay_studio/src/shell/studio_capabilities.dart';
 import 'support/rust_mirror_store_test_helper.dart';
 
@@ -122,6 +123,8 @@ class _RecordingBleController extends BleBridgeController {
     double toneMapKnee = 0.0,
     bool autoContrast = false,
     String trigger = 'foreground',
+    String? labMethod,
+    frb_lab.DitherLabParams? labParams,
   }) async {
     uploadCount++;
     return frb_ble.TransferSessionReport(

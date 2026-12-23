@@ -15,12 +15,14 @@ class StudioScreen extends StatelessWidget {
     required this.cardCallbacks,
     this.onOpenPhotoWorkbench,
     this.onOpenPlaylistSchedule,
+    this.onOpenDitherLab,
   });
 
   final BleBridgeController ble;
   final DisplayCardViewCallbacks cardCallbacks;
   final VoidCallback? onOpenPhotoWorkbench;
   final VoidCallback? onOpenPlaylistSchedule;
+  final VoidCallback? onOpenDitherLab;
 
   @override
   Widget build(BuildContext context) {
@@ -41,7 +43,8 @@ class StudioScreen extends StatelessWidget {
             ),
           ),
           if (onOpenPhotoWorkbench != null ||
-              onOpenPlaylistSchedule != null) ...[
+              onOpenPlaylistSchedule != null ||
+              onOpenDitherLab != null) ...[
             Padding(
               padding: const EdgeInsets.only(bottom: 12),
               child: Wrap(
@@ -61,6 +64,13 @@ class StudioScreen extends StatelessWidget {
                       onPressed: onOpenPlaylistSchedule,
                       icon: const Icon(Icons.schedule_outlined, size: 17),
                       label: const Text('Playlists & Schedules'),
+                    ),
+                  if (onOpenDitherLab != null)
+                    OutlinedButton.icon(
+                      key: const ValueKey('open_dither_lab_button'),
+                      onPressed: onOpenDitherLab,
+                      icon: const Icon(Icons.science_outlined, size: 17),
+                      label: const Text('Dither Lab'),
                     ),
                 ],
               ),

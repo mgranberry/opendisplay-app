@@ -8,6 +8,7 @@ import 'package:universal_ble/universal_ble.dart' as uble;
 
 import '../rust/ble.dart' as frb_ble;
 import '../rust/fleet.dart' as frb_fleet;
+import '../rust/lab.dart' as frb_lab;
 import 'ble_discovery_scanner.dart';
 import 'device_registry.dart';
 import 'device_registry_models.dart';
@@ -1121,6 +1122,8 @@ class BleBridgeController extends ChangeNotifier {
     double toneMapKnee = 0.0,
     bool autoContrast = false,
     String trigger = 'foreground',
+    String? labMethod,
+    frb_lab.DitherLabParams? labParams,
   }) => sendUploadWithRoute(
     deviceKeyOverride: deviceKeyOverride,
     refreshMode: refreshMode,
@@ -1136,6 +1139,8 @@ class BleBridgeController extends ChangeNotifier {
     toneMapKnee: toneMapKnee,
     autoContrast: autoContrast,
     trigger: trigger,
+    labMethod: labMethod,
+    labParams: labParams,
     routePreference: TransportRoutePreference.auto,
   );
 
@@ -1157,6 +1162,8 @@ class BleBridgeController extends ChangeNotifier {
     double toneMapKnee = 0.0,
     bool autoContrast = false,
     String trigger = 'foreground',
+    String? labMethod,
+    frb_lab.DitherLabParams? labParams,
     TransportRoutePreference routePreference = TransportRoutePreference.auto,
   }) async {
     if (_disposed) return null;
@@ -1196,6 +1203,8 @@ class BleBridgeController extends ChangeNotifier {
       toneMapKnee: toneMapKnee,
       autoContrast: autoContrast,
       trigger: trigger,
+      labMethod: labMethod,
+      labParams: labParams,
       routePreference: routePreference,
     );
   }

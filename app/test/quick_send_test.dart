@@ -14,6 +14,7 @@ import 'package:opendisplay_studio/src/intake/image_intake.dart';
 import 'package:opendisplay_studio/src/mock/studio_mocks.dart';
 import 'package:opendisplay_studio/src/rust/api.dart' as frb;
 import 'package:opendisplay_studio/src/rust/ble.dart' as frb_ble;
+import 'package:opendisplay_studio/src/rust/lab.dart' as frb_lab;
 import 'package:opendisplay_studio/src/widgets/display_studio_card.dart';
 
 String? _locateDebugBridgeLib() {
@@ -263,6 +264,8 @@ class _FakeBleController extends BleBridgeController {
     double toneMapKnee = 0.0,
     bool autoContrast = false,
     String trigger = 'foreground',
+    String? labMethod,
+    frb_lab.DitherLabParams? labParams,
   }) async {
     admittedUploads += 1;
     return null;
