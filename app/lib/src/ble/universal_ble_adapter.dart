@@ -512,6 +512,16 @@ class BleBridgeController extends ChangeNotifier {
       _registry.reachableLanEndpointFor(deviceKey);
   TransportRouteAvailability routeAvailabilityFor(String deviceKey) =>
       _runner.routeAvailabilityFor(deviceKey);
+  TransportRoutePreference routePreferenceFor(String deviceKey) =>
+      _runner.routePreferenceFor(deviceKey);
+  void toggleRoutePreference(String deviceKey, String routeKind) {
+    final target = switch (routeKind) {
+      'ble' => TransportRoutePreference.ble,
+      'lan' => TransportRoutePreference.lan,
+      _ => TransportRoutePreference.auto,
+    };
+    _runner.toggleRoutePreference(deviceKey, target);
+  }
   String? userLabelFor(String deviceKey) => _registry.userLabelFor(deviceKey);
   TargetResolution resolveTarget(String keyOrTargetId) =>
       _registry.resolveTarget(keyOrTargetId);

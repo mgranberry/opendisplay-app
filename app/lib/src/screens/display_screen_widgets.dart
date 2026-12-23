@@ -94,6 +94,8 @@ class DisplayCardViewCallbacks {
       isLan: routeAvailability.lanAvailable,
       lanEndpoint: routeAvailability.lanEndpoint,
       routeAvailability: routeAvailability,
+      onToggleRoutePreference: (routeKind) =>
+          ble.toggleRoutePreference(tag.deviceKey, routeKind),
       capacityEstimatorWire: cfg?.capacityEstimatorWire,
       powerModeWire: cfg?.powerModeWire,
       isProbing: isProbingThis,

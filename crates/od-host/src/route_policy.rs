@@ -4,11 +4,107 @@
 //! Shared across `od-host`, `od-bridge` (FRB sync API), and Flutter Studio so
 //! route selection and UI availability badges can never drift.
 
+use std::collections::BTreeMap;
+
 use crate::lan::discovery::LanLinkClass;
 
 /// Strong BLE RSSI threshold (dBm) above which BLE (~20–31 KB/s) beats
 /// Thread 6LoWPAN (~2.6–5 KB/s) under [`RoutePreference::Auto`] (`OD-183`).
 pub const STRONG_BLE_RSSI_THRESHOLD_DBM: i16 = -75;
+
+/// Default lifetime (15 minutes) for a user's temporary tap-to-prefer transport
+/// override before it automatically expires back to `Auto` (`OD-183`).
+pub const ROUTE_OVERRIDE_TTL_MS: u64 = 15 * 60 * 1000;
+
+/// Soft, time-bounded per-device route preference selected from the UI (`OD-183`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TemporaryRouteOverride {
+    pub route: SelectedRouteKind,
+    pub expires_at_ms: u64,
+}
+
+impl TemporaryRouteOverride {
+    /// Returns the preferred route iff `now_ms < expires_at_ms`.
+    #[inline]
+    pub const fn active_at(self, now_ms: u64) -> Option<SelectedRouteKind> {
+        if now_ms < self.expires_at_ms {
+            Some(self.route)
+        } else {
+            None
+        }
+    }
+}
+
+/// Process-wide table of temporary per-device route overrides (`OD-183`).
+#[derive(Default, Debug)]
+pub struct RouteOverrideTable {
+    entries: BTreeMap<String, TemporaryRouteOverride>,
+}
+
+impl RouteOverrideTable {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns the active (non-expired) temporary override for `target_id`.
+    pub fn active_at(&self, target_id: &str, now_ms: u64) -> Option<SelectedRouteKind> {
+        self.entries
+            .get(target_id)
+            .and_then(|entry| entry.active_at(now_ms))
+    }
+
+    /// Toggles `target_id`'s temporary override: tapping the already-active
+    /// route clears back to `None` (`Auto`); otherwise sets `target` for
+    /// [`ROUTE_OVERRIDE_TTL_MS`].
+    pub fn toggle(
+        &mut self,
+        target_id: String,
+        target: SelectedRouteKind,
+        now_ms: u64,
+    ) -> Option<SelectedRouteKind> {
+        if self.active_at(&target_id, now_ms) == Some(target) {
+            self.entries.remove(&target_id);
+            return None;
+        }
+        let entry = TemporaryRouteOverride {
+            route: target,
+            expires_at_ms: now_ms.saturating_add(ROUTE_OVERRIDE_TTL_MS),
+        };
+        self.entries.insert(target_id, entry);
+        Some(target)
+    }
+
+    /// Updates an active override when a live send/probe transitions to a
+    /// fallback route so the UI pill reflects the route that actually took
+    /// over instead of staying stuck on a failed route.
+    ///
+    /// If no override was active (the device was already in `Auto`), leaves it
+    /// in `Auto` (`None`).
+    pub fn on_route_fallback(
+        &mut self,
+        target_id: &str,
+        fallback_route: SelectedRouteKind,
+        now_ms: u64,
+    ) -> Option<SelectedRouteKind> {
+        let Some(current) = self.active_at(target_id, now_ms) else {
+            self.entries.remove(target_id);
+            return None;
+        };
+        if current == fallback_route {
+            return Some(current);
+        }
+        let updated = TemporaryRouteOverride {
+            route: fallback_route,
+            expires_at_ms: now_ms.saturating_add(ROUTE_OVERRIDE_TTL_MS),
+        };
+        self.entries.insert(target_id.to_owned(), updated);
+        Some(fallback_route)
+    }
+
+    pub fn clear(&mut self, target_id: &str) {
+        self.entries.remove(target_id);
+    }
+}
 
 /// Requested transport route preference.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,6 +139,14 @@ impl SelectedRouteKind {
         match self {
             Self::Ble => "ble",
             Self::Lan => "lan",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "ble" => Some(Self::Ble),
+            "lan" => Some(Self::Lan),
+            _ => None,
         }
     }
 }
@@ -101,6 +205,10 @@ pub struct RoutePolicyInput {
     pub lan_reachable: bool,
     pub lan_in_cooldown: bool,
     pub lan_is_thread: bool,
+    /// Optional active temporary user preference (`OD-183`). Honored under
+    /// [`RoutePreference::Auto`] while still permitting automatic fallback if
+    /// the preferred route fails pre-transfer.
+    pub temporary_override: Option<SelectedRouteKind>,
 }
 
 /// Unified route availability and selection decision (`OD-183`).
@@ -114,11 +222,15 @@ pub struct RoutePolicyDecision {
     pub lan_available: bool,
     pub lan_in_cooldown: bool,
     pub lan_is_thread: bool,
+    /// Active non-expired temporary user preference (`Some(Ble | Lan)`), or
+    /// `None` when in pure `Auto`.
+    pub temporary_override: Option<SelectedRouteKind>,
     /// Route `Auto` will pick right now when at least one route is live; `None`
     /// when both routes are currently unavailable.
     pub preferred_auto_route: Option<SelectedRouteKind>,
     /// Route selected for the caller's requested [`RoutePreference`] (including
-    /// cold-launch fallback order when neither route is currently heard).
+    /// temporary override or cold-launch fallback order when neither route is
+    /// currently heard).
     pub selected_route: Option<SelectedRouteKind>,
 }
 
@@ -162,6 +274,12 @@ pub const fn evaluate_route_policy_classified(
         None
     };
 
+    let active_override = match input.temporary_override {
+        Some(SelectedRouteKind::Ble) if input.ble_configured => Some(SelectedRouteKind::Ble),
+        Some(SelectedRouteKind::Lan) if input.lan_configured => Some(SelectedRouteKind::Lan),
+        _ => None,
+    };
+
     let selected_route = match preference {
         RoutePreference::Ble => {
             if input.ble_configured {
@@ -177,19 +295,22 @@ pub const fn evaluate_route_policy_classified(
                 None
             }
         }
-        RoutePreference::Auto => match auto_live {
-            Some(live) => Some(live),
-            None => {
-                if input.lan_configured && !lan_in_cooldown {
-                    Some(SelectedRouteKind::Lan)
-                } else if input.ble_configured {
-                    Some(SelectedRouteKind::Ble)
-                } else if input.lan_configured {
-                    Some(SelectedRouteKind::Lan)
-                } else {
-                    None
+        RoutePreference::Auto => match active_override {
+            Some(ov) => Some(ov),
+            None => match auto_live {
+                Some(live) => Some(live),
+                None => {
+                    if input.lan_configured && !lan_in_cooldown {
+                        Some(SelectedRouteKind::Lan)
+                    } else if input.ble_configured {
+                        Some(SelectedRouteKind::Ble)
+                    } else if input.lan_configured {
+                        Some(SelectedRouteKind::Lan)
+                    } else {
+                        None
+                    }
                 }
-            }
+            },
         },
     };
 
@@ -202,6 +323,7 @@ pub const fn evaluate_route_policy_classified(
         lan_available,
         lan_in_cooldown,
         lan_is_thread: input.lan_configured && input.lan_is_thread,
+        temporary_override: active_override,
         preferred_auto_route: auto_live,
         selected_route,
     }
@@ -218,6 +340,7 @@ pub fn evaluate_route_policy(
     lan_link_class: Option<LanLinkClass>,
     lan_reachable: bool,
     lan_in_cooldown: bool,
+    temporary_override: Option<SelectedRouteKind>,
     preference: RoutePreference,
 ) -> RoutePolicyDecision {
     let trimmed_host = lan_host.map(str::trim).filter(|h| !h.is_empty());
@@ -232,6 +355,7 @@ pub fn evaluate_route_policy(
             lan_reachable,
             lan_in_cooldown,
             lan_is_thread,
+            temporary_override,
         },
         preference,
     )
@@ -268,6 +392,7 @@ mod tests {
             Some(LanLinkClass::Wifi),
             true,
             false,
+            None,
             RoutePreference::Auto,
         );
         assert!(d.ble_available && d.ble_strong_signal && d.lan_available && !d.lan_is_thread);
@@ -283,6 +408,7 @@ mod tests {
             Some(LanLinkClass::Thread),
             true,
             false,
+            None,
             RoutePreference::Auto,
         );
         assert!(d.ble_available && d.ble_strong_signal && d.lan_available && d.lan_is_thread);
@@ -298,6 +424,7 @@ mod tests {
             Some(LanLinkClass::Thread),
             true,
             false,
+            None,
             RoutePreference::Auto,
         );
         assert!(d.ble_available && !d.ble_strong_signal && d.lan_available && d.lan_is_thread);
@@ -313,6 +440,7 @@ mod tests {
             Some(LanLinkClass::Thread),
             true,
             false,
+            None,
             RoutePreference::Auto,
         );
         assert!(d.ble_available && !d.ble_strong_signal && d.lan_available && d.lan_is_thread);
@@ -328,6 +456,7 @@ mod tests {
             Some(LanLinkClass::Wifi),
             true,
             true,
+            None,
             RoutePreference::Auto,
         );
         assert!(!d.lan_available && d.lan_in_cooldown && d.ble_available);
@@ -343,11 +472,53 @@ mod tests {
             Some(LanLinkClass::Thread),
             false,
             false,
+            None,
             RoutePreference::Auto,
         );
         assert!(!d.ble_available && d.ble_rssi.is_none() && !d.lan_available);
         assert_eq!(d.preferred_auto_route, None);
         assert_eq!(d.selected_route, Some(SelectedRouteKind::Lan));
+    }
+
+    #[test]
+    fn temporary_override_expires_after_ttl_and_updates_on_fallback() {
+        let mut table = RouteOverrideTable::new();
+        let t0 = 1_000u64;
+        assert_eq!(
+            table.toggle("AA:BB".into(), SelectedRouteKind::Lan, t0),
+            Some(SelectedRouteKind::Lan)
+        );
+        assert_eq!(table.active_at("AA:BB", t0), Some(SelectedRouteKind::Lan));
+        assert_eq!(
+            table.active_at("AA:BB", t0 + ROUTE_OVERRIDE_TTL_MS - 1),
+            Some(SelectedRouteKind::Lan)
+        );
+        assert_eq!(table.active_at("AA:BB", t0 + ROUTE_OVERRIDE_TTL_MS), None);
+
+        // After expiry, tapping LAN activates again, then fallback shifts it to BLE.
+        let t1 = t0 + ROUTE_OVERRIDE_TTL_MS;
+        assert_eq!(
+            table.toggle("AA:BB".into(), SelectedRouteKind::Lan, t1),
+            Some(SelectedRouteKind::Lan)
+        );
+        assert_eq!(
+            table.on_route_fallback("AA:BB", SelectedRouteKind::Ble, t1 + 5_000),
+            Some(SelectedRouteKind::Ble)
+        );
+        assert_eq!(
+            table.active_at("AA:BB", t1 + 5_000),
+            Some(SelectedRouteKind::Ble)
+        );
+        // Tapping BLE again clears back to Auto.
+        assert_eq!(
+            table.toggle("AA:BB".into(), SelectedRouteKind::Ble, t1 + 6_000),
+            None
+        );
+        // Fallback when already in Auto leaves it in Auto.
+        assert_eq!(
+            table.on_route_fallback("AA:BB", SelectedRouteKind::Ble, t1 + 7_000),
+            None
+        );
     }
 }
 
@@ -374,6 +545,14 @@ mod kani_proofs {
             _ => RoutePreference::Lan,
         };
 
+        let ov_tag: u8 = kani::any();
+        kani::assume(ov_tag <= 2);
+        let temporary_override = match ov_tag {
+            0 => None,
+            1 => Some(SelectedRouteKind::Ble),
+            _ => Some(SelectedRouteKind::Lan),
+        };
+
         let input = RoutePolicyInput {
             ble_configured,
             ble_reachable,
@@ -382,8 +561,16 @@ mod kani_proofs {
             lan_reachable,
             lan_in_cooldown,
             lan_is_thread,
+            temporary_override,
         };
         let d = evaluate_route_policy_classified(input, preference);
+
+        let exp_override = match temporary_override {
+            Some(SelectedRouteKind::Ble) if ble_configured => Some(SelectedRouteKind::Ble),
+            Some(SelectedRouteKind::Lan) if lan_configured => Some(SelectedRouteKind::Lan),
+            _ => None,
+        };
+        assert!(d.temporary_override == exp_override);
 
         let exp_ble_avail = ble_configured && ble_reachable;
         let exp_ble_strong = match ble_rssi {
@@ -422,27 +609,31 @@ mod kani_proofs {
                     d.preferred_auto_route,
                     Some(SelectedRouteKind::Lan)
                 ));
-                assert!(matches!(d.selected_route, Some(SelectedRouteKind::Lan)));
             } else if exp_ble_beats_thread {
                 assert!(matches!(
                     d.preferred_auto_route,
                     Some(SelectedRouteKind::Ble)
                 ));
-                assert!(matches!(d.selected_route, Some(SelectedRouteKind::Ble)));
             } else if exp_lan_avail && lan_is_thread {
                 assert!(matches!(
                     d.preferred_auto_route,
                     Some(SelectedRouteKind::Lan)
                 ));
-                assert!(matches!(d.selected_route, Some(SelectedRouteKind::Lan)));
             } else if exp_ble_avail {
                 assert!(matches!(
                     d.preferred_auto_route,
                     Some(SelectedRouteKind::Ble)
                 ));
-                assert!(matches!(d.selected_route, Some(SelectedRouteKind::Ble)));
             } else {
                 assert!(d.preferred_auto_route.is_none());
+            }
+            // Temporary override wins selected_route when configured under Auto;
+            // otherwise selected_route matches preferred_auto_route or cold fallback.
+            if let Some(ov) = exp_override {
+                assert!(d.selected_route == Some(ov));
+            } else if let Some(live) = d.preferred_auto_route {
+                assert!(d.selected_route == Some(live));
+            } else {
                 assert!(d.selected_route.is_some() == (ble_configured || lan_configured));
             }
         }

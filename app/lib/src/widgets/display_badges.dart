@@ -69,7 +69,8 @@ String lanRouteLabel(LanEndpoint? endpoint) =>
     resolveLanRouteBadgeMeta(endpoint).label;
 
 /// Compact pill badge displaying a device's transport route (`Thread`, `Wi-Fi`,
-/// `LAN`, or `BLE`) and whether that route is currently available (`OD-183`).
+/// `LAN`, or `BLE`), whether it is currently available, and optional tap-to-pin
+/// route override (`OD-183`).
 class TransportRouteBadge extends StatelessWidget {
   const TransportRouteBadge({
     super.key,
@@ -80,7 +81,9 @@ class TransportRouteBadge extends StatelessWidget {
     this.compact = false,
     this.available = true,
     this.preferred = false,
+    this.pinned = false,
     this.tooltip,
+    this.onTap,
   });
 
   factory TransportRouteBadge.forLan(
@@ -89,7 +92,9 @@ class TransportRouteBadge extends StatelessWidget {
     bool compact = false,
     bool available = true,
     bool preferred = false,
+    bool pinned = false,
     String? tooltip,
+    VoidCallback? onTap,
   }) {
     final meta = resolveLanRouteBadgeMeta(endpoint);
     return TransportRouteBadge(
@@ -101,9 +106,11 @@ class TransportRouteBadge extends StatelessWidget {
       compact: compact,
       available: available,
       preferred: preferred,
+      pinned: pinned,
       tooltip:
           tooltip ??
           '${meta.label} · ${available ? 'Available' : 'Unavailable'}',
+      onTap: onTap,
     );
   }
 
@@ -112,7 +119,9 @@ class TransportRouteBadge extends StatelessWidget {
     bool compact = false,
     bool available = true,
     bool preferred = false,
+    bool pinned = false,
     String? tooltip,
+    VoidCallback? onTap,
   }) {
     return TransportRouteBadge(
       key: key,
@@ -123,7 +132,9 @@ class TransportRouteBadge extends StatelessWidget {
       compact: compact,
       available: available,
       preferred: preferred,
+      pinned: pinned,
       tooltip: tooltip ?? 'BLE · ${available ? 'Available' : 'Unavailable'}',
+      onTap: onTap,
     );
   }
 
@@ -134,19 +145,25 @@ class TransportRouteBadge extends StatelessWidget {
   final bool compact;
   final bool available;
   final bool preferred;
+  final bool pinned;
   final String? tooltip;
+  final VoidCallback? onTap;
 
   @override
   Widget build(BuildContext context) {
-    final bg = available
-        ? (backgroundColor ?? StudioColors.pillSurface)
-        : StudioColors.pillSurface;
-    final fg = available
+    final bg = pinned
+        ? (backgroundColor ?? StudioColors.terracottaSoft)
+        : (available
+              ? (backgroundColor ?? StudioColors.pillSurface)
+              : StudioColors.pillSurface);
+    final fg = (available || pinned)
         ? (foregroundColor ?? StudioColors.charcoal)
         : StudioColors.mutedInk.withValues(alpha: 0.72);
-    final borderColor = available
-        ? fg.withValues(alpha: preferred ? 0.55 : 0.25)
-        : StudioColors.hairline;
+    final borderColor = pinned
+        ? StudioColors.terracotta
+        : (available
+              ? fg.withValues(alpha: preferred ? 0.55 : 0.25)
+              : StudioColors.hairline);
     final dotSize = compact ? 5.5 : 6.5;
 
     final pill = Container(
@@ -159,7 +176,7 @@ class TransportRouteBadge extends StatelessWidget {
         borderRadius: BorderRadius.circular(999),
         border: Border.all(
           color: borderColor,
-          width: available && preferred ? 1.2 : 1.0,
+          width: pinned ? 1.5 : (available && preferred ? 1.2 : 1.0),
         ),
       ),
       child: Row(
@@ -186,39 +203,75 @@ class TransportRouteBadge extends StatelessWidget {
             label,
             style: TextStyle(
               fontSize: compact ? 10.5 : 11,
-              fontWeight: available ? FontWeight.w600 : FontWeight.w500,
+              fontWeight: (available || pinned)
+                  ? FontWeight.w600
+                  : FontWeight.w500,
               color: fg,
             ),
           ),
+          if (pinned) ...[
+            const SizedBox(width: 3),
+            Icon(
+              Icons.push_pin,
+              size: compact ? 9.5 : 10.5,
+              color: StudioColors.terracotta,
+            ),
+          ],
         ],
       ),
     );
+
+    final interactive = onTap == null
+        ? pill
+        : InkWell(
+            borderRadius: BorderRadius.circular(999),
+            onTap: onTap,
+            child: pill,
+          );
 
     final semanticLabel =
         tooltip ?? '$label · ${available ? 'Available' : 'Unavailable'}';
     return Tooltip(
       message: semanticLabel,
-      child: Semantics(label: semanticLabel, child: pill),
+      child: Semantics(
+        label: semanticLabel,
+        button: onTap != null,
+        selected: pinned,
+        child: interactive,
+      ),
     );
   }
 }
 
 /// Shared availability strip rendering live vs. unavailable badges for a
-/// device's configured `Thread`/`Wi-Fi`/`LAN` and `BLE` routes (`OD-183`).
+/// device's configured `Thread`/`Wi-Fi`/`LAN` and `BLE` routes, with optional
+/// tap-to-pin override on dual-route devices (`OD-183`).
 class TransportAvailabilityStrip extends StatelessWidget {
   const TransportAvailabilityStrip({
     super.key,
     required this.availability,
     this.compact = true,
     this.keyPrefix,
+    this.onToggleRoute,
   });
 
   final TransportRouteAvailability availability;
   final bool compact;
   final String? keyPrefix;
 
+  /// Called with `'lan'` or `'ble'` when the user taps a pill on a dual-route
+  /// device to pin/unpin that transport override.
+  final ValueChanged<String>? onToggleRoute;
+
+  bool get _canToggle =>
+      onToggleRoute != null && availability.hasLan && availability.bleConfigured;
+
   String _lanTooltip() {
     final name = lanRouteLabel(availability.lanEndpoint);
+    if (availability.isLanPinned) {
+      final state = availability.lanAvailable ? 'Available' : 'Unavailable';
+      return '$name · Preferred ($state · tap for Auto)';
+    }
     if (availability.lanAvailable) {
       return availability.isLanPreferred
           ? '$name · Available (active route)'
@@ -231,13 +284,19 @@ class TransportAvailabilityStrip extends StatelessWidget {
   }
 
   String _bleTooltip() {
+    final rssi = availability.bleRssi;
+    final signal = rssi == null
+        ? ''
+        : availability.bleStrongSignal
+        ? ' ($rssi dBm, strong)'
+        : ' ($rssi dBm)';
+    if (availability.isBlePinned) {
+      final state = availability.bleAvailable
+          ? 'Available$signal'
+          : 'Unavailable';
+      return 'BLE · Preferred ($state · tap for Auto)';
+    }
     if (availability.bleAvailable) {
-      final rssi = availability.bleRssi;
-      final signal = rssi == null
-          ? ''
-          : availability.bleStrongSignal
-          ? ' ($rssi dBm, strong)'
-          : ' ($rssi dBm)';
       final suffix = availability.isBlePreferred ? ' · active route' : '';
       return 'BLE · Available$signal$suffix';
     }
@@ -255,7 +314,9 @@ class TransportAvailabilityStrip extends StatelessWidget {
           compact: compact,
           available: availability.lanAvailable,
           preferred: availability.isLanPreferred,
+          pinned: availability.isLanPinned,
           tooltip: _lanTooltip(),
+          onTap: _canToggle ? () => onToggleRoute!('lan') : null,
         ),
       if (availability.bleConfigured)
         TransportRouteBadge.ble(
@@ -263,7 +324,9 @@ class TransportAvailabilityStrip extends StatelessWidget {
           compact: compact,
           available: availability.bleAvailable,
           preferred: availability.isBlePreferred,
+          pinned: availability.isBlePinned,
           tooltip: _bleTooltip(),
+          onTap: _canToggle ? () => onToggleRoute!('ble') : null,
         ),
     ];
     if (badges.isEmpty) return const SizedBox.shrink();

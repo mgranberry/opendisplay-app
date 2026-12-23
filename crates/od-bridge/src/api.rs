@@ -1479,6 +1479,11 @@ pub fn canonicalize_physical_target_id(raw: String) -> String {
         .to_owned()
 }
 
+fn route_override_table() -> &'static Mutex<od_host::route_policy::RouteOverrideTable> {
+    static TABLE: OnceLock<Mutex<od_host::route_policy::RouteOverrideTable>> = OnceLock::new();
+    TABLE.get_or_init(|| Mutex::new(od_host::route_policy::RouteOverrideTable::new()))
+}
+
 /// Unified Rust transport route availability & selection decision exposed to
 /// Flutter via FRB (`OD-183`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1491,6 +1496,7 @@ pub struct TransportRouteDecision {
     pub lan_available: bool,
     pub lan_in_cooldown: bool,
     pub lan_is_thread: bool,
+    pub temporary_override: Option<String>,
     pub preferred_auto_route: Option<String>,
     pub selected_route: Option<String>,
 }
@@ -1500,6 +1506,7 @@ pub struct TransportRouteDecision {
 #[allow(clippy::too_many_arguments)]
 #[flutter_rust_bridge::frb(sync)]
 pub fn evaluate_transport_route(
+    target_id: String,
     ble_configured: bool,
     ble_reachable: bool,
     ble_rssi: Option<i16>,
@@ -1508,7 +1515,14 @@ pub fn evaluate_transport_route(
     lan_reachable: bool,
     lan_in_cooldown: bool,
     preference: String,
+    now_ms: u64,
 ) -> TransportRouteDecision {
+    let canonical =
+        crate::cache::PhysicalTargetId::canonicalize(&crate::cache::RouteAlias::new(target_id));
+    let active_override = route_override_table()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .active_at(canonical.as_str(), now_ms);
     let parsed_class = lan_link_class
         .as_deref()
         .and_then(od_host::lan::discovery::LanLinkClass::parse);
@@ -1521,6 +1535,7 @@ pub fn evaluate_transport_route(
         parsed_class,
         lan_reachable,
         lan_in_cooldown,
+        active_override,
         pref,
     );
     TransportRouteDecision {
@@ -1532,9 +1547,51 @@ pub fn evaluate_transport_route(
         lan_available: decision.lan_available,
         lan_in_cooldown: decision.lan_in_cooldown,
         lan_is_thread: decision.lan_is_thread,
+        temporary_override: decision.temporary_override.map(|k| k.as_str().to_owned()),
         preferred_auto_route: decision.preferred_auto_route.map(|k| k.as_str().to_owned()),
         selected_route: decision.selected_route.map(|k| k.as_str().to_owned()),
     }
+}
+
+/// Toggles a temporary (15 min) soft route preference for `target_id` in Rust
+/// (`OD-183`). Tapping the already-active route clears back to `Auto` (`None`).
+#[flutter_rust_bridge::frb(sync)]
+pub fn toggle_transport_route_override(
+    target_id: String,
+    route_kind: String,
+    now_ms: u64,
+) -> Option<String> {
+    let canonical =
+        crate::cache::PhysicalTargetId::canonicalize(&crate::cache::RouteAlias::new(target_id));
+    let mut table = route_override_table()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Some(kind) = od_host::route_policy::SelectedRouteKind::parse(&route_kind) else {
+        table.clear(canonical.as_str());
+        return None;
+    };
+    table
+        .toggle(canonical.as_str().to_owned(), kind, now_ms)
+        .map(|k| k.as_str().to_owned())
+}
+
+/// Notifies the Rust route-override table that a live send or probe fell back
+/// to `fallback_route`, updating any active override so the UI reflects the
+/// route that actually took over (`OD-183`).
+#[flutter_rust_bridge::frb(sync)]
+pub fn notify_transport_route_fallback(
+    target_id: String,
+    fallback_route: String,
+    now_ms: u64,
+) -> Option<String> {
+    let canonical =
+        crate::cache::PhysicalTargetId::canonicalize(&crate::cache::RouteAlias::new(target_id));
+    let kind = od_host::route_policy::SelectedRouteKind::parse(&fallback_route)?;
+    route_override_table()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .on_route_fallback(canonical.as_str(), kind, now_ms)
+        .map(|k| k.as_str().to_owned())
 }
 
 /// Classifies whether a LAN host + optional `net=` TXT link class is a Thread

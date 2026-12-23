@@ -36,6 +36,7 @@ class DisplayStudioCard extends StatefulWidget {
     this.isLan = false,
     this.lanEndpoint,
     this.routeAvailability,
+    this.onToggleRoutePreference,
     this.capacityEstimatorWire,
     this.powerModeWire,
     this.usbPowered = false,
@@ -84,6 +85,7 @@ class DisplayStudioCard extends StatefulWidget {
   final bool isLan;
   final LanEndpoint? lanEndpoint;
   final TransportRouteAvailability? routeAvailability;
+  final ValueChanged<String>? onToggleRoutePreference;
   final int? capacityEstimatorWire;
   final int? powerModeWire;
   final bool usbPowered;

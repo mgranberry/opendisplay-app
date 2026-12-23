@@ -14,7 +14,7 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'prefs.dart';
 import 'preview_store.dart';
 
-// These functions are ignored because they are not marked as `pub`: `build_preview_response`, `cancel_state`, `cancelled_summary`, `execute_scripted_upload_inner`, `get`, `hex_encode`, `insert`, `is_cancelled`, `new`, `next_job_counter`, `parse_aspect_preset`, `parse_device_rotation`, `preview_source_cache`, `register`, `resolve_preview_render_settings_with_tone`, `resolve_preview_scheme_and_palette`, `resolve_render_settings`, `rgb_to_rgba`, `rgba_to_rgb_over_bg`
+// These functions are ignored because they are not marked as `pub`: `build_preview_response`, `cancel_state`, `cancelled_summary`, `execute_scripted_upload_inner`, `get`, `hex_encode`, `insert`, `is_cancelled`, `new`, `next_job_counter`, `parse_aspect_preset`, `parse_device_rotation`, `preview_source_cache`, `register`, `resolve_preview_render_settings_with_tone`, `resolve_preview_scheme_and_palette`, `resolve_render_settings`, `rgb_to_rgba`, `rgba_to_rgb_over_bg`, `route_override_table`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `CachedPreviewSource`, `JobGuard`, `PreviewSourceCache`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `drop`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`
 
@@ -445,6 +445,7 @@ String canonicalizePhysicalTargetId({required String raw}) =>
 /// Evaluates transport route availability and auto/override route selection
 /// using the single Rust policy owner (`od_host::route_policy`, `OD-183`).
 TransportRouteDecision evaluateTransportRoute({
+  required String targetId,
   required bool bleConfigured,
   required bool bleReachable,
   int? bleRssi,
@@ -453,7 +454,9 @@ TransportRouteDecision evaluateTransportRoute({
   required bool lanReachable,
   required bool lanInCooldown,
   required String preference,
+  required BigInt nowMs,
 }) => RustLib.instance.api.crateApiEvaluateTransportRoute(
+  targetId: targetId,
   bleConfigured: bleConfigured,
   bleReachable: bleReachable,
   bleRssi: bleRssi,
@@ -462,6 +465,32 @@ TransportRouteDecision evaluateTransportRoute({
   lanReachable: lanReachable,
   lanInCooldown: lanInCooldown,
   preference: preference,
+  nowMs: nowMs,
+);
+
+/// Toggles a temporary (15 min) soft route preference for `target_id` in Rust
+/// (`OD-183`). Tapping the already-active route clears back to `Auto` (`None`).
+String? toggleTransportRouteOverride({
+  required String targetId,
+  required String routeKind,
+  required BigInt nowMs,
+}) => RustLib.instance.api.crateApiToggleTransportRouteOverride(
+  targetId: targetId,
+  routeKind: routeKind,
+  nowMs: nowMs,
+);
+
+/// Notifies the Rust route-override table that a live send or probe fell back
+/// to `fallback_route`, updating any active override so the UI reflects the
+/// route that actually took over (`OD-183`).
+String? notifyTransportRouteFallback({
+  required String targetId,
+  required String fallbackRoute,
+  required BigInt nowMs,
+}) => RustLib.instance.api.crateApiNotifyTransportRouteFallback(
+  targetId: targetId,
+  fallbackRoute: fallbackRoute,
+  nowMs: nowMs,
 );
 
 /// Classifies whether a LAN host + optional `net=` TXT link class is a Thread
@@ -1585,6 +1614,7 @@ class TransportRouteDecision {
   final bool lanAvailable;
   final bool lanInCooldown;
   final bool lanIsThread;
+  final String? temporaryOverride;
   final String? preferredAutoRoute;
   final String? selectedRoute;
 
@@ -1597,6 +1627,7 @@ class TransportRouteDecision {
     required this.lanAvailable,
     required this.lanInCooldown,
     required this.lanIsThread,
+    this.temporaryOverride,
     this.preferredAutoRoute,
     this.selectedRoute,
   });
@@ -1611,6 +1642,7 @@ class TransportRouteDecision {
       lanAvailable.hashCode ^
       lanInCooldown.hashCode ^
       lanIsThread.hashCode ^
+      temporaryOverride.hashCode ^
       preferredAutoRoute.hashCode ^
       selectedRoute.hashCode;
 
@@ -1627,6 +1659,7 @@ class TransportRouteDecision {
           lanAvailable == other.lanAvailable &&
           lanInCooldown == other.lanInCooldown &&
           lanIsThread == other.lanIsThread &&
+          temporaryOverride == other.temporaryOverride &&
           preferredAutoRoute == other.preferredAutoRoute &&
           selectedRoute == other.selectedRoute;
 }

@@ -207,6 +207,7 @@ extension _DisplayCardHeader on _DisplayStudioCardState {
                       availability: routeAvailability,
                       compact: true,
                       keyPrefix: 'display_route_${tag.deviceKey}',
+                      onToggleRoute: widget.onToggleRoutePreference,
                     ),
                     if (_companion.state.supported)
                       InkWell(

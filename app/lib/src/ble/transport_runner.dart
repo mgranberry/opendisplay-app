@@ -472,6 +472,8 @@ class TransportRunner {
     );
   }
 
+  BigInt _nowMsBigInt() => BigInt.from(_clock().millisecondsSinceEpoch);
+
   /// Evaluates live BLE and LAN/Thread/Wi-Fi availability and route selection
   /// via the single Rust policy owner (`od_host::route_policy`, `OD-183`).
   frb.TransportRouteDecision _evaluateRustRoute(
@@ -484,6 +486,7 @@ class TransportRunner {
     final lanInCooldown = isLanEndpointInCooldown(lanEndpoint);
     if (RustLib.instance.initialized) {
       return frb.evaluateTransportRoute(
+        targetId: binding.canonicalTargetId,
         bleConfigured: bleConfigured,
         bleReachable: binding.bleReachable,
         bleRssi: binding.bleRssi,
@@ -492,6 +495,7 @@ class TransportRunner {
         lanReachable: binding.lanReachable,
         lanInCooldown: lanInCooldown,
         preference: preference.name,
+        nowMs: _nowMsBigInt(),
       );
     }
     // Minimal fallback only when a pure Dart unit/widget test runs without
@@ -520,9 +524,56 @@ class TransportRunner {
       lanAvailable: lanAvailable,
       lanInCooldown: lanInCooldown,
       lanIsThread: lanEndpoint?.linkClass == LanLinkClass.thread,
+      temporaryOverride: null,
       preferredAutoRoute: autoLive,
       selectedRoute: selected,
     );
+  }
+
+  /// Returns the active temporary route preference stored in Rust for
+  /// [keyOrTargetId], or [TransportRoutePreference.auto] when unset/expired.
+  TransportRoutePreference routePreferenceFor(String keyOrTargetId) {
+    final pinned = routeAvailabilityFor(keyOrTargetId).pinnedRoute;
+    return switch (pinned) {
+      'ble' => TransportRoutePreference.ble,
+      'lan' => TransportRoutePreference.lan,
+      _ => TransportRoutePreference.auto,
+    };
+  }
+
+  /// Toggles a temporary (15 min) soft route preference in Rust for
+  /// [keyOrTargetId]. Tapping the already-active route clears back to `Auto`.
+  TransportRoutePreference toggleRoutePreference(
+    String keyOrTargetId,
+    TransportRoutePreference target,
+  ) {
+    final canonical = resolveBinding(keyOrTargetId).canonicalTargetId;
+    final nextStr = RustLib.instance.initialized
+        ? frb.toggleTransportRouteOverride(
+            targetId: canonical,
+            routeKind: target.name,
+            nowMs: _nowMsBigInt(),
+          )
+        : null;
+    _onStateChanged();
+    return switch (nextStr) {
+      'ble' => TransportRoutePreference.ble,
+      'lan' => TransportRoutePreference.lan,
+      _ => TransportRoutePreference.auto,
+    };
+  }
+
+  void _notifyRustRouteFallback(
+    TransportTargetBinding binding,
+    String fallbackRoute,
+  ) {
+    if (!RustLib.instance.initialized) return;
+    frb.notifyTransportRouteFallback(
+      targetId: binding.canonicalTargetId,
+      fallbackRoute: fallbackRoute,
+      nowMs: _nowMsBigInt(),
+    );
+    _onStateChanged();
   }
 
   /// Projects live BLE and LAN/Thread/Wi-Fi availability for [keyOrTargetId]
@@ -536,9 +587,11 @@ class TransportRunner {
       bleRssi: d.bleRssi,
       bleStrongSignal: d.bleStrongSignal,
       lanEndpoint: binding.lanEndpoint,
+      lanConfigured: d.lanConfigured,
       lanAvailable: d.lanAvailable,
       lanInCooldown: d.lanInCooldown,
       preferredAutoRoute: d.preferredAutoRoute,
+      pinnedRoute: d.temporaryOverride,
     );
   }
 
@@ -901,6 +954,7 @@ class TransportRunner {
           if (binding.lanEndpoint != null) {
             markLanEndpointFailed(binding.lanEndpoint!);
           }
+          _notifyRustRouteFallback(binding, 'ble');
           _checkAttemptAlive(attempt);
           attempt.routeKind = 'ble';
           await _stopScanBeforeBle();
@@ -1300,6 +1354,7 @@ class TransportRunner {
                   lanOutcome.error?.toString() ?? lanOutcome.report?.error,
             )) {
           markLanEndpointFailed(binding.lanEndpoint!);
+          _notifyRustRouteFallback(binding, 'ble');
           _checkAttemptAlive(attempt);
           attempt.routeKind = 'ble';
           _lastUploadTransport = 'ble';

@@ -166,6 +166,8 @@ class _FleetTagCard extends StatelessWidget {
                       ),
                   compact: true,
                   keyPrefix: 'fleet_route_${entry.hardwareKey}',
+                  onToggleRoute: (routeKind) =>
+                      ble.toggleRoutePreference(entry.deviceKey, routeKind),
                 ),
                 if (telemetry.isStale)
                   _TagBadge(

@@ -88,6 +88,7 @@ class TransportRouteAvailability {
     required this.lanAvailable,
     this.lanInCooldown = false,
     this.preferredAutoRoute,
+    this.pinnedRoute,
   }) : lanConfigured = lanConfigured ?? (lanEndpoint != null || lanAvailable);
 
   /// Whether this device has a known BLE address / hardware MAC.
@@ -119,10 +120,18 @@ class TransportRouteAvailability {
   /// right now when at least one route is available; `null` if none is live.
   final String? preferredAutoRoute;
 
+  /// Explicit user-selected per-device route override (`'ble'` or `'lan'`), or
+  /// `null` when in `Auto` mode (`OD-183`).
+  final String? pinnedRoute;
+
   bool get hasLan => lanConfigured || lanEndpoint != null;
   bool get anyAvailable => bleAvailable || lanAvailable;
-  bool get isBlePreferred => bleAvailable && preferredAutoRoute == 'ble';
-  bool get isLanPreferred => lanAvailable && preferredAutoRoute == 'lan';
+  bool get isBlePinned => pinnedRoute == 'ble';
+  bool get isLanPinned => pinnedRoute == 'lan';
+  bool get isBlePreferred =>
+      isBlePinned || (pinnedRoute == null && bleAvailable && preferredAutoRoute == 'ble');
+  bool get isLanPreferred =>
+      isLanPinned || (pinnedRoute == null && lanAvailable && preferredAutoRoute == 'lan');
 
   @override
   bool operator ==(Object other) =>
@@ -133,9 +142,11 @@ class TransportRouteAvailability {
           bleRssi == other.bleRssi &&
           bleStrongSignal == other.bleStrongSignal &&
           lanEndpoint == other.lanEndpoint &&
+          lanConfigured == other.lanConfigured &&
           lanAvailable == other.lanAvailable &&
           lanInCooldown == other.lanInCooldown &&
-          preferredAutoRoute == other.preferredAutoRoute;
+          preferredAutoRoute == other.preferredAutoRoute &&
+          pinnedRoute == other.pinnedRoute;
 
   @override
   int get hashCode => Object.hash(
@@ -144,9 +155,11 @@ class TransportRouteAvailability {
     bleRssi,
     bleStrongSignal,
     lanEndpoint,
+    lanConfigured,
     lanAvailable,
     lanInCooldown,
     preferredAutoRoute,
+    pinnedRoute,
   );
 }
 

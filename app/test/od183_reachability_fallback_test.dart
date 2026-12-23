@@ -1214,5 +1214,69 @@ void main() {
         expect(afterGone.preferredAutoRoute, 'lan');
       },
     );
+
+    test(
+      'temporary route preference lives in Rust, expires after 15m, and updates on fallback',
+      () async {
+        var now = DateTime(2026, 12, 23, 9, 0);
+        final driver = _FakeBleDriver();
+        final ble = BleBridgeController(
+          driver: driver,
+          simulated: true,
+          registryStore: SessionOnlyDeviceStore(),
+          externalLibrary: extLib,
+          ownerFencingChannel: const UnsupportedPlatformTransportOwnerFencing(),
+          clock: () => now,
+        );
+        addTearDown(() => ble.close());
+
+        const mac = 'AA:BB:CC:DD:EE:99';
+        const lanKey = 'lan:$mac';
+        final threadEp = LanEndpoint.tryParse(
+          'fd05:e38:f42b:1::9999',
+          2446,
+          linkClass: LanLinkClass.thread,
+        )!;
+        await ble.registry.execute(
+          ClaimTargetCommand(
+            deviceKey: lanKey,
+            hardwareId: mac,
+            manualLanEndpoint: threadEp,
+          ),
+        );
+        final lanGen = ble.registry.beginLanDiscovery();
+        ble.registry.recordLanObservation(
+          lanGeneration: lanGen,
+          deviceKey: lanKey,
+          endpoint: threadEp,
+          hardwareId: mac,
+        );
+        ble.registry.beginBleScan(BigInt.one);
+        ble.registry.recordBleObservation(
+          scanGeneration: BigInt.one,
+          deviceKey: mac,
+          rssi: -60,
+          hardwareId: mac,
+        );
+
+        // Auto prefers strong BLE (-60 dBm) over Thread.
+        expect(ble.routeAvailabilityFor(lanKey).pinnedRoute, isNull);
+        expect(ble.routeAvailabilityFor(lanKey).preferredAutoRoute, 'ble');
+
+        // Tap Thread chip -> temporary preference stored in Rust.
+        ble.toggleRoutePreference(lanKey, 'lan');
+        expect(ble.routeAvailabilityFor(lanKey).pinnedRoute, 'lan');
+
+        // Advance clock past 15-minute TTL -> automatically expires back to Auto.
+        now = now.add(const Duration(minutes: 15));
+        expect(ble.routeAvailabilityFor(lanKey).pinnedRoute, isNull);
+
+        // Re-prefer Thread, then tap Thread again -> returns to Auto immediately.
+        ble.toggleRoutePreference(lanKey, 'lan');
+        expect(ble.routeAvailabilityFor(lanKey).pinnedRoute, 'lan');
+        ble.toggleRoutePreference(lanKey, 'lan');
+        expect(ble.routeAvailabilityFor(lanKey).pinnedRoute, isNull);
+      },
+    );
   });
 }

@@ -40,7 +40,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -1321597616;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 2060024540;
 
 // Section: executor
 
@@ -1107,6 +1107,7 @@ fn wire__crate__api__evaluate_transport_route_impl(
             };
             let mut deserializer =
                 flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_target_id = <String>::sse_decode(&mut deserializer);
             let api_ble_configured = <bool>::sse_decode(&mut deserializer);
             let api_ble_reachable = <bool>::sse_decode(&mut deserializer);
             let api_ble_rssi = <Option<i16>>::sse_decode(&mut deserializer);
@@ -1115,9 +1116,11 @@ fn wire__crate__api__evaluate_transport_route_impl(
             let api_lan_reachable = <bool>::sse_decode(&mut deserializer);
             let api_lan_in_cooldown = <bool>::sse_decode(&mut deserializer);
             let api_preference = <String>::sse_decode(&mut deserializer);
+            let api_now_ms = <u64>::sse_decode(&mut deserializer);
             deserializer.end();
             transform_result_sse::<_, ()>((move || {
                 let output_ok = Ok::<_, ()>(crate::api::evaluate_transport_route(
+                    api_target_id,
                     api_ble_configured,
                     api_ble_reachable,
                     api_ble_rssi,
@@ -1126,6 +1129,7 @@ fn wire__crate__api__evaluate_transport_route_impl(
                     api_lan_reachable,
                     api_lan_in_cooldown,
                     api_preference,
+                    api_now_ms,
                 ))?;
                 std::result::Result::Ok(output_ok)
             })())
@@ -2149,6 +2153,42 @@ fn wire__crate__api__mirror_store_snapshot_impl(
         },
     )
 }
+fn wire__crate__api__notify_transport_route_fallback_impl(
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "notify_transport_route_fallback",
+            port: None,
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_target_id = <String>::sse_decode(&mut deserializer);
+            let api_fallback_route = <String>::sse_decode(&mut deserializer);
+            let api_now_ms = <u64>::sse_decode(&mut deserializer);
+            deserializer.end();
+            transform_result_sse::<_, ()>((move || {
+                let output_ok = Ok::<_, ()>(crate::api::notify_transport_route_fallback(
+                    api_target_id,
+                    api_fallback_route,
+                    api_now_ms,
+                ))?;
+                std::result::Result::Ok(output_ok)
+            })())
+        },
+    )
+}
 fn wire__crate__api__open_job_progress_stream_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -2657,6 +2697,42 @@ fn wire__crate__api__smart_crop_rgba_impl(
                     std::result::Result::Ok(output_ok)
                 })())
             }
+        },
+    )
+}
+fn wire__crate__api__toggle_transport_route_override_impl(
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "toggle_transport_route_override",
+            port: None,
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_target_id = <String>::sse_decode(&mut deserializer);
+            let api_route_kind = <String>::sse_decode(&mut deserializer);
+            let api_now_ms = <u64>::sse_decode(&mut deserializer);
+            deserializer.end();
+            transform_result_sse::<_, ()>((move || {
+                let output_ok = Ok::<_, ()>(crate::api::toggle_transport_route_override(
+                    api_target_id,
+                    api_route_kind,
+                    api_now_ms,
+                ))?;
+                std::result::Result::Ok(output_ok)
+            })())
         },
     )
 }
@@ -4484,6 +4560,7 @@ impl SseDecode for crate::api::TransportRouteDecision {
         let mut var_lanAvailable = <bool>::sse_decode(deserializer);
         let mut var_lanInCooldown = <bool>::sse_decode(deserializer);
         let mut var_lanIsThread = <bool>::sse_decode(deserializer);
+        let mut var_temporaryOverride = <Option<String>>::sse_decode(deserializer);
         let mut var_preferredAutoRoute = <Option<String>>::sse_decode(deserializer);
         let mut var_selectedRoute = <Option<String>>::sse_decode(deserializer);
         return crate::api::TransportRouteDecision {
@@ -4495,6 +4572,7 @@ impl SseDecode for crate::api::TransportRouteDecision {
             lan_available: var_lanAvailable,
             lan_in_cooldown: var_lanInCooldown,
             lan_is_thread: var_lanIsThread,
+            temporary_override: var_temporaryOverride,
             preferred_auto_route: var_preferredAutoRoute,
             selected_route: var_selectedRoute,
         };
@@ -4665,31 +4743,31 @@ fn pde_ffi_dispatcher_primary_impl(
         54 => wire__crate__api__mirror_store_init_impl(port, ptr, rust_vec_len, data_len),
         55 => wire__crate__api__mirror_store_mutate_impl(port, ptr, rust_vec_len, data_len),
         56 => wire__crate__api__mirror_store_snapshot_impl(port, ptr, rust_vec_len, data_len),
-        57 => wire__crate__api__open_job_progress_stream_impl(port, ptr, rust_vec_len, data_len),
-        58 => {
+        58 => wire__crate__api__open_job_progress_stream_impl(port, ptr, rust_vec_len, data_len),
+        59 => {
             wire__crate__api__register_preview_source_rgba_impl(port, ptr, rust_vec_len, data_len)
         }
-        60 => wire__crate__api__render_preview_encoded_impl(port, ptr, rust_vec_len, data_len),
-        61 => wire__crate__api__render_preview_rgba_impl(port, ptr, rust_vec_len, data_len),
-        62 => wire__crate__api__run_scripted_upload_impl(port, ptr, rust_vec_len, data_len),
-        63 => wire__crate__api__run_scripted_upload_once_impl(port, ptr, rust_vec_len, data_len),
-        64 => wire__crate__api__save_last_sent_preview_impl(port, ptr, rust_vec_len, data_len),
-        65 => wire__crate__api__set_app_prefs_impl(port, ptr, rust_vec_len, data_len),
-        66 => wire__crate__api__smart_crop_analyze_saliency_rgba_impl(
+        61 => wire__crate__api__render_preview_encoded_impl(port, ptr, rust_vec_len, data_len),
+        62 => wire__crate__api__render_preview_rgba_impl(port, ptr, rust_vec_len, data_len),
+        63 => wire__crate__api__run_scripted_upload_impl(port, ptr, rust_vec_len, data_len),
+        64 => wire__crate__api__run_scripted_upload_once_impl(port, ptr, rust_vec_len, data_len),
+        65 => wire__crate__api__save_last_sent_preview_impl(port, ptr, rust_vec_len, data_len),
+        66 => wire__crate__api__set_app_prefs_impl(port, ptr, rust_vec_len, data_len),
+        67 => wire__crate__api__smart_crop_analyze_saliency_rgba_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        69 => wire__crate__api__smart_crop_prepare_oriented_rgba_impl(
+        70 => wire__crate__api__smart_crop_prepare_oriented_rgba_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        70 => wire__crate__api__smart_crop_render_encoded_impl(port, ptr, rust_vec_len, data_len),
-        71 => wire__crate__api__smart_crop_rgba_impl(port, ptr, rust_vec_len, data_len),
-        72 => wire__crate__api__tone_overrides_default_impl(port, ptr, rust_vec_len, data_len),
+        71 => wire__crate__api__smart_crop_render_encoded_impl(port, ptr, rust_vec_len, data_len),
+        72 => wire__crate__api__smart_crop_rgba_impl(port, ptr, rust_vec_len, data_len),
+        74 => wire__crate__api__tone_overrides_default_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -4731,15 +4809,17 @@ fn pde_ffi_dispatcher_sync_impl(
         45 => wire__crate__api__is_lan_thread_link_impl(ptr, rust_vec_len, data_len),
         51 => wire__crate__api__list_scripted_devices_impl(ptr, rust_vec_len, data_len),
         52 => wire__crate__api__list_tone_presets_impl(ptr, rust_vec_len, data_len),
-        59 => wire__crate__api__release_job_id_impl(ptr, rust_vec_len, data_len),
-        67 => wire__crate__api__smart_crop_clamp_rect_impl(ptr, rust_vec_len, data_len),
-        68 => wire__crate__api__smart_crop_cover_fraction_impl(ptr, rust_vec_len, data_len),
-        73 => wire__crate__api__transport_active_lease_count_impl(ptr, rust_vec_len, data_len),
-        74 => wire__crate__api__transport_is_target_leased_impl(ptr, rust_vec_len, data_len),
-        75 => wire__crate__api__transport_mark_lease_retiring_impl(ptr, rust_vec_len, data_len),
-        76 => wire__crate__api__transport_release_target_lease_impl(ptr, rust_vec_len, data_len),
-        77 => wire__crate__api__transport_retire_owner_leases_impl(ptr, rust_vec_len, data_len),
-        78 => {
+        57 => wire__crate__api__notify_transport_route_fallback_impl(ptr, rust_vec_len, data_len),
+        60 => wire__crate__api__release_job_id_impl(ptr, rust_vec_len, data_len),
+        68 => wire__crate__api__smart_crop_clamp_rect_impl(ptr, rust_vec_len, data_len),
+        69 => wire__crate__api__smart_crop_cover_fraction_impl(ptr, rust_vec_len, data_len),
+        73 => wire__crate__api__toggle_transport_route_override_impl(ptr, rust_vec_len, data_len),
+        75 => wire__crate__api__transport_active_lease_count_impl(ptr, rust_vec_len, data_len),
+        76 => wire__crate__api__transport_is_target_leased_impl(ptr, rust_vec_len, data_len),
+        77 => wire__crate__api__transport_mark_lease_retiring_impl(ptr, rust_vec_len, data_len),
+        78 => wire__crate__api__transport_release_target_lease_impl(ptr, rust_vec_len, data_len),
+        79 => wire__crate__api__transport_retire_owner_leases_impl(ptr, rust_vec_len, data_len),
+        80 => {
             wire__crate__api__transport_try_acquire_target_lease_impl(ptr, rust_vec_len, data_len)
         }
         _ => unreachable!(),
@@ -5862,6 +5942,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::TransportRouteDecision {
             self.lan_available.into_into_dart().into_dart(),
             self.lan_in_cooldown.into_into_dart().into_dart(),
             self.lan_is_thread.into_into_dart().into_dart(),
+            self.temporary_override.into_into_dart().into_dart(),
             self.preferred_auto_route.into_into_dart().into_dart(),
             self.selected_route.into_into_dart().into_dart(),
         ]
@@ -6993,6 +7074,7 @@ impl SseEncode for crate::api::TransportRouteDecision {
         <bool>::sse_encode(self.lan_available, serializer);
         <bool>::sse_encode(self.lan_in_cooldown, serializer);
         <bool>::sse_encode(self.lan_is_thread, serializer);
+        <Option<String>>::sse_encode(self.temporary_override, serializer);
         <Option<String>>::sse_encode(self.preferred_auto_route, serializer);
         <Option<String>>::sse_encode(self.selected_route, serializer);
     }
