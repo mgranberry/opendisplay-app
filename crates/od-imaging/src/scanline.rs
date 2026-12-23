@@ -210,6 +210,8 @@ pub struct ScanlinePacker<'a> {
     cursor: usize,
     profile: Option<ColorProfile<'a>>,
     profile_pass: u8,
+    raw_panel_codes: bool,
+    raw_white_code: u8,
 }
 
 impl<'a> ScanlinePacker<'a> {
@@ -239,7 +241,24 @@ impl<'a> ScanlinePacker<'a> {
             cursor: 0,
             profile: None,
             profile_pass: 0,
+            raw_panel_codes: false,
+            raw_white_code: scheme.white_index(),
         })
+    }
+
+    /// Builds a pull packer whose source pixels are already panel-mapped raw codes
+    /// (for example, unpacked per-pass codes from a multi-pass `0xB0` calibration).
+    pub fn new_raw(
+        width: u16,
+        height: u16,
+        scheme: ColorScheme,
+        layout: FrameLayout,
+        raw_white_code: u8,
+    ) -> Result<Self, FrameLayoutError> {
+        let mut packer = Self::new(width, height, scheme, layout)?;
+        packer.raw_panel_codes = true;
+        packer.raw_white_code = raw_white_code;
+        Ok(packer)
     }
 
     /// Builds a pull packer from a resolved display profile and output pass.
@@ -367,26 +386,40 @@ impl<'a> ScanlinePacker<'a> {
     }
 
     fn mapped_palette_code(&self, index: u8, plane: usize) -> Option<u8> {
-        let Some(profile) = self.profile else {
-            return palette_plane_code(self.plan.scheme, index, plane);
-        };
-        let panel_code = profile.pixel_code(index, self.profile_pass)?;
-        if profile.uses_raw_panel_codes() {
-            Some(if self.plan.scheme.planes() > 1 {
-                (panel_code >> plane) & 1
+        if let Some(profile) = self.profile {
+            let panel_code = profile.pixel_code(index, self.profile_pass)?;
+            return if profile.uses_raw_panel_codes() {
+                Some(if self.plan.scheme.planes() > 1 {
+                    (panel_code >> plane) & 1
+                } else {
+                    panel_code
+                })
             } else {
-                panel_code
-            })
-        } else {
-            palette_plane_code(self.plan.scheme, panel_code, plane)
+                palette_plane_code(self.plan.scheme, panel_code, plane)
+            };
         }
+        if self.raw_panel_codes {
+            return Some(if self.plan.scheme.planes() > 1 {
+                (index >> plane) & 1
+            } else {
+                index
+            });
+        }
+        palette_plane_code(self.plan.scheme, index, plane)
     }
 
     fn mapped_padding_code(&self, plane: usize) -> Option<u8> {
-        match self.profile {
-            Some(profile) => profile.padding_code(self.profile_pass, plane),
-            None => palette_plane_code(self.plan.scheme, self.plan.scheme.white_index(), plane),
+        if let Some(profile) = self.profile {
+            return profile.padding_code(self.profile_pass, plane);
         }
+        if self.raw_panel_codes {
+            return Some(if self.plan.scheme.planes() > 1 {
+                (self.raw_white_code >> plane) & 1
+            } else {
+                self.raw_white_code
+            });
+        }
+        palette_plane_code(self.plan.scheme, self.plan.scheme.white_index(), plane)
     }
 
     fn next_request(&self, shape: ScanlineShape, maximum_bytes: usize) -> ScanlineRequest {

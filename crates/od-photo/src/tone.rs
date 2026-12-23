@@ -1,5 +1,5 @@
 //! Perceptual OKLab tone adjustments, sharpening, gallery matte framing, and
-//! named Studio tone presets (`od-photo` SSOT shared with `od-dither-lab` and
+//! named Studio tone presets (`od-photo` SSOT shared with `od-bridge`).
 //! `od-bridge`).
 
 use std::fmt;
@@ -180,7 +180,7 @@ pub fn all_tone_presets() -> &'static [TonePresetInfo] {
     TONE_PRESETS
 }
 
-/// Self-contained OKLab pre-processing parameters shared by `od-photo` and `od-dither-lab`.
+/// Self-contained OKLab pre-processing parameters owned by `od-photo`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ToneParams {
     pub contrast: f64,

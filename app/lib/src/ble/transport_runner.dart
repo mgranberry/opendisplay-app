@@ -9,7 +9,6 @@ import '../bridge/studio_bridge.dart';
 import '../rust/api.dart' as frb;
 import '../rust/ble.dart' as frb_ble;
 import '../rust/fleet.dart' as frb_fleet;
-import '../rust/lab.dart' as frb_lab;
 import '../rust/lan.dart' as frb_lan;
 import 'universal_ble_adapter.dart';
 
@@ -1051,8 +1050,6 @@ class TransportRunner {
     double? sharpen,
     int? mattePx,
     String trigger = 'foreground',
-    String? labMethod,
-    frb_lab.DitherLabParams? labParams,
     TransportRoutePreference routePreference = TransportRoutePreference.auto,
   }) async {
     if (_closing) return null;
@@ -1213,8 +1210,6 @@ class TransportRunner {
           mattePx: mattePx,
           algorithm: algorithm,
           refreshMode: refreshMode,
-          labMethod: labMethod,
-          labParams: labParams,
         );
         // Race-to-sleep (`OD-154`): dither locally *before* opening BLE
         // whenever the tag snapshot is already cached.
@@ -1271,8 +1266,6 @@ class TransportRunner {
             algorithm: algorithm,
             refreshMode: refreshMode,
             useUdp: binding.lanEndpoint!.supportsUdp,
-            labMethod: labMethod,
-            labParams: labParams,
           ),
           suppressPreTransferErrorProgress: allowFallback,
         );

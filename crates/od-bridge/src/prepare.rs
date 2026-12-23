@@ -11,20 +11,20 @@
 //! [`crate::cache::RouteBudget::resolve`] and [`crate::cache::SendRequest::bind_route`],
 //! never baked into cached prepared frames.
 
-use od_dither_lab::{run_experiment, LabMethod};
 use od_host::coordinator::types::DeviceSnapshot;
 use od_host::scripted::load_named_fixture;
 use od_host::update::{IndexedFrame, UpdateKind};
 use od_imaging::{ColorScheme, FrameLayout};
 use od_photo::{
-    decode_and_fit_bytes, dither_image_bytes, dither_rgba, DecodeLimits, DisplayPalette,
-    DitherAlgorithm, FitMode, Rotation, SourceTransform,
+    dither_image_bytes, dither_rgba, DecodeLimits, DisplayPalette, DitherAlgorithm, FitMode,
+    Rotation, SourceTransform,
 };
 
 use crate::ble::{
     build_probed_tag_config, mode_requires_old_and_new_planes, remap_gray4_pixels,
-    resolve_device_palette, resolve_probed_scheme, resolve_upload_scheme_and_mode,
-    synthetic_panel_rgba, BridgeUploadPlan, ProbedDisplayConfig,
+    resolve_device_palette, resolve_device_palette_for_mode, resolve_multipass_encoding,
+    resolve_probed_scheme, resolve_upload_scheme_and_mode, synthetic_panel_rgba, BridgeUploadPlan,
+    ProbedDisplayConfig,
 };
 use crate::cache::{
     device_cache, CompatibilityKey, ImageSettingsKey, LayoutKey, PhysicalTargetId, RouteAlias,
@@ -98,8 +98,6 @@ pub(crate) struct UploadImageSettings {
     pub(crate) matte_px: Option<u16>,
     pub(crate) algorithm: String,
     pub(crate) refresh_mode: String,
-    pub(crate) lab_method: Option<String>,
-    pub(crate) lab_params: Option<crate::lab::DitherLabParams>,
 }
 
 impl UploadImageSettings {
@@ -197,13 +195,6 @@ impl UploadImageSettings {
             UpdateKind::Partial => 2,
         };
         let (source_len, source_hash) = source.fingerprint();
-        let lab_hash = match self.lab_method.as_deref() {
-            Some(method_id) if !method_id.is_empty() => {
-                let params = self.lab_params.clone().unwrap_or_default();
-                params.fnv1a_hash(method_id)
-            }
-            _ => 0,
-        };
         let tone = self.tone_overrides();
         ImageSettingsKey {
             rotation_deg: self.normalized_rotation(),
@@ -223,7 +214,6 @@ impl UploadImageSettings {
             refresh_mode: refresh_code,
             source_len,
             source_hash,
-            lab_hash,
         }
     }
 }
@@ -263,6 +253,7 @@ pub(crate) struct PreparedUploadRequest {
     config_revision: u64,
     compatibility_key: CompatibilityKey,
     frame: IndexedFrame,
+    multipass: Option<od_host::update::MultipassEncoding>,
     upload_plan: BridgeUploadPlan,
     raw_bytes: u64,
     config_read_ok: bool,
@@ -287,6 +278,10 @@ impl PreparedUploadRequest {
 
     pub(crate) fn frame(&self) -> &IndexedFrame {
         &self.frame
+    }
+
+    pub(crate) fn multipass(&self) -> Option<&od_host::update::MultipassEncoding> {
+        self.multipass.as_ref()
     }
 
     pub(crate) fn upload_plan(&self) -> &BridgeUploadPlan {
@@ -398,66 +393,6 @@ pub(crate) fn dither_upload_source(
     if let UploadImageSource::Fixture(name) = source {
         return load_named_fixture(name);
     }
-    if let Some(method_id) = settings.lab_method.as_deref().filter(|s| !s.is_empty()) {
-        let method = LabMethod::from_id(method_id).map_err(|e| e.to_string())?;
-        let lab_params = settings
-            .lab_params
-            .as_ref()
-            .map(crate::lab::DitherLabParams::to_lab_params)
-            .unwrap_or_default();
-        let owned_rgba;
-        let rgba_slice: &[u8] = match source {
-            UploadImageSource::Fixture(_) => unreachable!(),
-            UploadImageSource::Encoded(encoded) => {
-                let user_rotation = match settings.normalized_rotation() {
-                    90 => Rotation::Deg90,
-                    180 => Rotation::Deg180,
-                    270 => Rotation::Deg270,
-                    _ => Rotation::Deg0,
-                };
-                let transform = SourceTransform {
-                    device_rotation: Rotation::Deg0,
-                    user_rotation,
-                    fit: settings.parsed_fit_mode(),
-                    background_rgb: [255, 255, 255],
-                };
-                let norm = decode_and_fit_bytes(
-                    encoded,
-                    panel_w,
-                    panel_h,
-                    transform,
-                    DecodeLimits::default(),
-                )
-                .map_err(|e| format!("{e:?}"))?;
-                owned_rgba = crate::api::rgb_to_rgba(&norm.rgb);
-                &owned_rgba
-            }
-            UploadImageSource::Rgba(rgba) => {
-                let expected_rgba = usize::from(panel_w) * usize::from(panel_h) * 4;
-                if rgba.len() != expected_rgba {
-                    return Err(format!(
-                        "invalid rgba length {}, expected {expected_rgba}",
-                        rgba.len()
-                    ));
-                }
-                rgba.as_slice()
-            }
-            UploadImageSource::Synthetic => {
-                owned_rgba = synthetic_panel_rgba(panel_w, panel_h);
-                &owned_rgba
-            }
-        };
-        let rendered = run_experiment(panel_w, panel_h, rgba_slice, palette, method, &lab_params)
-            .map_err(|e| e.to_string())?
-            .result;
-        return Ok(IndexedFrame {
-            width: rendered.width,
-            height: rendered.height,
-            scheme: rendered.scheme,
-            layout: FrameLayout::default(),
-            pixels: rendered.canonical_pixels,
-        });
-    }
     let tone_knee = f64::from(settings.normalized_tone_map_knee());
     let render_settings = crate::api::resolve_preview_render_settings_with_tone(
         scheme,
@@ -553,12 +488,8 @@ pub(crate) fn pre_prepare_upload_frame(input: UploadPreparationInput) -> Result<
         input.color_scheme_wire,
         input.drive_mode,
     )?;
-    let palette = resolve_device_palette(
-        target.as_str(),
-        scheme,
-        resolved_drive_mode,
-        &snap.calibrations,
-    )?;
+    let palette =
+        resolve_device_palette_for_mode(target.as_str(), Some(&snap), scheme, resolved_drive_mode)?;
     let palette_digest = palette.provenance().sha256;
     let gray4_code_map = snap.gray4_code_map;
     let layout_key = layout_to_key(&FrameLayout::default());
@@ -633,13 +564,8 @@ fn begin_upload_prepare_stage(
         input.color_scheme_wire,
         input.drive_mode,
     )?;
-    let calibrations = snap_opt.map(|s| s.calibrations.as_slice()).unwrap_or(&[]);
-    let palette = resolve_device_palette(
-        target_id.as_str(),
-        scheme,
-        resolved_drive_mode,
-        calibrations,
-    )?;
+    let palette =
+        resolve_device_palette_for_mode(target_id.as_str(), snap_opt, scheme, resolved_drive_mode)?;
     let palette_digest = palette.provenance().sha256;
     let gray4_code_map = snap_opt.and_then(|s| s.gray4_code_map);
     let layout_key = layout_to_key(&FrameLayout::default());
@@ -700,10 +626,19 @@ fn finalize_upload_prepare_stage(
         }
     }
 
-    let raw_bytes = frame
+    let multipass = stage
+        .resolved_drive_mode
+        .and_then(|mode_idx| snap_opt.and_then(|snap| resolve_multipass_encoding(snap, mode_idx)))
+        .map(|(_, enc)| enc);
+    let single_pass_bytes = frame
         .scheme
         .required_len(frame.width, frame.height)
-        .map_err(|e| format!("invalid frame dimensions: {e:?}"))? as u64;
+        .map_err(|e| format!("invalid frame dimensions: {e:?}"))?
+        as u64;
+    let raw_bytes = match &multipass {
+        Some(mp) => single_pass_bytes.saturating_mul(u64::from(mp.passes)),
+        None => single_pass_bytes,
+    };
     let kind = input.settings.update_kind();
     let upload_plan = plan_bridge_upload(
         &stage.target_id,
@@ -718,6 +653,7 @@ fn finalize_upload_prepare_stage(
         config_revision: stage.config_revision,
         compatibility_key: stage.compat_key,
         frame,
+        multipass,
         upload_plan,
         raw_bytes,
         config_read_ok,
@@ -971,8 +907,6 @@ mod tests {
             matte_px: None,
             algorithm: "ordered".to_owned(),
             refresh_mode: "full".to_owned(),
-            lab_method: None,
-            lab_params: None,
         }
     }
 

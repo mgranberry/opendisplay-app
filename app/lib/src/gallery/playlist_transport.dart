@@ -183,6 +183,62 @@ class RustTargetLeaseAdmissionGate implements HostAdmissionGate {
   }
 }
 
+/// Admission gate for production playlist deliveries routed through
+/// [BleControllerPlaylistTransport] (`TransportRunner` owns the authoritative
+/// Rust `TargetLeaseRegistry` lease for each upload).
+///
+/// Acquiring a second Rust `TargetLeaseRegistry` lease here under a different
+/// `ownerId` would cause `TransportRunner._acquireLeaseOrThrow` to self-reject
+/// every playlist delivery as `busy`. Instead, this gate checks Rust lease
+/// occupancy to defer when another owner is active and tracks in-flight
+/// playlist deliveries locally while delegating the atomic Rust lease to
+/// `TransportRunner`.
+class BleControllerAdmissionGate implements HostAdmissionGate {
+  final Set<String> _inFlightCanonical = <String>{};
+
+  String _canonical(String targetId) {
+    if (!RustLib.instance.initialized) return targetId.trim().toLowerCase();
+    return frb.canonicalizePhysicalTargetId(raw: targetId);
+  }
+
+  @override
+  bool isTargetBusy(String targetId) {
+    final canonical = _canonical(targetId);
+    if (_inFlightCanonical.contains(canonical)) return true;
+    if (!RustLib.instance.initialized) return false;
+    return frb.transportIsTargetLeased(canonicalTargetId: canonical);
+  }
+
+  @override
+  HostAdmissionResult tryAcquire({
+    required String targetId,
+    required String jobId,
+    required HostJobKind kind,
+  }) {
+    final canonical = _canonical(targetId);
+    if (_inFlightCanonical.contains(canonical)) {
+      return HostAdmissionResult.denied(
+        'Target "$canonical" busy (playlist delivery already in flight)',
+      );
+    }
+    if (RustLib.instance.initialized &&
+        frb.transportIsTargetLeased(canonicalTargetId: canonical)) {
+      return HostAdmissionResult.denied(
+        'Target "$canonical" busy (active transport lease)',
+      );
+    }
+    _inFlightCanonical.add(canonical);
+    return HostAdmissionResult.admitted(
+      HostAdmissionLease(
+        targetId: targetId,
+        jobId: jobId,
+        kind: kind,
+        onRelease: () => _inFlightCanonical.remove(canonical),
+      ),
+    );
+  }
+}
+
 /// Explicit transport outcome classification (`OD-52`).
 enum TransportOutcomeKind {
   /// Device confirmed a completed display refresh. Only this advances
@@ -298,7 +354,7 @@ class BleControllerPlaylistTransport implements PlaylistTransport {
       final s = request.resolvedSettings;
       final report = await ble.sendTestPattern(
         deviceKeyOverride: targetId,
-        refreshMode: 'full',
+        refreshMode: s.refreshMode,
         algorithm: s.algorithm,
         encodedImage: request.assetBytes,
         rotationDeg: s.rotationDeg,

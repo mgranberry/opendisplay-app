@@ -19,9 +19,9 @@ use crate::coordinator::types::{
 use crate::coordinator::{Coordinator, WakePlan};
 
 use super::{
-    pack_two_plane_partial, patch_frame_rect, validate_matching_frame, IndexedFrame, UpdateError,
-    UpdateEvent, UpdateEventKind, UpdateJob, UpdateOptions, UpdateOutcome, UpdateRunId,
-    UpdateSource,
+    pack_multipass_full, pack_two_plane_partial, patch_frame_rect, validate_matching_frame,
+    IndexedFrame, MultipassEncoding, UpdateError, UpdateEvent, UpdateEventKind, UpdateJob,
+    UpdateOptions, UpdateOutcome, UpdateRunId, UpdateSource,
 };
 
 const MAX_COMMAND_QUEUE: usize = 64;
@@ -319,6 +319,7 @@ struct PreparedSource {
     is_unchanged: bool,
     before: Option<IndexedFrame>,
     after: IndexedFrame,
+    multipass: Option<MultipassEncoding>,
 }
 
 impl PreparedSource {
@@ -331,6 +332,7 @@ impl PreparedSource {
             is_unchanged: source.is_unchanged(),
             before: source.before_frame().cloned(),
             after: source.after_frame().clone(),
+            multipass: source.multipass_encoding().cloned(),
         }
     }
 
@@ -381,6 +383,9 @@ impl PreparedSource {
                 return Err(UpdateError::InvalidSource(
                     "Diff can only be used with UpdateKind::Partial".into(),
                 ));
+            }
+            if let Some(mp) = &self.multipass {
+                return pack_multipass_full(&self.after, mp);
             }
             return self.after.pack_full();
         }

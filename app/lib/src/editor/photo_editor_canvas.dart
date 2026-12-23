@@ -115,10 +115,26 @@ class PhotoEditorCanvas extends StatelessWidget {
     }
 
     final preview = controller.previewImage;
+    final textureId = controller.previewTextureId;
+    final useTexture = textureId != null && controller.hasTextureFrame;
     final source = controller.sourceImage;
 
+    Widget buildPreviewVisual({required bool pixelExact}) {
+      if (useTexture) {
+        return Texture(
+          textureId: textureId,
+          filterQuality: FilterQuality.none,
+        );
+      }
+      return RawImage(
+        image: preview,
+        fit: pixelExact ? BoxFit.none : BoxFit.contain,
+        filterQuality: FilterQuality.none,
+      );
+    }
+
     Widget content;
-    if (preview == null) {
+    if (!controller.hasPreviewOutput) {
       content = Container(
         color: StudioColors.epaperSubstrate,
         child: Center(
@@ -149,13 +165,15 @@ class PhotoEditorCanvas extends StatelessWidget {
           maxScale: 4.0,
           constrained: false,
           child: SizedBox(
-            width: preview.width.toDouble(),
-            height: preview.height.toDouble(),
-            child: RawImage(
-              image: preview,
-              fit: BoxFit.none,
-              filterQuality: FilterQuality.none,
-            ),
+            width: (useTexture
+                    ? controller.previewTextureWidth
+                    : preview!.width)
+                .toDouble(),
+            height: (useTexture
+                    ? controller.previewTextureHeight
+                    : preview!.height)
+                .toDouble(),
+            child: buildPreviewVisual(pixelExact: true),
           ),
         ),
       );
@@ -175,11 +193,7 @@ class PhotoEditorCanvas extends StatelessWidget {
             child: Stack(
               fit: StackFit.expand,
               children: [
-                RawImage(
-                  image: preview,
-                  fit: BoxFit.contain,
-                  filterQuality: FilterQuality.none,
-                ),
+                buildPreviewVisual(pixelExact: false),
                 ClipRect(
                   clipper: _LeftSplitClipper(controller.curtainPosition),
                   child: RawImage(
@@ -233,11 +247,7 @@ class PhotoEditorCanvas extends StatelessWidget {
     } else {
       content = GestureDetector(
         onTap: controller.toggleZoom1to1,
-        child: RawImage(
-          image: preview,
-          fit: BoxFit.contain,
-          filterQuality: FilterQuality.none,
-        ),
+        child: buildPreviewVisual(pixelExact: false),
       );
     }
 
@@ -248,25 +258,7 @@ class PhotoEditorCanvas extends StatelessWidget {
         border: Border.all(color: const Color(0xFF47433D), width: 1.5),
       ),
       clipBehavior: Clip.antiAlias,
-      child: Stack(
-        fit: StackFit.expand,
-        children: [
-          content,
-          if (controller.isRendering)
-            const Positioned(
-              right: 8,
-              bottom: 8,
-              child: SizedBox(
-                width: 16,
-                height: 16,
-                child: CircularProgressIndicator(
-                  strokeWidth: 2,
-                  color: StudioColors.terracotta,
-                ),
-              ),
-            ),
-        ],
-      ),
+      child: content,
     );
   }
 }

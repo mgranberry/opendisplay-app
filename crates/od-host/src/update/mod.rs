@@ -33,15 +33,15 @@ pub mod driver;
 pub use driver::{AsyncClock, AsyncTransport, Display, DisplayDriver};
 
 use od_imaging::{
-    diff_scanline_sources, pack_two_plane_partial as pack_two_plane_partial_into, ColorScheme,
-    DisplayRect, FrameLayout, PartialPackError, ScanlinePacker, ScanlinePlan, ScanlineRequest,
-    ScanlineShape, ScanlineSource, UpdatePlanError,
+    diff_scanline_sources, pack_two_plane_partial as pack_two_plane_partial_into, unpack_pass_code,
+    ColorScheme, DisplayRect, FrameLayout, PartialPackError, ScanlinePacker, ScanlinePlan,
+    ScanlineRequest, ScanlineShape, ScanlineSource, UpdatePlanError,
 };
 pub use od_proto::direct::DirectSecurity;
 pub use od_proto::drive_modes::PartialRect;
 pub use od_proto::upload_policy::{CompressionPolicy, UpdateKind};
 
-use crate::coordinator::types::{JobId, ProgressUnits};
+use crate::coordinator::types::{DeviceSnapshot, JobId, ProgressUnits};
 
 /// Stable identifier for one application update run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -151,6 +151,156 @@ impl Default for UpdateOptions {
             security: DirectSecurity::Plaintext,
             drive_mode: None,
         }
+    }
+}
+
+/// Multi-pass `0xB0` calibration packing parameters for [`MultipassFrame`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MultipassEncoding {
+    pub passes: u8,
+    pub code_bits: u8,
+    pub white_code: u8,
+    pub entry_codes: Vec<u16>,
+}
+
+impl MultipassEncoding {
+    /// Single source of truth for resolving a validated multi-pass
+    /// `(frame_scheme, MultipassEncoding)` from a probed [`DeviceSnapshot`]
+    /// and `mode_index` (`passes > 1` with matching `0xB0` calibration).
+    pub fn from_snapshot(snap: &DeviceSnapshot, mode_idx: u8) -> Option<(ColorScheme, Self)> {
+        let mode = snap
+            .drive_modes
+            .iter()
+            .find(|m| m.mode_index == mode_idx && m.passes > 1)?;
+        let is_bwry16 =
+            mode.color_scheme == od_proto::generated::wire_constants::ColorScheme::Bwry16 as u8;
+        let frame_scheme = if is_bwry16 {
+            ColorScheme::Bwry2Bpp
+        } else {
+            ColorScheme::from_display_config(mode.color_scheme)?
+        };
+        let cal = snap
+            .calibrations
+            .iter()
+            .find(|c| c.mode_index == mode_idx)?;
+        let code_bits = od_imaging::multipass_code_bits(
+            mode.color_scheme,
+            frame_scheme,
+            mode.passes,
+            cal.cal_flags,
+        )
+        .ok()?;
+        if cal.entries.len() < 2 || cal.entries.len() > 256 {
+            return None;
+        }
+        let mut entry_codes = Vec::with_capacity(cal.entries.len());
+        for entry in &cal.entries {
+            for pass in 0..mode.passes {
+                unpack_pass_code(entry.code, code_bits, mode.passes, pass)?;
+            }
+            entry_codes.push(entry.code);
+        }
+        Some((
+            frame_scheme,
+            Self {
+                passes: mode.passes,
+                code_bits,
+                white_code: 1,
+                entry_codes,
+            },
+        ))
+    }
+}
+
+/// Multi-pass full-frame image source whose logical pixel indices (`0..entry_codes.len()`)
+/// unpack into `passes` concatenated raw-panel-code framebuffers via `od_imaging`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MultipassFrame {
+    pub frame: IndexedFrame,
+    pub encoding: MultipassEncoding,
+}
+
+pub(crate) fn pack_multipass_full(
+    frame: &IndexedFrame,
+    encoding: &MultipassEncoding,
+) -> Result<Vec<u8>, UpdateError> {
+    frame.validate()?;
+    if encoding.passes <= 1 {
+        return Err(UpdateError::InvalidSource(format!(
+            "multipass encoding requires passes > 1, got {}",
+            encoding.passes
+        )));
+    }
+    if encoding.entry_codes.is_empty() {
+        return Err(UpdateError::InvalidSource(
+            "multipass encoding has no calibration entries".into(),
+        ));
+    }
+    let mut pass_pixels = vec![0u8; frame.pixels.len()];
+    let mut all_bytes = Vec::new();
+    for pass in 0..encoding.passes {
+        for (dst, &idx) in pass_pixels.iter_mut().zip(frame.pixels.iter()) {
+            let codes = *encoding.entry_codes.get(usize::from(idx)).ok_or_else(|| {
+                UpdateError::InvalidSource(format!(
+                    "multipass pixel index {idx} out of bounds for {} entries",
+                    encoding.entry_codes.len()
+                ))
+            })?;
+            *dst = unpack_pass_code(codes, encoding.code_bits, encoding.passes, pass).ok_or_else(
+                || {
+                    UpdateError::InvalidSource(format!(
+                        "invalid multipass code 0x{codes:04x} (bits={}, pass={pass})",
+                        encoding.code_bits
+                    ))
+                },
+            )?;
+        }
+        let mut source = CroppedRaster {
+            full_width: usize::from(frame.width),
+            x0: 0,
+            y0: 0,
+            pixels: &pass_pixels,
+        };
+        let mut packer = ScanlinePacker::new_raw(
+            frame.width,
+            frame.height,
+            frame.scheme,
+            frame.layout,
+            encoding.white_code,
+        )
+        .map_err(|e| {
+            UpdateError::InvalidSource(format!("multipass scanline packer init: {e:?}"))
+        })?;
+        let mut scratch = [0u8; 8];
+        let mut output = [0u8; 1];
+        while !packer.is_complete() {
+            let count = packer
+                .write_next(
+                    &mut source,
+                    ScanlineShape {
+                        byte_columns: 1,
+                        rows: 1,
+                    },
+                    &mut scratch,
+                    &mut output,
+                )
+                .map_err(|e| {
+                    UpdateError::InvalidSource(format!("multipass scanline pack: {:?}", e.error))
+                })?;
+            if count == 0 {
+                return Err(UpdateError::InvalidSource(
+                    "multipass scanline packer did not advance".into(),
+                ));
+            }
+            all_bytes.extend_from_slice(&output[..count]);
+        }
+    }
+    Ok(all_bytes)
+}
+
+impl MultipassFrame {
+    pub fn pack_full(&self) -> Result<Vec<u8>, UpdateError> {
+        pack_multipass_full(&self.frame, &self.encoding)
     }
 }
 
@@ -527,6 +677,9 @@ pub trait UpdateSource {
     fn requested_rects(&self) -> Option<&[PartialRect]> {
         None
     }
+    fn multipass_encoding(&self) -> Option<&MultipassEncoding> {
+        None
+    }
     fn after_frame(&self) -> &IndexedFrame;
 }
 
@@ -552,8 +705,35 @@ impl<T: UpdateSource + ?Sized> UpdateSource for &T {
     fn requested_rects(&self) -> Option<&[PartialRect]> {
         (*self).requested_rects()
     }
+    fn multipass_encoding(&self) -> Option<&MultipassEncoding> {
+        (*self).multipass_encoding()
+    }
     fn after_frame(&self) -> &IndexedFrame {
         (*self).after_frame()
+    }
+}
+
+impl UpdateSource for MultipassFrame {
+    fn width(&self) -> u16 {
+        self.frame.width
+    }
+    fn height(&self) -> u16 {
+        self.frame.height
+    }
+    fn is_partial_hint(&self) -> bool {
+        false
+    }
+    fn partial_rect(&self) -> Option<PartialRect> {
+        None
+    }
+    fn is_unchanged(&self) -> bool {
+        false
+    }
+    fn multipass_encoding(&self) -> Option<&MultipassEncoding> {
+        Some(&self.encoding)
+    }
+    fn after_frame(&self) -> &IndexedFrame {
+        &self.frame
     }
 }
 

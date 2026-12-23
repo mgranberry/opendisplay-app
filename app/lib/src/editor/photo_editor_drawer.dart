@@ -3,14 +3,16 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import '../rust/ble.dart' as frb_ble;
 import '../theme/studio_theme.dart';
+import '../widgets/display_badges.dart';
 import 'photo_editor_controller.dart';
 
 /// Compact 4-tab drawer below the Photo Editor canvas & action strip:
 /// 1. Presets (dynamic from Rust `listTonePresets()`)
 /// 2. Tone (Auto Contrast, Shadows, Highlights, Gamma, Contrast, Exposure,
 ///    Sharpen, and Vibrance auto-hidden on B&W Mono panels)
-/// 3. Dither (standard + dynamic Rust `ditherLabListMethods()`, DBS Refine,
+/// 3. Dither (standard dithering algorithms, DBS Refine,
 ///    Gallery Matte border)
 /// 4. Crop (real Rust `od-photo::crop`: Fit/Fill, Rotate 90°/180°, Flip,
 ///    Straighten, Smart Frame)
@@ -113,7 +115,7 @@ class _ToneTab extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final isMono = controller.selectedPanel.isMonochrome;
+    final isMono = controller.isEffectiveMonochrome;
     return ListView(
       key: const ValueKey('editor_tone_list'),
       padding: const EdgeInsets.fromLTRB(14, 10, 14, 16),
@@ -222,13 +224,48 @@ class _DitherTab extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final labMethods = controller.labMethods;
+    final panel = controller.selectedPanel;
+    final driveModes = panel.driveModes;
     return ListView(
       key: const ValueKey('editor_dither_list'),
       padding: const EdgeInsets.fromLTRB(14, 10, 14, 16),
       children: [
+        if (driveModes.isNotEmpty) ...[
+          const Text(
+            'Write Mode',
+            style: TextStyle(
+              fontSize: 11.5,
+              fontWeight: FontWeight.w600,
+              color: StudioColors.mutedInk,
+            ),
+          ),
+          const SizedBox(height: 6),
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: [
+              ChoiceChip(
+                key: const ValueKey('editor_drive_mode_default'),
+                label: Text('Default (${panel.schemeLabel})'),
+                selected: controller.selectedDriveMode == null,
+                onSelected: (_) => unawaited(controller.selectDriveMode(null)),
+              ),
+              for (final mode in driveModes)
+                ChoiceChip(
+                  key: ValueKey('editor_drive_mode_${mode.modeIndex}'),
+                  label: Text(_formatDriveModeLabel(mode, panel.colorSchemeWire)),
+                  selected: controller.selectedDriveMode == mode.modeIndex,
+                  onSelected: mode.supported
+                      ? (_) =>
+                            unawaited(controller.selectDriveMode(mode.modeIndex))
+                      : null,
+                ),
+            ],
+          ),
+          const SizedBox(height: 12),
+        ],
         const Text(
-          'Standard',
+          'Algorithm',
           style: TextStyle(
             fontSize: 11.5,
             fontWeight: FontWeight.w600,
@@ -250,32 +287,6 @@ class _DitherTab extends StatelessWidget {
               ),
           ],
         ),
-        if (labMethods.isNotEmpty) ...[
-          const SizedBox(height: 12),
-          const Text(
-            'Experimental (Dither Lab)',
-            style: TextStyle(
-              fontSize: 11.5,
-              fontWeight: FontWeight.w600,
-              color: StudioColors.mutedInk,
-            ),
-          ),
-          const SizedBox(height: 6),
-          Wrap(
-            spacing: 6,
-            runSpacing: 6,
-            children: [
-              for (final method in labMethods)
-                ChoiceChip(
-                  key: ValueKey('dither_lab_${method.id}'),
-                  label: Text(method.name),
-                  selected: controller.ditherMethodId == method.id,
-                  onSelected: (_) =>
-                      unawaited(controller.selectDitherMethod(method.id)),
-                ),
-            ],
-          ),
-        ],
         const SizedBox(height: 10),
         SwitchListTile(
           key: const ValueKey('dither_dbs_toggle'),
@@ -487,4 +498,22 @@ class _CompactSlider extends StatelessWidget {
       ],
     );
   }
+}
+
+String _formatDriveModeLabel(
+  frb_ble.DisplayDriveMode mode,
+  int panelSchemeWire,
+) {
+  final raw = mode.name.trim();
+  final pretty = raw.isEmpty
+      ? 'Mode ${mode.modeIndex}'
+      : raw
+            .split('_')
+            .where((part) => part.isNotEmpty)
+            .map((part) => '${part[0].toUpperCase()}${part.substring(1)}')
+            .join(' ');
+  final suffix = mode.colorSchemeWire != panelSchemeWire
+      ? ' (${colorSchemeLabel(mode.colorSchemeWire)})'
+      : '';
+  return mode.supported ? '$pretty$suffix' : '$pretty$suffix · soon';
 }

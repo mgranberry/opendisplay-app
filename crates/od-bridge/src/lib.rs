@@ -18,12 +18,12 @@ pub mod fleet;
     unused_variables
 )]
 mod frb_generated;
-pub mod lab;
 pub mod lan;
 pub mod lease;
 pub mod mirror_store;
 pub mod prefs;
 pub(crate) mod prepare;
 pub mod preview_store;
+pub(crate) mod preview_surface;
 pub mod progress;
 pub(crate) mod studio_db;

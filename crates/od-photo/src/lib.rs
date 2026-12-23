@@ -617,6 +617,82 @@ impl DisplayPalette {
         Self::from_json(id, scheme, &json)
     }
 
+    /// Build a measured multi-pass [`DisplayPalette`] from device
+    /// `DisplayCalibration` (`0xB0`) D50 media-relative CIE `L*, a*, b*` entries.
+    ///
+    /// Unlike [`Self::from_calibration`], multi-pass modes (such as 24-color
+    /// 3-pass Spectra 6 `colour24` or 16-color `BWRY16`) expose an arbitrary
+    /// `2..=256` virtual palette whose indices (`0..entries.len()`) are later
+    /// unpacked into per-pass panel codes by `od-imaging`.
+    pub fn from_multipass_calibration(
+        id: impl Into<String>,
+        frame_scheme: ColorScheme,
+        measured: bool,
+        entries: &[CalibrationEntry],
+    ) -> Result<Self, PhotoError> {
+        if entries.len() < 2 || entries.len() > 256 {
+            return Err(PhotoError::IncompatiblePalette {
+                scheme: frame_scheme,
+                reason: format!(
+                    "multi-pass calibration must have 2..=256 entries, got {}",
+                    entries.len()
+                ),
+            });
+        }
+        let mut json = format!(
+            "{{\"format\":\"epaper-palette\",\"version\":1,\"measured\":{measured},\"source\":\"device-calibration-0xb0-multipass\",\"entries\":["
+        );
+        for (idx, entry) in entries.iter().enumerate() {
+            if idx > 0 {
+                json.push(',');
+            }
+            let d50 = Lab {
+                l: f64::from(entry.l_x100) / 100.0,
+                a: f64::from(entry.a_x100) / 100.0,
+                b: f64::from(entry.b_x100) / 100.0,
+            };
+            let d65 = relative_to_d65(d50, WhitePoint::D50);
+            json.push_str(&format!(
+                "{{\"appearance\":[{},{},{}],\"name\":\"c{idx}\",\"nominal\":\"#{:02x}{:02x}{:02x}\"}}",
+                d65.l,
+                d65.a,
+                d65.b,
+                idx & 0xff,
+                (idx.wrapping_mul(37)) & 0xff,
+                (idx.wrapping_mul(91)) & 0xff
+            ));
+        }
+        json.push_str("]}");
+        let inner =
+            Palette::from_json(&json).map_err(|e| PhotoError::InvalidPalette(e.to_string()))?;
+        if inner.len() != entries.len() {
+            return Err(PhotoError::IncompatiblePalette {
+                scheme: frame_scheme,
+                reason: format!(
+                    "multi-pass palette parsed {} entries, expected {}",
+                    inner.len(),
+                    entries.len()
+                ),
+            });
+        }
+        let entry_to_canonical: Vec<u8> = (0..entries.len()).map(|i| i as u8).collect();
+        let canonical_preview_srgb = inner.preview_srgb().to_vec();
+        let sha256: [u8; 32] = Sha256::digest(json.as_bytes()).into();
+        let provenance = PaletteProvenance {
+            id: id.into(),
+            scheme: frame_scheme,
+            measured: inner.measured(),
+            source: inner.source().map(str::to_owned),
+            sha256,
+        };
+        Ok(Self {
+            provenance,
+            inner,
+            entry_to_canonical,
+            canonical_preview_srgb,
+        })
+    }
+
     /// Palette provenance metadata (ID, scheme, measured flag, source, SHA-256).
     pub fn provenance(&self) -> &PaletteProvenance {
         &self.provenance
@@ -898,7 +974,7 @@ pub fn dither_rgb(
     }
 
     let scheme = palette.provenance.scheme;
-    let palette_len = scheme.palette_len();
+    let palette_len = palette.canonical_preview_srgb.len();
     let mut canonical_pixels = Vec::with_capacity(expected_pixels);
     let mut preview_rgb = Vec::with_capacity(expected_len);
 
@@ -909,7 +985,7 @@ pub fn dither_rgb(
             .ok_or_else(|| {
                 PhotoError::DitherFailed(format!("palette index {raw_idx} out of bounds"))
             })?;
-        if canonical >= palette_len {
+        if usize::from(canonical) >= palette_len {
             return Err(PhotoError::DitherFailed(format!(
                 "canonical index {canonical} >= palette_len {palette_len}"
             )));

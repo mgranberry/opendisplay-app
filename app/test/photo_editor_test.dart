@@ -10,15 +10,13 @@ import 'package:opendisplay_studio/src/editor/photo_editor_screen.dart';
 import 'package:opendisplay_studio/src/intake/image_intake.dart';
 import 'package:opendisplay_studio/src/rust/api.dart' as frb;
 import 'package:opendisplay_studio/src/rust/ble.dart' as frb_ble;
-import 'package:opendisplay_studio/src/rust/lab.dart' as frb_lab;
 
 import 'support/rust_mirror_store_test_helper.dart';
 
 class _RecordingEditorBle extends BleBridgeController {
   _RecordingEditorBle() : super(driver: UniversalBlePlatformDriver());
 
-  String? lastLabMethod;
-  frb_lab.DitherLabParams? lastLabParams;
+  String? lastAlgorithm;
   double? lastGamma;
   double? lastShadowBoost;
   double? lastHighlightCompress;
@@ -47,11 +45,8 @@ class _RecordingEditorBle extends BleBridgeController {
     double? sharpen,
     int? mattePx,
     String trigger = 'foreground',
-    String? labMethod,
-    frb_lab.DitherLabParams? labParams,
   }) async {
-    lastLabMethod = labMethod;
-    lastLabParams = labParams;
+    lastAlgorithm = algorithm;
     lastGamma = gamma;
     lastShadowBoost = shadowBoost;
     lastHighlightCompress = highlightCompress;
@@ -88,17 +83,13 @@ void main() {
     await ensureTestRustLib();
   });
 
-  test('Rust SSOT exposes tone presets and Dither Lab methods including superdither_v1', () {
+  test('Rust SSOT exposes tone presets', () {
     final presets = frb.listTonePresets();
     expect(presets.map((p) => p.id), containsAll(['auto', 'balanced', 'vivid', 'portrait', 'crisp_bw']));
-
-    final methods = frb.ditherLabListMethods();
-    expect(methods.length, greaterThanOrEqualTo(6));
-    expect(methods.map((m) => m.id), contains('superdither_v1'));
   });
 
   testWidgets(
-    'Unified PhotoEditorScreen loads Rust presets & lab methods, hides Vibrance on Mono, and sends with S-Curve/Gamma',
+    'Unified PhotoEditorScreen loads Rust presets, hides Vibrance on Mono, and sends with S-Curve/Gamma',
     (tester) async {
       final ble = _RecordingEditorBle();
       ble.addLanEndpoint(host: '192.168.1.50', port: 2446, name: 'Spectra Frame');
@@ -177,26 +168,26 @@ void main() {
       // Send with standard algorithm passes Guy-Sie tone overrides.
       await tester.runAsync(() => controller.send());
       await tester.pump(const Duration(milliseconds: 50));
-      expect(ble.lastLabMethod, isNull);
+      expect(ble.lastAlgorithm, 'atkinson');
       expect(ble.lastShadowBoost, closeTo(0.35, 1e-6));
       expect(ble.lastHighlightCompress, closeTo(0.25, 1e-6));
       expect(ble.lastGamma, closeTo(1.15, 1e-6));
       expect(ble.lastSharpen, closeTo(0.4, 1e-6));
       expect(ble.lastMattePx, 12);
 
-      // Dither tab lists experimental superdither_v1 dynamically from Rust.
+      // Dither tab lists standard algorithms and switches algorithm cleanly.
       await tester.tap(find.byKey(const ValueKey('editor_tab_dither')));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 400));
-      expect(find.byKey(const ValueKey('dither_lab_superdither_v1')), findsOneWidget);
+      expect(find.byKey(const ValueKey('dither_std_burkes')), findsOneWidget);
 
       await tester.runAsync(() async {
-        await controller.selectDitherMethod('superdither_v1');
+        await controller.selectDitherMethod('burkes');
         await controller.send();
       });
       await tester.pump(const Duration(milliseconds: 50));
-      expect(ble.lastLabMethod, 'superdither_v1');
-      expect(ble.lastLabParams?.mattePx, 12);
+      expect(ble.lastAlgorithm, 'burkes');
+      expect(ble.lastMattePx, 12);
     },
   );
 }

@@ -1465,7 +1465,6 @@ dependencies = [
  "od-crypto-rust",
  "od-device",
  "od-device-net",
- "od-dither-lab",
  "od-host",
  "od-imaging",
  "od-photo",
@@ -1538,16 +1537,6 @@ dependencies = [
  "od-device",
  "od-ota",
  "od-proto",
-]
-
-[[package]]
-name = "od-dither-lab"
-version = "0.1.0"
-dependencies = [
- "od-imaging",
- "od-photo",
- "serde",
- "sha2",
 ]
 
 [[package]]

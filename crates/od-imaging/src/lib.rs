@@ -16,7 +16,10 @@ pub use framebuffer::{
 pub use layout::{
     pack_plane, resolve_layout, FrameGeometry, FrameLayout, FrameLayoutError, PlanePackOptions,
 };
-pub use profile::{CalibrationEntry, CalibrationPalette, ColorProfile, ColorProfileError};
+pub use profile::{
+    multipass_code_bits, unpack_pass_code, CalibrationEntry, CalibrationPalette, ColorProfile,
+    ColorProfileError,
+};
 pub use scanline::{
     ScanlineCell, ScanlineError, ScanlinePacker, ScanlinePlan, ScanlineProfileError,
     ScanlineRequest, ScanlineShape, ScanlineSource, ScanlineWriteError,

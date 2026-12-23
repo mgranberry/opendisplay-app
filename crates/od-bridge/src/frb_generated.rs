@@ -40,7 +40,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 1866184968;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -1222306110;
 
 // Section: executor
 
@@ -1083,68 +1083,6 @@ fn wire__crate__api__canonicalize_physical_target_id_impl(
                 let output_ok = Ok::<_, ()>(crate::api::canonicalize_physical_target_id(api_raw))?;
                 std::result::Result::Ok(output_ok)
             })())
-        },
-    )
-}
-fn wire__crate__api__dither_lab_list_methods_impl(
-    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
-    rust_vec_len_: i32,
-    data_len_: i32,
-) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
-    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
-        flutter_rust_bridge::for_generated::TaskInfo {
-            debug_name: "dither_lab_list_methods",
-            port: None,
-            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
-        },
-        move || {
-            let message = unsafe {
-                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
-                    ptr_,
-                    rust_vec_len_,
-                    data_len_,
-                )
-            };
-            let mut deserializer =
-                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
-            deserializer.end();
-            transform_result_sse::<_, ()>((move || {
-                let output_ok = Ok::<_, ()>(crate::api::dither_lab_list_methods())?;
-                std::result::Result::Ok(output_ok)
-            })())
-        },
-    )
-}
-fn wire__crate__api__dither_lab_render_impl(
-    port_: flutter_rust_bridge::for_generated::MessagePort,
-    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
-    rust_vec_len_: i32,
-    data_len_: i32,
-) {
-    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
-        flutter_rust_bridge::for_generated::TaskInfo {
-            debug_name: "dither_lab_render",
-            port: Some(port_),
-            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
-        },
-        move || {
-            let message = unsafe {
-                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
-                    ptr_,
-                    rust_vec_len_,
-                    data_len_,
-                )
-            };
-            let mut deserializer =
-                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
-            let api_req = <crate::lab::DitherLabRenderRequest>::sse_decode(&mut deserializer);
-            deserializer.end();
-            move |context| {
-                transform_result_sse::<_, String>((move || {
-                    let output_ok = crate::api::dither_lab_render(api_req)?;
-                    std::result::Result::Ok(output_ok)
-                })())
-            }
         },
     )
 }
@@ -3047,8 +2985,6 @@ impl SseDecode for crate::ble::BleUploadSessionRequest {
         let mut var_mattePx = <Option<u16>>::sse_decode(deserializer);
         let mut var_algorithm = <String>::sse_decode(deserializer);
         let mut var_refreshMode = <String>::sse_decode(deserializer);
-        let mut var_labMethod = <Option<String>>::sse_decode(deserializer);
-        let mut var_labParams = <Option<crate::lab::DitherLabParams>>::sse_decode(deserializer);
         return crate::ble::BleUploadSessionRequest {
             job_id: var_jobId,
             device_key: var_deviceKey,
@@ -3075,8 +3011,6 @@ impl SseDecode for crate::ble::BleUploadSessionRequest {
             matte_px: var_mattePx,
             algorithm: var_algorithm,
             refresh_mode: var_refreshMode,
-            lab_method: var_labMethod,
-            lab_params: var_labParams,
         };
     }
 }
@@ -3180,110 +3114,6 @@ impl SseDecode for crate::ble::DisplayDriveMode {
     }
 }
 
-impl SseDecode for crate::lab::DitherLabMethodInfo {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
-        let mut var_id = <String>::sse_decode(deserializer);
-        let mut var_name = <String>::sse_decode(deserializer);
-        let mut var_summary = <String>::sse_decode(deserializer);
-        return crate::lab::DitherLabMethodInfo {
-            id: var_id,
-            name: var_name,
-            summary: var_summary,
-        };
-    }
-}
-
-impl SseDecode for crate::lab::DitherLabParams {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
-        let mut var_gamma = <f32>::sse_decode(deserializer);
-        let mut var_vibrance = <f32>::sse_decode(deserializer);
-        let mut var_sharpen = <f32>::sse_decode(deserializer);
-        let mut var_contrast = <f32>::sse_decode(deserializer);
-        let mut var_autoContrast = <bool>::sse_decode(deserializer);
-        let mut var_edgeWeight = <f32>::sse_decode(deserializer);
-        let mut var_dbsPasses = <u8>::sse_decode(deserializer);
-        let mut var_mattePx = <u16>::sse_decode(deserializer);
-        return crate::lab::DitherLabParams {
-            gamma: var_gamma,
-            vibrance: var_vibrance,
-            sharpen: var_sharpen,
-            contrast: var_contrast,
-            auto_contrast: var_autoContrast,
-            edge_weight: var_edgeWeight,
-            dbs_passes: var_dbsPasses,
-            matte_px: var_mattePx,
-        };
-    }
-}
-
-impl SseDecode for crate::lab::DitherLabRenderRequest {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
-        let mut var_generation = <u64>::sse_decode(deserializer);
-        let mut var_width = <u16>::sse_decode(deserializer);
-        let mut var_height = <u16>::sse_decode(deserializer);
-        let mut var_colorSchemeWire = <u8>::sse_decode(deserializer);
-        let mut var_paletteName = <Option<String>>::sse_decode(deserializer);
-        let mut var_methodId = <String>::sse_decode(deserializer);
-        let mut var_params = <crate::lab::DitherLabParams>::sse_decode(deserializer);
-        let mut var_rotationDeg = <u16>::sse_decode(deserializer);
-        let mut var_fitMode = <String>::sse_decode(deserializer);
-        let mut var_sourceHandle = <Option<u64>>::sse_decode(deserializer);
-        let mut var_encodedBytes = <Vec<u8>>::sse_decode(deserializer);
-        let mut var_rgba = <Vec<u8>>::sse_decode(deserializer);
-        return crate::lab::DitherLabRenderRequest {
-            generation: var_generation,
-            width: var_width,
-            height: var_height,
-            color_scheme_wire: var_colorSchemeWire,
-            palette_name: var_paletteName,
-            method_id: var_methodId,
-            params: var_params,
-            rotation_deg: var_rotationDeg,
-            fit_mode: var_fitMode,
-            source_handle: var_sourceHandle,
-            encoded_bytes: var_encodedBytes,
-            rgba: var_rgba,
-        };
-    }
-}
-
-impl SseDecode for crate::lab::DitherLabRenderResponse {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
-        let mut var_generation = <u64>::sse_decode(deserializer);
-        let mut var_width = <u16>::sse_decode(deserializer);
-        let mut var_height = <u16>::sse_decode(deserializer);
-        let mut var_colorSchemeWire = <u8>::sse_decode(deserializer);
-        let mut var_methodId = <String>::sse_decode(deserializer);
-        let mut var_paletteId = <String>::sse_decode(deserializer);
-        let mut var_paletteMeasured = <bool>::sse_decode(deserializer);
-        let mut var_previewRgba = <Vec<u8>>::sse_decode(deserializer);
-        let mut var_sourceRgba = <Option<Vec<u8>>>::sse_decode(deserializer);
-        let mut var_sourceHandle = <Option<u64>>::sse_decode(deserializer);
-        let mut var_elapsedMs = <u32>::sse_decode(deserializer);
-        let mut var_notes = <String>::sse_decode(deserializer);
-        let mut var_fingerprintHex = <String>::sse_decode(deserializer);
-        return crate::lab::DitherLabRenderResponse {
-            generation: var_generation,
-            width: var_width,
-            height: var_height,
-            color_scheme_wire: var_colorSchemeWire,
-            method_id: var_methodId,
-            palette_id: var_paletteId,
-            palette_measured: var_paletteMeasured,
-            preview_rgba: var_previewRgba,
-            source_rgba: var_sourceRgba,
-            source_handle: var_sourceHandle,
-            elapsed_ms: var_elapsedMs,
-            notes: var_notes,
-            fingerprint_hex: var_fingerprintHex,
-        };
-    }
-}
-
 impl SseDecode for crate::api::EncodedPreviewRequest {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -3293,6 +3123,8 @@ impl SseDecode for crate::api::EncodedPreviewRequest {
         let mut var_bytes = <Vec<u8>>::sse_decode(deserializer);
         let mut var_colorSchemeWire = <u8>::sse_decode(deserializer);
         let mut var_paletteName = <Option<String>>::sse_decode(deserializer);
+        let mut var_deviceKey = <Option<String>>::sse_decode(deserializer);
+        let mut var_driveMode = <Option<u8>>::sse_decode(deserializer);
         let mut var_algorithm = <String>::sse_decode(deserializer);
         let mut var_rotationDeg = <u16>::sse_decode(deserializer);
         let mut var_fitMode = <String>::sse_decode(deserializer);
@@ -3309,6 +3141,7 @@ impl SseDecode for crate::api::EncodedPreviewRequest {
         let mut var_mattePx = <Option<u16>>::sse_decode(deserializer);
         let mut var_refineDithering = <Option<bool>>::sse_decode(deserializer);
         let mut var_dbsMaxPasses = <Option<u32>>::sse_decode(deserializer);
+        let mut var_targetSurfaceId = <Option<u64>>::sse_decode(deserializer);
         return crate::api::EncodedPreviewRequest {
             generation: var_generation,
             width: var_width,
@@ -3316,6 +3149,8 @@ impl SseDecode for crate::api::EncodedPreviewRequest {
             bytes: var_bytes,
             color_scheme_wire: var_colorSchemeWire,
             palette_name: var_paletteName,
+            device_key: var_deviceKey,
+            drive_mode: var_driveMode,
             algorithm: var_algorithm,
             rotation_deg: var_rotationDeg,
             fit_mode: var_fitMode,
@@ -3332,6 +3167,7 @@ impl SseDecode for crate::api::EncodedPreviewRequest {
             matte_px: var_mattePx,
             refine_dithering: var_refineDithering,
             dbs_max_passes: var_dbsMaxPasses,
+            target_surface_id: var_targetSurfaceId,
         };
     }
 }
@@ -3566,8 +3402,6 @@ impl SseDecode for crate::lan::LanUploadRequest {
         let mut var_algorithm = <String>::sse_decode(deserializer);
         let mut var_refreshMode = <String>::sse_decode(deserializer);
         let mut var_useUdp = <bool>::sse_decode(deserializer);
-        let mut var_labMethod = <Option<String>>::sse_decode(deserializer);
-        let mut var_labParams = <Option<crate::lab::DitherLabParams>>::sse_decode(deserializer);
         return crate::lan::LanUploadRequest {
             job_id: var_jobId,
             host: var_host,
@@ -3594,8 +3428,6 @@ impl SseDecode for crate::lan::LanUploadRequest {
             algorithm: var_algorithm,
             refresh_mode: var_refreshMode,
             use_udp: var_useUdp,
-            lab_method: var_labMethod,
-            lab_params: var_labParams,
         };
     }
 }
@@ -3703,18 +3535,6 @@ impl SseDecode for Vec<crate::ble::DisplayDriveMode> {
         let mut ans_ = Vec::with_capacity(len_ as usize);
         for idx_ in 0..len_ {
             ans_.push(<crate::ble::DisplayDriveMode>::sse_decode(deserializer));
-        }
-        return ans_;
-    }
-}
-
-impl SseDecode for Vec<crate::lab::DitherLabMethodInfo> {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
-        let mut len_ = <i32>::sse_decode(deserializer);
-        let mut ans_ = Vec::with_capacity(len_ as usize);
-        for idx_ in 0..len_ {
-            ans_.push(<crate::lab::DitherLabMethodInfo>::sse_decode(deserializer));
         }
         return ans_;
     }
@@ -3867,17 +3687,6 @@ impl SseDecode for Option<crate::ble::DiscoveredDisplay> {
     }
 }
 
-impl SseDecode for Option<crate::lab::DitherLabParams> {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
-        if (<bool>::sse_decode(deserializer)) {
-            return Some(<crate::lab::DitherLabParams>::sse_decode(deserializer));
-        } else {
-            return None;
-        }
-    }
-}
-
 impl SseDecode for Option<f64> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -4023,6 +3832,8 @@ impl SseDecode for crate::api::PreviewRequest {
         let mut var_rgba = <Vec<u8>>::sse_decode(deserializer);
         let mut var_colorSchemeWire = <u8>::sse_decode(deserializer);
         let mut var_paletteName = <Option<String>>::sse_decode(deserializer);
+        let mut var_deviceKey = <Option<String>>::sse_decode(deserializer);
+        let mut var_driveMode = <Option<u8>>::sse_decode(deserializer);
         let mut var_algorithm = <String>::sse_decode(deserializer);
         let mut var_contrast = <f64>::sse_decode(deserializer);
         let mut var_exposure = <f64>::sse_decode(deserializer);
@@ -4038,6 +3849,7 @@ impl SseDecode for crate::api::PreviewRequest {
         let mut var_refineDithering = <Option<bool>>::sse_decode(deserializer);
         let mut var_dbsMaxPasses = <Option<u32>>::sse_decode(deserializer);
         let mut var_sourceHandle = <Option<u64>>::sse_decode(deserializer);
+        let mut var_targetSurfaceId = <Option<u64>>::sse_decode(deserializer);
         return crate::api::PreviewRequest {
             generation: var_generation,
             width: var_width,
@@ -4045,6 +3857,8 @@ impl SseDecode for crate::api::PreviewRequest {
             rgba: var_rgba,
             color_scheme_wire: var_colorSchemeWire,
             palette_name: var_paletteName,
+            device_key: var_deviceKey,
+            drive_mode: var_driveMode,
             algorithm: var_algorithm,
             contrast: var_contrast,
             exposure: var_exposure,
@@ -4060,6 +3874,7 @@ impl SseDecode for crate::api::PreviewRequest {
             refine_dithering: var_refineDithering,
             dbs_max_passes: var_dbsMaxPasses,
             source_handle: var_sourceHandle,
+            target_surface_id: var_targetSurfaceId,
         };
     }
 }
@@ -4189,6 +4004,8 @@ impl SseDecode for crate::api::SmartCropEncodedPreviewRequest {
         let mut var_targetHeight = <u16>::sse_decode(deserializer);
         let mut var_colorSchemeWire = <u8>::sse_decode(deserializer);
         let mut var_paletteName = <Option<String>>::sse_decode(deserializer);
+        let mut var_deviceKey = <Option<String>>::sse_decode(deserializer);
+        let mut var_driveMode = <Option<u8>>::sse_decode(deserializer);
         let mut var_algorithm = <String>::sse_decode(deserializer);
         let mut var_deviceRotationDeg = <u16>::sse_decode(deserializer);
         let mut var_userRotationDeg = <f64>::sse_decode(deserializer);
@@ -4211,6 +4028,7 @@ impl SseDecode for crate::api::SmartCropEncodedPreviewRequest {
         let mut var_mattePx = <Option<u16>>::sse_decode(deserializer);
         let mut var_refineDithering = <Option<bool>>::sse_decode(deserializer);
         let mut var_dbsMaxPasses = <Option<u32>>::sse_decode(deserializer);
+        let mut var_targetSurfaceId = <Option<u64>>::sse_decode(deserializer);
         return crate::api::SmartCropEncodedPreviewRequest {
             generation: var_generation,
             bytes: var_bytes,
@@ -4218,6 +4036,8 @@ impl SseDecode for crate::api::SmartCropEncodedPreviewRequest {
             target_height: var_targetHeight,
             color_scheme_wire: var_colorSchemeWire,
             palette_name: var_paletteName,
+            device_key: var_deviceKey,
+            drive_mode: var_driveMode,
             algorithm: var_algorithm,
             device_rotation_deg: var_deviceRotationDeg,
             user_rotation_deg: var_userRotationDeg,
@@ -4240,6 +4060,7 @@ impl SseDecode for crate::api::SmartCropEncodedPreviewRequest {
             matte_px: var_mattePx,
             refine_dithering: var_refineDithering,
             dbs_max_passes: var_dbsMaxPasses,
+            target_surface_id: var_targetSurfaceId,
         };
     }
 }
@@ -4712,58 +4533,57 @@ fn pde_ffi_dispatcher_primary_impl(
         9 => wire__crate__api__BleLink_probe_impl(port, ptr, rust_vec_len, data_len),
         10 => wire__crate__api__BleLink_run_upload_impl(port, ptr, rust_vec_len, data_len),
         18 => wire__crate__api__ble_prepare_upload_frame_impl(port, ptr, rust_vec_len, data_len),
-        28 => wire__crate__api__dither_lab_render_impl(port, ptr, rust_vec_len, data_len),
-        29 => wire__crate__api__fleet_claim_device_sec2_impl(port, ptr, rust_vec_len, data_len),
-        30 => wire__crate__api__fleet_device_vault_summary_impl(port, ptr, rust_vec_len, data_len),
-        31 => wire__crate__api__fleet_export_device_key_hex_impl(port, ptr, rust_vec_len, data_len),
-        32 => wire__crate__api__fleet_export_redacted_vault_json_impl(
+        27 => wire__crate__api__fleet_claim_device_sec2_impl(port, ptr, rust_vec_len, data_len),
+        28 => wire__crate__api__fleet_device_vault_summary_impl(port, ptr, rust_vec_len, data_len),
+        29 => wire__crate__api__fleet_export_device_key_hex_impl(port, ptr, rust_vec_len, data_len),
+        30 => wire__crate__api__fleet_export_redacted_vault_json_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        33 => wire__crate__api__fleet_forget_local_key_impl(port, ptr, rust_vec_len, data_len),
-        34 => wire__crate__api__fleet_import_device_key_hex_impl(port, ptr, rust_vec_len, data_len),
-        35 => wire__crate__api__fleet_mark_device_locked_impl(port, ptr, rust_vec_len, data_len),
-        37 => wire__crate__api__fleet_rotate_device_key_impl(port, ptr, rust_vec_len, data_len),
-        40 => wire__crate__api__fleet_unclaim_device_impl(port, ptr, rust_vec_len, data_len),
-        42 => wire__crate__api__fleet_vault_init_impl(port, ptr, rust_vec_len, data_len),
-        43 => wire__crate__api__fleet_vault_summary_impl(port, ptr, rust_vec_len, data_len),
-        44 => wire__crate__api__get_app_prefs_impl(port, ptr, rust_vec_len, data_len),
-        46 => wire__crate__api__lan_claim_device_sec2_impl(port, ptr, rust_vec_len, data_len),
-        47 => wire__crate__api__lan_discover_tags_impl(port, ptr, rust_vec_len, data_len),
-        48 => wire__crate__api__lan_probe_tag_impl(port, ptr, rust_vec_len, data_len),
-        49 => wire__crate__api__lan_run_upload_session_impl(port, ptr, rust_vec_len, data_len),
-        50 => wire__crate__api__list_last_sent_previews_impl(port, ptr, rust_vec_len, data_len),
-        53 => wire__crate__api__load_last_sent_preview_impl(port, ptr, rust_vec_len, data_len),
-        54 => wire__crate__api__mirror_store_init_impl(port, ptr, rust_vec_len, data_len),
-        55 => wire__crate__api__mirror_store_mutate_impl(port, ptr, rust_vec_len, data_len),
-        56 => wire__crate__api__mirror_store_snapshot_impl(port, ptr, rust_vec_len, data_len),
-        57 => wire__crate__api__open_job_progress_stream_impl(port, ptr, rust_vec_len, data_len),
-        58 => {
+        31 => wire__crate__api__fleet_forget_local_key_impl(port, ptr, rust_vec_len, data_len),
+        32 => wire__crate__api__fleet_import_device_key_hex_impl(port, ptr, rust_vec_len, data_len),
+        33 => wire__crate__api__fleet_mark_device_locked_impl(port, ptr, rust_vec_len, data_len),
+        35 => wire__crate__api__fleet_rotate_device_key_impl(port, ptr, rust_vec_len, data_len),
+        38 => wire__crate__api__fleet_unclaim_device_impl(port, ptr, rust_vec_len, data_len),
+        40 => wire__crate__api__fleet_vault_init_impl(port, ptr, rust_vec_len, data_len),
+        41 => wire__crate__api__fleet_vault_summary_impl(port, ptr, rust_vec_len, data_len),
+        42 => wire__crate__api__get_app_prefs_impl(port, ptr, rust_vec_len, data_len),
+        44 => wire__crate__api__lan_claim_device_sec2_impl(port, ptr, rust_vec_len, data_len),
+        45 => wire__crate__api__lan_discover_tags_impl(port, ptr, rust_vec_len, data_len),
+        46 => wire__crate__api__lan_probe_tag_impl(port, ptr, rust_vec_len, data_len),
+        47 => wire__crate__api__lan_run_upload_session_impl(port, ptr, rust_vec_len, data_len),
+        48 => wire__crate__api__list_last_sent_previews_impl(port, ptr, rust_vec_len, data_len),
+        51 => wire__crate__api__load_last_sent_preview_impl(port, ptr, rust_vec_len, data_len),
+        52 => wire__crate__api__mirror_store_init_impl(port, ptr, rust_vec_len, data_len),
+        53 => wire__crate__api__mirror_store_mutate_impl(port, ptr, rust_vec_len, data_len),
+        54 => wire__crate__api__mirror_store_snapshot_impl(port, ptr, rust_vec_len, data_len),
+        55 => wire__crate__api__open_job_progress_stream_impl(port, ptr, rust_vec_len, data_len),
+        56 => {
             wire__crate__api__register_preview_source_rgba_impl(port, ptr, rust_vec_len, data_len)
         }
-        60 => wire__crate__api__render_preview_encoded_impl(port, ptr, rust_vec_len, data_len),
-        61 => wire__crate__api__render_preview_rgba_impl(port, ptr, rust_vec_len, data_len),
-        62 => wire__crate__api__run_scripted_upload_impl(port, ptr, rust_vec_len, data_len),
-        63 => wire__crate__api__run_scripted_upload_once_impl(port, ptr, rust_vec_len, data_len),
-        64 => wire__crate__api__save_last_sent_preview_impl(port, ptr, rust_vec_len, data_len),
-        65 => wire__crate__api__set_app_prefs_impl(port, ptr, rust_vec_len, data_len),
-        66 => wire__crate__api__smart_crop_analyze_saliency_rgba_impl(
+        58 => wire__crate__api__render_preview_encoded_impl(port, ptr, rust_vec_len, data_len),
+        59 => wire__crate__api__render_preview_rgba_impl(port, ptr, rust_vec_len, data_len),
+        60 => wire__crate__api__run_scripted_upload_impl(port, ptr, rust_vec_len, data_len),
+        61 => wire__crate__api__run_scripted_upload_once_impl(port, ptr, rust_vec_len, data_len),
+        62 => wire__crate__api__save_last_sent_preview_impl(port, ptr, rust_vec_len, data_len),
+        63 => wire__crate__api__set_app_prefs_impl(port, ptr, rust_vec_len, data_len),
+        64 => wire__crate__api__smart_crop_analyze_saliency_rgba_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        69 => wire__crate__api__smart_crop_prepare_oriented_rgba_impl(
+        67 => wire__crate__api__smart_crop_prepare_oriented_rgba_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        70 => wire__crate__api__smart_crop_render_encoded_impl(port, ptr, rust_vec_len, data_len),
-        71 => wire__crate__api__smart_crop_rgba_impl(port, ptr, rust_vec_len, data_len),
-        72 => wire__crate__api__tone_overrides_default_impl(port, ptr, rust_vec_len, data_len),
+        68 => wire__crate__api__smart_crop_render_encoded_impl(port, ptr, rust_vec_len, data_len),
+        69 => wire__crate__api__smart_crop_rgba_impl(port, ptr, rust_vec_len, data_len),
+        70 => wire__crate__api__tone_overrides_default_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -4796,23 +4616,22 @@ fn pde_ffi_dispatcher_sync_impl(
         24 => wire__crate__api__ble_try_acquire_device_lease_impl(ptr, rust_vec_len, data_len),
         25 => wire__crate__api__cancel_upload_impl(ptr, rust_vec_len, data_len),
         26 => wire__crate__api__canonicalize_physical_target_id_impl(ptr, rust_vec_len, data_len),
-        27 => wire__crate__api__dither_lab_list_methods_impl(ptr, rust_vec_len, data_len),
-        36 => wire__crate__api__fleet_record_telemetry_impl(ptr, rust_vec_len, data_len),
-        38 => wire__crate__api__fleet_telemetry_snapshot_impl(ptr, rust_vec_len, data_len),
-        39 => wire__crate__api__fleet_telemetry_snapshots_impl(ptr, rust_vec_len, data_len),
-        41 => wire__crate__api__fleet_validate_key_input_impl(ptr, rust_vec_len, data_len),
-        45 => wire__crate__api__is_job_cancelled_impl(ptr, rust_vec_len, data_len),
-        51 => wire__crate__api__list_scripted_devices_impl(ptr, rust_vec_len, data_len),
-        52 => wire__crate__api__list_tone_presets_impl(ptr, rust_vec_len, data_len),
-        59 => wire__crate__api__release_job_id_impl(ptr, rust_vec_len, data_len),
-        67 => wire__crate__api__smart_crop_clamp_rect_impl(ptr, rust_vec_len, data_len),
-        68 => wire__crate__api__smart_crop_cover_fraction_impl(ptr, rust_vec_len, data_len),
-        73 => wire__crate__api__transport_active_lease_count_impl(ptr, rust_vec_len, data_len),
-        74 => wire__crate__api__transport_is_target_leased_impl(ptr, rust_vec_len, data_len),
-        75 => wire__crate__api__transport_mark_lease_retiring_impl(ptr, rust_vec_len, data_len),
-        76 => wire__crate__api__transport_release_target_lease_impl(ptr, rust_vec_len, data_len),
-        77 => wire__crate__api__transport_retire_owner_leases_impl(ptr, rust_vec_len, data_len),
-        78 => {
+        34 => wire__crate__api__fleet_record_telemetry_impl(ptr, rust_vec_len, data_len),
+        36 => wire__crate__api__fleet_telemetry_snapshot_impl(ptr, rust_vec_len, data_len),
+        37 => wire__crate__api__fleet_telemetry_snapshots_impl(ptr, rust_vec_len, data_len),
+        39 => wire__crate__api__fleet_validate_key_input_impl(ptr, rust_vec_len, data_len),
+        43 => wire__crate__api__is_job_cancelled_impl(ptr, rust_vec_len, data_len),
+        49 => wire__crate__api__list_scripted_devices_impl(ptr, rust_vec_len, data_len),
+        50 => wire__crate__api__list_tone_presets_impl(ptr, rust_vec_len, data_len),
+        57 => wire__crate__api__release_job_id_impl(ptr, rust_vec_len, data_len),
+        65 => wire__crate__api__smart_crop_clamp_rect_impl(ptr, rust_vec_len, data_len),
+        66 => wire__crate__api__smart_crop_cover_fraction_impl(ptr, rust_vec_len, data_len),
+        71 => wire__crate__api__transport_active_lease_count_impl(ptr, rust_vec_len, data_len),
+        72 => wire__crate__api__transport_is_target_leased_impl(ptr, rust_vec_len, data_len),
+        73 => wire__crate__api__transport_mark_lease_retiring_impl(ptr, rust_vec_len, data_len),
+        74 => wire__crate__api__transport_release_target_lease_impl(ptr, rust_vec_len, data_len),
+        75 => wire__crate__api__transport_retire_owner_leases_impl(ptr, rust_vec_len, data_len),
+        76 => {
             wire__crate__api__transport_try_acquire_target_lease_impl(ptr, rust_vec_len, data_len)
         }
         _ => unreachable!(),
@@ -4938,8 +4757,6 @@ impl flutter_rust_bridge::IntoDart for crate::ble::BleUploadSessionRequest {
             self.matte_px.into_into_dart().into_dart(),
             self.algorithm.into_into_dart().into_dart(),
             self.refresh_mode.into_into_dart().into_dart(),
-            self.lab_method.into_into_dart().into_dart(),
-            self.lab_params.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -5053,115 +4870,6 @@ impl flutter_rust_bridge::IntoIntoDart<crate::ble::DisplayDriveMode>
     }
 }
 // Codec=Dco (DartCObject based), see doc to use other codecs
-impl flutter_rust_bridge::IntoDart for crate::lab::DitherLabMethodInfo {
-    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
-        [
-            self.id.into_into_dart().into_dart(),
-            self.name.into_into_dart().into_dart(),
-            self.summary.into_into_dart().into_dart(),
-        ]
-        .into_dart()
-    }
-}
-impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
-    for crate::lab::DitherLabMethodInfo
-{
-}
-impl flutter_rust_bridge::IntoIntoDart<crate::lab::DitherLabMethodInfo>
-    for crate::lab::DitherLabMethodInfo
-{
-    fn into_into_dart(self) -> crate::lab::DitherLabMethodInfo {
-        self
-    }
-}
-// Codec=Dco (DartCObject based), see doc to use other codecs
-impl flutter_rust_bridge::IntoDart for crate::lab::DitherLabParams {
-    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
-        [
-            self.gamma.into_into_dart().into_dart(),
-            self.vibrance.into_into_dart().into_dart(),
-            self.sharpen.into_into_dart().into_dart(),
-            self.contrast.into_into_dart().into_dart(),
-            self.auto_contrast.into_into_dart().into_dart(),
-            self.edge_weight.into_into_dart().into_dart(),
-            self.dbs_passes.into_into_dart().into_dart(),
-            self.matte_px.into_into_dart().into_dart(),
-        ]
-        .into_dart()
-    }
-}
-impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for crate::lab::DitherLabParams {}
-impl flutter_rust_bridge::IntoIntoDart<crate::lab::DitherLabParams>
-    for crate::lab::DitherLabParams
-{
-    fn into_into_dart(self) -> crate::lab::DitherLabParams {
-        self
-    }
-}
-// Codec=Dco (DartCObject based), see doc to use other codecs
-impl flutter_rust_bridge::IntoDart for crate::lab::DitherLabRenderRequest {
-    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
-        [
-            self.generation.into_into_dart().into_dart(),
-            self.width.into_into_dart().into_dart(),
-            self.height.into_into_dart().into_dart(),
-            self.color_scheme_wire.into_into_dart().into_dart(),
-            self.palette_name.into_into_dart().into_dart(),
-            self.method_id.into_into_dart().into_dart(),
-            self.params.into_into_dart().into_dart(),
-            self.rotation_deg.into_into_dart().into_dart(),
-            self.fit_mode.into_into_dart().into_dart(),
-            self.source_handle.into_into_dart().into_dart(),
-            self.encoded_bytes.into_into_dart().into_dart(),
-            self.rgba.into_into_dart().into_dart(),
-        ]
-        .into_dart()
-    }
-}
-impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
-    for crate::lab::DitherLabRenderRequest
-{
-}
-impl flutter_rust_bridge::IntoIntoDart<crate::lab::DitherLabRenderRequest>
-    for crate::lab::DitherLabRenderRequest
-{
-    fn into_into_dart(self) -> crate::lab::DitherLabRenderRequest {
-        self
-    }
-}
-// Codec=Dco (DartCObject based), see doc to use other codecs
-impl flutter_rust_bridge::IntoDart for crate::lab::DitherLabRenderResponse {
-    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
-        [
-            self.generation.into_into_dart().into_dart(),
-            self.width.into_into_dart().into_dart(),
-            self.height.into_into_dart().into_dart(),
-            self.color_scheme_wire.into_into_dart().into_dart(),
-            self.method_id.into_into_dart().into_dart(),
-            self.palette_id.into_into_dart().into_dart(),
-            self.palette_measured.into_into_dart().into_dart(),
-            self.preview_rgba.into_into_dart().into_dart(),
-            self.source_rgba.into_into_dart().into_dart(),
-            self.source_handle.into_into_dart().into_dart(),
-            self.elapsed_ms.into_into_dart().into_dart(),
-            self.notes.into_into_dart().into_dart(),
-            self.fingerprint_hex.into_into_dart().into_dart(),
-        ]
-        .into_dart()
-    }
-}
-impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
-    for crate::lab::DitherLabRenderResponse
-{
-}
-impl flutter_rust_bridge::IntoIntoDart<crate::lab::DitherLabRenderResponse>
-    for crate::lab::DitherLabRenderResponse
-{
-    fn into_into_dart(self) -> crate::lab::DitherLabRenderResponse {
-        self
-    }
-}
-// Codec=Dco (DartCObject based), see doc to use other codecs
 impl flutter_rust_bridge::IntoDart for crate::api::EncodedPreviewRequest {
     fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
         [
@@ -5171,6 +4879,8 @@ impl flutter_rust_bridge::IntoDart for crate::api::EncodedPreviewRequest {
             self.bytes.into_into_dart().into_dart(),
             self.color_scheme_wire.into_into_dart().into_dart(),
             self.palette_name.into_into_dart().into_dart(),
+            self.device_key.into_into_dart().into_dart(),
+            self.drive_mode.into_into_dart().into_dart(),
             self.algorithm.into_into_dart().into_dart(),
             self.rotation_deg.into_into_dart().into_dart(),
             self.fit_mode.into_into_dart().into_dart(),
@@ -5187,6 +4897,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::EncodedPreviewRequest {
             self.matte_px.into_into_dart().into_dart(),
             self.refine_dithering.into_into_dart().into_dart(),
             self.dbs_max_passes.into_into_dart().into_dart(),
+            self.target_surface_id.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -5415,8 +5126,6 @@ impl flutter_rust_bridge::IntoDart for crate::lan::LanUploadRequest {
             self.algorithm.into_into_dart().into_dart(),
             self.refresh_mode.into_into_dart().into_dart(),
             self.use_udp.into_into_dart().into_dart(),
-            self.lab_method.into_into_dart().into_dart(),
-            self.lab_params.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -5492,6 +5201,8 @@ impl flutter_rust_bridge::IntoDart for crate::api::PreviewRequest {
             self.rgba.into_into_dart().into_dart(),
             self.color_scheme_wire.into_into_dart().into_dart(),
             self.palette_name.into_into_dart().into_dart(),
+            self.device_key.into_into_dart().into_dart(),
+            self.drive_mode.into_into_dart().into_dart(),
             self.algorithm.into_into_dart().into_dart(),
             self.contrast.into_into_dart().into_dart(),
             self.exposure.into_into_dart().into_dart(),
@@ -5507,6 +5218,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::PreviewRequest {
             self.refine_dithering.into_into_dart().into_dart(),
             self.dbs_max_passes.into_into_dart().into_dart(),
             self.source_handle.into_into_dart().into_dart(),
+            self.target_surface_id.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -5644,6 +5356,8 @@ impl flutter_rust_bridge::IntoDart for crate::api::SmartCropEncodedPreviewReques
             self.target_height.into_into_dart().into_dart(),
             self.color_scheme_wire.into_into_dart().into_dart(),
             self.palette_name.into_into_dart().into_dart(),
+            self.device_key.into_into_dart().into_dart(),
+            self.drive_mode.into_into_dart().into_dart(),
             self.algorithm.into_into_dart().into_dart(),
             self.device_rotation_deg.into_into_dart().into_dart(),
             self.user_rotation_deg.into_into_dart().into_dart(),
@@ -5666,6 +5380,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::SmartCropEncodedPreviewReques
             self.matte_px.into_into_dart().into_dart(),
             self.refine_dithering.into_into_dart().into_dart(),
             self.dbs_max_passes.into_into_dart().into_dart(),
+            self.target_surface_id.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -6232,8 +5947,6 @@ impl SseEncode for crate::ble::BleUploadSessionRequest {
         <Option<u16>>::sse_encode(self.matte_px, serializer);
         <String>::sse_encode(self.algorithm, serializer);
         <String>::sse_encode(self.refresh_mode, serializer);
-        <Option<String>>::sse_encode(self.lab_method, serializer);
-        <Option<crate::lab::DitherLabParams>>::sse_encode(self.lab_params, serializer);
     }
 }
 
@@ -6298,66 +6011,6 @@ impl SseEncode for crate::ble::DisplayDriveMode {
     }
 }
 
-impl SseEncode for crate::lab::DitherLabMethodInfo {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
-        <String>::sse_encode(self.id, serializer);
-        <String>::sse_encode(self.name, serializer);
-        <String>::sse_encode(self.summary, serializer);
-    }
-}
-
-impl SseEncode for crate::lab::DitherLabParams {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
-        <f32>::sse_encode(self.gamma, serializer);
-        <f32>::sse_encode(self.vibrance, serializer);
-        <f32>::sse_encode(self.sharpen, serializer);
-        <f32>::sse_encode(self.contrast, serializer);
-        <bool>::sse_encode(self.auto_contrast, serializer);
-        <f32>::sse_encode(self.edge_weight, serializer);
-        <u8>::sse_encode(self.dbs_passes, serializer);
-        <u16>::sse_encode(self.matte_px, serializer);
-    }
-}
-
-impl SseEncode for crate::lab::DitherLabRenderRequest {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
-        <u64>::sse_encode(self.generation, serializer);
-        <u16>::sse_encode(self.width, serializer);
-        <u16>::sse_encode(self.height, serializer);
-        <u8>::sse_encode(self.color_scheme_wire, serializer);
-        <Option<String>>::sse_encode(self.palette_name, serializer);
-        <String>::sse_encode(self.method_id, serializer);
-        <crate::lab::DitherLabParams>::sse_encode(self.params, serializer);
-        <u16>::sse_encode(self.rotation_deg, serializer);
-        <String>::sse_encode(self.fit_mode, serializer);
-        <Option<u64>>::sse_encode(self.source_handle, serializer);
-        <Vec<u8>>::sse_encode(self.encoded_bytes, serializer);
-        <Vec<u8>>::sse_encode(self.rgba, serializer);
-    }
-}
-
-impl SseEncode for crate::lab::DitherLabRenderResponse {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
-        <u64>::sse_encode(self.generation, serializer);
-        <u16>::sse_encode(self.width, serializer);
-        <u16>::sse_encode(self.height, serializer);
-        <u8>::sse_encode(self.color_scheme_wire, serializer);
-        <String>::sse_encode(self.method_id, serializer);
-        <String>::sse_encode(self.palette_id, serializer);
-        <bool>::sse_encode(self.palette_measured, serializer);
-        <Vec<u8>>::sse_encode(self.preview_rgba, serializer);
-        <Option<Vec<u8>>>::sse_encode(self.source_rgba, serializer);
-        <Option<u64>>::sse_encode(self.source_handle, serializer);
-        <u32>::sse_encode(self.elapsed_ms, serializer);
-        <String>::sse_encode(self.notes, serializer);
-        <String>::sse_encode(self.fingerprint_hex, serializer);
-    }
-}
-
 impl SseEncode for crate::api::EncodedPreviewRequest {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -6367,6 +6020,8 @@ impl SseEncode for crate::api::EncodedPreviewRequest {
         <Vec<u8>>::sse_encode(self.bytes, serializer);
         <u8>::sse_encode(self.color_scheme_wire, serializer);
         <Option<String>>::sse_encode(self.palette_name, serializer);
+        <Option<String>>::sse_encode(self.device_key, serializer);
+        <Option<u8>>::sse_encode(self.drive_mode, serializer);
         <String>::sse_encode(self.algorithm, serializer);
         <u16>::sse_encode(self.rotation_deg, serializer);
         <String>::sse_encode(self.fit_mode, serializer);
@@ -6383,6 +6038,7 @@ impl SseEncode for crate::api::EncodedPreviewRequest {
         <Option<u16>>::sse_encode(self.matte_px, serializer);
         <Option<bool>>::sse_encode(self.refine_dithering, serializer);
         <Option<u32>>::sse_encode(self.dbs_max_passes, serializer);
+        <Option<u64>>::sse_encode(self.target_surface_id, serializer);
     }
 }
 
@@ -6545,8 +6201,6 @@ impl SseEncode for crate::lan::LanUploadRequest {
         <String>::sse_encode(self.algorithm, serializer);
         <String>::sse_encode(self.refresh_mode, serializer);
         <bool>::sse_encode(self.use_udp, serializer);
-        <Option<String>>::sse_encode(self.lab_method, serializer);
-        <Option<crate::lab::DitherLabParams>>::sse_encode(self.lab_params, serializer);
     }
 }
 
@@ -6623,16 +6277,6 @@ impl SseEncode for Vec<crate::ble::DisplayDriveMode> {
         <i32>::sse_encode(self.len() as _, serializer);
         for item in self {
             <crate::ble::DisplayDriveMode>::sse_encode(item, serializer);
-        }
-    }
-}
-
-impl SseEncode for Vec<crate::lab::DitherLabMethodInfo> {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
-        <i32>::sse_encode(self.len() as _, serializer);
-        for item in self {
-            <crate::lab::DitherLabMethodInfo>::sse_encode(item, serializer);
         }
     }
 }
@@ -6753,16 +6397,6 @@ impl SseEncode for Option<crate::ble::DiscoveredDisplay> {
         <bool>::sse_encode(self.is_some(), serializer);
         if let Some(value) = self {
             <crate::ble::DiscoveredDisplay>::sse_encode(value, serializer);
-        }
-    }
-}
-
-impl SseEncode for Option<crate::lab::DitherLabParams> {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
-        <bool>::sse_encode(self.is_some(), serializer);
-        if let Some(value) = self {
-            <crate::lab::DitherLabParams>::sse_encode(value, serializer);
         }
     }
 }
@@ -6896,6 +6530,8 @@ impl SseEncode for crate::api::PreviewRequest {
         <Vec<u8>>::sse_encode(self.rgba, serializer);
         <u8>::sse_encode(self.color_scheme_wire, serializer);
         <Option<String>>::sse_encode(self.palette_name, serializer);
+        <Option<String>>::sse_encode(self.device_key, serializer);
+        <Option<u8>>::sse_encode(self.drive_mode, serializer);
         <String>::sse_encode(self.algorithm, serializer);
         <f64>::sse_encode(self.contrast, serializer);
         <f64>::sse_encode(self.exposure, serializer);
@@ -6911,6 +6547,7 @@ impl SseEncode for crate::api::PreviewRequest {
         <Option<bool>>::sse_encode(self.refine_dithering, serializer);
         <Option<u32>>::sse_encode(self.dbs_max_passes, serializer);
         <Option<u64>>::sse_encode(self.source_handle, serializer);
+        <Option<u64>>::sse_encode(self.target_surface_id, serializer);
     }
 }
 
@@ -6989,6 +6626,8 @@ impl SseEncode for crate::api::SmartCropEncodedPreviewRequest {
         <u16>::sse_encode(self.target_height, serializer);
         <u8>::sse_encode(self.color_scheme_wire, serializer);
         <Option<String>>::sse_encode(self.palette_name, serializer);
+        <Option<String>>::sse_encode(self.device_key, serializer);
+        <Option<u8>>::sse_encode(self.drive_mode, serializer);
         <String>::sse_encode(self.algorithm, serializer);
         <u16>::sse_encode(self.device_rotation_deg, serializer);
         <f64>::sse_encode(self.user_rotation_deg, serializer);
@@ -7011,6 +6650,7 @@ impl SseEncode for crate::api::SmartCropEncodedPreviewRequest {
         <Option<u16>>::sse_encode(self.matte_px, serializer);
         <Option<bool>>::sse_encode(self.refine_dithering, serializer);
         <Option<u32>>::sse_encode(self.dbs_max_passes, serializer);
+        <Option<u64>>::sse_encode(self.target_surface_id, serializer);
     }
 }
 

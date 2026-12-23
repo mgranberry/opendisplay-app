@@ -1,7 +1,7 @@
 import 'package:flutter/foundation.dart';
 
 import '../rust/api.dart' as frb;
-import '../rust/lab.dart' as frb_lab;
+import '../rust/ble.dart' as frb_ble;
 import '../widgets/display_badges.dart';
 
 /// Descriptor for a selectable target panel in the unified Photo Editor.
@@ -15,6 +15,7 @@ class EditorPanelTarget {
     required this.colorSchemeWire,
     this.deviceKey,
     this.connected = false,
+    this.driveModes = const [],
   });
 
   final String id;
@@ -24,6 +25,7 @@ class EditorPanelTarget {
   final int colorSchemeWire;
   final String? deviceKey;
   final bool connected;
+  final List<frb_ble.DisplayDriveMode> driveModes;
 
   bool get isMonochrome =>
       colorSchemeWire == 0 || colorSchemeWire == 5 || colorSchemeWire == 6;
@@ -58,17 +60,12 @@ const List<StandardDitherMethod> kStandardDitherMethods = [
 ];
 
 typedef ListTonePresetsFn = Future<List<frb.StudioTonePresetInfo>> Function();
-typedef ListLabMethodsFn = Future<List<frb_lab.DitherLabMethodInfo>> Function();
 typedef RenderEncodedFn =
     Future<frb.PreviewResponse> Function(frb.EncodedPreviewRequest req);
 typedef RenderRgbaFn =
     Future<frb.PreviewResponse> Function(frb.PreviewRequest req);
 typedef RenderSmartCropEncodedFn =
     Future<frb.PreviewResponse> Function(frb.SmartCropEncodedPreviewRequest req);
-typedef RenderLabFn =
-    Future<frb_lab.DitherLabRenderResponse> Function(
-      frb_lab.DitherLabRenderRequest req,
-    );
 
 typedef OnEditorSendCompleted =
     Future<void> Function({

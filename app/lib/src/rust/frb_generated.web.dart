@@ -14,7 +14,6 @@ import 'dart:convert';
 
 import 'fleet.dart';
 import 'frb_generated.dart';
-import 'lab.dart';
 import 'lan.dart';
 import 'lease.dart';
 
@@ -103,14 +102,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   DiscoveredDisplay dco_decode_box_autoadd_discovered_display(dynamic raw);
-
-  @protected
-  DitherLabParams dco_decode_box_autoadd_dither_lab_params(dynamic raw);
-
-  @protected
-  DitherLabRenderRequest dco_decode_box_autoadd_dither_lab_render_request(
-    dynamic raw,
-  );
 
   @protected
   EncodedPreviewRequest dco_decode_box_autoadd_encoded_preview_request(
@@ -204,18 +195,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   DisplayDriveMode dco_decode_display_drive_mode(dynamic raw);
 
   @protected
-  DitherLabMethodInfo dco_decode_dither_lab_method_info(dynamic raw);
-
-  @protected
-  DitherLabParams dco_decode_dither_lab_params(dynamic raw);
-
-  @protected
-  DitherLabRenderRequest dco_decode_dither_lab_render_request(dynamic raw);
-
-  @protected
-  DitherLabRenderResponse dco_decode_dither_lab_render_response(dynamic raw);
-
-  @protected
   EncodedPreviewRequest dco_decode_encoded_preview_request(dynamic raw);
 
   @protected
@@ -281,9 +260,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<DisplayDriveMode> dco_decode_list_display_drive_mode(dynamic raw);
 
   @protected
-  List<DitherLabMethodInfo> dco_decode_list_dither_lab_method_info(dynamic raw);
-
-  @protected
   List<FleetDeviceAliasInfo> dco_decode_list_fleet_device_alias_info(
     dynamic raw,
   );
@@ -327,9 +303,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   DiscoveredDisplay? dco_decode_opt_box_autoadd_discovered_display(dynamic raw);
-
-  @protected
-  DitherLabParams? dco_decode_opt_box_autoadd_dither_lab_params(dynamic raw);
 
   @protected
   double? dco_decode_opt_box_autoadd_f_64(dynamic raw);
@@ -538,16 +511,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
-  DitherLabParams sse_decode_box_autoadd_dither_lab_params(
-    SseDeserializer deserializer,
-  );
-
-  @protected
-  DitherLabRenderRequest sse_decode_box_autoadd_dither_lab_render_request(
-    SseDeserializer deserializer,
-  );
-
-  @protected
   EncodedPreviewRequest sse_decode_box_autoadd_encoded_preview_request(
     SseDeserializer deserializer,
   );
@@ -655,24 +618,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   DisplayDriveMode sse_decode_display_drive_mode(SseDeserializer deserializer);
 
   @protected
-  DitherLabMethodInfo sse_decode_dither_lab_method_info(
-    SseDeserializer deserializer,
-  );
-
-  @protected
-  DitherLabParams sse_decode_dither_lab_params(SseDeserializer deserializer);
-
-  @protected
-  DitherLabRenderRequest sse_decode_dither_lab_render_request(
-    SseDeserializer deserializer,
-  );
-
-  @protected
-  DitherLabRenderResponse sse_decode_dither_lab_render_response(
-    SseDeserializer deserializer,
-  );
-
-  @protected
   EncodedPreviewRequest sse_decode_encoded_preview_request(
     SseDeserializer deserializer,
   );
@@ -760,11 +705,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
-  List<DitherLabMethodInfo> sse_decode_list_dither_lab_method_info(
-    SseDeserializer deserializer,
-  );
-
-  @protected
   List<FleetDeviceAliasInfo> sse_decode_list_fleet_device_alias_info(
     SseDeserializer deserializer,
   );
@@ -816,11 +756,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   DiscoveredDisplay? sse_decode_opt_box_autoadd_discovered_display(
-    SseDeserializer deserializer,
-  );
-
-  @protected
-  DitherLabParams? sse_decode_opt_box_autoadd_dither_lab_params(
     SseDeserializer deserializer,
   );
 
@@ -1078,18 +1013,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
-  void sse_encode_box_autoadd_dither_lab_params(
-    DitherLabParams self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_box_autoadd_dither_lab_render_request(
-    DitherLabRenderRequest self,
-    SseSerializer serializer,
-  );
-
-  @protected
   void sse_encode_box_autoadd_encoded_preview_request(
     EncodedPreviewRequest self,
     SseSerializer serializer,
@@ -1219,30 +1142,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
-  void sse_encode_dither_lab_method_info(
-    DitherLabMethodInfo self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_dither_lab_params(
-    DitherLabParams self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_dither_lab_render_request(
-    DitherLabRenderRequest self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_dither_lab_render_response(
-    DitherLabRenderResponse self,
-    SseSerializer serializer,
-  );
-
-  @protected
   void sse_encode_encoded_preview_request(
     EncodedPreviewRequest self,
     SseSerializer serializer,
@@ -1354,12 +1253,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
-  void sse_encode_list_dither_lab_method_info(
-    List<DitherLabMethodInfo> self,
-    SseSerializer serializer,
-  );
-
-  @protected
   void sse_encode_list_fleet_device_alias_info(
     List<FleetDeviceAliasInfo> self,
     SseSerializer serializer,
@@ -1425,12 +1318,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_opt_box_autoadd_discovered_display(
     DiscoveredDisplay? self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_opt_box_autoadd_dither_lab_params(
-    DitherLabParams? self,
     SseSerializer serializer,
   );
 

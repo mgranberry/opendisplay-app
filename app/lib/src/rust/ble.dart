@@ -4,7 +4,6 @@
 // ignore_for_file: invalid_use_of_internal_member, unused_import, unnecessary_import
 
 import 'frb_generated.dart';
-import 'lab.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
@@ -145,8 +144,6 @@ class BleUploadSessionRequest {
   final int? mattePx;
   final String algorithm;
   final String refreshMode;
-  final String? labMethod;
-  final DitherLabParams? labParams;
 
   const BleUploadSessionRequest({
     required this.jobId,
@@ -174,8 +171,6 @@ class BleUploadSessionRequest {
     this.mattePx,
     required this.algorithm,
     required this.refreshMode,
-    this.labMethod,
-    this.labParams,
   });
 
   @override
@@ -204,9 +199,7 @@ class BleUploadSessionRequest {
       sharpen.hashCode ^
       mattePx.hashCode ^
       algorithm.hashCode ^
-      refreshMode.hashCode ^
-      labMethod.hashCode ^
-      labParams.hashCode;
+      refreshMode.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -237,9 +230,7 @@ class BleUploadSessionRequest {
           sharpen == other.sharpen &&
           mattePx == other.mattePx &&
           algorithm == other.algorithm &&
-          refreshMode == other.refreshMode &&
-          labMethod == other.labMethod &&
-          labParams == other.labParams;
+          refreshMode == other.refreshMode;
 }
 
 class DiscoveredDisplay {

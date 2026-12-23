@@ -70,5 +70,5 @@ flowchart TD
 
 ### Known Gaps & Follow-Ups
 - **Feature-gated decode tests**: `decode` is not in `default` features in [Cargo.toml](Cargo.toml#L8-L10), so `cargo test -p od-photo` without `--features decode` does not run the decode/EXIF/OOM tests.
-- **Single-pass calibration scope**: `DisplayPalette::from_calibration` maps single-pass `ColorScheme` panel codes only; multi-pass `BWRY16` / 3-bit multi-pass palettes handled by `od_imaging::ColorProfile` are not currently modeled in `od-photo`.
+- **Multi-pass calibration**: `DisplayPalette::from_multipass_calibration` models arbitrary `2..=256`-entry multi-pass `0xB0` palettes (such as 3-pass Spectra 6 `colour24` and `BWRY16`), with per-pass wire packing delegated to `od_imaging::ScanlinePacker::new_raw` / `unpack_pass_code`.
 - **No Kani proofs**: Host-only floating-point adapter over third-party `epaper-dithering-core`; correctness is verified via unit/golden-matrix tests rather than symbolic proofs.

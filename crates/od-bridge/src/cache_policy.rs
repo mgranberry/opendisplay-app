@@ -59,7 +59,6 @@ pub struct ImageSettingsKey {
     pub refresh_mode: u8,
     pub source_len: u64,
     pub source_hash: u64,
-    pub lab_hash: u64,
 }
 
 /// Complete compatibility key for a prepared upload frame.
@@ -405,7 +404,6 @@ mod kani_proofs {
             refresh_mode: kani::any(),
             source_len: kani::any(),
             source_hash: kani::any(),
-            lab_hash: kani::any(),
         }
     }
 

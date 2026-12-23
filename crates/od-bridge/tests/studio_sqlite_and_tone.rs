@@ -229,6 +229,8 @@ fn preview_and_upload_match_byte_for_byte_with_new_tone_controls_and_presets() {
         rgba: rgba.clone(),
         color_scheme_wire: ColorScheme::Mono1Bpp as u8,
         palette_name: None,
+        device_key: None,
+        drive_mode: None,
         algorithm: "atkinson".to_owned(),
         contrast: crisp.contrast,
         exposure: crisp.exposure,
@@ -244,6 +246,7 @@ fn preview_and_upload_match_byte_for_byte_with_new_tone_controls_and_presets() {
         refine_dithering: None,
         dbs_max_passes: None,
         source_handle: None,
+        target_surface_id: None,
     })
     .expect("preview render");
 
@@ -275,8 +278,6 @@ fn preview_and_upload_match_byte_for_byte_with_new_tone_controls_and_presets() {
         matte_px: Some(2),
         algorithm: "atkinson".to_owned(),
         refresh_mode: "full".to_owned(),
-        lab_method: None,
-        lab_params: None,
     });
     assert!(
         !prepared.expect("ble_prepare_upload_frame"),
@@ -295,6 +296,8 @@ fn preview_and_upload_match_byte_for_byte_with_new_tone_controls_and_presets() {
         rgba,
         color_scheme_wire: ColorScheme::Mono1Bpp as u8,
         palette_name: None,
+        device_key: None,
+        drive_mode: None,
         algorithm: "atkinson".to_owned(),
         contrast: 1.0,
         exposure: 1.0,
@@ -310,6 +313,7 @@ fn preview_and_upload_match_byte_for_byte_with_new_tone_controls_and_presets() {
         refine_dithering: None,
         dbs_max_passes: None,
         source_handle: None,
+        target_surface_id: None,
     })
     .expect("baseline render");
     assert_ne!(preview.fingerprint_hex, baseline.fingerprint_hex);

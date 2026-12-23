@@ -1099,6 +1099,7 @@ fn run_upload(args: &[String]) -> u8 {
                     before_frame.as_ref(),
                     seed_frame.as_ref(),
                     None,
+                    None,
                 )
                 .await
             })
@@ -1213,7 +1214,7 @@ fn run_upload(args: &[String]) -> u8 {
                         return EXIT_RUNTIME;
                     }
                 };
-                let (frame, resolved_drive_mode) =
+                let (frame, resolved_drive_mode, multipass) =
                     match resolve_upload_frame(fixture_name, named_frame, &snap, &opts) {
                         Ok(f) => f,
                         Err(msg) => {
@@ -1251,6 +1252,7 @@ fn run_upload(args: &[String]) -> u8 {
                         before_frame.as_ref(),
                         seed_frame.as_ref(),
                         resolved_drive_mode,
+                        multipass.as_ref(),
                     )
                     .await
                 });
@@ -1286,7 +1288,7 @@ fn run_upload(args: &[String]) -> u8 {
                     return EXIT_RUNTIME;
                 }
             };
-            let (frame, resolved_drive_mode) =
+            let (frame, resolved_drive_mode, multipass) =
                 match resolve_upload_frame(fixture_name, named_frame, &snap, &opts) {
                     Ok(f) => f,
                     Err(msg) => {
@@ -1324,6 +1326,7 @@ fn run_upload(args: &[String]) -> u8 {
                     before_frame.as_ref(),
                     seed_frame.as_ref(),
                     resolved_drive_mode,
+                    multipass.as_ref(),
                 )
                 .await
             })
@@ -1352,6 +1355,7 @@ async fn run_upload_session(
     before_frame: Option<&IndexedFrame>,
     seed_frame: Option<&IndexedFrame>,
     drive_mode: Option<u8>,
+    multipass: Option<&od_host::update::MultipassEncoding>,
 ) -> u8 {
     let mut seed_run_id = None;
     if let (Some(seed_name), Some(sf)) = (opts.seed.as_deref(), seed_frame) {
@@ -1411,6 +1415,7 @@ async fn run_upload_session(
         before_frame,
         &opts.regions,
         update_opts,
+        multipass,
     )
     .await;
 
@@ -1447,6 +1452,7 @@ async fn execute_single_update(
     before_frame: Option<&IndexedFrame>,
     regions: &[PartialRect],
     update_opts: UpdateOptions,
+    multipass: Option<&od_host::update::MultipassEncoding>,
 ) -> (usize, Result<UpdateOutcome, UpdateError>) {
     if let Some(before) = before_frame {
         match Diff::between(before, frame) {
@@ -1484,6 +1490,16 @@ async fn execute_single_update(
             }
             Err(err) => (0, Err(err)),
         }
+    } else if let Some(encoding) = multipass {
+        let mp = od_host::update::MultipassFrame {
+            frame: frame.clone(),
+            encoding: encoding.clone(),
+        };
+        let raw = mp.pack_full().unwrap_or_default().len();
+        (
+            raw,
+            display.update_with_options(kind, mp, update_opts).await,
+        )
     } else {
         let raw = frame.pack_full().unwrap_or_default().len();
         (
@@ -2029,19 +2045,32 @@ fn resolve_upload_frame(
     named_frame: Option<IndexedFrame>,
     snap: &DeviceSnapshot,
     opts: &UploadArgs,
-) -> Result<(IndexedFrame, Option<u8>), String> {
+) -> Result<
+    (
+        IndexedFrame,
+        Option<u8>,
+        Option<od_host::update::MultipassEncoding>,
+    ),
+    String,
+> {
     let resolved_drive = match opts.drive_mode.as_deref() {
         Some(spec) => Some(resolve_drive_mode(spec, &snap.drive_modes)?),
         None => None,
     };
+    let multipass = resolved_drive
+        .and_then(|(idx, _)| od_host::update::MultipassEncoding::from_snapshot(snap, idx))
+        .map(|(_, enc)| enc);
     if let Some(f) = named_frame {
-        return Ok((f, resolved_drive.map(|(idx, _)| idx)));
+        return Ok((f, resolved_drive.map(|(idx, _)| idx), multipass));
     }
     let (w, h) = snap.panel.ok_or_else(|| {
         "device did not report panel dimensions in ReadIdent/ReadConfig".to_string()
     })?;
     let scheme = resolved_drive
-        .and_then(|(_, cs)| ColorScheme::from_display_config(cs))
+        .and_then(|(idx, _)| {
+            od_host::update::MultipassEncoding::from_snapshot(snap, idx).map(|(s, _)| s)
+        })
+        .or_else(|| resolved_drive.and_then(|(_, cs)| ColorScheme::from_display_config(cs)))
         .or_else(|| {
             snap.drive_capabilities
                 .and_then(|d| ColorScheme::from_display_config(d.color_scheme()))
@@ -2056,7 +2085,7 @@ fn resolve_upload_frame(
     } else {
         build_image_file_frame(fixture_name, w, h, scheme, opts)?
     };
-    Ok((frame, resolved_drive.map(|(idx, _)| idx)))
+    Ok((frame, resolved_drive.map(|(idx, _)| idx), multipass))
 }
 
 #[cfg(feature = "photo-decode")]
@@ -2497,7 +2526,7 @@ fn run_upload_ble(
             return EXIT_RUNTIME;
         }
     };
-    let (frame, resolved_drive_mode) =
+    let (frame, resolved_drive_mode, multipass) =
         match resolve_upload_frame(fixture_name, named_frame, &snap, opts) {
             Ok(f) => f,
             Err(msg) => {
@@ -2538,6 +2567,7 @@ fn run_upload_ble(
             before_frame,
             seed_frame,
             resolved_drive_mode,
+            multipass.as_ref(),
         )
         .await
     });

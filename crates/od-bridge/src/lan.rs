@@ -107,8 +107,6 @@ pub struct LanUploadRequest {
     pub algorithm: String,
     pub refresh_mode: String,
     pub use_udp: bool,
-    pub lab_method: Option<String>,
-    pub lab_params: Option<crate::lab::DitherLabParams>,
 }
 
 #[derive(Clone)]
@@ -632,8 +630,6 @@ pub fn lan_run_upload_session(
             matte_px: req.matte_px,
             algorithm: req.algorithm.clone(),
             refresh_mode: req.refresh_mode.clone(),
-            lab_method: req.lab_method.clone(),
-            lab_params: req.lab_params.clone(),
         },
     };
     let prepared = prepare_upload_request(
@@ -765,17 +761,34 @@ pub fn lan_run_upload_session(
                     drive_mode,
                     establish_baseline,
                 } => {
-                    display
-                        .update_with_options(
-                            kind,
-                            frame,
-                            UpdateOptions {
-                                drive_mode,
-                                establish_baseline,
-                                ..UpdateOptions::default()
-                            },
-                        )
-                        .await
+                    if let Some(encoding) = send_req.prepared().multipass().cloned() {
+                        display
+                            .update_with_options(
+                                kind,
+                                od_host::update::MultipassFrame {
+                                    frame: frame.clone(),
+                                    encoding,
+                                },
+                                UpdateOptions {
+                                    drive_mode,
+                                    establish_baseline,
+                                    ..UpdateOptions::default()
+                                },
+                            )
+                            .await
+                    } else {
+                        display
+                            .update_with_options(
+                                kind,
+                                frame,
+                                UpdateOptions {
+                                    drive_mode,
+                                    establish_baseline,
+                                    ..UpdateOptions::default()
+                                },
+                            )
+                            .await
+                    }
                 }
             }
         },
@@ -1087,8 +1100,6 @@ mod tests {
                 algorithm: "burkes".to_owned(),
                 refresh_mode: "full".to_owned(),
                 use_udp: false,
-                lab_method: None,
-                lab_params: None,
             },
             cancel,
         )
@@ -1424,8 +1435,6 @@ mod tests {
                 algorithm: "burkes".to_owned(),
                 refresh_mode: "full".to_owned(),
                 use_udp: false,
-                lab_method: None,
-                lab_params: None,
             },
             Arc::new(AtomicBool::new(false)),
         )
@@ -1483,8 +1492,6 @@ mod tests {
                 algorithm: "burkes".to_owned(),
                 refresh_mode: "full".to_owned(),
                 use_udp: false,
-                lab_method: None,
-                lab_params: None,
             },
             Arc::new(AtomicBool::new(false)),
         )
@@ -1547,8 +1554,6 @@ mod tests {
                 algorithm: "burkes".to_owned(),
                 refresh_mode: "full".to_owned(),
                 use_udp: false,
-                lab_method: None,
-                lab_params: None,
             },
             cancel,
         )

@@ -169,8 +169,6 @@ pub struct BleUploadSessionRequest {
     pub matte_px: Option<u16>,
     pub algorithm: String,
     pub refresh_mode: String,
-    pub lab_method: Option<String>,
-    pub lab_params: Option<crate::lab::DitherLabParams>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -413,8 +411,6 @@ pub fn ble_prepare_upload_frame(req: BleUploadSessionRequest) -> Result<bool, St
             matte_px: req.matte_px,
             algorithm: req.algorithm,
             refresh_mode: req.refresh_mode,
-            lab_method: req.lab_method,
-            lab_params: req.lab_params,
         },
     })
 }
@@ -1005,8 +1001,6 @@ impl BleLinkHandle {
                     sharpen: req.sharpen,
                     matte_px: req.matte_px,
                     algorithm: req.algorithm.clone(),
-                    lab_method: req.lab_method.clone(),
-                    lab_params: req.lab_params.clone(),
                 },
             )
         });
@@ -1085,8 +1079,6 @@ impl BleLinkHandle {
                 matte_px: req.matte_px,
                 algorithm: req.algorithm.clone(),
                 refresh_mode: req.refresh_mode.clone(),
-                lab_method: req.lab_method.clone(),
-                lab_params: req.lab_params.clone(),
             },
         };
         let req_ref = &req;
@@ -1136,8 +1128,6 @@ impl BleLinkHandle {
                                 sharpen: req_ref.sharpen,
                                 matte_px: req_ref.matte_px,
                                 algorithm: req_ref.algorithm.clone(),
-                                lab_method: req_ref.lab_method.clone(),
-                                lab_params: req_ref.lab_params.clone(),
                             },
                         )
                         .wait()
@@ -1247,17 +1237,34 @@ impl BleLinkHandle {
                         drive_mode,
                         establish_baseline,
                     } => {
-                        let job = display
-                            .submit(
-                                kind,
-                                frame,
-                                UpdateOptions {
-                                    drive_mode,
-                                    establish_baseline,
-                                    ..UpdateOptions::default()
-                                },
-                            )
-                            .await?;
+                        let job = if let Some(encoding) = send_req.prepared().multipass().cloned() {
+                            display
+                                .submit(
+                                    kind,
+                                    od_host::update::MultipassFrame {
+                                        frame: frame.clone(),
+                                        encoding,
+                                    },
+                                    UpdateOptions {
+                                        drive_mode,
+                                        establish_baseline,
+                                        ..UpdateOptions::default()
+                                    },
+                                )
+                                .await?
+                        } else {
+                            display
+                                .submit(
+                                    kind,
+                                    frame,
+                                    UpdateOptions {
+                                        drive_mode,
+                                        establish_baseline,
+                                        ..UpdateOptions::default()
+                                    },
+                                )
+                                .await?
+                        };
                         await_ble_upload_job(self, &display, job, &cancel_flag).await
                     }
                 }
@@ -1888,8 +1895,47 @@ struct DitherInput {
     sharpen: Option<f64>,
     matte_px: Option<u16>,
     algorithm: String,
-    lab_method: Option<String>,
-    lab_params: Option<crate::lab::DitherLabParams>,
+}
+
+/// Resolve validated multi-pass `(frame_scheme, MultipassEncoding)` via `od-host` SSOT.
+pub(crate) fn resolve_multipass_encoding(
+    snap: &od_host::coordinator::types::DeviceSnapshot,
+    mode_idx: u8,
+) -> Option<(ColorScheme, od_host::update::MultipassEncoding)> {
+    od_host::update::MultipassEncoding::from_snapshot(snap, mode_idx)
+}
+
+pub(crate) fn resolve_device_palette_for_mode(
+    device_key: &str,
+    snap_opt: Option<&od_host::coordinator::types::DeviceSnapshot>,
+    scheme: ColorScheme,
+    drive_mode: Option<u8>,
+) -> Result<DisplayPalette, String> {
+    if let (Some(snap), Some(mode_idx)) = (snap_opt, drive_mode) {
+        if resolve_multipass_encoding(snap, mode_idx).is_some() {
+            if let Some(cal) = snap.calibrations.iter().find(|c| c.mode_index == mode_idx) {
+                let entries: Vec<CalibrationEntry> = cal
+                    .entries
+                    .iter()
+                    .map(|e| CalibrationEntry {
+                        code: e.code,
+                        l_x100: e.lab_x100[0],
+                        a_x100: e.lab_x100[1],
+                        b_x100: e.lab_x100[2],
+                    })
+                    .collect();
+                return DisplayPalette::from_multipass_calibration(
+                    format!("device-0xb0:{device_key}:mode{mode_idx}"),
+                    scheme,
+                    cal.measured,
+                    &entries,
+                )
+                .map_err(|e| e.to_string());
+            }
+        }
+    }
+    let calibrations = snap_opt.map(|s| s.calibrations.as_slice()).unwrap_or(&[]);
+    resolve_device_palette(device_key, scheme, drive_mode, calibrations)
 }
 
 pub(crate) fn resolve_device_palette(
@@ -1955,8 +2001,6 @@ fn dither_upload_input(
         matte_px: input.matte_px,
         algorithm: input.algorithm.clone(),
         refresh_mode: "full".to_owned(),
-        lab_method: input.lab_method.clone(),
-        lab_params: input.lab_params.clone(),
     };
     crate::prepare::dither_upload_source(panel_w, panel_h, scheme, palette, &source, &settings)
 }
@@ -2305,10 +2349,14 @@ pub(crate) fn resolve_upload_scheme_and_mode(
                 .find(|m| m.mode_index == mode_idx)
                 .ok_or_else(|| format!("drive mode {mode_idx} not advertised by tag"))?;
             if mode.passes > 1 {
-                return Err(format!(
-                    "multi-pass drive mode '{}' ({} passes) is not yet supported",
-                    mode.name, mode.passes
-                ));
+                let (frame_scheme, _) =
+                    resolve_multipass_encoding(snap, mode_idx).ok_or_else(|| {
+                        format!(
+                            "multi-pass drive mode '{}' ({} passes) is missing a valid 0xB0 calibration",
+                            mode.name, mode.passes
+                        )
+                    })?;
+                return Ok((frame_scheme, Some(mode_idx)));
             }
             let mode_scheme =
                 ColorScheme::from_display_config(mode.color_scheme).ok_or_else(|| {
@@ -2369,7 +2417,9 @@ pub(crate) fn build_probed_tag_config(
             name: m.name.clone(),
             color_scheme_wire: m.color_scheme,
             passes: m.passes,
-            supported: m.passes == 1 && ColorScheme::from_display_config(m.color_scheme).is_some(),
+            supported: (m.passes == 1
+                && ColorScheme::from_display_config(m.color_scheme).is_some())
+                || resolve_multipass_encoding(snap, m.mode_index).is_some(),
         })
         .collect();
     let meta = snap.config_metadata.as_ref();
@@ -2802,8 +2852,6 @@ mod tests {
                 matte_px: None,
                 algorithm: "ordered".to_owned(),
                 refresh_mode: "full".to_owned(),
-                lab_method: None,
-                lab_params: None,
             },
             cancel,
         ))
@@ -2864,8 +2912,6 @@ mod tests {
             matte_px: None,
             algorithm: "ordered".to_owned(),
             refresh_mode: "full".to_owned(),
-            lab_method: None,
-            lab_params: None,
         };
 
         let t_a = std::thread::spawn(move || {
@@ -3133,8 +3179,6 @@ mod tests {
                 matte_px: None,
                 algorithm: "ordered".to_owned(),
                 refresh_mode: "full".to_owned(),
-                lab_method: None,
-                lab_params: None,
             },
             cancel,
         ))
@@ -3281,8 +3325,6 @@ mod tests {
             matte_px: None,
             algorithm: "ordered".to_owned(),
             refresh_mode: "full".to_owned(),
-            lab_method: None,
-            lab_params: None,
         };
         assert!(ble_prepare_upload_frame(req.clone()).unwrap());
 
@@ -3367,8 +3409,6 @@ mod tests {
             matte_px: None,
             algorithm: "ordered".to_owned(),
             refresh_mode: "full".to_owned(),
-            lab_method: None,
-            lab_params: None,
         };
         assert!(ble_prepare_upload_frame(req.clone()).unwrap());
         {
@@ -3404,8 +3444,6 @@ mod tests {
                 matte_px: None,
                 algorithm: "ordered".to_owned(),
                 refresh_mode: "full".to_owned(),
-                lab_method: None,
-                lab_params: None,
             },
         };
         let snap_b = make_snap(map_b);
@@ -3511,8 +3549,6 @@ mod tests {
                 matte_px: None,
                 algorithm: "ordered".to_owned(),
                 refresh_mode: "full".to_owned(),
-                lab_method: None,
-                lab_params: None,
             },
             cancel,
         ))

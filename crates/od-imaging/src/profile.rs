@@ -30,6 +30,70 @@ pub enum ColorProfileError {
     Layout(FrameLayoutError),
 }
 
+/// Validate and decode the per-pass bit width (`code_bits`) for a multi-pass
+/// `DisplayCalibration` (`0xB0`) record.
+///
+/// Single source of truth shared by [`ColorProfile::resolve`] and host-side
+/// multi-pass frame packers.
+pub fn multipass_code_bits(
+    wire_scheme: u8,
+    frame_scheme: ColorScheme,
+    passes: u8,
+    cal_flags: u8,
+) -> Result<u8, ColorProfileError> {
+    if passes <= 1 || passes > MAX_MODE_PASSES {
+        return Err(ColorProfileError::InvalidPassCount);
+    }
+    if cal_flags
+        & !(wire::OD_DRIVE_CAL_FLAG_MEASURED as u8
+            | wire::OD_DRIVE_CAL_FLAG_CODES_3BIT as u8
+            | wire::OD_DRIVE_CAL_FLAG_CODES_4BIT as u8
+            | wire::OD_DRIVE_CAL_FLAG_ABS_WHITE as u8)
+        != 0
+    {
+        return Err(ColorProfileError::InvalidCalibration);
+    }
+    let three_bit = cal_flags & wire::OD_DRIVE_CAL_FLAG_CODES_3BIT as u8 != 0;
+    let four_bit = cal_flags & wire::OD_DRIVE_CAL_FLAG_CODES_4BIT as u8 != 0;
+    if three_bit && four_bit {
+        return Err(ColorProfileError::InvalidCalibration);
+    }
+    let code_bits = if four_bit {
+        4
+    } else if three_bit {
+        3
+    } else {
+        2
+    };
+    let is_bwry16 =
+        wire::ColorScheme::from_wire(u32::from(wire_scheme)) == Some(wire::ColorScheme::Bwry16);
+    let valid_multipass = (is_bwry16 && frame_scheme == ColorScheme::Bwry2Bpp && code_bits == 2)
+        || (frame_scheme == ColorScheme::Spectra6Nibble && code_bits == 3);
+    if !valid_multipass || passes > 16 / code_bits {
+        return Err(ColorProfileError::InvalidCalibration);
+    }
+    Ok(code_bits)
+}
+
+/// Extract one pass's already-panel-mapped ink code from a packed `0xB0` entry.
+///
+/// Returns `None` when `pass >= passes`, `code_bits` is unsupported, or bit 15
+/// is set on a 3-bit packed code (reserved by the wire format).
+pub const fn unpack_pass_code(codes: u16, code_bits: u8, passes: u8, pass: u8) -> Option<u8> {
+    if pass >= passes || code_bits == 0 || code_bits > 8 {
+        return None;
+    }
+    if code_bits == 3 && codes & (1 << 15) != 0 {
+        return None;
+    }
+    let shift = (code_bits as u32) * (pass as u32);
+    if shift >= 16 {
+        return None;
+    }
+    let mask = (1u16 << code_bits) - 1;
+    Some(((codes >> shift) & mask) as u8)
+}
+
 /// A borrowed, resolved color profile for one configured display mode.
 ///
 /// The profile stores no palette copy. Calibration records remain borrowed from
@@ -193,21 +257,15 @@ impl<'a> ColorProfile<'a> {
                     }
                     None
                 } else {
-                    let code_bits = if four_bit {
+                    let code_bits = if mode.passes() > 1 {
+                        multipass_code_bits(wire_scheme, frame_scheme, mode.passes(), flags)?
+                    } else if four_bit {
                         4
                     } else if three_bit {
                         3
                     } else {
                         2
                     };
-                    if mode.passes() > 1 {
-                        let valid_multipass =
-                            (is_bwry16 && required_code_bits == Some(2) && code_bits == 2)
-                                || (frame_scheme == ColorScheme::Spectra6Nibble && code_bits == 3);
-                        if !valid_multipass || mode.passes() > 16 / code_bits {
-                            return Err(ColorProfileError::InvalidCalibration);
-                        }
-                    }
                     let absolute_white_lab_x100 = record.absolute_white_lab_x100();
                     if flags & wire::OD_DRIVE_CAL_FLAG_ABS_WHITE as u8 != 0
                         && absolute_white_lab_x100.is_none()
@@ -444,13 +502,8 @@ impl CalibrationPalette<'_> {
 
     /// Get this palette color's already panel-mapped code for one output pass.
     pub fn code_for_pass(self, index: u8, pass: u8) -> Option<u8> {
-        if pass >= self.passes {
-            return None;
-        }
         let entry = self.entry(index)?;
-        let shift = u32::from(self.code_bits) * u32::from(pass);
-        let mask = (1u16 << self.code_bits) - 1;
-        Some(((entry.codes >> shift) & mask) as u8)
+        unpack_pass_code(entry.codes, self.code_bits, self.passes, pass)
     }
 }
 

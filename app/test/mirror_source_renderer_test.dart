@@ -13,7 +13,6 @@ import 'package:opendisplay_studio/src/ble/remembered_device_store.dart';
 import 'package:opendisplay_studio/src/ble/universal_ble_adapter.dart';
 import 'package:opendisplay_studio/src/mock/studio_mocks.dart';
 import 'package:opendisplay_studio/src/rust/ble.dart' as frb_ble;
-import 'package:opendisplay_studio/src/rust/lab.dart' as frb_lab;
 import 'support/rust_mirror_store_test_helper.dart';
 
 class _InMemoryRulePersistence extends RustTestMirrorRulePersistence {}
@@ -55,8 +54,6 @@ class _RecordingBle extends BleBridgeController {
     double? sharpen,
     int? mattePx,
     String trigger = 'foreground',
-    String? labMethod,
-    frb_lab.DitherLabParams? labParams,
   }) async {
     refreshModes.add(refreshMode);
     return frb_ble.TransferSessionReport(

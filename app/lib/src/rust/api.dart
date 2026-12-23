@@ -6,7 +6,6 @@
 import 'ble.dart';
 import 'fleet.dart';
 import 'frb_generated.dart';
-import 'lab.dart';
 import 'lan.dart';
 import 'lease.dart';
 
@@ -15,7 +14,7 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'prefs.dart';
 import 'preview_store.dart';
 
-// These functions are ignored because they are not marked as `pub`: `cancel_state`, `cancelled_summary`, `execute_scripted_upload_inner`, `get`, `hex_encode`, `insert_preview_source`, `insert`, `is_cancelled`, `lookup_preview_source`, `new`, `next_job_counter`, `parse_aspect_preset`, `parse_device_rotation`, `preview_source_cache`, `register`, `resolve_preview_render_settings_with_tone`, `resolve_preview_render_settings`, `resolve_render_settings`, `rgb_to_rgba`, `rgba_to_rgb_over_bg`
+// These functions are ignored because they are not marked as `pub`: `cancel_state`, `cancelled_summary`, `execute_scripted_upload_inner`, `get`, `hex_encode`, `insert`, `is_cancelled`, `new`, `next_job_counter`, `parse_aspect_preset`, `parse_device_rotation`, `preview_source_cache`, `register`, `resolve_preview_render_settings_with_tone`, `resolve_preview_scheme_and_palette`, `resolve_render_settings`, `rgb_to_rgba`, `rgba_to_rgb_over_bg`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `CachedPreviewSource`, `JobGuard`, `PreviewSourceCache`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `drop`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`
 
@@ -170,8 +169,7 @@ Future<BigInt> registerPreviewSourceRgba({
   rgba: rgba,
 );
 
-/// Dither an RGBA8888 buffer in Rust (`od-photo`) and return both the preview RGBA
-/// and canonical pixel indices tagged with `req.generation` for stale-preview suppression.
+/// Renders an e-paper preview from raw `RGBA8888` bytes or a cached source handle.
 ///
 /// When `req.rgba` is empty and `req.source_handle` is provided, renders directly
 /// from the bounded 4-entry Rust preview source LRU cache without re-copying the
@@ -195,15 +193,6 @@ Stream<UploadProgressEvent> runScriptedUpload({
 Future<UploadSummary> runScriptedUploadOnce({
   required ScriptedUploadRequest req,
 }) => RustLib.instance.api.crateApiRunScriptedUploadOnce(req: req);
-
-/// List all experimental halftoning methods from `od-dither-lab` SSOT.
-List<DitherLabMethodInfo> ditherLabListMethods() =>
-    RustLib.instance.api.crateApiDitherLabListMethods();
-
-/// Render an experimental halftoning preview using `od-dither-lab`.
-Future<DitherLabRenderResponse> ditherLabRender({
-  required DitherLabRenderRequest req,
-}) => RustLib.instance.api.crateApiDitherLabRender(req: req);
 
 /// Start a new BLE scan generation in Rust (`OD-104`).
 BigInt bleScanStart() => RustLib.instance.api.crateApiBleScanStart();
@@ -673,6 +662,8 @@ class EncodedPreviewRequest {
   final Uint8List bytes;
   final int colorSchemeWire;
   final String? paletteName;
+  final String? deviceKey;
+  final int? driveMode;
   final String algorithm;
   final int rotationDeg;
   final String fitMode;
@@ -700,6 +691,10 @@ class EncodedPreviewRequest {
   /// Interactive loupe previews pass `Some(2)`; final uploads leave `None` (`10`).
   final int? dbsMaxPasses;
 
+  /// Optional Android `ANativeWindow` / `SurfaceProducer` texture ID for
+  /// zero-copy GPU preview writes.
+  final BigInt? targetSurfaceId;
+
   const EncodedPreviewRequest({
     required this.generation,
     required this.width,
@@ -707,6 +702,8 @@ class EncodedPreviewRequest {
     required this.bytes,
     required this.colorSchemeWire,
     this.paletteName,
+    this.deviceKey,
+    this.driveMode,
     required this.algorithm,
     required this.rotationDeg,
     required this.fitMode,
@@ -723,6 +720,7 @@ class EncodedPreviewRequest {
     this.mattePx,
     this.refineDithering,
     this.dbsMaxPasses,
+    this.targetSurfaceId,
   });
 
   @override
@@ -733,6 +731,8 @@ class EncodedPreviewRequest {
       bytes.hashCode ^
       colorSchemeWire.hashCode ^
       paletteName.hashCode ^
+      deviceKey.hashCode ^
+      driveMode.hashCode ^
       algorithm.hashCode ^
       rotationDeg.hashCode ^
       fitMode.hashCode ^
@@ -748,7 +748,8 @@ class EncodedPreviewRequest {
       sharpen.hashCode ^
       mattePx.hashCode ^
       refineDithering.hashCode ^
-      dbsMaxPasses.hashCode;
+      dbsMaxPasses.hashCode ^
+      targetSurfaceId.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -761,6 +762,8 @@ class EncodedPreviewRequest {
           bytes == other.bytes &&
           colorSchemeWire == other.colorSchemeWire &&
           paletteName == other.paletteName &&
+          deviceKey == other.deviceKey &&
+          driveMode == other.driveMode &&
           algorithm == other.algorithm &&
           rotationDeg == other.rotationDeg &&
           fitMode == other.fitMode &&
@@ -776,7 +779,8 @@ class EncodedPreviewRequest {
           sharpen == other.sharpen &&
           mattePx == other.mattePx &&
           refineDithering == other.refineDithering &&
-          dbsMaxPasses == other.dbsMaxPasses;
+          dbsMaxPasses == other.dbsMaxPasses &&
+          targetSurfaceId == other.targetSurfaceId;
 }
 
 /// Request to render a live e-paper preview from an RGBA8888 buffer decoded by Flutter.
@@ -788,6 +792,8 @@ class PreviewRequest {
   final Uint8List rgba;
   final int colorSchemeWire;
   final String? paletteName;
+  final String? deviceKey;
+  final int? driveMode;
   final String algorithm;
   final double contrast;
   final double exposure;
@@ -820,6 +826,11 @@ class PreviewRequest {
   /// without re-copying megabytes of pixels across FFI.
   final BigInt? sourceHandle;
 
+  /// Optional Android `ANativeWindow` / `SurfaceProducer` texture ID. When
+  /// set, Rust writes RGBA8888 directly into the locked GPU surface and
+  /// returns empty `preview_rgba`/`canonical_pixels` (zero FFI pixel copies).
+  final BigInt? targetSurfaceId;
+
   const PreviewRequest({
     required this.generation,
     required this.width,
@@ -827,6 +838,8 @@ class PreviewRequest {
     required this.rgba,
     required this.colorSchemeWire,
     this.paletteName,
+    this.deviceKey,
+    this.driveMode,
     required this.algorithm,
     required this.contrast,
     required this.exposure,
@@ -842,6 +855,7 @@ class PreviewRequest {
     this.refineDithering,
     this.dbsMaxPasses,
     this.sourceHandle,
+    this.targetSurfaceId,
   });
 
   @override
@@ -852,6 +866,8 @@ class PreviewRequest {
       rgba.hashCode ^
       colorSchemeWire.hashCode ^
       paletteName.hashCode ^
+      deviceKey.hashCode ^
+      driveMode.hashCode ^
       algorithm.hashCode ^
       contrast.hashCode ^
       exposure.hashCode ^
@@ -866,7 +882,8 @@ class PreviewRequest {
       mattePx.hashCode ^
       refineDithering.hashCode ^
       dbsMaxPasses.hashCode ^
-      sourceHandle.hashCode;
+      sourceHandle.hashCode ^
+      targetSurfaceId.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -879,6 +896,8 @@ class PreviewRequest {
           rgba == other.rgba &&
           colorSchemeWire == other.colorSchemeWire &&
           paletteName == other.paletteName &&
+          deviceKey == other.deviceKey &&
+          driveMode == other.driveMode &&
           algorithm == other.algorithm &&
           contrast == other.contrast &&
           exposure == other.exposure &&
@@ -893,7 +912,8 @@ class PreviewRequest {
           mattePx == other.mattePx &&
           refineDithering == other.refineDithering &&
           dbsMaxPasses == other.dbsMaxPasses &&
-          sourceHandle == other.sourceHandle;
+          sourceHandle == other.sourceHandle &&
+          targetSurfaceId == other.targetSurfaceId;
 }
 
 /// Preview and canonical pixel result returned by [`render_preview_rgba`] and
@@ -1021,6 +1041,8 @@ class SmartCropEncodedPreviewRequest {
   final int targetHeight;
   final int colorSchemeWire;
   final String? paletteName;
+  final String? deviceKey;
+  final int? driveMode;
   final String algorithm;
   final int deviceRotationDeg;
   final double userRotationDeg;
@@ -1043,6 +1065,7 @@ class SmartCropEncodedPreviewRequest {
   final int? mattePx;
   final bool? refineDithering;
   final int? dbsMaxPasses;
+  final BigInt? targetSurfaceId;
 
   const SmartCropEncodedPreviewRequest({
     required this.generation,
@@ -1051,6 +1074,8 @@ class SmartCropEncodedPreviewRequest {
     required this.targetHeight,
     required this.colorSchemeWire,
     this.paletteName,
+    this.deviceKey,
+    this.driveMode,
     required this.algorithm,
     required this.deviceRotationDeg,
     required this.userRotationDeg,
@@ -1073,6 +1098,7 @@ class SmartCropEncodedPreviewRequest {
     this.mattePx,
     this.refineDithering,
     this.dbsMaxPasses,
+    this.targetSurfaceId,
   });
 
   @override
@@ -1083,6 +1109,8 @@ class SmartCropEncodedPreviewRequest {
       targetHeight.hashCode ^
       colorSchemeWire.hashCode ^
       paletteName.hashCode ^
+      deviceKey.hashCode ^
+      driveMode.hashCode ^
       algorithm.hashCode ^
       deviceRotationDeg.hashCode ^
       userRotationDeg.hashCode ^
@@ -1104,7 +1132,8 @@ class SmartCropEncodedPreviewRequest {
       sharpen.hashCode ^
       mattePx.hashCode ^
       refineDithering.hashCode ^
-      dbsMaxPasses.hashCode;
+      dbsMaxPasses.hashCode ^
+      targetSurfaceId.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -1117,6 +1146,8 @@ class SmartCropEncodedPreviewRequest {
           targetHeight == other.targetHeight &&
           colorSchemeWire == other.colorSchemeWire &&
           paletteName == other.paletteName &&
+          deviceKey == other.deviceKey &&
+          driveMode == other.driveMode &&
           algorithm == other.algorithm &&
           deviceRotationDeg == other.deviceRotationDeg &&
           userRotationDeg == other.userRotationDeg &&
@@ -1138,7 +1169,8 @@ class SmartCropEncodedPreviewRequest {
           sharpen == other.sharpen &&
           mattePx == other.mattePx &&
           refineDithering == other.refineDithering &&
-          dbsMaxPasses == other.dbsMaxPasses;
+          dbsMaxPasses == other.dbsMaxPasses &&
+          targetSurfaceId == other.targetSurfaceId;
 }
 
 /// Request to apply EXIF orientation, device 90-deg rotation, flip H/V, and

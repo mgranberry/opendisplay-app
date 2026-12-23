@@ -1,87 +1,63 @@
 part of 'photo_editor_controller.dart';
 
 extension _PhotoEditorRenderAndSend on PhotoEditorController {
-  Future<void> _dispatchRender(BigInt requestGen) async {
+  Future<BigInt?> _ensurePreviewSurface(int width, int height) async {
+    if (!_surfaceClient.isSupported) return null;
+    final existing = _previewTextureId;
+    if (existing != null) {
+      if (_previewTextureWidth == width && _previewTextureHeight == height) {
+        return BigInt.from(existing);
+      }
+      final resized = await _surfaceClient.resize(
+        textureId: existing,
+        width: width,
+        height: height,
+      );
+      if (_disposed) return null;
+      if (resized) {
+        _previewTextureWidth = width;
+        _previewTextureHeight = height;
+        return BigInt.from(existing);
+      }
+      _previewTextureId = null;
+      _hasTextureFrame = false;
+      unawaited(_surfaceClient.dispose(existing));
+    }
+    final created = await _surfaceClient.create(width: width, height: height);
+    if (_disposed) {
+      if (created != null) unawaited(_surfaceClient.dispose(created));
+      return null;
+    }
+    if (created == null) return null;
+    _previewTextureId = created;
+    _previewTextureWidth = width;
+    _previewTextureHeight = height;
+    return BigInt.from(created);
+  }
+
+  Future<void> _dispatchRender(
+    BigInt requestGen, {
+    required bool refinePass,
+  }) async {
     if (_disposed || requestGen != _generation) return;
     final bytes = _encodedBytes;
     if (bytes == null || bytes.isEmpty) return;
 
     final panel = _selectedPanel;
+    final surfaceId = await _ensurePreviewSurface(panel.width, panel.height);
+    if (_disposed || requestGen != _generation) return;
     final currentKey = (panel.width, panel.height, _rotationDeg, _fitMode);
     final usableHandle =
         (_sourceHandle != null && _sourceHandleKey == currentKey)
         ? _sourceHandle
         : null;
-    final effectiveVibrance = panel.isMonochrome ? 0.0 : _vibrance;
+    final effectiveScheme = effectiveColorSchemeWire;
+    final effectiveVibrance = isEffectiveMonochrome ? 0.0 : _vibrance;
+    final useRefine = refinePass && _refineDithering && _dbsPasses > 0;
+    final dbsMaxPasses = useRefine ? _dbsPasses : 0;
     final sw = Stopwatch()..start();
 
     try {
-      if (isLabMethodSelected) {
-        final labParams = frb_lab.DitherLabParams(
-          gamma: _gamma,
-          vibrance: effectiveVibrance,
-          sharpen: _sharpen,
-          contrast: _contrast,
-          autoContrast: _autoContrast,
-          edgeWeight: 0.0,
-          dbsPasses: _refineDithering ? _dbsPasses : 0,
-          mattePx: _mattePx,
-        );
-        frb_lab.DitherLabRenderResponse res;
-        try {
-          res = await _renderLab(
-            frb_lab.DitherLabRenderRequest(
-              generation: requestGen,
-              width: panel.width,
-              height: panel.height,
-              colorSchemeWire: panel.colorSchemeWire,
-              paletteName: null,
-              methodId: _ditherMethodId,
-              params: labParams,
-              rotationDeg: _rotationDeg,
-              fitMode: _fitMode,
-              sourceHandle: usableHandle,
-              encodedBytes: usableHandle == null ? bytes : Uint8List(0),
-              rgba: Uint8List(0),
-            ),
-          );
-        } catch (_) {
-          if (usableHandle == null) rethrow;
-          _invalidateSourceHandle();
-          res = await _renderLab(
-            frb_lab.DitherLabRenderRequest(
-              generation: requestGen,
-              width: panel.width,
-              height: panel.height,
-              colorSchemeWire: panel.colorSchemeWire,
-              paletteName: null,
-              methodId: _ditherMethodId,
-              params: labParams,
-              rotationDeg: _rotationDeg,
-              fitMode: _fitMode,
-              sourceHandle: null,
-              encodedBytes: bytes,
-              rgba: Uint8List(0),
-            ),
-          );
-        }
-        if (_disposed || res.generation != _generation) return;
-        _acceptRenderOutput(
-          width: res.width,
-          height: res.height,
-          generation: res.generation,
-          previewRgba: res.previewRgba,
-          sourceRgba: res.sourceRgba,
-          sourceHandle: res.sourceHandle,
-          handleKey: currentKey,
-          elapsedMs: res.elapsedMs,
-          paletteId: res.paletteId,
-          paletteMeasured: res.paletteMeasured,
-          fingerprintHex: res.fingerprintHex,
-        );
-        return;
-      }
-
       frb.PreviewResponse res;
       if (hasCustomGeometry) {
         res = await _renderSmartCropEncoded(
@@ -90,8 +66,10 @@ extension _PhotoEditorRenderAndSend on PhotoEditorController {
             bytes: bytes,
             targetWidth: panel.width,
             targetHeight: panel.height,
-            colorSchemeWire: panel.colorSchemeWire,
+            colorSchemeWire: effectiveScheme,
             paletteName: null,
+            deviceKey: panel.deviceKey,
+            driveMode: _selectedDriveMode,
             algorithm: _ditherMethodId,
             deviceRotationDeg: _rotationDeg,
             userRotationDeg: _userRotationDeg,
@@ -112,8 +90,9 @@ extension _PhotoEditorRenderAndSend on PhotoEditorController {
             vibrance: effectiveVibrance,
             sharpen: _sharpen,
             mattePx: _mattePx,
-            refineDithering: _refineDithering,
-            dbsMaxPasses: _refineDithering ? _dbsPasses : 0,
+            refineDithering: useRefine,
+            dbsMaxPasses: dbsMaxPasses,
+            targetSurfaceId: surfaceId,
           ),
         );
       } else if (usableHandle != null) {
@@ -124,8 +103,10 @@ extension _PhotoEditorRenderAndSend on PhotoEditorController {
               width: panel.width,
               height: panel.height,
               rgba: Uint8List(0),
-              colorSchemeWire: panel.colorSchemeWire,
+              colorSchemeWire: effectiveScheme,
               paletteName: null,
+              deviceKey: panel.deviceKey,
+              driveMode: _selectedDriveMode,
               algorithm: _ditherMethodId,
               contrast: _contrast,
               exposure: _exposure,
@@ -138,9 +119,10 @@ extension _PhotoEditorRenderAndSend on PhotoEditorController {
               vibrance: effectiveVibrance,
               sharpen: _sharpen,
               mattePx: _mattePx,
-              refineDithering: _refineDithering,
-              dbsMaxPasses: _refineDithering ? _dbsPasses : 0,
+              refineDithering: useRefine,
+              dbsMaxPasses: dbsMaxPasses,
               sourceHandle: usableHandle,
+              targetSurfaceId: surfaceId,
             ),
           );
         } catch (_) {
@@ -150,6 +132,9 @@ extension _PhotoEditorRenderAndSend on PhotoEditorController {
             bytes,
             panel,
             effectiveVibrance,
+            useRefine: useRefine,
+            dbsMaxPasses: dbsMaxPasses,
+            targetSurfaceId: surfaceId,
           );
         }
       } else {
@@ -158,6 +143,9 @@ extension _PhotoEditorRenderAndSend on PhotoEditorController {
           bytes,
           panel,
           effectiveVibrance,
+          useRefine: useRefine,
+          dbsMaxPasses: dbsMaxPasses,
+          targetSurfaceId: surfaceId,
         );
       }
 
@@ -168,6 +156,7 @@ extension _PhotoEditorRenderAndSend on PhotoEditorController {
         height: res.height,
         generation: res.generation,
         previewRgba: res.previewRgba,
+        wroteNativeSurface: surfaceId != null && res.previewRgba.isEmpty,
         sourceRgba: res.sourceRgba,
         sourceHandle: res.sourceHandle,
         handleKey: currentKey,
@@ -190,16 +179,21 @@ extension _PhotoEditorRenderAndSend on PhotoEditorController {
     BigInt requestGen,
     Uint8List bytes,
     EditorPanelTarget panel,
-    double effectiveVibrance,
-  ) {
+    double effectiveVibrance, {
+    required bool useRefine,
+    required int dbsMaxPasses,
+    required BigInt? targetSurfaceId,
+  }) {
     return _renderEncoded(
       frb.EncodedPreviewRequest(
         generation: requestGen,
         width: panel.width,
         height: panel.height,
         bytes: bytes,
-        colorSchemeWire: panel.colorSchemeWire,
+        colorSchemeWire: effectiveColorSchemeWire,
         paletteName: null,
+        deviceKey: panel.deviceKey,
+        driveMode: _selectedDriveMode,
         algorithm: _ditherMethodId,
         rotationDeg: _rotationDeg,
         fitMode: _fitMode,
@@ -214,8 +208,9 @@ extension _PhotoEditorRenderAndSend on PhotoEditorController {
         vibrance: effectiveVibrance,
         sharpen: _sharpen,
         mattePx: _mattePx,
-        refineDithering: _refineDithering,
-        dbsMaxPasses: _refineDithering ? _dbsPasses : 0,
+        refineDithering: useRefine,
+        dbsMaxPasses: dbsMaxPasses,
+        targetSurfaceId: targetSurfaceId,
       ),
     );
   }
@@ -225,6 +220,7 @@ extension _PhotoEditorRenderAndSend on PhotoEditorController {
     required int height,
     required BigInt generation,
     required Uint8List previewRgba,
+    required bool wroteNativeSurface,
     required Uint8List? sourceRgba,
     required BigInt? sourceHandle,
     required (int, int, int, String) handleKey,
@@ -241,19 +237,23 @@ extension _PhotoEditorRenderAndSend on PhotoEditorController {
     _paletteId = paletteId;
     _paletteMeasured = paletteMeasured;
     _fingerprintHex = fingerprintHex;
-    _latestPreviewRgba = previewRgba;
+    _latestPreviewRgba = previewRgba.isNotEmpty ? previewRgba : null;
     _latestPreviewWidth = width;
     _latestPreviewHeight = height;
     _isRendering = false;
     _renderError = null;
 
-    _previewSlot.update(
-      pixels: previewRgba,
-      width: width,
-      height: height,
-      generation: generation,
-      currentSourceGeneration: () => _generation,
-    );
+    if (wroteNativeSurface) {
+      _hasTextureFrame = true;
+    } else if (previewRgba.isNotEmpty) {
+      _previewSlot.update(
+        pixels: previewRgba,
+        width: width,
+        height: height,
+        generation: generation,
+        currentSourceGeneration: () => _generation,
+      );
+    }
     if (sourceRgba != null && sourceRgba.isNotEmpty) {
       _sourceDecodeGen = _sourceDecodeGen + BigInt.one;
       final srcGen = _sourceDecodeGen;
@@ -282,13 +282,14 @@ extension _PhotoEditorRenderAndSend on PhotoEditorController {
     _safeNotify();
 
     try {
-      final isLab = isLabMethodSelected;
-      final effectiveVibrance = _selectedPanel.isMonochrome ? 0.0 : _vibrance;
+      final effectiveScheme = effectiveColorSchemeWire;
+      final effectiveVibrance = isEffectiveMonochrome ? 0.0 : _vibrance;
       final report = await _ble.sendTestPattern(
         deviceKeyOverride: deviceKey,
-        refreshMode: 'full',
-        algorithm: isLab ? 'atkinson' : _ditherMethodId,
-        colorSchemeWire: _selectedPanel.colorSchemeWire,
+        refreshMode: effectiveRefreshMode,
+        algorithm: _ditherMethodId,
+        colorSchemeWire: effectiveScheme,
+        driveMode: _selectedDriveMode,
         encodedImage: _encodedBytes,
         rotationDeg: _rotationDeg,
         fitMode: _fitMode,
@@ -304,19 +305,6 @@ extension _PhotoEditorRenderAndSend on PhotoEditorController {
         sharpen: _sharpen,
         mattePx: _mattePx,
         trigger: 'photo_editor',
-        labMethod: isLab ? _ditherMethodId : null,
-        labParams: isLab
-            ? frb_lab.DitherLabParams(
-                gamma: _gamma,
-                vibrance: effectiveVibrance,
-                sharpen: _sharpen,
-                contrast: _contrast,
-                autoContrast: _autoContrast,
-                edgeWeight: 0.0,
-                dbsPasses: _refineDithering ? _dbsPasses : 0,
-                mattePx: _mattePx,
-              )
-            : null,
       );
       if (_disposed) return false;
       _lastSendReport = report;
@@ -331,7 +319,7 @@ extension _PhotoEditorRenderAndSend on PhotoEditorController {
           height: _latestPreviewHeight > 0
               ? _latestPreviewHeight
               : _selectedPanel.height,
-          colorSchemeWire: _selectedPanel.colorSchemeWire,
+          colorSchemeWire: effectiveScheme,
           algorithm: _ditherMethodId,
           paletteId: _paletteId ?? _selectedPanel.schemeLabel,
           fingerprintHex: _fingerprintHex ?? '',

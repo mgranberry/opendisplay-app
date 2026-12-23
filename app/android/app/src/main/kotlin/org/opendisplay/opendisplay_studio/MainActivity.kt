@@ -56,6 +56,7 @@ class MainActivity : FlutterActivity() {
     private var quickSendMethodChannel: MethodChannel? = null
     private var quickSendEventChannel: EventChannel? = null
     private var companionMethodChannel: MethodChannel? = null
+    private var previewSurfaceManager: PreviewSurfaceManager? = null
     private var notificationEventChannel: EventChannel? = null
     private var mirrorWorkEventChannel: EventChannel? = null
     private var mirrorWorkSink: EventChannel.EventSink? = null
@@ -184,6 +185,8 @@ class MainActivity : FlutterActivity() {
         quickSendMethodChannel = null
         companionMethodChannel?.setMethodCallHandler(null)
         companionMethodChannel = null
+        previewSurfaceManager?.disposeAll()
+        previewSurfaceManager = null
         quickSendEventChannel?.setStreamHandler(null)
         quickSendEventChannel = null
         notificationEventChannel?.setStreamHandler(null)
@@ -210,6 +213,7 @@ class MainActivity : FlutterActivity() {
         detachChannels()
 
         val messenger = flutterEngine.dartExecutor.binaryMessenger
+        previewSurfaceManager = PreviewSurfaceManager(flutterEngine.renderer, messenger)
 
         intakeEventChannel = EventChannel(messenger, INTAKE_EVENT_CHANNEL).also { ch ->
             ch.setStreamHandler(object : EventChannel.StreamHandler {

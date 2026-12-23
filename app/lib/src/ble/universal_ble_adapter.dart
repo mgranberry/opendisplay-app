@@ -6,9 +6,10 @@ import 'package:flutter/services.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'package:universal_ble/universal_ble.dart' as uble;
 
+import '../rust/api.dart' as frb;
 import '../rust/ble.dart' as frb_ble;
+import '../rust/frb_generated.dart' show RustLib;
 import '../rust/fleet.dart' as frb_fleet;
-import '../rust/lab.dart' as frb_lab;
 import 'ble_discovery_scanner.dart';
 import 'device_registry.dart';
 import 'device_registry_models.dart';
@@ -562,8 +563,46 @@ class BleBridgeController extends ChangeNotifier {
     final sel = selectedTag;
     return sel == null ? null : cachedConfigFor(sel.deviceKey);
   }
-  frb_ble.ProbedDisplayConfig? cachedConfigFor(String deviceKey) =>
-      _registry.cachedConfigFor(deviceKey) ?? _transientConfigs[deviceKey];
+  frb_ble.ProbedDisplayConfig? cachedConfigFor(String deviceKey) {
+    final local =
+        _registry.cachedConfigFor(deviceKey) ?? _transientConfigs[deviceKey];
+    if (!RustLib.instance.initialized) return local;
+    final rust = frb.bleGetCachedTagConfig(deviceKey: deviceKey);
+    if (rust == null || rust.panelWidth <= 0) return local;
+    if (local == null) return rust;
+    // Prefer Rust's freshly-evaluated driveModes (e.g. newly-enabled multi-pass
+    // modes) over stale serialized `supported` flags from older Dart cache JSON.
+    if (rust.driveModes.isNotEmpty) {
+      return frb_ble.ProbedDisplayConfig(
+        deviceKey: local.deviceKey,
+        configReadOk: local.configReadOk || rust.configReadOk,
+        panelWidth: local.panelWidth > 0 ? local.panelWidth : rust.panelWidth,
+        panelHeight:
+            local.panelHeight > 0 ? local.panelHeight : rust.panelHeight,
+        colorSchemeWire: local.colorSchemeWire,
+        hasCalibration: local.hasCalibration || rust.hasCalibration,
+        driveModes: rust.driveModes,
+        friendlyName: local.friendlyName ?? rust.friendlyName,
+        modelName: local.modelName ?? rust.modelName,
+        manufacturerName: local.manufacturerName ?? rust.manufacturerName,
+        deviceLocation: local.deviceLocation ?? rust.deviceLocation,
+        activeWidthMm:
+            local.activeWidthMm > 0 ? local.activeWidthMm : rust.activeWidthMm,
+        activeHeightMm: local.activeHeightMm > 0
+            ? local.activeHeightMm
+            : rust.activeHeightMm,
+        screenDiagonalTenthsInch: local.screenDiagonalTenthsInch > 0
+            ? local.screenDiagonalTenthsInch
+            : rust.screenDiagonalTenthsInch,
+        displayCount:
+            local.displayCount > 0 ? local.displayCount : rust.displayCount,
+        capacityEstimatorWire:
+            local.capacityEstimatorWire ?? rust.capacityEstimatorWire,
+        powerModeWire: local.powerModeWire ?? rust.powerModeWire,
+      );
+    }
+    return local;
+  }
   frb_ble.TransferSessionReport? get lastReport => _runner.lastReport;
   frb_ble.TransferProgressEvent? get latestProgress => _runner.latestProgress;
   String? get lastError => _runner.lastError ?? _lastError;
@@ -1128,8 +1167,6 @@ class BleBridgeController extends ChangeNotifier {
     double? sharpen,
     int? mattePx,
     String trigger = 'foreground',
-    String? labMethod,
-    frb_lab.DitherLabParams? labParams,
   }) => sendUploadWithRoute(
     deviceKeyOverride: deviceKeyOverride,
     refreshMode: refreshMode,
@@ -1151,8 +1188,6 @@ class BleBridgeController extends ChangeNotifier {
     sharpen: sharpen,
     mattePx: mattePx,
     trigger: trigger,
-    labMethod: labMethod,
-    labParams: labParams,
     routePreference: TransportRoutePreference.auto,
   );
 
@@ -1180,8 +1215,6 @@ class BleBridgeController extends ChangeNotifier {
     double? sharpen,
     int? mattePx,
     String trigger = 'foreground',
-    String? labMethod,
-    frb_lab.DitherLabParams? labParams,
     TransportRoutePreference routePreference = TransportRoutePreference.auto,
   }) async {
     if (_disposed) return null;
@@ -1227,8 +1260,6 @@ class BleBridgeController extends ChangeNotifier {
       sharpen: sharpen,
       mattePx: mattePx,
       trigger: trigger,
-      labMethod: labMethod,
-      labParams: labParams,
       routePreference: routePreference,
     );
   }

@@ -26,7 +26,6 @@ class StudioPlaylistHost {
   final ImageIntakeController intake;
 
   PlaylistRuntime? _runtime;
-  RustTargetLeaseAdmissionGate? _admissionGate;
   FileGalleryAssetStore? _fileAssetStore;
 
   String _resolveDataDir() {
@@ -63,8 +62,7 @@ class StudioPlaylistHost {
             directoryPath: '$dataDir/gallery_assets',
           ));
 
-    final gate = RustTargetLeaseAdmissionGate();
-    _admissionGate = gate;
+    final gate = BleControllerAdmissionGate();
     final transport = PlatformAdapterPlaylistTransport(
       capabilities: platformConfig,
       transportKind: kIsWeb
@@ -114,7 +112,26 @@ class StudioPlaylistHost {
       bindWidgetsLifecycle: false,
     );
     _runtime = runtime;
+    ble.addListener(_syncTargetProfiles);
     return runtime;
+  }
+
+  void _syncTargetProfiles() {
+    final runtime = _runtime;
+    if (runtime == null || runtime.isDisposed) return;
+    for (final tag in ble.visibleTags) {
+      final cfg = ble.cachedConfigFor(tag.deviceKey);
+      final wire = cfg?.colorSchemeWire ?? 0;
+      runtime.scheduler.registerTargetProfile(
+        TargetDisplayProfile(
+          targetId: tag.deviceKey,
+          width: cfg?.panelWidth ?? 800,
+          height: cfg?.panelHeight ?? 480,
+          colorSchemeWire: wire,
+          supportsColor: wire != 0 && wire != 5 && wire != 6,
+        ),
+      );
+    }
   }
 
   /// Picks a photo via [ImageIntakeController] and retains it durably on disk.
@@ -140,9 +157,8 @@ class StudioPlaylistHost {
   }
 
   void dispose() {
+    ble.removeListener(_syncTargetProfiles);
     _runtime?.dispose();
     _runtime = null;
-    _admissionGate?.dispose();
-    _admissionGate = null;
   }
 }

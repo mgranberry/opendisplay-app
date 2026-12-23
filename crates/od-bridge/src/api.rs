@@ -28,9 +28,6 @@ pub use crate::fleet::{
     DeviceTelemetrySnapshot, FleetClaimActionResult, FleetCompatibilityInfo, FleetDeviceAliasInfo,
     FleetKeySlotInfo, FleetVaultDeviceSummary, FleetVaultSummary, TelemetrySample,
 };
-pub use crate::lab::{
-    DitherLabMethodInfo, DitherLabParams, DitherLabRenderRequest, DitherLabRenderResponse,
-};
 pub use crate::lan::{LanDiscoveredTag, LanUploadRequest};
 pub use crate::prefs::StudioAppPrefs;
 pub use crate::preview_store::{
@@ -142,6 +139,8 @@ pub struct PreviewRequest {
     pub rgba: Vec<u8>,
     pub color_scheme_wire: u8,
     pub palette_name: Option<String>,
+    pub device_key: Option<String>,
+    pub drive_mode: Option<u8>,
     pub algorithm: String,
     pub contrast: f64,
     pub exposure: f64,
@@ -169,6 +168,10 @@ pub struct PreviewRequest {
     /// `source_handle` is valid, Rust renders directly from the cached buffer
     /// without re-copying megabytes of pixels across FFI.
     pub source_handle: Option<u64>,
+    /// Optional Android `ANativeWindow` / `SurfaceProducer` texture ID. When
+    /// set, Rust writes RGBA8888 directly into the locked GPU surface and
+    /// returns empty `preview_rgba`/`canonical_pixels` (zero FFI pixel copies).
+    pub target_surface_id: Option<u64>,
 }
 
 /// Request to decode and dither encoded image bytes (`PNG`, `JPEG`, `WebP`, `BMP`)
@@ -181,6 +184,8 @@ pub struct EncodedPreviewRequest {
     pub bytes: Vec<u8>,
     pub color_scheme_wire: u8,
     pub palette_name: Option<String>,
+    pub device_key: Option<String>,
+    pub drive_mode: Option<u8>,
     pub algorithm: String,
     pub rotation_deg: u16,
     pub fit_mode: String,
@@ -204,6 +209,9 @@ pub struct EncodedPreviewRequest {
     /// Optional upper bound on DBS refinement passes (`DbsParams::max_passes`).
     /// Interactive loupe previews pass `Some(2)`; final uploads leave `None` (`10`).
     pub dbs_max_passes: Option<u32>,
+    /// Optional Android `ANativeWindow` / `SurfaceProducer` texture ID for
+    /// zero-copy GPU preview writes.
+    pub target_surface_id: Option<u64>,
 }
 
 /// Preview and canonical pixel result returned by [`render_preview_rgba`] and
@@ -651,20 +659,6 @@ fn preview_source_cache() -> &'static Mutex<PreviewSourceCache> {
     CACHE.get_or_init(|| Mutex::new(PreviewSourceCache::new()))
 }
 
-pub(crate) fn insert_preview_source(width: u16, height: u16, rgba: Vec<u8>) -> u64 {
-    let mut cache = preview_source_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    cache.insert(width, height, rgba)
-}
-
-pub(crate) fn lookup_preview_source(handle: u64) -> Option<(u16, u16, Arc<Vec<u8>>)> {
-    let mut cache = preview_source_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    cache.get(handle)
-}
-
 /// Registers an RGBA8888 source buffer in the bounded 4-entry Rust preview
 /// source LRU cache and returns its opaque handle for zero-copy slider ticks.
 pub fn register_preview_source_rgba(width: u16, height: u16, rgba: Vec<u8>) -> Result<u64, String> {
@@ -695,20 +689,105 @@ pub(crate) fn rgb_to_rgba(rgb: &[u8]) -> Vec<u8> {
 /// Dither an RGBA8888 buffer in Rust (`od-photo`) and return both the preview RGBA
 /// and canonical pixel indices tagged with `req.generation` for stale-preview suppression.
 ///
+fn resolve_preview_scheme_and_palette(
+    color_scheme_wire: u8,
+    palette_name: Option<&str>,
+    device_key: Option<&str>,
+    drive_mode: Option<u8>,
+) -> Result<(ColorScheme, DisplayPalette), String> {
+    let is_bwry16 =
+        color_scheme_wire == od_proto::generated::wire_constants::ColorScheme::Bwry16 as u8;
+    let fallback_scheme = if is_bwry16 {
+        ColorScheme::Bwry2Bpp
+    } else {
+        ColorScheme::from_display_config(color_scheme_wire)
+            .ok_or_else(|| format!("unsupported color_scheme_wire {color_scheme_wire}"))?
+    };
+    if let Some(name) = palette_name {
+        let pal = DisplayPalette::builtin_by_name(name).map_err(|e| e.to_string())?;
+        return Ok((fallback_scheme, pal));
+    }
+    if let Some(key) = device_key.filter(|k| !k.is_empty()) {
+        let target =
+            crate::cache::PhysicalTargetId::canonicalize(&crate::cache::RouteAlias::new(key));
+        let snap = crate::cache::device_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .lookup_snapshot(&target);
+        if let Some(snap) = snap {
+            let probed_scheme = crate::ble::resolve_probed_scheme(&snap, color_scheme_wire);
+            let (scheme, resolved_mode) = crate::ble::resolve_upload_scheme_and_mode(
+                Some(&snap),
+                probed_scheme,
+                color_scheme_wire,
+                drive_mode,
+            )
+            .unwrap_or((fallback_scheme, drive_mode));
+            let pal = crate::ble::resolve_device_palette_for_mode(
+                target.as_str(),
+                Some(&snap),
+                scheme,
+                resolved_mode,
+            )?;
+            return Ok((scheme, pal));
+        }
+    }
+    let pal = DisplayPalette::builtin(fallback_scheme).map_err(|e| e.to_string())?;
+    Ok((fallback_scheme, pal))
+}
+
+/// Single source of truth for finalizing a rendered preview: either writes
+/// directly into an Android `ANativeWindow` surface (returning empty byte
+/// buffers across FFI) or expands `preview_rgba` for fallback callers.
+fn build_preview_response(
+    generation: u64,
+    rendered: od_photo::RenderResult,
+    target_surface_id: Option<u64>,
+    source_rgba: Option<Vec<u8>>,
+    source_handle: Option<u64>,
+) -> Result<PreviewResponse, String> {
+    let fingerprint_hex = hex_encode(&rendered.fingerprint);
+    let (preview_rgba, canonical_pixels) = if let Some(surface_id) = target_surface_id {
+        crate::preview_surface::write_rgb_to_surface(
+            surface_id,
+            rendered.width,
+            rendered.height,
+            &rendered.preview_rgb,
+        )?;
+        (Vec::new(), Vec::new())
+    } else {
+        (rendered.preview_rgba(), rendered.canonical_pixels)
+    };
+    Ok(PreviewResponse {
+        generation,
+        width: rendered.width,
+        height: rendered.height,
+        color_scheme_wire: rendered.scheme as u8,
+        palette_id: rendered.palette_id,
+        preview_rgba,
+        canonical_pixels,
+        fingerprint_hex,
+        source_rgba,
+        source_handle,
+    })
+}
+
+/// Renders an e-paper preview from raw `RGBA8888` bytes or a cached source handle.
+///
 /// When `req.rgba` is empty and `req.source_handle` is provided, renders directly
 /// from the bounded 4-entry Rust preview source LRU cache without re-copying the
 /// source buffer across FFI.
 pub fn render_preview_rgba(req: PreviewRequest) -> Result<PreviewResponse, String> {
-    let scheme = ColorScheme::from_display_config(req.color_scheme_wire)
-        .ok_or_else(|| format!("unsupported color_scheme_wire {}", req.color_scheme_wire))?;
+    let (scheme, palette) = resolve_preview_scheme_and_palette(
+        req.color_scheme_wire,
+        req.palette_name.as_deref(),
+        req.device_key.as_deref(),
+        req.drive_mode,
+    )?;
     let algorithm = req
         .algorithm
         .parse::<DitherAlgorithm>()
         .map_err(|e| e.to_string())?;
-    let palette = match req.palette_name.as_deref() {
-        Some(name) => DisplayPalette::builtin_by_name(name).map_err(|e| e.to_string())?,
-        None => DisplayPalette::builtin(scheme).map_err(|e| e.to_string())?,
-    };
     let settings = resolve_preview_render_settings_with_tone(
         scheme,
         algorithm,
@@ -773,28 +852,24 @@ pub fn render_preview_rgba(req: PreviewRequest) -> Result<PreviewResponse, Strin
 
     let rendered = dither_rgba(req.width, req.height, rgba_slice, &palette, &settings)
         .map_err(|e| e.to_string())?;
-    let preview_rgba = rendered.preview_rgba();
-    let fingerprint_hex = hex_encode(&rendered.fingerprint);
-
-    Ok(PreviewResponse {
-        generation: req.generation,
-        width: rendered.width,
-        height: rendered.height,
-        color_scheme_wire: rendered.scheme as u8,
-        palette_id: rendered.palette_id,
-        preview_rgba,
-        canonical_pixels: rendered.canonical_pixels,
-        fingerprint_hex,
-        source_rgba: None,
-        source_handle: out_handle,
-    })
+    build_preview_response(
+        req.generation,
+        rendered,
+        req.target_surface_id,
+        None,
+        out_handle,
+    )
 }
 
 /// Decode encoded image bytes (`PNG`, `JPEG`, `WebP`, `BMP`) under bounded limits,
 /// apply rotation + framing + OKLab tone adjustments, and dither in Rust (`OD-51`).
 pub fn render_preview_encoded(req: EncodedPreviewRequest) -> Result<PreviewResponse, String> {
-    let scheme = ColorScheme::from_display_config(req.color_scheme_wire)
-        .ok_or_else(|| format!("unsupported color_scheme_wire {}", req.color_scheme_wire))?;
+    let (scheme, palette) = resolve_preview_scheme_and_palette(
+        req.color_scheme_wire,
+        req.palette_name.as_deref(),
+        req.device_key.as_deref(),
+        req.drive_mode,
+    )?;
     let algorithm = req
         .algorithm
         .parse::<DitherAlgorithm>()
@@ -812,10 +887,6 @@ pub fn render_preview_encoded(req: EncodedPreviewRequest) -> Result<PreviewRespo
         req.fit_mode
             .parse::<FitMode>()
             .map_err(|e| format!("{e:?}"))?
-    };
-    let palette = match req.palette_name.as_deref() {
-        Some(name) => DisplayPalette::builtin_by_name(name).map_err(|e| e.to_string())?,
-        None => DisplayPalette::builtin(scheme).map_err(|e| e.to_string())?,
     };
     let transform = SourceTransform {
         device_rotation: Rotation::Deg0,
@@ -852,7 +923,6 @@ pub fn render_preview_encoded(req: EncodedPreviewRequest) -> Result<PreviewRespo
         &settings,
     )
     .map_err(|e| format!("{e:?}"))?;
-    let preview_rgba = rendered.preview_rgba();
     let decoded_rgba = rgb_to_rgba(&norm.rgb);
     let source_handle = {
         let mut cache = preview_source_cache()
@@ -860,21 +930,13 @@ pub fn render_preview_encoded(req: EncodedPreviewRequest) -> Result<PreviewRespo
             .unwrap_or_else(|e| e.into_inner());
         Some(cache.insert(rendered.width, rendered.height, decoded_rgba.clone()))
     };
-    let source_rgba = Some(decoded_rgba);
-    let fingerprint_hex = hex_encode(&rendered.fingerprint);
-
-    Ok(PreviewResponse {
-        generation: req.generation,
-        width: rendered.width,
-        height: rendered.height,
-        color_scheme_wire: rendered.scheme as u8,
-        palette_id: rendered.palette_id,
-        preview_rgba,
-        canonical_pixels: rendered.canonical_pixels,
-        fingerprint_hex,
-        source_rgba,
+    build_preview_response(
+        req.generation,
+        rendered,
+        req.target_surface_id,
+        Some(decoded_rgba),
         source_handle,
-    })
+    )
 }
 
 /// Execute an upload against a scripted Rust device, streaming progress events and
@@ -1020,17 +1082,6 @@ pub(crate) fn hex_encode(bytes: &[u8]) -> String {
         out.push(HEX[usize::from(b & 0x0F)] as char);
     }
     out
-}
-
-/// List all experimental halftoning methods from `od-dither-lab` SSOT.
-#[flutter_rust_bridge::frb(sync)]
-pub fn dither_lab_list_methods() -> Vec<DitherLabMethodInfo> {
-    crate::lab::dither_lab_list_methods()
-}
-
-/// Render an experimental halftoning preview using `od-dither-lab`.
-pub fn dither_lab_render(req: DitherLabRenderRequest) -> Result<DitherLabRenderResponse, String> {
-    crate::lab::dither_lab_render(req)
 }
 
 /// Start a new BLE scan generation in Rust (`OD-104`).
@@ -1592,6 +1643,8 @@ pub struct SmartCropEncodedPreviewRequest {
     pub target_height: u16,
     pub color_scheme_wire: u8,
     pub palette_name: Option<String>,
+    pub device_key: Option<String>,
+    pub drive_mode: Option<u8>,
     pub algorithm: String,
     pub device_rotation_deg: u16,
     pub user_rotation_deg: f64,
@@ -1614,6 +1667,7 @@ pub struct SmartCropEncodedPreviewRequest {
     pub matte_px: Option<u16>,
     pub refine_dithering: Option<bool>,
     pub dbs_max_passes: Option<u32>,
+    pub target_surface_id: Option<u64>,
 }
 
 fn rgba_to_rgb_over_bg(rgba: &[u8], bg: [u8; 3]) -> Result<Vec<u8>, String> {
@@ -1772,8 +1826,12 @@ pub fn smart_crop_rgba(req: SmartCropRgbaRequest) -> Result<SmartCropRgbaResult,
 pub fn smart_crop_render_encoded(
     req: SmartCropEncodedPreviewRequest,
 ) -> Result<PreviewResponse, String> {
-    let scheme = ColorScheme::from_display_config(req.color_scheme_wire)
-        .ok_or_else(|| format!("unsupported color_scheme_wire {}", req.color_scheme_wire))?;
+    let (scheme, palette) = resolve_preview_scheme_and_palette(
+        req.color_scheme_wire,
+        req.palette_name.as_deref(),
+        req.device_key.as_deref(),
+        req.drive_mode,
+    )?;
     let algorithm = req
         .algorithm
         .parse::<DitherAlgorithm>()
@@ -1784,10 +1842,6 @@ pub fn smart_crop_render_encoded(
         req.fit_mode
             .parse::<FitMode>()
             .map_err(|e| format!("{e:?}"))?
-    };
-    let palette = match req.palette_name.as_deref() {
-        Some(name) => DisplayPalette::builtin_by_name(name).map_err(|e| e.to_string())?,
-        None => DisplayPalette::builtin(scheme).map_err(|e| e.to_string())?,
     };
     let transform = SmartCropTransform {
         device_rotation: parse_device_rotation(req.device_rotation_deg),
@@ -1829,7 +1883,6 @@ pub fn smart_crop_render_encoded(
         &settings,
     )
     .map_err(|e| e.to_string())?;
-    let preview_rgba = rendered.preview_rgba();
     let decoded_rgba = rgb_to_rgba(&norm.rgb);
     let source_handle = {
         let mut cache = preview_source_cache()
@@ -1837,21 +1890,13 @@ pub fn smart_crop_render_encoded(
             .unwrap_or_else(|e| e.into_inner());
         Some(cache.insert(rendered.width, rendered.height, decoded_rgba.clone()))
     };
-    let source_rgba = Some(decoded_rgba);
-    let fingerprint_hex = hex_encode(&rendered.fingerprint);
-
-    Ok(PreviewResponse {
-        generation: req.generation,
-        width: rendered.width,
-        height: rendered.height,
-        color_scheme_wire: rendered.scheme as u8,
-        palette_id: rendered.palette_id,
-        preview_rgba,
-        canonical_pixels: rendered.canonical_pixels,
-        fingerprint_hex,
-        source_rgba,
+    build_preview_response(
+        req.generation,
+        rendered,
+        req.target_surface_id,
+        Some(decoded_rgba),
         source_handle,
-    })
+    )
 }
 
 #[cfg(test)]
@@ -1877,6 +1922,8 @@ mod tests {
             rgba,
             color_scheme_wire: 0,
             palette_name: None,
+            device_key: None,
+            drive_mode: None,
             algorithm: "ordered".to_owned(),
             contrast: 1.0,
             exposure: 1.0,
@@ -1892,6 +1939,7 @@ mod tests {
             refine_dithering: None,
             dbs_max_passes: None,
             source_handle: None,
+            target_surface_id: None,
         })
         .unwrap();
         assert_eq!(prev.generation, 42);
@@ -2008,6 +2056,8 @@ mod tests {
             rgba: rgba.clone(),
             color_scheme_wire: 1, // BWR
             palette_name: None,
+            device_key: None,
+            drive_mode: None,
             algorithm: "floyd_steinberg".to_owned(),
             contrast: 1.0,
             exposure: 1.0,
@@ -2023,6 +2073,7 @@ mod tests {
             refine_dithering: None,
             dbs_max_passes: None,
             source_handle: None,
+            target_surface_id: None,
         })
         .unwrap();
         assert_eq!(base.generation, 1);
@@ -2035,6 +2086,8 @@ mod tests {
             rgba: rgba.clone(),
             color_scheme_wire: 1,
             palette_name: None,
+            device_key: None,
+            drive_mode: None,
             algorithm: "floyd_steinberg".to_owned(),
             contrast: 1.25,
             exposure: 1.15,
@@ -2050,6 +2103,7 @@ mod tests {
             refine_dithering: None,
             dbs_max_passes: None,
             source_handle: None,
+            target_surface_id: None,
         })
         .unwrap();
         assert_eq!(with_knee.generation, 2);
@@ -2062,6 +2116,8 @@ mod tests {
             rgba: rgba.clone(),
             color_scheme_wire: 1,
             palette_name: None,
+            device_key: None,
+            drive_mode: None,
             algorithm: "atkinson".to_owned(),
             contrast: 1.0,
             exposure: 1.0,
@@ -2077,6 +2133,7 @@ mod tests {
             refine_dithering: None,
             dbs_max_passes: None,
             source_handle: None,
+            target_surface_id: None,
         })
         .unwrap();
         assert_ne!(base.fingerprint_hex, with_atkinson.fingerprint_hex);
@@ -2089,6 +2146,8 @@ mod tests {
             rgba,
             color_scheme_wire: 1,
             palette_name: None,
+            device_key: None,
+            drive_mode: None,
             algorithm: "floyd_steinberg".to_owned(),
             contrast: 1.0,
             exposure: 1.0,
@@ -2104,6 +2163,7 @@ mod tests {
             refine_dithering: None,
             dbs_max_passes: None,
             source_handle: None,
+            target_surface_id: None,
         });
         assert!(invalid.is_err());
     }
@@ -2211,6 +2271,8 @@ mod tests {
             rgba: rgba.clone(),
             color_scheme_wire: 4, // Spectra 6
             palette_name: None,
+            device_key: None,
+            drive_mode: None,
             algorithm: "floyd_steinberg".to_owned(),
             contrast: 1.0,
             exposure: 1.0,
@@ -2226,6 +2288,7 @@ mod tests {
             refine_dithering: Some(false),
             dbs_max_passes: None,
             source_handle: None,
+            target_surface_id: None,
         })
         .unwrap();
         assert_eq!(fast_no_ac.palette_id, "spectra_7_3_6color_v2");
@@ -2238,6 +2301,8 @@ mod tests {
             rgba: rgba.clone(),
             color_scheme_wire: 4, // Spectra 6
             palette_name: None,
+            device_key: None,
+            drive_mode: None,
             algorithm: "floyd_steinberg".to_owned(),
             contrast: 1.0,
             exposure: 1.0,
@@ -2253,6 +2318,7 @@ mod tests {
             refine_dithering: Some(false),
             dbs_max_passes: None,
             source_handle: None,
+            target_surface_id: None,
         })
         .unwrap();
         assert_eq!(fast_with_ac.palette_id, "spectra_7_3_6color_v2");
@@ -2269,6 +2335,8 @@ mod tests {
             rgba: rgba.clone(),
             color_scheme_wire: 4, // Spectra 6
             palette_name: None,
+            device_key: None,
+            drive_mode: None,
             algorithm: "floyd_steinberg".to_owned(),
             contrast: 1.0,
             exposure: 1.0,
@@ -2284,6 +2352,7 @@ mod tests {
             refine_dithering: Some(true),
             dbs_max_passes: Some(2),
             source_handle: None,
+            target_surface_id: None,
         })
         .unwrap();
         assert_eq!(refined.palette_id, "spectra_7_3_6color_v2");
@@ -2296,6 +2365,8 @@ mod tests {
             rgba: rgba.clone(),
             color_scheme_wire: 3, // BWRY
             palette_name: None,
+            device_key: None,
+            drive_mode: None,
             algorithm: "floyd_steinberg".to_owned(),
             contrast: 1.0,
             exposure: 1.0,
@@ -2311,6 +2382,7 @@ mod tests {
             refine_dithering: Some(false),
             dbs_max_passes: None,
             source_handle: None,
+            target_surface_id: None,
         })
         .unwrap();
         assert_eq!(bwry.palette_id, "ideal_bwry");
@@ -2322,6 +2394,8 @@ mod tests {
             rgba,
             color_scheme_wire: 7, // 7-Color
             palette_name: None,
+            device_key: None,
+            drive_mode: None,
             algorithm: "floyd_steinberg".to_owned(),
             contrast: 1.0,
             exposure: 1.0,
@@ -2337,6 +2411,7 @@ mod tests {
             refine_dithering: Some(false),
             dbs_max_passes: None,
             source_handle: None,
+            target_surface_id: None,
         })
         .unwrap();
         assert_eq!(seven.palette_id, "ideal_seven_color");
@@ -2387,6 +2462,8 @@ mod tests {
             rgba: rgba.clone(),
             color_scheme_wire: 1, // BWR
             palette_name: None,
+            device_key: None,
+            drive_mode: None,
             algorithm: "floyd_steinberg".to_owned(),
             contrast: 1.2,
             exposure: 1.15,
@@ -2402,6 +2479,7 @@ mod tests {
             refine_dithering: None,
             dbs_max_passes: None,
             source_handle: None,
+            target_surface_id: None,
         })
         .unwrap();
 
@@ -2428,8 +2506,6 @@ mod tests {
                 matte_px: Some(2),
                 algorithm: "floyd_steinberg".to_owned(),
                 refresh_mode: "full".to_owned(),
-                lab_method: None,
-                lab_params: None,
             },
         )
         .unwrap();
@@ -2551,6 +2627,8 @@ mod tests {
             rgba: rgba.clone(),
             color_scheme_wire: 1,
             palette_name: None,
+            device_key: None,
+            drive_mode: None,
             algorithm: "floyd_steinberg".to_owned(),
             contrast: 1.15,
             exposure: 1.05,
@@ -2566,6 +2644,7 @@ mod tests {
             refine_dithering: Some(false),
             dbs_max_passes: None,
             source_handle: None,
+            target_surface_id: None,
         })
         .unwrap();
         let handle = direct
@@ -2580,6 +2659,8 @@ mod tests {
             rgba: Vec::new(),
             color_scheme_wire: 1,
             palette_name: None,
+            device_key: None,
+            drive_mode: None,
             algorithm: "floyd_steinberg".to_owned(),
             contrast: 1.15,
             exposure: 1.05,
@@ -2595,6 +2676,7 @@ mod tests {
             refine_dithering: Some(false),
             dbs_max_passes: None,
             source_handle: Some(handle),
+            target_surface_id: None,
         })
         .unwrap();
         assert_eq!(cached.preview_rgba, direct.preview_rgba);
@@ -2616,6 +2698,8 @@ mod tests {
             rgba: Vec::new(),
             color_scheme_wire: 1,
             palette_name: None,
+            device_key: None,
+            drive_mode: None,
             algorithm: "floyd_steinberg".to_owned(),
             contrast: 1.0,
             exposure: 1.0,
@@ -2631,6 +2715,7 @@ mod tests {
             refine_dithering: Some(false),
             dbs_max_passes: None,
             source_handle: Some(handle),
+            target_surface_id: None,
         });
         assert!(evicted.is_err());
 
@@ -2642,6 +2727,8 @@ mod tests {
             rgba: Vec::new(),
             color_scheme_wire: 1,
             palette_name: None,
+            device_key: None,
+            drive_mode: None,
             algorithm: "floyd_steinberg".to_owned(),
             contrast: 1.0,
             exposure: 1.0,
@@ -2657,6 +2744,7 @@ mod tests {
             refine_dithering: Some(false),
             dbs_max_passes: None,
             source_handle: Some(u64::MAX),
+            target_surface_id: None,
         });
         assert!(unknown.is_err());
     }
