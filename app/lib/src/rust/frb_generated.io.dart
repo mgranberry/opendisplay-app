@@ -405,6 +405,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   TransferSessionReport dco_decode_transfer_session_report(dynamic raw);
 
   @protected
+  TransportRouteDecision dco_decode_transport_route_decision(dynamic raw);
+
+  @protected
   TransportTimeoutBudget dco_decode_transport_timeout_budget(dynamic raw);
 
   @protected
@@ -880,6 +883,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   TransferSessionReport sse_decode_transfer_session_report(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  TransportRouteDecision sse_decode_transport_route_decision(
     SseDeserializer deserializer,
   );
 
@@ -1478,6 +1486,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_transfer_session_report(
     TransferSessionReport self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_transport_route_decision(
+    TransportRouteDecision self,
     SseSerializer serializer,
   );
 

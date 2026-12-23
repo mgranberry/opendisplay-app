@@ -145,16 +145,28 @@ class _FleetTagCard extends StatelessWidget {
               ],
             ),
             const SizedBox(height: 10),
-            // Per-device transport, compatibility & stale telemetry badges
+            // Per-device transport availability, compatibility & stale telemetry badges
             Wrap(
               spacing: 6,
               runSpacing: 4,
+              crossAxisAlignment: WrapCrossAlignment.center,
               children: [
-                if (entry.lanReachable)
-                  _LanTransportBadge(
-                    key: ValueKey('transport_badge_${entry.hardwareKey}'),
-                    endpoint: entry.lanEndpoint,
-                  ),
+                TransportAvailabilityStrip(
+                  key: ValueKey('transport_badge_${entry.hardwareKey}'),
+                  availability:
+                      entry.routeAvailability ??
+                      TransportRouteAvailability(
+                        bleConfigured: true,
+                        bleAvailable: entry.bleReachable,
+                        lanEndpoint: entry.lanEndpoint,
+                        lanAvailable: entry.lanReachable,
+                        preferredAutoRoute: entry.lanReachable
+                            ? 'lan'
+                            : (entry.bleReachable ? 'ble' : null),
+                      ),
+                  compact: true,
+                  keyPrefix: 'fleet_route_${entry.hardwareKey}',
+                ),
                 if (telemetry.isStale)
                   _TagBadge(
                     key: ValueKey('stale_badge_${entry.hardwareKey}'),

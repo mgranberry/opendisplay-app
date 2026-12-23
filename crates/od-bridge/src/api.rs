@@ -1479,6 +1479,74 @@ pub fn canonicalize_physical_target_id(raw: String) -> String {
         .to_owned()
 }
 
+/// Unified Rust transport route availability & selection decision exposed to
+/// Flutter via FRB (`OD-183`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TransportRouteDecision {
+    pub ble_configured: bool,
+    pub ble_available: bool,
+    pub ble_rssi: Option<i16>,
+    pub ble_strong_signal: bool,
+    pub lan_configured: bool,
+    pub lan_available: bool,
+    pub lan_in_cooldown: bool,
+    pub lan_is_thread: bool,
+    pub preferred_auto_route: Option<String>,
+    pub selected_route: Option<String>,
+}
+
+/// Evaluates transport route availability and auto/override route selection
+/// using the single Rust policy owner (`od_host::route_policy`, `OD-183`).
+#[allow(clippy::too_many_arguments)]
+#[flutter_rust_bridge::frb(sync)]
+pub fn evaluate_transport_route(
+    ble_configured: bool,
+    ble_reachable: bool,
+    ble_rssi: Option<i16>,
+    lan_host: Option<String>,
+    lan_link_class: Option<String>,
+    lan_reachable: bool,
+    lan_in_cooldown: bool,
+    preference: String,
+) -> TransportRouteDecision {
+    let parsed_class = lan_link_class
+        .as_deref()
+        .and_then(od_host::lan::discovery::LanLinkClass::parse);
+    let pref = od_host::route_policy::RoutePreference::parse(&preference);
+    let decision = od_host::route_policy::evaluate_route_policy(
+        ble_configured,
+        ble_reachable,
+        ble_rssi,
+        lan_host.as_deref(),
+        parsed_class,
+        lan_reachable,
+        lan_in_cooldown,
+        pref,
+    );
+    TransportRouteDecision {
+        ble_configured: decision.ble_configured,
+        ble_available: decision.ble_available,
+        ble_rssi: decision.ble_rssi,
+        ble_strong_signal: decision.ble_strong_signal,
+        lan_configured: decision.lan_configured,
+        lan_available: decision.lan_available,
+        lan_in_cooldown: decision.lan_in_cooldown,
+        lan_is_thread: decision.lan_is_thread,
+        preferred_auto_route: decision.preferred_auto_route.map(|k| k.as_str().to_owned()),
+        selected_route: decision.selected_route.map(|k| k.as_str().to_owned()),
+    }
+}
+
+/// Classifies whether a LAN host + optional `net=` TXT link class is a Thread
+/// 6LoWPAN link using the single Rust owner (`od_host::route_policy`, `OD-183`).
+#[flutter_rust_bridge::frb(sync)]
+pub fn is_lan_thread_link(host: String, link_class: Option<String>) -> bool {
+    let parsed_class = link_class
+        .as_deref()
+        .and_then(od_host::lan::discovery::LanLinkClass::parse);
+    od_host::route_policy::is_thread_link(&host, parsed_class)
+}
+
 /// Validates a user-supplied device key input (32-char hex, 16-byte base64,
 /// or `opendisplay.org/l/?...` boot QR URL) using Rust's single parser.
 /// Returns `None` when valid, or `Some(error_message)` when invalid.

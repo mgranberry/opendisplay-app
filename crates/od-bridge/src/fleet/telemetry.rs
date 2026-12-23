@@ -287,27 +287,15 @@ fn classify_lan_route_kind(
     host: &str,
     supports_or_uses_udp: bool,
 ) -> &'static str {
-    if let Some(cls) = link_class {
-        let lower = cls.trim().to_ascii_lowercase();
-        if lower == "thread" {
-            return "thread";
-        }
-        if lower == "wifi" {
-            return "wifi";
-        }
+    let parsed = link_class.and_then(od_host::lan::discovery::LanLinkClass::parse);
+    if let Some(cls) = parsed {
+        return cls.as_str();
     }
-    if supports_or_uses_udp {
+    if supports_or_uses_udp || od_host::route_policy::is_thread_link(host, None) {
         return "thread";
     }
     let lower_host = host.trim().to_ascii_lowercase();
-    let unbracketed = lower_host
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(&lower_host);
-    if unbracketed.starts_with("fd")
-        || unbracketed.starts_with("fc")
-        || unbracketed.starts_with("od-")
-    {
+    if lower_host.starts_with("od-") {
         "thread"
     } else {
         "lan"

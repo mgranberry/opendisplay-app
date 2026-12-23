@@ -83,14 +83,17 @@ class DisplayCardViewCallbacks {
         ? colorModeWire
         : (cfg?.colorSchemeWire ?? 0);
 
+    final routeAvailability = ble.routeAvailabilityFor(tag.deviceKey);
+
     return DisplayStudioCard(
       key: ValueKey('display_card_${tag.deviceKey}'),
       tag: tag,
       isSelected: isSelected,
       isClaimed: ble.isClaimed(tag.deviceKey),
       isHeard: ble.isHeard(tag.deviceKey),
-      isLan: ble.isLanReachable(tag.deviceKey),
-      lanEndpoint: ble.reachableLanEndpointFor(tag.deviceKey),
+      isLan: routeAvailability.lanAvailable,
+      lanEndpoint: routeAvailability.lanEndpoint,
+      routeAvailability: routeAvailability,
       capacityEstimatorWire: cfg?.capacityEstimatorWire,
       powerModeWire: cfg?.powerModeWire,
       isProbing: isProbingThis,

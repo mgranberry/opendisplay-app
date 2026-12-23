@@ -506,6 +506,8 @@ class BleBridgeController extends ChangeNotifier {
   LanEndpoint? reachableLanEndpointFor(String deviceKey) =>
       _pendingLanEndpoints[deviceKey] ??
       _registry.reachableLanEndpointFor(deviceKey);
+  TransportRouteAvailability routeAvailabilityFor(String deviceKey) =>
+      _runner.routeAvailabilityFor(deviceKey);
   String? userLabelFor(String deviceKey) => _registry.userLabelFor(deviceKey);
   TargetResolution resolveTarget(String keyOrTargetId) =>
       _registry.resolveTarget(keyOrTargetId);

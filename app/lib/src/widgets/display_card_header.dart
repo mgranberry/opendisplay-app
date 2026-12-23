@@ -100,6 +100,19 @@ extension _DisplayCardHeader on _DisplayStudioCardState {
       );
     }
 
+    final routeAvailability =
+        widget.routeAvailability ??
+        TransportRouteAvailability(
+          bleConfigured: !widget.tag.deviceKey.startsWith('lan:') || !widget.isLan,
+          bleAvailable: widget.isHeard && !widget.isLan,
+          bleRssi: widget.isHeard ? tag.rssi : null,
+          lanEndpoint: widget.lanEndpoint,
+          lanAvailable: widget.isLan,
+          preferredAutoRoute: widget.isLan
+              ? 'lan'
+              : (widget.isHeard ? 'ble' : null),
+        );
+
     return Row(
       crossAxisAlignment: CrossAxisAlignment.center,
       children: [
@@ -122,59 +135,8 @@ extension _DisplayCardHeader on _DisplayStudioCardState {
                     ),
                   ),
                   const SizedBox(width: 8),
-                  if (widget.isLan) ...[
-                    TransportRouteBadge.forLan(
-                      widget.lanEndpoint,
-                      compact: true,
-                    ),
-                    const SizedBox(width: 6),
-                  ],
                   if (batteryPill != null) ...[
                     batteryPill,
-                    const SizedBox(width: 6),
-                  ],
-                  if (_companion.state.supported) ...[
-                    InkWell(
-                      onTap: _companion.state.busy
-                          ? null
-                          : () => unawaited(_companion.toggle()),
-                      borderRadius: BorderRadius.circular(StudioRadii.pill),
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 7,
-                          vertical: 2,
-                        ),
-                        decoration: BoxDecoration(
-                          color: _companion.state.associated
-                              ? StudioColors.sageSuccess.withValues(alpha: 0.14)
-                              : StudioColors.pillSurface,
-                          borderRadius: BorderRadius.circular(StudioRadii.pill),
-                          border: Border.all(
-                            color: _companion.state.associated
-                                ? StudioColors.sageSuccess.withValues(
-                                    alpha: 0.45,
-                                  )
-                                : StudioColors.hairline,
-                          ),
-                        ),
-                        child: Text(
-                          _companion.state.busy
-                              ? '...'
-                              : _companion.state.associated
-                              ? (_companion.state.present
-                                    ? 'CDM · Ready'
-                                    : 'CDM Paired')
-                              : 'Pair BG',
-                          style: TextStyle(
-                            fontSize: 10,
-                            fontWeight: FontWeight.w700,
-                            color: _companion.state.associated
-                                ? StudioColors.sageSuccess
-                                : StudioColors.mutedInk,
-                          ),
-                        ),
-                      ),
-                    ),
                     const SizedBox(width: 6),
                   ],
                   if (widget.isClaimed)
@@ -232,13 +194,76 @@ extension _DisplayCardHeader on _DisplayStudioCardState {
                     ),
                 ],
               ),
-              const SizedBox(height: 3),
+              if (routeAvailability.hasLan ||
+                  routeAvailability.bleConfigured ||
+                  _companion.state.supported) ...[
+                const SizedBox(height: 5),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 4,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    TransportAvailabilityStrip(
+                      availability: routeAvailability,
+                      compact: true,
+                      keyPrefix: 'display_route_${tag.deviceKey}',
+                    ),
+                    if (_companion.state.supported)
+                      InkWell(
+                        onTap: _companion.state.busy
+                            ? null
+                            : () => unawaited(_companion.toggle()),
+                        borderRadius: BorderRadius.circular(StudioRadii.pill),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 7,
+                            vertical: 2,
+                          ),
+                          decoration: BoxDecoration(
+                            color: _companion.state.associated
+                                ? StudioColors.sageSuccess.withValues(
+                                    alpha: 0.14,
+                                  )
+                                : StudioColors.pillSurface,
+                            borderRadius: BorderRadius.circular(
+                              StudioRadii.pill,
+                            ),
+                            border: Border.all(
+                              color: _companion.state.associated
+                                  ? StudioColors.sageSuccess.withValues(
+                                      alpha: 0.45,
+                                    )
+                                  : StudioColors.hairline,
+                            ),
+                          ),
+                          child: Text(
+                            _companion.state.busy
+                                ? '...'
+                                : _companion.state.associated
+                                ? (_companion.state.present
+                                      ? 'CDM · Ready'
+                                      : 'CDM Paired')
+                                : 'Pair BG',
+                            style: TextStyle(
+                              fontSize: 10,
+                              fontWeight: FontWeight.w700,
+                              color: _companion.state.associated
+                                  ? StudioColors.sageSuccess
+                                  : StudioColors.mutedInk,
+                            ),
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ],
+              const SizedBox(height: 4),
               subtitleWidget,
             ],
           ),
         ),
         const SizedBox(width: 8),
-        _SignalBars(rssi: widget.isHeard ? tag.rssi : null),
+        _SignalBars(rssi: routeAvailability.bleAvailable ? tag.rssi : null),
       ],
     );
   }

@@ -14,9 +14,9 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'prefs.dart';
 import 'preview_store.dart';
 
-// These functions are ignored because they are not marked as `pub`: `cancel_state`, `cancelled_summary`, `execute_scripted_upload_inner`, `get`, `hex_encode`, `insert`, `is_cancelled`, `new`, `next_job_counter`, `parse_aspect_preset`, `parse_device_rotation`, `preview_source_cache`, `register`, `resolve_preview_render_settings_with_tone`, `resolve_preview_scheme_and_palette`, `resolve_render_settings`, `rgb_to_rgba`, `rgba_to_rgb_over_bg`
+// These functions are ignored because they are not marked as `pub`: `build_preview_response`, `cancel_state`, `cancelled_summary`, `execute_scripted_upload_inner`, `get`, `hex_encode`, `insert`, `is_cancelled`, `new`, `next_job_counter`, `parse_aspect_preset`, `parse_device_rotation`, `preview_source_cache`, `register`, `resolve_preview_render_settings_with_tone`, `resolve_preview_scheme_and_palette`, `resolve_render_settings`, `rgb_to_rgba`, `rgba_to_rgb_over_bg`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `CachedPreviewSource`, `JobGuard`, `PreviewSourceCache`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `drop`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `drop`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`
 
 /// Returns all named Studio tone presets from `od-photo` SSOT.
 List<StudioTonePresetInfo> listTonePresets() =>
@@ -441,6 +441,35 @@ Future<String> fleetExportDeviceKeyHex({
 /// [`crate::cache::PhysicalTargetId`] string.
 String canonicalizePhysicalTargetId({required String raw}) =>
     RustLib.instance.api.crateApiCanonicalizePhysicalTargetId(raw: raw);
+
+/// Evaluates transport route availability and auto/override route selection
+/// using the single Rust policy owner (`od_host::route_policy`, `OD-183`).
+TransportRouteDecision evaluateTransportRoute({
+  required bool bleConfigured,
+  required bool bleReachable,
+  int? bleRssi,
+  String? lanHost,
+  String? lanLinkClass,
+  required bool lanReachable,
+  required bool lanInCooldown,
+  required String preference,
+}) => RustLib.instance.api.crateApiEvaluateTransportRoute(
+  bleConfigured: bleConfigured,
+  bleReachable: bleReachable,
+  bleRssi: bleRssi,
+  lanHost: lanHost,
+  lanLinkClass: lanLinkClass,
+  lanReachable: lanReachable,
+  lanInCooldown: lanInCooldown,
+  preference: preference,
+);
+
+/// Classifies whether a LAN host + optional `net=` TXT link class is a Thread
+/// 6LoWPAN link using the single Rust owner (`od_host::route_policy`, `OD-183`).
+bool isLanThreadLink({required String host, String? linkClass}) => RustLib
+    .instance
+    .api
+    .crateApiIsLanThreadLink(host: host, linkClass: linkClass);
 
 /// Validates a user-supplied device key input (32-char hex, 16-byte base64,
 /// or `opendisplay.org/l/?...` boot QR URL) using Rust's single parser.
@@ -1543,6 +1572,63 @@ class ToneOverrides {
           vibrance == other.vibrance &&
           sharpen == other.sharpen &&
           mattePx == other.mattePx;
+}
+
+/// Unified Rust transport route availability & selection decision exposed to
+/// Flutter via FRB (`OD-183`).
+class TransportRouteDecision {
+  final bool bleConfigured;
+  final bool bleAvailable;
+  final int? bleRssi;
+  final bool bleStrongSignal;
+  final bool lanConfigured;
+  final bool lanAvailable;
+  final bool lanInCooldown;
+  final bool lanIsThread;
+  final String? preferredAutoRoute;
+  final String? selectedRoute;
+
+  const TransportRouteDecision({
+    required this.bleConfigured,
+    required this.bleAvailable,
+    this.bleRssi,
+    required this.bleStrongSignal,
+    required this.lanConfigured,
+    required this.lanAvailable,
+    required this.lanInCooldown,
+    required this.lanIsThread,
+    this.preferredAutoRoute,
+    this.selectedRoute,
+  });
+
+  @override
+  int get hashCode =>
+      bleConfigured.hashCode ^
+      bleAvailable.hashCode ^
+      bleRssi.hashCode ^
+      bleStrongSignal.hashCode ^
+      lanConfigured.hashCode ^
+      lanAvailable.hashCode ^
+      lanInCooldown.hashCode ^
+      lanIsThread.hashCode ^
+      preferredAutoRoute.hashCode ^
+      selectedRoute.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is TransportRouteDecision &&
+          runtimeType == other.runtimeType &&
+          bleConfigured == other.bleConfigured &&
+          bleAvailable == other.bleAvailable &&
+          bleRssi == other.bleRssi &&
+          bleStrongSignal == other.bleStrongSignal &&
+          lanConfigured == other.lanConfigured &&
+          lanAvailable == other.lanAvailable &&
+          lanInCooldown == other.lanInCooldown &&
+          lanIsThread == other.lanIsThread &&
+          preferredAutoRoute == other.preferredAutoRoute &&
+          selectedRoute == other.selectedRoute;
 }
 
 /// Incremental upload progress emitted from Rust to Flutter.

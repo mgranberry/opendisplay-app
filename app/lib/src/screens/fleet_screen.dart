@@ -130,8 +130,7 @@ class _FleetScreenState extends State<FleetScreen> {
           tag.localName ??
           tag.deviceKey;
       final panelSubtitle = _formatPanelSubtitle(cfg, compat);
-      final isLan = widget.ble.isLanReachable(tag.deviceKey);
-      final isHeard = widget.ble.isHeard(tag.deviceKey);
+      final avail = widget.ble.routeAvailabilityFor(tag.deviceKey);
 
       entries.add(
         FleetTagEntry(
@@ -139,9 +138,9 @@ class _FleetScreenState extends State<FleetScreen> {
           hardwareKey: hw,
           displayName: name,
           panelSubtitle: panelSubtitle,
-          connected: isHeard || isLan,
-          bleReachable: isHeard,
-          lanReachable: isLan,
+          connected: avail.anyAvailable,
+          bleReachable: avail.bleAvailable,
+          lanReachable: avail.lanAvailable,
           isUploading: widget.ble.isUploadingDevice(tag.deviceKey),
           isProbing:
               widget.ble.isProbing &&
@@ -151,7 +150,8 @@ class _FleetScreenState extends State<FleetScreen> {
           compatibility: compat,
           telemetry: telemetry,
           vaultDevice: vaultDev,
-          lanEndpoint: widget.ble.reachableLanEndpointFor(tag.deviceKey),
+          lanEndpoint: avail.lanEndpoint,
+          routeAvailability: avail,
         ),
       );
     }

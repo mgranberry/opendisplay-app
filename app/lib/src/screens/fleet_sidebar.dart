@@ -220,17 +220,6 @@ class _ClaimPill extends StatelessWidget {
   }
 }
 
-class _LanTransportBadge extends StatelessWidget {
-  const _LanTransportBadge({super.key, required this.endpoint});
-
-  final LanEndpoint? endpoint;
-
-  @override
-  Widget build(BuildContext context) {
-    return TransportRouteBadge.forLan(endpoint, compact: true);
-  }
-}
-
 class _TagBadge extends StatelessWidget {
   const _TagBadge({super.key, required this.label, required this.color});
 

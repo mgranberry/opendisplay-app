@@ -5,7 +5,8 @@ import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 
 import '../battery/battery_soc.dart';
-import '../ble/device_registry_models.dart' show LanEndpoint;
+import '../ble/device_registry_models.dart'
+    show LanEndpoint, TransportRouteAvailability;
 import '../rust/ble.dart' as frb_ble;
 import '../theme/studio_theme.dart';
 import 'companion_association_controller.dart';
@@ -34,6 +35,7 @@ class DisplayStudioCard extends StatefulWidget {
     this.isHeard = true,
     this.isLan = false,
     this.lanEndpoint,
+    this.routeAvailability,
     this.capacityEstimatorWire,
     this.powerModeWire,
     this.usbPowered = false,
@@ -81,6 +83,7 @@ class DisplayStudioCard extends StatefulWidget {
   final bool isHeard;
   final bool isLan;
   final LanEndpoint? lanEndpoint;
+  final TransportRouteAvailability? routeAvailability;
   final int? capacityEstimatorWire;
   final int? powerModeWire;
   final bool usbPowered;

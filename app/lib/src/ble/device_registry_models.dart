@@ -1,6 +1,8 @@
 import 'dart:convert';
 
+import '../rust/api.dart' as frb;
 import '../rust/ble.dart' as frb_ble;
+import '../rust/frb_generated.dart' show RustLib;
 
 /// Physical IP link class advertised by optional DNS-SD/SRP TXT `net=` (`OD-183`).
 enum LanLinkClass { wifi, thread }
@@ -12,20 +14,6 @@ LanLinkClass? parseLanLinkClass(String? raw) {
   if (lower == 'wifi') return LanLinkClass.wifi;
   if (lower == 'thread') return LanLinkClass.thread;
   return null;
-}
-
-final RegExp _ipv6ThreadUlaPattern = RegExp(r'^fd[0-9a-f]{2}:');
-final RegExp _ipv6LinkLocalPattern = RegExp(r'^fe[89ab][0-9a-f]:');
-
-/// Fallback heuristic for older firmware without `net=` TXT metadata (`OD-183`):
-/// treats IPv6 ULA (`fd00::/8`) and link-local (`fe80::/10`) hosts as Thread links.
-bool isIpv6ThreadHeuristic(String host) {
-  var lower = host.trim().toLowerCase();
-  if (lower.startsWith('[') && lower.endsWith(']') && lower.length > 2) {
-    lower = lower.substring(1, lower.length - 1);
-  }
-  return _ipv6ThreadUlaPattern.hasMatch(lower) ||
-      _ipv6LinkLocalPattern.hasMatch(lower);
 }
 
 /// Validated LAN display endpoint (`host` non-empty, `port` in `1..65535`).
@@ -60,14 +48,14 @@ class LanEndpoint {
     );
   }
 
-  /// Classifies whether this LAN endpoint is a Thread 6LoWPAN link (`OD-183`).
-  ///
-  /// Uses explicit `net=thread` / `net=wifi` TXT metadata first, falling back
-  /// to IPv6 ULA (`fd00::/8`) / link-local (`fe80::/10`) only when `net=` is absent.
+  /// Classifies whether this LAN endpoint is a Thread 6LoWPAN link (`OD-183`),
+  /// delegating to the single Rust policy owner (`od_host::route_policy`) when
+  /// the native bridge is initialized.
   bool get isThreadLink {
-    if (linkClass == LanLinkClass.thread) return true;
-    if (linkClass == LanLinkClass.wifi) return false;
-    return isIpv6ThreadHeuristic(host);
+    if (RustLib.instance.initialized) {
+      return frb.isLanThreadLink(host: host, linkClass: linkClass?.name);
+    }
+    return linkClass == LanLinkClass.thread;
   }
 
   @override
@@ -84,6 +72,82 @@ class LanEndpoint {
 
   @override
   String toString() => supportsUdp ? '$host:$port (udp)' : '$host:$port';
+}
+
+/// Live reachability snapshot for a target's BLE and LAN/Thread/Wi-Fi routes
+/// (`OD-183`), projected from `TransportRunner` so UI badges and auto-routing
+/// share one single source of truth.
+class TransportRouteAvailability {
+  const TransportRouteAvailability({
+    required this.bleConfigured,
+    required this.bleAvailable,
+    this.bleRssi,
+    this.bleStrongSignal = false,
+    this.lanEndpoint,
+    bool? lanConfigured,
+    required this.lanAvailable,
+    this.lanInCooldown = false,
+    this.preferredAutoRoute,
+  }) : lanConfigured = lanConfigured ?? (lanEndpoint != null || lanAvailable);
+
+  /// Whether this device has a known BLE address / hardware MAC.
+  final bool bleConfigured;
+
+  /// Whether the device was heard over BLE within the active observation TTL.
+  final bool bleAvailable;
+
+  /// Strongest live BLE RSSI in dBm, if heard over BLE.
+  final int? bleRssi;
+
+  /// Whether live BLE RSSI meets the strong-signal threshold (`>= -75 dBm`).
+  final bool bleStrongSignal;
+
+  /// Preferred live or remembered LAN/Thread/Wi-Fi endpoint, if any.
+  final LanEndpoint? lanEndpoint;
+
+  /// Whether a LAN/Thread/Wi-Fi route is known or configured for this device.
+  final bool lanConfigured;
+
+  /// Whether [lanEndpoint] is currently reachable via mDNS/SRP and not in
+  /// failure cooldown.
+  final bool lanAvailable;
+
+  /// Whether [lanEndpoint] recently failed to connect and is cooling down.
+  final bool lanInCooldown;
+
+  /// Which route (`'ble'` or `'lan'`) `TransportRoutePreference.auto` will pick
+  /// right now when at least one route is available; `null` if none is live.
+  final String? preferredAutoRoute;
+
+  bool get hasLan => lanConfigured || lanEndpoint != null;
+  bool get anyAvailable => bleAvailable || lanAvailable;
+  bool get isBlePreferred => bleAvailable && preferredAutoRoute == 'ble';
+  bool get isLanPreferred => lanAvailable && preferredAutoRoute == 'lan';
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is TransportRouteAvailability &&
+          bleConfigured == other.bleConfigured &&
+          bleAvailable == other.bleAvailable &&
+          bleRssi == other.bleRssi &&
+          bleStrongSignal == other.bleStrongSignal &&
+          lanEndpoint == other.lanEndpoint &&
+          lanAvailable == other.lanAvailable &&
+          lanInCooldown == other.lanInCooldown &&
+          preferredAutoRoute == other.preferredAutoRoute;
+
+  @override
+  int get hashCode => Object.hash(
+    bleConfigured,
+    bleAvailable,
+    bleRssi,
+    bleStrongSignal,
+    lanEndpoint,
+    lanAvailable,
+    lanInCooldown,
+    preferredAutoRoute,
+  );
 }
 
 /// Durable storage status distinguished explicitly by [DeviceRegistry].

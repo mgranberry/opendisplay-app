@@ -9,6 +9,7 @@ import '../bridge/studio_bridge.dart';
 import '../rust/api.dart' as frb;
 import '../rust/ble.dart' as frb_ble;
 import '../rust/fleet.dart' as frb_fleet;
+import '../rust/frb_generated.dart' show RustLib;
 import '../rust/lan.dart' as frb_lan;
 import 'universal_ble_adapter.dart';
 
@@ -236,10 +237,6 @@ class TransportRunner {
            ownerFencingChannel ?? defaultTransportOwnerFencingChannel(),
        _disconnectTimeoutOverride = disconnectTimeoutOverride,
        _clock = clock ?? DateTime.now;
-
-  /// Strong-RSSI BLE threshold (`OD-183`): BLE at `>= -75 dBm` (~20–31 KB/s)
-  /// outranks Thread 6LoWPAN LAN (~2.6–5 KB/s), while Wi-Fi LAN outranks BLE.
-  static const int strongBleRssiThresholdDbm = -75;
 
   /// Short in-memory cooldown applied after a pre-transfer LAN connect failure,
   /// cleared immediately on the next mDNS LAN discovery (`OD-183`).
@@ -475,6 +472,76 @@ class TransportRunner {
     );
   }
 
+  /// Evaluates live BLE and LAN/Thread/Wi-Fi availability and route selection
+  /// via the single Rust policy owner (`od_host::route_policy`, `OD-183`).
+  frb.TransportRouteDecision _evaluateRustRoute(
+    TransportTargetBinding binding,
+    TransportRoutePreference preference,
+  ) {
+    final bleConfigured =
+        binding.bleAddress != null && binding.bleAddress!.isNotEmpty;
+    final lanEndpoint = binding.lanEndpoint;
+    final lanInCooldown = isLanEndpointInCooldown(lanEndpoint);
+    if (RustLib.instance.initialized) {
+      return frb.evaluateTransportRoute(
+        bleConfigured: bleConfigured,
+        bleReachable: binding.bleReachable,
+        bleRssi: binding.bleRssi,
+        lanHost: lanEndpoint?.host,
+        lanLinkClass: lanEndpoint?.linkClass?.name,
+        lanReachable: binding.lanReachable,
+        lanInCooldown: lanInCooldown,
+        preference: preference.name,
+      );
+    }
+    // Minimal fallback only when a pure Dart unit/widget test runs without
+    // loading the native `od_bridge` dynamic library.
+    final bleAvailable = bleConfigured && binding.bleReachable;
+    final lanAvailable =
+        lanEndpoint != null && binding.lanReachable && !lanInCooldown;
+    final autoLive = lanAvailable ? 'lan' : (bleAvailable ? 'ble' : null);
+    final selected = switch (preference) {
+      TransportRoutePreference.ble => bleConfigured ? 'ble' : null,
+      TransportRoutePreference.lan => lanEndpoint != null ? 'lan' : null,
+      TransportRoutePreference.auto =>
+        autoLive ??
+            (lanEndpoint != null && !lanInCooldown
+                ? 'lan'
+                : (bleConfigured
+                      ? 'ble'
+                      : (lanEndpoint != null ? 'lan' : null))),
+    };
+    return frb.TransportRouteDecision(
+      bleConfigured: bleConfigured,
+      bleAvailable: bleAvailable,
+      bleRssi: bleAvailable ? binding.bleRssi : null,
+      bleStrongSignal: false,
+      lanConfigured: lanEndpoint != null,
+      lanAvailable: lanAvailable,
+      lanInCooldown: lanInCooldown,
+      lanIsThread: lanEndpoint?.linkClass == LanLinkClass.thread,
+      preferredAutoRoute: autoLive,
+      selectedRoute: selected,
+    );
+  }
+
+  /// Projects live BLE and LAN/Thread/Wi-Fi availability for [keyOrTargetId]
+  /// directly from the Rust route policy SSOT (`OD-183`).
+  TransportRouteAvailability routeAvailabilityFor(String keyOrTargetId) {
+    final binding = resolveBinding(keyOrTargetId);
+    final d = _evaluateRustRoute(binding, TransportRoutePreference.auto);
+    return TransportRouteAvailability(
+      bleConfigured: d.bleConfigured,
+      bleAvailable: d.bleAvailable,
+      bleRssi: d.bleRssi,
+      bleStrongSignal: d.bleStrongSignal,
+      lanEndpoint: binding.lanEndpoint,
+      lanAvailable: d.lanAvailable,
+      lanInCooldown: d.lanInCooldown,
+      preferredAutoRoute: d.preferredAutoRoute,
+    );
+  }
+
   frb_ble.TransferSessionReport syntheticReport({
     required BigInt jobId,
     required String deviceKey,
@@ -512,81 +579,30 @@ class TransportRunner {
   /// Selects the concrete route kind (`'ble'` or `'lan'`) or returns a typed
   /// error message if a forced route is unavailable (`OD-183`).
   ///
-  /// Under [TransportRoutePreference.auto], reachable routes follow exact
-  /// priority:
-  ///   1. Wi-Fi LAN (`!isThreadLink`, not in failure cooldown)
-  ///   2. BLE with strong RSSI (`>= -75 dBm`)
-  ///   3. Thread LAN (`isThreadLink`, not in failure cooldown)
-  ///   4. BLE with weak/unknown RSSI
+  /// Delegates route selection to the single Rust policy owner
+  /// (`od_host::route_policy`, `OD-183`).
   ({String? routeKind, String? error}) _selectRoute(
     TransportTargetBinding binding,
     TransportRoutePreference preference,
   ) {
-    final hasBle = binding.bleAddress != null && binding.bleAddress!.isNotEmpty;
-    final hasLan = binding.lanEndpoint != null;
-    switch (preference) {
-      case TransportRoutePreference.ble:
-        if (!hasBle) {
-          return (
-            routeKind: null,
-            error:
-                'forced BLE route unavailable for ${binding.canonicalTargetId}',
-          );
-        }
-        return (routeKind: 'ble', error: null);
-      case TransportRoutePreference.lan:
-        if (!hasLan) {
-          return (
-            routeKind: null,
-            error:
-                'forced LAN route unavailable for ${binding.canonicalTargetId}',
-          );
-        }
-        return (routeKind: 'lan', error: null);
-      case TransportRoutePreference.auto:
-        final lanCoolingDown = isLanEndpointInCooldown(binding.lanEndpoint);
-        final lanReachable = hasLan && binding.lanReachable && !lanCoolingDown;
-        final bleReachable = hasBle && binding.bleReachable;
-        final lanIsThread = hasLan && binding.lanEndpoint!.isThreadLink;
-        final bleStrong =
-            bleReachable &&
-            binding.bleRssi != null &&
-            binding.bleRssi! >= strongBleRssiThresholdDbm;
-
-        // 1. Reachable Wi-Fi LAN
-        if (lanReachable && !lanIsThread) {
-          return (routeKind: 'lan', error: null);
-        }
-        // 2. Reachable BLE (good signal, >= -75 dBm)
-        if (bleStrong) {
-          return (routeKind: 'ble', error: null);
-        }
-        // 3. Reachable Thread LAN
-        if (lanReachable && lanIsThread) {
-          return (routeKind: 'lan', error: null);
-        }
-        // 4. Reachable BLE (weak or unknown signal)
-        if (bleReachable) {
-          return (routeKind: 'ble', error: null);
-        }
-
-        // Neither route is currently heard (cold-launch / remembered offline):
-        // prefer non-cooled-down LAN if configured (with auto BLE fallback on
-        // connect failure), otherwise BLE, otherwise LAN even if cooled down.
-        if (hasLan && !lanCoolingDown) {
-          return (routeKind: 'lan', error: null);
-        }
-        if (hasBle) {
-          return (routeKind: 'ble', error: null);
-        }
-        if (hasLan) {
-          return (routeKind: 'lan', error: null);
-        }
-        return (
-          routeKind: null,
-          error: 'no reachable route for ${binding.canonicalTargetId}',
-        );
+    final decision = _evaluateRustRoute(binding, preference);
+    if (decision.selectedRoute != null) {
+      return (routeKind: decision.selectedRoute, error: null);
     }
+    return switch (preference) {
+      TransportRoutePreference.ble => (
+        routeKind: null,
+        error: 'forced BLE route unavailable for ${binding.canonicalTargetId}',
+      ),
+      TransportRoutePreference.lan => (
+        routeKind: null,
+        error: 'forced LAN route unavailable for ${binding.canonicalTargetId}',
+      ),
+      TransportRoutePreference.auto => (
+        routeKind: null,
+        error: 'no reachable route for ${binding.canonicalTargetId}',
+      ),
+    };
   }
 
   bool _canAutoFallbackFromLan(

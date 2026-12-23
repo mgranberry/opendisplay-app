@@ -11,6 +11,8 @@ import 'package:opendisplay_studio/src/android/quick_send_bridge.dart';
 import 'package:opendisplay_studio/src/android/quick_send_coordinator.dart';
 import 'package:opendisplay_studio/src/ble/remembered_device_store.dart';
 import 'package:opendisplay_studio/src/ble/universal_ble_adapter.dart';
+import 'package:opendisplay_studio/src/bridge/studio_bridge.dart'
+    show ensureRustLibInitialized;
 import 'package:opendisplay_studio/src/intake/image_intake.dart';
 import 'package:opendisplay_studio/src/rust/ble.dart' as frb_ble;
 import 'package:opendisplay_studio/src/rust/fleet.dart' as frb_fleet;
@@ -321,6 +323,12 @@ void main() {
 
   final libPath = _locateDebugBridgeLib();
   final extLib = libPath == null ? null : ExternalLibrary.open(libPath);
+
+  setUpAll(() async {
+    if (extLib != null) {
+      await ensureRustLibInitialized(externalLibrary: extLib);
+    }
+  });
 
   group('OD-183: HardwareId route merging & reachability', () {
     test(
@@ -1023,6 +1031,129 @@ void main() {
         expect(ble.isLanReachable(lanKey), isTrue);
         qs.syncTile();
         expect(qsDriver.tileUpdates.last.state, 'idle');
+      },
+    );
+
+    testWidgets(
+      'DisplayStudioCard surfaces live available vs unavailable Thread and BLE pills from Rust policy',
+      (tester) async {
+        final origPlatform = debugDefaultTargetPlatformOverride;
+        debugDefaultTargetPlatformOverride = TargetPlatform.linux;
+        addTearDown(() => debugDefaultTargetPlatformOverride = origPlatform);
+
+        final threadEp = LanEndpoint.tryParse(
+          'fd05:e38:f42b:1::40f2',
+          2446,
+          linkClass: LanLinkClass.thread,
+        )!;
+        final tag = frb_ble.DiscoveredDisplay(
+          deviceKey: 'DF:B0:9C:DF:9D:48',
+          localName: 'Office',
+          rssi: -64,
+          hasMsd: true,
+          scanGeneration: BigInt.one,
+        );
+
+        // Case 1: Thread unavailable + strong BLE available (e.g. Wi-Fi off).
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: DisplayStudioCard(
+                tag: tag,
+                isSelected: false,
+                isClaimed: true,
+                isHeard: true,
+                isLan: false,
+                lanEndpoint: threadEp,
+                routeAvailability: TransportRouteAvailability(
+                  bleConfigured: true,
+                  bleAvailable: true,
+                  bleRssi: -64,
+                  bleStrongSignal: true,
+                  lanEndpoint: threadEp,
+                  lanAvailable: false,
+                  preferredAutoRoute: 'ble',
+                ),
+                isProbing: false,
+                isUploadingThis: false,
+                anyUploading: false,
+                onSelect: () {},
+                onClaim: () {},
+                onIgnore: () {},
+                onPickPhoto: () {},
+                onRotate: () {},
+                onToggleFitMode: () {},
+                onToggleAutoContrast: (_) {},
+                onAlgorithmChanged: (_) {},
+                onDriveModeChanged: (_) {},
+                onPrevPhoto: () {},
+                onNextPhoto: () {},
+                onSend: () {},
+                onCancelUpload: () {},
+                onDismissReport: () {},
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.text('Thread'), findsOneWidget);
+        expect(find.text('BLE'), findsOneWidget);
+        expect(
+          find.byTooltip('Thread · Unavailable'),
+          findsOneWidget,
+        );
+        expect(
+          find.byTooltip('BLE · Available (-64 dBm, strong) · active route'),
+          findsOneWidget,
+        );
+
+        // Case 2: Thread available + BLE unavailable (e.g. Living Room out of BLE range).
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: DisplayStudioCard(
+                tag: tag,
+                isSelected: false,
+                isClaimed: true,
+                isHeard: true,
+                isLan: true,
+                lanEndpoint: threadEp,
+                routeAvailability: TransportRouteAvailability(
+                  bleConfigured: true,
+                  bleAvailable: false,
+                  lanEndpoint: threadEp,
+                  lanAvailable: true,
+                  preferredAutoRoute: 'lan',
+                ),
+                isProbing: false,
+                isUploadingThis: false,
+                anyUploading: false,
+                onSelect: () {},
+                onClaim: () {},
+                onIgnore: () {},
+                onPickPhoto: () {},
+                onRotate: () {},
+                onToggleFitMode: () {},
+                onToggleAutoContrast: (_) {},
+                onAlgorithmChanged: (_) {},
+                onDriveModeChanged: (_) {},
+                onPrevPhoto: () {},
+                onNextPhoto: () {},
+                onSend: () {},
+                onCancelUpload: () {},
+                onDismissReport: () {},
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(
+          find.byTooltip('Thread · Available (active route)'),
+          findsOneWidget,
+        );
+        expect(find.byTooltip('BLE · Unavailable'), findsOneWidget);
       },
     );
   });

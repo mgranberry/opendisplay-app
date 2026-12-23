@@ -193,7 +193,7 @@ extension _FleetScreenLayouts on _FleetScreenState {
                     crossAxisCount: 2,
                     crossAxisSpacing: 14,
                     mainAxisSpacing: 14,
-                    mainAxisExtent: 256,
+                    mainAxisExtent: 276,
                   ),
                   itemCount: entries.length + 1,
                   itemBuilder: (context, idx) {

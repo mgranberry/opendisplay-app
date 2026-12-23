@@ -69,7 +69,7 @@ String lanRouteLabel(LanEndpoint? endpoint) =>
     resolveLanRouteBadgeMeta(endpoint).label;
 
 /// Compact pill badge displaying a device's transport route (`Thread`, `Wi-Fi`,
-/// `LAN`, or `BLE`).
+/// `LAN`, or `BLE`) and whether that route is currently available (`OD-183`).
 class TransportRouteBadge extends StatelessWidget {
   const TransportRouteBadge({
     super.key,
@@ -78,12 +78,18 @@ class TransportRouteBadge extends StatelessWidget {
     this.backgroundColor,
     this.foregroundColor,
     this.compact = false,
+    this.available = true,
+    this.preferred = false,
+    this.tooltip,
   });
 
   factory TransportRouteBadge.forLan(
     LanEndpoint? endpoint, {
     Key? key,
     bool compact = false,
+    bool available = true,
+    bool preferred = false,
+    String? tooltip,
   }) {
     final meta = resolveLanRouteBadgeMeta(endpoint);
     return TransportRouteBadge(
@@ -93,17 +99,31 @@ class TransportRouteBadge extends StatelessWidget {
       backgroundColor: meta.backgroundColor,
       foregroundColor: meta.foregroundColor,
       compact: compact,
+      available: available,
+      preferred: preferred,
+      tooltip:
+          tooltip ??
+          '${meta.label} · ${available ? 'Available' : 'Unavailable'}',
     );
   }
 
-  factory TransportRouteBadge.ble({Key? key, bool compact = false}) {
+  factory TransportRouteBadge.ble({
+    Key? key,
+    bool compact = false,
+    bool available = true,
+    bool preferred = false,
+    String? tooltip,
+  }) {
     return TransportRouteBadge(
       key: key,
       icon: Icons.bluetooth,
       label: 'BLE',
-      backgroundColor: StudioColors.pillSurface,
-      foregroundColor: StudioColors.charcoal,
+      backgroundColor: const Color(0xFFEEECF8),
+      foregroundColor: const Color(0xFF433A7D),
       compact: compact,
+      available: available,
+      preferred: preferred,
+      tooltip: tooltip ?? 'BLE · ${available ? 'Available' : 'Unavailable'}',
     );
   }
 
@@ -112,12 +132,24 @@ class TransportRouteBadge extends StatelessWidget {
   final Color? backgroundColor;
   final Color? foregroundColor;
   final bool compact;
+  final bool available;
+  final bool preferred;
+  final String? tooltip;
 
   @override
   Widget build(BuildContext context) {
-    final bg = backgroundColor ?? StudioColors.pillSurface;
-    final fg = foregroundColor ?? StudioColors.charcoal;
-    return Container(
+    final bg = available
+        ? (backgroundColor ?? StudioColors.pillSurface)
+        : StudioColors.pillSurface;
+    final fg = available
+        ? (foregroundColor ?? StudioColors.charcoal)
+        : StudioColors.mutedInk.withValues(alpha: 0.72);
+    final borderColor = available
+        ? fg.withValues(alpha: preferred ? 0.55 : 0.25)
+        : StudioColors.hairline;
+    final dotSize = compact ? 5.5 : 6.5;
+
+    final pill = Container(
       padding: EdgeInsets.symmetric(
         horizontal: compact ? 6 : 8,
         vertical: compact ? 2 : 3,
@@ -125,24 +157,117 @@ class TransportRouteBadge extends StatelessWidget {
       decoration: BoxDecoration(
         color: bg,
         borderRadius: BorderRadius.circular(999),
-        border: Border.all(color: fg.withValues(alpha: 0.25)),
+        border: Border.all(
+          color: borderColor,
+          width: available && preferred ? 1.2 : 1.0,
+        ),
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          Icon(icon, size: compact ? 11 : 12, color: fg),
+          Container(
+            width: dotSize,
+            height: dotSize,
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              color: available ? StudioColors.sageSuccess : Colors.transparent,
+              border: available
+                  ? null
+                  : Border.all(
+                      color: StudioColors.mutedInk.withValues(alpha: 0.55),
+                      width: 1.1,
+                    ),
+            ),
+          ),
           const SizedBox(width: 4),
+          Icon(icon, size: compact ? 11 : 12, color: fg),
+          const SizedBox(width: 3),
           Text(
             label,
             style: TextStyle(
               fontSize: compact ? 10.5 : 11,
-              fontWeight: FontWeight.w600,
+              fontWeight: available ? FontWeight.w600 : FontWeight.w500,
               color: fg,
             ),
           ),
         ],
       ),
     );
+
+    final semanticLabel =
+        tooltip ?? '$label · ${available ? 'Available' : 'Unavailable'}';
+    return Tooltip(
+      message: semanticLabel,
+      child: Semantics(label: semanticLabel, child: pill),
+    );
+  }
+}
+
+/// Shared availability strip rendering live vs. unavailable badges for a
+/// device's configured `Thread`/`Wi-Fi`/`LAN` and `BLE` routes (`OD-183`).
+class TransportAvailabilityStrip extends StatelessWidget {
+  const TransportAvailabilityStrip({
+    super.key,
+    required this.availability,
+    this.compact = true,
+    this.keyPrefix,
+  });
+
+  final TransportRouteAvailability availability;
+  final bool compact;
+  final String? keyPrefix;
+
+  String _lanTooltip() {
+    final name = lanRouteLabel(availability.lanEndpoint);
+    if (availability.lanAvailable) {
+      return availability.isLanPreferred
+          ? '$name · Available (active route)'
+          : '$name · Available';
+    }
+    if (availability.lanInCooldown) {
+      return '$name · Unavailable (retry cooldown)';
+    }
+    return '$name · Unavailable';
+  }
+
+  String _bleTooltip() {
+    if (availability.bleAvailable) {
+      final rssi = availability.bleRssi;
+      final signal = rssi == null
+          ? ''
+          : availability.bleStrongSignal
+          ? ' ($rssi dBm, strong)'
+          : ' ($rssi dBm)';
+      final suffix = availability.isBlePreferred ? ' · active route' : '';
+      return 'BLE · Available$signal$suffix';
+    }
+    return 'BLE · Unavailable';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final prefix = keyPrefix;
+    final badges = <Widget>[
+      if (availability.hasLan)
+        TransportRouteBadge.forLan(
+          availability.lanEndpoint,
+          key: prefix != null ? ValueKey('${prefix}_lan_badge') : null,
+          compact: compact,
+          available: availability.lanAvailable,
+          preferred: availability.isLanPreferred,
+          tooltip: _lanTooltip(),
+        ),
+      if (availability.bleConfigured)
+        TransportRouteBadge.ble(
+          key: prefix != null ? ValueKey('${prefix}_ble_badge') : null,
+          compact: compact,
+          available: availability.bleAvailable,
+          preferred: availability.isBlePreferred,
+          tooltip: _bleTooltip(),
+        ),
+    ];
+    if (badges.isEmpty) return const SizedBox.shrink();
+    return Wrap(spacing: 6, runSpacing: 4, children: badges);
   }
 }
 

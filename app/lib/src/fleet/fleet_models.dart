@@ -4,7 +4,8 @@
 // hex strings. Only redacted slot metadata (slot index, kind, generation,
 // timestamps) crosses the Rust <-> Flutter boundary.
 
-import '../ble/device_registry_models.dart' show LanEndpoint, LanLinkClass;
+import '../ble/device_registry_models.dart'
+    show LanEndpoint, LanLinkClass, TransportRouteAvailability;
 import '../widgets/display_badges.dart' show colorSchemeLabel, lanRouteLabel;
 
 /// Default staleness threshold for device telemetry observations.
@@ -334,6 +335,7 @@ class FleetTagEntry {
     required this.telemetry,
     this.vaultDevice,
     this.lanEndpoint,
+    this.routeAvailability,
     this.lastStatusText,
   });
 
@@ -352,6 +354,7 @@ class FleetTagEntry {
   final FleetTelemetryState telemetry;
   final FleetVaultDevice? vaultDevice;
   final LanEndpoint? lanEndpoint;
+  final TransportRouteAvailability? routeAvailability;
   final String? lastStatusText;
 
   /// True when the reachable LAN endpoint is a Thread 6LoWPAN link.
