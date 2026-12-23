@@ -516,6 +516,9 @@ pub struct DevicePowerConfig {
     pub input_pulldowns: u8,
 }
 
+/// Default BLE TX power (dBm) used when no `PowerOption` (`0x04`) TLV is present.
+pub const DEFAULT_TX_POWER_DBM: i8 = 8;
+
 impl Default for DevicePowerConfig {
     fn default() -> Self {
         Self {
@@ -531,7 +534,7 @@ impl Default for DevicePowerConfig {
             sleep_flags: 0,
             deep_sleep_time_seconds: 0,
             min_wake_time_seconds: 0,
-            tx_power: 0,
+            tx_power: DEFAULT_TX_POWER_DBM as u8,
             battery_sense_pin: PIN_UNUSED,
             battery_sense_enable_pin: PIN_UNUSED,
             battery_sense_flags: 0,
@@ -697,13 +700,10 @@ impl DevicePowerConfig {
         (self.sleep_flags & (wire::OD_SLEEP_FLAG_BUTTON_WAKE_DISABLE as u8)) != 0
     }
 
-    /// Configured TX power in dBm, defaulting to `8` when `tx_power == 0`.
+    /// Configured BLE TX power in signed dBm (`0` = `0 dBm`, `0xFF` = `-1 dBm`, etc.).
+    /// Defaults to [`DEFAULT_TX_POWER_DBM`] (`+8 dBm`) only when no `PowerOption` TLV is present.
     pub const fn tx_power_dbm(&self) -> i8 {
-        if self.tx_power != 0 {
-            self.tx_power as i8
-        } else {
-            8
-        }
+        self.tx_power as i8
     }
 
     /// Resolve the peripheral/display power rail from `SystemConfig`, if valid.
@@ -1010,6 +1010,36 @@ mod tests {
         assert!(cfg.battery_sense_enable_inverted());
         assert_eq!(cfg.tx_power_dbm(), -5);
         assert_eq!(DevicePowerConfig::default().tx_power_dbm(), 8);
+    }
+
+    #[test]
+    fn tx_power_honors_zero_and_signed_values_and_defaults_only_when_absent() {
+        use od_proto::config::encode_config;
+
+        // Absent PowerOption TLV falls back to DEFAULT_TX_POWER_DBM (+8 dBm).
+        assert_eq!(DevicePowerConfig::from_blob(&[]).tx_power_dbm(), 8);
+
+        for (raw, expected) in [
+            (0u8, 0i8),
+            (4u8, 4i8),
+            (8u8, 8i8),
+            (0xFFu8, -1i8),
+            (0xFCu8, -4i8),
+        ] {
+            let mut pwr = PowerOption::zeroed();
+            pwr.set_tx_power(raw);
+            let mut pkts = [0u8; 64];
+            pkts[0] = 0;
+            pkts[1] = PowerOption::<()>::ID;
+            pkts[2..2 + pwr.as_bytes().len()].copy_from_slice(pwr.as_bytes());
+            let mut out = [0u8; 128];
+            let len = encode_config(&pkts[..2 + pwr.as_bytes().len()], &mut out).unwrap();
+            assert_eq!(
+                DevicePowerConfig::from_blob(&out[..len]).tx_power_dbm(),
+                expected,
+                "raw tx_power={raw:#04x}"
+            );
+        }
     }
 
     #[test]
