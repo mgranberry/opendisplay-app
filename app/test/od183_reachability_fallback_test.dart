@@ -1156,5 +1156,63 @@ void main() {
         expect(find.byTooltip('BLE · Unavailable'), findsOneWidget);
       },
     );
+
+    test(
+      'CDM presence marks BLE available without active scan and outranks Thread via Rust policy',
+      () async {
+        final driver = _FakeBleDriver();
+        final ble = BleBridgeController(
+          driver: driver,
+          simulated: true,
+          registryStore: SessionOnlyDeviceStore(),
+          externalLibrary: extLib,
+          ownerFencingChannel: const UnsupportedPlatformTransportOwnerFencing(),
+        );
+        addTearDown(() => ble.close());
+
+        const mac = 'DF:B0:9C:DF:9D:48';
+        const lanKey = 'lan:$mac';
+        final threadEp = LanEndpoint.tryParse(
+          'fd05:e38:f42b:1::40f2',
+          2446,
+          linkClass: LanLinkClass.thread,
+        )!;
+        await ble.registry.execute(
+          ClaimTargetCommand(
+            deviceKey: lanKey,
+            hardwareId: mac,
+            manualLanEndpoint: threadEp,
+          ),
+        );
+        final lanGen = ble.registry.beginLanDiscovery();
+        ble.registry.recordLanObservation(
+          lanGeneration: lanGen,
+          deviceKey: lanKey,
+          endpoint: threadEp,
+          hardwareId: mac,
+        );
+
+        // Before CDM presence or BLE scan: Thread is available, BLE is unavailable.
+        final before = ble.routeAvailabilityFor(lanKey);
+        expect(before.lanAvailable, isTrue);
+        expect(before.bleAvailable, isFalse);
+        expect(before.preferredAutoRoute, 'lan');
+
+        // Android CDM reports `onDeviceAppeared` -> BLE becomes available (rssi=null)
+        // and outranks Thread under Rust `evaluate_transport_route`.
+        expect(ble.registry.updateCompanionPresentMacs({mac}), isTrue);
+        final withCdm = ble.routeAvailabilityFor(lanKey);
+        expect(withCdm.lanAvailable, isTrue);
+        expect(withCdm.bleAvailable, isTrue);
+        expect(withCdm.bleRssi, isNull);
+        expect(withCdm.preferredAutoRoute, 'ble');
+
+        // CDM disappears -> falls back cleanly to Thread.
+        expect(ble.registry.updateCompanionPresentMacs(const <String>{}), isTrue);
+        final afterGone = ble.routeAvailabilityFor(lanKey);
+        expect(afterGone.bleAvailable, isFalse);
+        expect(afterGone.preferredAutoRoute, 'lan');
+      },
+    );
   });
 }

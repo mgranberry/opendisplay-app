@@ -126,9 +126,9 @@ pub struct RoutePolicyDecision {
 ///
 /// Under [`RoutePreference::Auto`], reachable routes follow exact priority:
 /// 1. Wi-Fi LAN (`!lan_is_thread`, reachable, not in cooldown)
-/// 2. BLE with strong RSSI (`>= -75 dBm`)
+/// 2. BLE with strong (`>= -75 dBm`) or unmeasured/CDM-present RSSI
 /// 3. Thread LAN (`lan_is_thread`, reachable, not in cooldown)
-/// 4. BLE with weak/unknown RSSI
+/// 4. BLE with measured weak RSSI (`< -75 dBm`)
 ///
 /// When neither route is currently live, `Auto` falls back in order:
 /// non-cooled-down configured LAN -> configured BLE -> cooled-down configured LAN.
@@ -142,12 +142,17 @@ pub const fn evaluate_route_policy_classified(
         Some(rssi) => rssi >= STRONG_BLE_RSSI_THRESHOLD_DBM,
         None => false,
     };
+    let ble_beats_thread = ble_available
+        && match ble_rssi {
+            Some(rssi) => rssi >= STRONG_BLE_RSSI_THRESHOLD_DBM,
+            None => true,
+        };
     let lan_in_cooldown = input.lan_configured && input.lan_in_cooldown;
     let lan_available = input.lan_configured && input.lan_reachable && !lan_in_cooldown;
 
     let auto_live = if lan_available && !input.lan_is_thread {
         Some(SelectedRouteKind::Lan)
-    } else if ble_strong_signal {
+    } else if ble_beats_thread {
         Some(SelectedRouteKind::Ble)
     } else if lan_available && input.lan_is_thread {
         Some(SelectedRouteKind::Lan)
@@ -284,7 +289,22 @@ mod tests {
         assert_eq!(d.preferred_auto_route, Some(SelectedRouteKind::Ble));
         assert_eq!(d.selected_route, Some(SelectedRouteKind::Ble));
 
-        // 3. Thread beats weak BLE (-76 dBm).
+        // 2b. Unmeasured / CDM-present BLE (rssi=None) also beats Thread.
+        let d = evaluate_route_policy(
+            true,
+            true,
+            None,
+            Some("fd05::1"),
+            Some(LanLinkClass::Thread),
+            true,
+            false,
+            RoutePreference::Auto,
+        );
+        assert!(d.ble_available && !d.ble_strong_signal && d.lan_available && d.lan_is_thread);
+        assert_eq!(d.preferred_auto_route, Some(SelectedRouteKind::Ble));
+        assert_eq!(d.selected_route, Some(SelectedRouteKind::Ble));
+
+        // 3. Thread beats measured weak BLE (-76 dBm).
         let d = evaluate_route_policy(
             true,
             true,
@@ -370,6 +390,11 @@ mod kani_proofs {
             Some(r) => exp_ble_avail && r >= PINNED_STRONG_BLE_DBM,
             None => false,
         };
+        let exp_ble_beats_thread = exp_ble_avail
+            && match ble_rssi {
+                Some(r) => r >= PINNED_STRONG_BLE_DBM,
+                None => true,
+            };
         let exp_lan_avail = lan_configured && lan_reachable && !lan_in_cooldown;
 
         assert!(d.ble_available == exp_ble_avail);
@@ -391,14 +416,14 @@ mod kani_proofs {
                 assert!(matches!(kind, SelectedRouteKind::Lan));
             }
         } else {
-            // Auto live priority: Wi-Fi > Strong BLE > Thread > Weak BLE.
+            // Auto live priority: Wi-Fi > Strong/Unmeasured BLE > Thread > Weak BLE.
             if exp_lan_avail && !lan_is_thread {
                 assert!(matches!(
                     d.preferred_auto_route,
                     Some(SelectedRouteKind::Lan)
                 ));
                 assert!(matches!(d.selected_route, Some(SelectedRouteKind::Lan)));
-            } else if exp_ble_strong {
+            } else if exp_ble_beats_thread {
                 assert!(matches!(
                     d.preferred_auto_route,
                     Some(SelectedRouteKind::Ble)
@@ -441,8 +466,16 @@ mod kani_proofs {
                 && exp_lan_avail
                 && lan_is_thread
                 && exp_ble_avail
-                && !exp_ble_strong,
-            "Thread LAN beats weak BLE"
+                && ble_rssi.is_none(),
+            "Unmeasured/CDM-present BLE beats Thread LAN"
+        );
+        kani::cover!(
+            matches!(preference, RoutePreference::Auto)
+                && exp_lan_avail
+                && lan_is_thread
+                && exp_ble_avail
+                && !exp_ble_beats_thread,
+            "Thread LAN beats measured weak BLE"
         );
         kani::cover!(
             matches!(preference, RoutePreference::Auto)
@@ -450,7 +483,7 @@ mod kani_proofs {
                 && lan_reachable
                 && lan_in_cooldown
                 && exp_ble_avail
-                && !exp_ble_strong,
+                && !exp_ble_beats_thread,
             "Cooldown demotes LAN below weak BLE"
         );
         kani::cover!(

@@ -68,6 +68,27 @@ class DeviceRegistry {
 
   // Ephemeral observations owned by the isolated observation table.
   late final DiscoveryObservationTable _observationTable;
+  Set<String> _companionPresentMacs = const <String>{};
+
+  /// Updates the set of hardware MACs currently reported as physically present
+  /// by Android `CompanionDeviceManager` (`OD-183`). Returns `true` and notifies
+  /// listeners when the normalized set changes.
+  bool updateCompanionPresentMacs(Iterable<String> macs) {
+    final normalized = <String>{};
+    for (final raw in macs) {
+      final mac = normalizeHardwareMac(raw);
+      if (mac != null) {
+        normalized.add(mac);
+      }
+    }
+    if (normalized.length == _companionPresentMacs.length &&
+        normalized.containsAll(_companionPresentMacs)) {
+      return false;
+    }
+    _companionPresentMacs = Set<String>.unmodifiable(normalized);
+    onChanged?.call();
+    return true;
+  }
 
   DiscoveryObservationReadView get observations => _observationTable;
 
@@ -354,6 +375,10 @@ class DeviceRegistry {
     }
     final effectiveHwId =
         target.hardwareId ?? normalizeHardwareMac(target.legacyDeviceKey);
+    if (effectiveHwId != null &&
+        _companionPresentMacs.contains(effectiveHwId)) {
+      return true;
+    }
     if (effectiveHwId != null) {
       for (final obs in _observationTable.activeObservationsAt(now)) {
         final obsHw = obs.hardwareId ?? normalizeHardwareMac(obs.deviceKey);
@@ -605,6 +630,7 @@ class DeviceRegistry {
         observations: _observationTable,
         keyOrTargetId: keyOrTargetId,
         now: _clock(),
+        companionPresentMacs: _companionPresentMacs,
       );
 
   // ---------------------------------------------------------------------------

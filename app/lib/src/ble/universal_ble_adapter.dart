@@ -4,6 +4,8 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
+
+import '../android/companion_device_bridge.dart';
 import 'package:universal_ble/universal_ble.dart' as uble;
 
 import '../rust/api.dart' as frb;
@@ -458,6 +460,8 @@ class BleBridgeController extends ChangeNotifier {
   String? _lastError;
 
   StreamSubscription<BleAdapterStatus>? _availSub;
+  bool _companionSubscribed = false;
+  int _companionRefreshGen = 0;
 
   DeviceRegistry get registry => _registry;
   TransportRunner get transportRunner => _runner;
@@ -644,6 +648,33 @@ class BleBridgeController extends ChangeNotifier {
         _safeNotify();
       }
     });
+
+    if (!_companionSubscribed) {
+      _companionSubscribed = true;
+      CompanionDeviceBridge.revision.addListener(_onCompanionRevision);
+      unawaited(_refreshCompanionPresence());
+    }
+  }
+
+  void _onCompanionRevision() {
+    if (_disposed) return;
+    unawaited(_refreshCompanionPresence());
+  }
+
+  Future<void> _refreshCompanionPresence() async {
+    if (_disposed) return;
+    final gen = ++_companionRefreshGen;
+    try {
+      final supported = await CompanionDeviceBridge.isSupported();
+      if (_disposed || gen != _companionRefreshGen || !supported) return;
+      final present = await CompanionDeviceBridge.getPresentDevices();
+      if (_disposed || gen != _companionRefreshGen) return;
+      if (_registry.updateCompanionPresentMacs(present)) {
+        _safeNotify();
+      }
+    } catch (_) {
+      // Non-Android / unmocked test channels fail closed with empty CDM set.
+    }
   }
 
   Future<BleAdapterStatus> startScan({bool requestPermissions = true}) =>
@@ -1296,6 +1327,10 @@ class BleBridgeController extends ChangeNotifier {
   /// Awaitable, idempotent shutdown that keeps target leases held until
   /// disconnect/cleanup finishes before unregistering this engine's owner ID.
   Future<void> close({String reason = 'controller_closed'}) async {
+    if (_companionSubscribed) {
+      _companionSubscribed = false;
+      CompanionDeviceBridge.revision.removeListener(_onCompanionRevision);
+    }
     await stopScan();
     await _availSub?.cancel();
     _availSub = null;
@@ -1311,6 +1346,10 @@ class BleBridgeController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    if (_companionSubscribed) {
+      _companionSubscribed = false;
+      CompanionDeviceBridge.revision.removeListener(_onCompanionRevision);
+    }
     unawaited(_availSub?.cancel());
     _availSub = null;
     // Start unified retirement WITHOUT prematurely releasing Rust owner leases;

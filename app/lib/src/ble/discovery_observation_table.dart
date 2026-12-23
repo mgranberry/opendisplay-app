@@ -223,6 +223,7 @@ TargetResolution resolveTargetFromSnapshot({
   required DiscoveryObservationReadView observations,
   required String keyOrTargetId,
   required DateTime now,
+  Set<String> companionPresentMacs = const <String>{},
 }) {
   final matches = <RememberedTarget>[];
   for (final t in snapshot.targets) {
@@ -259,6 +260,8 @@ TargetResolution resolveTargetFromSnapshot({
     final routes = <RouteCandidate>[];
     final seenAddresses = <String>{};
     final effectiveHwId = t.hardwareId ?? normalizeHardwareMac(t.legacyDeviceKey);
+    final companionPresent =
+        effectiveHwId != null && companionPresentMacs.contains(effectiveHwId);
 
     for (final vr in t.verifiedRoutes) {
       var obs = observations.observationAt(vr.address, now);
@@ -282,7 +285,9 @@ TargetResolution resolveTargetFromSnapshot({
           kind: vr.kind,
           address: vr.address,
           verified: true,
-          reachable: obs != null,
+          reachable:
+              obs != null ||
+              (vr.kind == RegistryRouteKind.ble && companionPresent),
           lanEndpoint: obs?.lanEndpoint ?? vr.lanEndpoint,
           lastSeenAt: obs?.observedAt,
           rssi: obs?.rssi,
@@ -328,6 +333,26 @@ TargetResolution resolveTargetFromSnapshot({
         if (obsHw == effectiveHwId) {
           addObserved(obs);
         }
+      }
+    }
+
+    // If Android CompanionDeviceManager reports this hardware MAC as physically
+    // present (`CDM · Ready`) and no BLE route is already reachable, surface a
+    // reachable BLE candidate with unknown RSSI (`rssi: null`) so `Auto` can
+    // route directly over fast BLE even without an active BLE scan (`OD-183`).
+    if (companionPresent &&
+        !routes.any((r) => r.kind == RegistryRouteKind.ble && r.reachable)) {
+      final bleSig = '${RegistryRouteKind.ble.name}:$effectiveHwId';
+      if (!seenAddresses.contains(bleSig)) {
+        seenAddresses.add(bleSig);
+        routes.add(
+          RouteCandidate(
+            kind: RegistryRouteKind.ble,
+            address: effectiveHwId,
+            verified: true,
+            reachable: true,
+          ),
+        );
       }
     }
 
