@@ -271,6 +271,11 @@ fn fill_metric_rows(
                 target_xyz[yc + x][2].clamp(0.015, 1.2),
             ];
 
+            // Compensate for dim-reflective Hunt chroma compression (fl_root4 < 1)
+            // and CAM16-UCS's 1.7x J' lightness stretch so high-frequency chroma
+            // errors (e.g., Blue/Green dots in warm skin tones) retain full
+            // perceptual weight against the Sobolev-boosted luminance channel.
+            const CHROMA_WEIGHT: f32 = 1.85;
             let mut j_phi = [[0.0f32; 3]; 3];
             for axis in 0..3 {
                 let mut xp = base;
@@ -280,8 +285,8 @@ fn fill_metric_rows(
                 let fp = vc.xyz_norm_to_ucs(xp);
                 let fm = vc.xyz_norm_to_ucs(xm);
                 j_phi[0][axis] = (fp[0] - fm[0]) * inv_2eps_scaled * ws_sqrt;
-                j_phi[1][axis] = (fp[1] - fm[1]) * inv_2eps_scaled;
-                j_phi[2][axis] = (fp[2] - fm[2]) * inv_2eps_scaled;
+                j_phi[1][axis] = (fp[1] - fm[1]) * inv_2eps_scaled * CHROMA_WEIGHT;
+                j_phi[2][axis] = (fp[2] - fm[2]) * inv_2eps_scaled * CHROMA_WEIGHT;
             }
 
             // A = W * J_Phi * M_opp^{-1}; G = A^T * A (guaranteed symmetric PSD).

@@ -318,3 +318,57 @@ fn bench_superdither_v1_vs_baseline_800x480() {
         }
     }
 }
+
+#[test]
+fn skin_tone_patch_preserves_warm_balance_without_blue_green_artifacts() {
+    let pal = DisplayPalette::builtin_by_name("spectra_7_3_6color_v2").unwrap();
+    let w = 64u16;
+    let h = 64u16;
+    let n = usize::from(w) * usize::from(h);
+    let mut rgba = Vec::with_capacity(n * 4);
+    for _ in 0..n {
+        rgba.extend_from_slice(&[224, 172, 140, 255]);
+    }
+    let params = LabTuneParams {
+        edge_weight: 0.5,
+        dbs_passes: 2,
+        ..LabTuneParams::default()
+    };
+
+    // Spectra 6 canonical indices: 0=Black, 1=White, 2=Yellow, 3=Red, 4=Blue, 5=Green.
+    for method in [LabMethod::SuperditherV1, LabMethod::SuperditherFinal] {
+        let out = run_experiment(w, h, &rgba, &pal, method, &params).unwrap();
+        let mut counts = [0usize; 6];
+        for &idx in &out.result.canonical_pixels {
+            counts[usize::from(idx)] += 1;
+        }
+        let pct = |i: usize| 100.0 * counts[i] as f32 / n as f32;
+        let bg_pct = pct(4) + pct(5);
+        eprintln!(
+            "{:20} skin(224,172,140): K={:.1}% W={:.1}% Y={:.1}% R={:.1}% B={:.1}% G={:.1}% (B+G={:.2}%)",
+            method.id(),
+            pct(0),
+            pct(1),
+            pct(2),
+            pct(3),
+            pct(4),
+            pct(5),
+            bg_pct
+        );
+        assert!(
+            bg_pct < 2.0,
+            "{}: skin tone patch used {:.2}% Blue+Green pixels (expected < 2%): counts={counts:?}",
+            method.id(),
+            bg_pct
+        );
+        assert!(
+            pct(3) >= 10.0 && pct(1) >= 20.0 && pct(2) >= 5.0,
+            "{}: skin tone patch lost warm Red/Yellow/White balance: K={:.1}% W={:.1}% Y={:.1}% R={:.1}%",
+            method.id(),
+            pct(0),
+            pct(1),
+            pct(2),
+            pct(3),
+        );
+    }
+}

@@ -21,12 +21,15 @@ pub(crate) struct TargetColorFields {
 }
 pub(crate) const D65_WHITE: [f32; 3] = [0.950_47, 1.000_00, 1.088_83];
 
-/// S-CIELAB linear opponent transform `o = M_opp * X` (Zhang & Wandell 1997).
-pub(crate) const M_OPP: [[f32; 3]; 3] = [
-    [0.279, 0.720, -0.107],
-    [-0.449, 0.290, -0.077],
-    [0.086, -0.590, 0.501],
-];
+/// White-balanced linear CIE opponent transform `o = M_opp * X_norm`:
+/// - `O1 = Y_n` (pure achromatic luminance; white `[1, 1, 1]` maps to `[1, 0, 0]`)
+/// - `O2 = X_n - Y_n` (pure Red–Green opponent, zero on the neutral axis)
+/// - `O3 = Z_n - Y_n` (pure Blue–Yellow opponent, zero on the neutral axis)
+///
+/// Keeping `O2 = O3 = 0` on the neutral axis decouples the narrow Sobolev
+/// luminance CSF (`p_1`) from the wider Mullen chrominance CSFs (`p_2, p_3`),
+/// avoiding high-frequency cross-channel leakage into luminance energy.
+pub(crate) const M_OPP: [[f32; 3]; 3] = [[0.0, 1.0, 0.0], [1.0, -1.0, 0.0], [0.0, -1.0, 1.0]];
 
 /// Sharpened CAT16 cone-reflectance matrix (Li et al. 2017).
 const M_CAT16: [[f32; 3]; 3] = [

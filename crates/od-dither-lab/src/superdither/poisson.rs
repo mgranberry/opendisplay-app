@@ -138,13 +138,16 @@ impl PanelGamutHull {
         }
     }
 
-    /// Analytically project `p` onto the linear-XYZ convex hull `G_panel`.
+    /// Analytically project `p` onto the linear-XYZ convex hull `G_panel` using
+    /// perceptually weighted opponent distance (`[Y, 4.3*(X-Y), 1.7*(Z-Y)]`) so
+    /// out-of-gamut warm skin tones preserve Red–Green hue/chroma instead of
+    /// collapsing along unweighted XYZ into desaturated cyan/green targets.
     #[inline]
     pub(crate) fn project(&self, p: [f32; 3]) -> [f32; 3] {
         match self {
             Self::Point(a) => *a,
             Self::Segment { a, b } => closest_point_on_segment(p, *a, *b),
-            Self::Triangle { a, b, c } => closest_point_on_triangle(p, *a, *b, *c),
+            Self::Triangle { a, b, c } => closest_point_on_triangle_perceptual(p, *a, *b, *c).0,
             Self::Polyhedron(faces) => {
                 if faces.iter().all(|f| dot3(f.normal, p) <= f.d + 1e-6) {
                     return p;
@@ -152,8 +155,7 @@ impl PanelGamutHull {
                 let mut best = p;
                 let mut best_d2 = f32::INFINITY;
                 for f in faces {
-                    let q = closest_point_on_triangle(p, f.a, f.b, f.c);
-                    let d2 = dist_sq3(p, q);
+                    let (q, d2) = closest_point_on_triangle_perceptual(p, f.a, f.b, f.c);
                     if d2 < best_d2 {
                         best_d2 = d2;
                         best = q;
@@ -193,7 +195,9 @@ pub(crate) fn run_screened_poisson_update(
         x_h_bar.push(mat3_mul_vec(inv_m_opp, o));
     }
 
-    // 2. Local micro-contrast boost kappa in [1.0, 1.3], tapering to 1.0 in smooth regions.
+    // 2. Local micro-contrast boost kappa in [1.0, 1.3], tapering to 1.0 in smooth
+    //    regions AND smoothly rolled off near highlights (Y -> 1) and deep shadows
+    //    (Y -> 0) so bright highlights never overshoot and clip flat.
     let mut kappa = vec![1.0f32; n];
     let tau_sq = 0.06f32 * 0.06f32;
     for y in 0..height {
@@ -206,7 +210,9 @@ pub(crate) fn run_screened_poisson_update(
             let gx = 0.5 * (x_pref[yc + xr][1] - x_pref[yc + xl][1]);
             let gy = 0.5 * (x_pref[yd + x][1] - x_pref[yu + x][1]);
             let g2 = gx * gx + gy * gy;
-            kappa[yc + x] = 1.0 + 0.30 * (g2 / (g2 + tau_sq));
+            let lum = x_pref[yc + x][1].clamp(0.0, 1.0);
+            let hl_damp = (4.0 * lum * (1.0 - lum)).clamp(0.0, 1.0);
+            kappa[yc + x] = 1.0 + 0.30 * hl_damp * (g2 / (g2 + tau_sq));
         }
     }
 
@@ -283,10 +289,19 @@ pub(crate) fn run_screened_poisson_update(
         std::mem::swap(&mut curr, &mut next);
     }
 
-    // 4. Analytically project updated X_t' onto G_panel and convert to opponent coords.
+    // 4. Damp per-pixel displacement from the gamut-projected target so highlights
+    //    never blow out, then analytically project X_t' onto G_panel and convert to
+    //    opponent coordinates.
+    const MAX_POISSON_STEP: f32 = 0.06;
     let mut opp_out = Vec::with_capacity(n);
-    for slot in &mut curr {
-        let proj = hull.project(*slot);
+    for (idx, slot) in curr.iter_mut().enumerate() {
+        let base = hull.project(x_pref[idx]);
+        let clamped = [
+            base[0] + (slot[0] - base[0]).clamp(-MAX_POISSON_STEP, MAX_POISSON_STEP),
+            base[1] + (slot[1] - base[1]).clamp(-MAX_POISSON_STEP, MAX_POISSON_STEP),
+            base[2] + (slot[2] - base[2]).clamp(-MAX_POISSON_STEP, MAX_POISSON_STEP),
+        ];
+        let proj = hull.project(clamped);
         *slot = proj;
         opp_out.push(mat3_mul_vec(M_OPP, proj));
     }
@@ -311,6 +326,39 @@ fn closest_point_on_segment(p: [f32; 3], a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     }
     let t = (dot3(sub3(p, a), ab) / denom).clamp(0.0, 1.0);
     [a[0] + t * ab[0], a[1] + t * ab[1], a[2] + t * ab[2]]
+}
+
+/// Map normalized XYZ to perceptually weighted opponent coordinates
+/// `[Y, 4.3*(X-Y), 1.7*(Z-Y)]` and its exact inverse, so Voronoi closest-point
+/// projection onto `G_panel` preserves Red–Green and Blue–Yellow chroma.
+#[inline]
+fn xyz_to_perceptual_opp(p: [f32; 3]) -> [f32; 3] {
+    [p[1], 4.3 * (p[0] - p[1]), 1.7 * (p[2] - p[1])]
+}
+
+#[inline]
+fn perceptual_opp_to_xyz(s: [f32; 3]) -> [f32; 3] {
+    let y = s[0];
+    let x = y + s[1] / 4.3;
+    let z = y + s[2] / 1.7;
+    [x, y, z]
+}
+
+/// Closest point on triangle `(a, b, c)` in perceptually weighted opponent space,
+/// returning `(closest_xyz_on_triangle, squared_perceptual_distance)`.
+#[inline]
+fn closest_point_on_triangle_perceptual(
+    p: [f32; 3],
+    a: [f32; 3],
+    b: [f32; 3],
+    c: [f32; 3],
+) -> ([f32; 3], f32) {
+    let ps = xyz_to_perceptual_opp(p);
+    let as_ = xyz_to_perceptual_opp(a);
+    let bs = xyz_to_perceptual_opp(b);
+    let cs = xyz_to_perceptual_opp(c);
+    let qs = closest_point_on_triangle(ps, as_, bs, cs);
+    (perceptual_opp_to_xyz(qs), dist_sq3(ps, qs))
 }
 
 /// Exact analytical Voronoi-region closest point on triangle `(a, b, c)`

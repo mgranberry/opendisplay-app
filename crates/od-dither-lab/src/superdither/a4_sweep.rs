@@ -227,7 +227,11 @@ fn sweep_strip_a4(
                 }
 
                 if is_4conn && ctx.allow_metameric {
+                    let n_mask = ctx.cand_mask[ng_y * w + nx];
                     for &(new_a, new_b) in ctx.palette.metameric_candidates(cur_ink, n_ink) {
+                        if (mask & (1u16 << new_a)) == 0 || (n_mask & (1u16 << new_b)) == 0 {
+                            continue;
+                        }
                         let de = eval_pair_tensor_de(
                             w,
                             slice_h,

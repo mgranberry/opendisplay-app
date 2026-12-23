@@ -14,21 +14,38 @@ struct Tet {
     score: f32,
 }
 
-/// MBVT / general simplex decomposition in S-CIELAB linear opponent space.
+/// Perceptual axis scale `[O1, O2, O3]` for out-of-gamut boundary projection so
+/// Red–Green (`O2 = X - Y`) and Blue–Yellow (`O3 = Z - Y`) errors match CIE
+/// L*a*b* weighting (`[1.0, 4.3, 1.7]^2 = [1.0, 18.49, 2.89]`).
+const BOUNDARY_OPP_SCALE: [f32; 3] = [1.0, 4.3, 1.7];
+
+/// MBVT / general simplex decomposition in S-CIELAB linear opponent space,
+/// plus precomputed convex-hull triangular faces for `k >= 3` boundary projection.
 pub(crate) struct MbvtDecomposition {
     tets: Vec<Tet>,
+    hull_faces: Vec<[usize; 3]>,
 }
 
 impl MbvtDecomposition {
     pub(crate) fn build(palette: &SuperditherPalette) -> Self {
         let k = palette.len();
-        if palette.is_grayscale || k < 4 {
-            return Self { tets: Vec::new() };
+        if palette.is_grayscale || k < 3 {
+            return Self {
+                tets: Vec::new(),
+                hull_faces: Vec::new(),
+            };
+        }
+        let hull_faces = build_hull_faces(palette);
+        if k < 4 {
+            return Self {
+                tets: Vec::new(),
+                hull_faces,
+            };
         }
         // Dynamic 4-tetrahedron R-G MBVT decomposition for 6-ink Spectra 6.
         if k == 6 {
             if let Some(tets) = build_spectra6_rg_mbvt(palette) {
-                return Self { tets };
+                return Self { tets, hull_faces };
             }
         }
         // General minimum-brightness-variance simplex fallback (BWRY, ACeP, etc.).
@@ -45,7 +62,7 @@ impl MbvtDecomposition {
             }
         }
         tets.sort_by(|x, y| x.score.total_cmp(&y.score));
-        Self { tets }
+        Self { tets, hull_faces }
     }
 
     fn project(
@@ -80,7 +97,7 @@ impl MbvtDecomposition {
             }
         }
 
-        project_boundary(target_opp, palette)
+        project_boundary(target_opp, palette, &self.hull_faces)
     }
 }
 
@@ -134,8 +151,12 @@ pub(crate) fn run_warm_start(
             }
 
             // Soft harmonic candidate subsetting:
-            // - Blend toward {W, K} for low-chroma pixels (C* < 8).
-            // - Include {W, K} in the DBS candidate bitmask when C* < 25.
+            // - Always keep all 3–4 inks of the enclosing MBVT tetrahedron or
+            //   projected convex-hull triangular face (never a 2-ink edge), so
+            //   nearby warm/cool inks are never locked out while opposite-hue
+            //   inks (e.g., Blue/Green on warm {W, Y, R} skin tones) stay excluded.
+            // - Include {W, K} in the DBS candidate bitmask when C* < 25, and
+            //   blend toward {W, K} for near-neutral pixels (C* < 8).
             if !palette.is_grayscale && k >= 4 {
                 if chroma < 25.0 {
                     mask |= (1u16 << w_idx) | (1u16 << k_idx);
@@ -280,29 +301,118 @@ fn project_grayscale(y: f32, palette: &SuperditherPalette) -> ([usize; 4], [f32;
     ([*order.last().unwrap(), 0, 0, 0], [1.0, 0.0, 0.0, 0.0], 1)
 }
 
+/// Extract convex-hull triangular faces of `palette.opp` for `k >= 3`.
+fn build_hull_faces(palette: &SuperditherPalette) -> Vec<[usize; 3]> {
+    let k = palette.len();
+    if k < 3 {
+        return Vec::new();
+    }
+    if k == 3 {
+        return vec![[0, 1, 2]];
+    }
+    let verts = &palette.opp;
+    let inv_k = 1.0 / k as f32;
+    let mut centroid = [0.0f32; 3];
+    for &v in verts {
+        centroid[0] += v[0] * inv_k;
+        centroid[1] += v[1] * inv_k;
+        centroid[2] += v[2] * inv_k;
+    }
+    let mut faces = Vec::new();
+    for i in 0..k {
+        for j in (i + 1)..k {
+            for l in (j + 1)..k {
+                let va = verts[i];
+                let vb = verts[j];
+                let vc = verts[l];
+                let mut n = cross3(sub3(vb, va), sub3(vc, va));
+                let len = dot3(n, n).sqrt();
+                if len < 1e-7 {
+                    continue;
+                }
+                n = [n[0] / len, n[1] / len, n[2] / len];
+                if dot3(sub3(va, centroid), n) < 0.0 {
+                    n = [-n[0], -n[1], -n[2]];
+                }
+                let d = dot3(n, va);
+                let mut all_inside = true;
+                for (m, &vm) in verts.iter().enumerate() {
+                    if m != i && m != j && m != l && dot3(n, vm) > d + 1e-5 {
+                        all_inside = false;
+                        break;
+                    }
+                }
+                if all_inside {
+                    faces.push([i, j, l]);
+                }
+            }
+        }
+    }
+    faces
+}
+
+#[inline]
+fn scale_opp(p: [f32; 3]) -> [f32; 3] {
+    [
+        p[0] * BOUNDARY_OPP_SCALE[0],
+        p[1] * BOUNDARY_OPP_SCALE[1],
+        p[2] * BOUNDARY_OPP_SCALE[2],
+    ]
+}
+
 fn project_boundary(
     target: [f32; 3],
     palette: &SuperditherPalette,
+    hull_faces: &[[usize; 3]],
 ) -> ([usize; 4], [f32; 4], usize) {
+    let target_s = scale_opp(target);
+
+    if !hull_faces.is_empty() {
+        let mut best_dist = f32::INFINITY;
+        let mut best_verts = [0usize; 4];
+        let mut best_w = [0.0f32; 4];
+        let mut best_count = 0usize;
+
+        for &[ia, ib, ic] in hull_faces {
+            let a_s = scale_opp(palette.opp[ia]);
+            let b_s = scale_opp(palette.opp[ib]);
+            let c_s = scale_opp(palette.opp[ic]);
+            let (bary, proj_s) = closest_point_on_triangle_bary(target_s, a_s, b_s, c_s);
+            let d = dist_sq3(target_s, proj_s);
+            if d < best_dist {
+                best_dist = d;
+                let mut pairs = [(ia, bary[0]), (ib, bary[1]), (ic, bary[2])];
+                pairs.sort_by(|x, y| palette.lab[x.0][0].total_cmp(&palette.lab[y.0][0]));
+                best_verts = [pairs[0].0, pairs[1].0, pairs[2].0, 0];
+                best_w = [pairs[0].1, pairs[1].1, pairs[2].1, 0.0];
+                best_count = 3;
+            }
+        }
+        if best_count > 0 {
+            return (best_verts, best_w, best_count);
+        }
+    }
+
+    // Degenerate fallback: project onto edges and vertices in perceptually scaled space.
     let k = palette.len();
     let nearest = palette.nearest_ink_opp(target);
-    let mut best_dist = dist_sq3(target, palette.opp[nearest]);
+    let mut best_dist = dist_sq3(target_s, scale_opp(palette.opp[nearest]));
     let mut best_verts = [nearest, 0, 0, 0];
     let mut best_w = [1.0f32, 0.0, 0.0, 0.0];
     let mut best_count = 1usize;
 
     for a in 0..k {
         for b in (a + 1)..k {
-            let pa = palette.opp[a];
-            let pb = palette.opp[b];
+            let pa = scale_opp(palette.opp[a]);
+            let pb = scale_opp(palette.opp[b]);
             let ab = sub3(pb, pa);
             let denom = dot3(ab, ab);
             if denom < 1e-7 {
                 continue;
             }
-            let t = (dot3(sub3(target, pa), ab) / denom).clamp(0.0, 1.0);
+            let t = (dot3(sub3(target_s, pa), ab) / denom).clamp(0.0, 1.0);
             let proj = [pa[0] + t * ab[0], pa[1] + t * ab[1], pa[2] + t * ab[2]];
-            let d = dist_sq3(target, proj);
+            let d = dist_sq3(target_s, proj);
             if d + 1e-6 < best_dist {
                 best_dist = d;
                 if palette.lab[a][0] <= palette.lab[b][0] {
@@ -317,48 +427,93 @@ fn project_boundary(
         }
     }
 
-    if k == 3 {
-        if let Some((w, proj)) =
-            project_triangle(target, palette.opp[0], palette.opp[1], palette.opp[2])
-        {
-            let d = dist_sq3(target, proj);
-            if d + 1e-6 < best_dist {
-                let mut pairs = [(0, w[0]), (1, w[1]), (2, w[2])];
-                pairs.sort_by(|a, b| palette.lab[a.0][0].total_cmp(&palette.lab[b.0][0]));
-                best_verts = [pairs[0].0, pairs[1].0, pairs[2].0, 0];
-                best_w = [pairs[0].1, pairs[1].1, pairs[2].1, 0.0];
-                best_count = 3;
-            }
-        }
-    }
-
     (best_verts, best_w, best_count)
 }
 
-fn project_triangle(
+/// Exact analytical Voronoi-region closest point on triangle `(a, b, c)`,
+/// returning `(barycentric [u, v, w], closest_point)`.
+#[inline]
+fn closest_point_on_triangle_bary(
     p: [f32; 3],
     a: [f32; 3],
     b: [f32; 3],
     c: [f32; 3],
-) -> Option<([f32; 3], [f32; 3])> {
-    let (ab, ac, ap) = (sub3(b, a), sub3(c, a), sub3(p, a));
-    let (d00, d01, d11) = (dot3(ab, ab), dot3(ab, ac), dot3(ac, ac));
-    let (d20, d21) = (dot3(ap, ab), dot3(ap, ac));
-    let denom = d00 * d11 - d01 * d01;
-    if denom.abs() < 1e-7 {
-        return None;
+) -> ([f32; 3], [f32; 3]) {
+    let ab = sub3(b, a);
+    let ac = sub3(c, a);
+    let ap = sub3(p, a);
+    let d1 = dot3(ab, ap);
+    let d2 = dot3(ac, ap);
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return ([1.0, 0.0, 0.0], a);
     }
-    let v = (d11 * d20 - d01 * d21) / denom;
-    let w = (d00 * d21 - d01 * d20) / denom;
-    let u = 1.0 - v - w;
-    (u >= 0.0 && v >= 0.0 && w >= 0.0).then_some((
+
+    let bp = sub3(p, b);
+    let d3 = dot3(ab, bp);
+    let d4 = dot3(ac, bp);
+    if d3 >= 0.0 && d4 <= d3 {
+        return ([0.0, 1.0, 0.0], b);
+    }
+
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = (d1 / (d1 - d3).max(1e-12)).clamp(0.0, 1.0);
+        return (
+            [1.0 - v, v, 0.0],
+            [a[0] + v * ab[0], a[1] + v * ab[1], a[2] + v * ab[2]],
+        );
+    }
+
+    let cp = sub3(p, c);
+    let d5 = dot3(ab, cp);
+    let d6 = dot3(ac, cp);
+    if d6 >= 0.0 && d5 <= d6 {
+        return ([0.0, 0.0, 1.0], c);
+    }
+
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = (d2 / (d2 - d6).max(1e-12)).clamp(0.0, 1.0);
+        return (
+            [1.0 - w, 0.0, w],
+            [a[0] + w * ac[0], a[1] + w * ac[1], a[2] + w * ac[2]],
+        );
+    }
+
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = ((d4 - d3) / ((d4 - d3) + (d5 - d6)).max(1e-12)).clamp(0.0, 1.0);
+        return (
+            [0.0, 1.0 - w, w],
+            [
+                b[0] + w * (c[0] - b[0]),
+                b[1] + w * (c[1] - b[1]),
+                b[2] + w * (c[2] - b[2]),
+            ],
+        );
+    }
+
+    let denom = 1.0 / (va + vb + vc).max(1e-12);
+    let v = vb * denom;
+    let w = vc * denom;
+    let u = (1.0 - v - w).max(0.0);
+    (
         [u, v, w],
         [
-            u * a[0] + v * b[0] + w * c[0],
-            u * a[1] + v * b[1] + w * c[1],
-            u * a[2] + v * b[2] + w * c[2],
+            a[0] + ab[0] * v + ac[0] * w,
+            a[1] + ab[1] * v + ac[1] * w,
+            a[2] + ab[2] * v + ac[2] * w,
         ],
-    ))
+    )
+}
+
+#[inline]
+fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
 }
 
 /// Fast separable `[1, 2, 1]/4` high-pass of normalized `L* / 100`.

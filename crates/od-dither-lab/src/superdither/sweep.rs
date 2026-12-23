@@ -244,9 +244,15 @@ fn sweep_strip(
                     best_pair = Some((nx, nly, n_ink, cur_ink));
                 }
 
-                // 2b. A5 coupled 2-site metameric pair substitutions (Pass 2+).
+                // 2b. A5 coupled 2-site metameric pair substitutions (Pass 2+),
+                // gated by both sites' candidate masks so opposite-hue inks
+                // cannot be injected into pure warm/cool gamut faces.
                 if allow_metameric {
+                    let n_mask = ctx.cand_mask[ng_y * w + nx];
                     for &(new_a, new_b) in ctx.palette.metameric_candidates(cur_ink, n_ink) {
+                        if (mask & (1u16 << new_a)) == 0 || (n_mask & (1u16 << new_b)) == 0 {
+                            continue;
+                        }
                         let de = eval_pair_de(
                             w,
                             slice_h,

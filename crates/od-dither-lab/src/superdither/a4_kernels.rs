@@ -24,10 +24,10 @@ pub(crate) const A4_K_LEN: usize = 2 * A4_K_R + 1;
 pub(crate) const A4_PAD_R: usize = A4_K_R + 2;
 pub(crate) const A4_PAD_LEN: usize = 2 * A4_PAD_R + 1;
 
-/// Default full Sobolev gradient weight `lambda_g = 0.35`.
-pub(crate) const A4_LAMBDA_G: f32 = 0.35;
-/// Default full Sobolev Laplacian weight `lambda_l = 0.08`.
-pub(crate) const A4_LAMBDA_L: f32 = 0.08;
+/// Default full Sobolev gradient weight `lambda_g = 0.20`.
+pub(crate) const A4_LAMBDA_G: f32 = 0.20;
+/// Default full Sobolev Laplacian weight `lambda_l = 0.02`.
+pub(crate) const A4_LAMBDA_L: f32 = 0.02;
 
 /// Index mapping for the 6 unique symmetric channel pairs `(i, j)`:
 /// `0:(0,0), 1:(1,1), 2:(2,2), 3:(0,1), 4:(0,2), 5:(1,2)`.
@@ -68,8 +68,11 @@ impl A4Kernels {
         let gamma_ns = 1.0 / (0.525 * 20.0f32.ln() + 3.91);
         let s1 = 5.75 * gamma_ns * sigma_scale;
         let p1 = build_nasanen_1d::<A4_LUMA_P_LEN>(A4_LUMA_P_R, s1);
-        let p2 = build_gaussian_1d::<A4_CHROMA_P_LEN>(A4_CHROMA_P_R, 1.80 * sigma_scale);
-        let p3 = build_gaussian_1d::<A4_CHROMA_P_LEN>(A4_CHROMA_P_R, 2.35 * sigma_scale);
+        // Reflective arm's-length chrominance CSFs (~136 DPI Spectra 6):
+        // wider than luminance p1, but tight enough that isolated Blue/Green
+        // dots in warm skin tones remain perceptually visible to DBS.
+        let p2 = build_gaussian_1d::<A4_CHROMA_P_LEN>(A4_CHROMA_P_R, 1.25 * sigma_scale);
+        let p3 = build_gaussian_1d::<A4_CHROMA_P_LEN>(A4_CHROMA_P_R, 1.45 * sigma_scale);
 
         let c00 = cross_correlate_1d(&p1, A4_LUMA_P_R, &p1, A4_LUMA_P_R);
         let c11 = cross_correlate_1d(&p2, A4_CHROMA_P_R, &p2, A4_CHROMA_P_R);

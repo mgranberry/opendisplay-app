@@ -1,6 +1,8 @@
-//! A2 — Local Weber-Fechner perceptual metric tensor, reflective
+//! A2 — Local CIE L*a*b* perceptual Jacobian metric tensor, reflective
 //! Näsänen-Sullivan (`L = 20 cd/m^2`) & Mullen separable CSFs, exact O(1)
 //! Sobolev gradient kernel collapse, and fast rank-2 separable initialization.
+
+use crate::superdither::palette::{invert_3x3, mat3_mul_mat3, M_OPP};
 
 /// Radius of 7-tap luminance CSF `p_1`.
 pub(crate) const LUMA_P_R: usize = 3;
@@ -241,11 +243,16 @@ impl SuperditherKernels {
     }
 }
 
-/// Compute per-pixel diagonal perceptual metric tensor `g[m] = [g1, g2, g3, ws]`.
+/// Compute per-pixel diagonal perceptual metric tensor `g[m] = [g1, g2, g3, ws]`
+/// in S-CIELAB opponent coordinates (`M_OPP`) from the analytical CIE L*a*b*
+/// Jacobian `A = W * (0.01 * J_Lab(X_t)) * M_opp^{-1}`, taking the diagonal of
+/// `A^T A`: `g_c = sum_r A[r][c]^2`.
 ///
-/// - `Y^{-2/3}` Weber-Fechner shadow sensitivity lifts dark B&W/Spectra 6
-///   shadows to their true perceptual weight.
-/// - CSSIM edge salience `ws = 1 + beta_edge * ||grad L||^2 / (||grad L||^2 + tau^2)`.
+/// - Automatically incorporates `X^{-2/3}` Weber-Fechner shadow sensitivity and
+///   true CIE `L*a*b*` Red–Green (`O2`) and Blue–Yellow (`O3`) perceptual weights
+///   relative to `M_OPP`'s channel scaling (`g2 / g1 ≈ 9–12×` in energy).
+/// - Modulates the `L*` row by CSSIM edge salience
+///   `ws = 1 + beta_edge * ||grad L||^2 / (||grad L||^2 + tau^2)`.
 pub(crate) fn compute_metric_tensor(
     width: usize,
     height: usize,
@@ -254,10 +261,9 @@ pub(crate) fn compute_metric_tensor(
     edge_weight: f32,
 ) -> Vec<[f32; 4]> {
     let n = width * height;
+    let inv_m_opp = invert_3x3(M_OPP).expect("M_OPP is invertible");
     let beta_edge = 2.0 * edge_weight.clamp(0.0, 2.0);
     let tau_sq = 0.08f32 * 0.08f32;
-    // Normalize Weber-Fechner factor so Y = 0.25 maps to ~1.0.
-    let wf_norm = (0.25f32 + 0.025).powf(2.0 / 3.0);
 
     let mut out = Vec::with_capacity(n);
     for y in 0..height {
@@ -282,16 +288,45 @@ pub(crate) fn compute_metric_tensor(
             let grad_sq = gx * gx + gy * gy;
 
             let ws = 1.0 + beta_edge * grad_sq / (grad_sq + tau_sq);
-            let y_val = target_xyz[yc + x][1].clamp(0.0, 1.0);
-            let wf = wf_norm * (y_val + 0.025).powf(-2.0 / 3.0);
+            let ws_sqrt = ws.sqrt();
 
-            let g1 = ws * wf;
-            let g2 = 0.70 * wf;
-            let g3 = 0.50 * wf;
+            // Floor slightly above zero to avoid the 0^{-2/3} derivative singularity
+            // while preserving strong Weber-Fechner shadow sensitivity.
+            let xn = [
+                target_xyz[yc + x][0].clamp(0.015, 1.2),
+                target_xyz[yc + x][1].clamp(0.015, 1.2),
+                target_xyz[yc + x][2].clamp(0.015, 1.2),
+            ];
+            let fx_p = lab_f_deriv(xn[0]);
+            let fy_p = lab_f_deriv(xn[1]);
+            let fz_p = lab_f_deriv(xn[2]);
+
+            let j_lab = [
+                [0.0, 1.16 * fy_p * ws_sqrt, 0.0],
+                [5.00 * fx_p, -5.00 * fy_p, 0.0],
+                [0.0, 2.00 * fy_p, -2.00 * fz_p],
+            ];
+            let a = mat3_mul_mat3(j_lab, inv_m_opp);
+            let g1 = a[0][0] * a[0][0] + a[1][0] * a[1][0] + a[2][0] * a[2][0];
+            let g2 = a[0][1] * a[0][1] + a[1][1] * a[1][1] + a[2][1] * a[2][1];
+            let g3 = a[0][2] * a[0][2] + a[1][2] * a[1][2] + a[2][2] * a[2][2];
+
             out.push([g1, g2, g3, ws]);
         }
     }
     out
+}
+
+#[inline]
+fn lab_f_deriv(t: f32) -> f32 {
+    const DELTA: f32 = 6.0 / 29.0;
+    const DELTA3: f32 = DELTA * DELTA * DELTA;
+    const INV_3D2: f32 = 1.0 / (3.0 * DELTA * DELTA);
+    if t > DELTA3 {
+        (1.0 / 3.0) * t.powf(-2.0 / 3.0)
+    } else {
+        INV_3D2
+    }
 }
 
 #[inline]
