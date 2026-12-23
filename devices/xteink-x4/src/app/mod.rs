@@ -203,6 +203,7 @@ pub(super) fn build_x4_config(out: &mut [u8]) -> Result<usize, ConfigError> {
     disp.set_busy_pin(PIN_EPD_BUSY);
     disp.set_dc_pin(PIN_EPD_DC);
     disp.set_cs_pin(PIN_EPD_CS);
+    disp.set_cs_pin_2(PIN_NONE);
     disp.set_data_pin(PIN_SPI_MOSI);
     disp.set_clk_pin(PIN_SPI_CLK);
     disp.set_partial_update_support(if cfg!(feature = "gray4") {

@@ -273,7 +273,11 @@ impl ResolvedDisplayBus {
         let cs = disp.cs_pin();
         let cs2 = {
             let raw = disp.cs_pin_2();
-            if raw != PIN_UNUSED && raw != cs {
+            // Treat `0xFF` (`PIN_UNUSED`), `0` (legacy pre-v1.4 `reserved_pin_2 = 0` /
+            // zero-initialized `DisplayConfig` default in upstream Python/JS codecs), and
+            // `cs_pin_2 == cs_pin` as single-CS (`None`) so pin 0 (e.g. ESP32-C3 `ADC1_CH0`
+            // battery sense) is never erroneously claimed as a second chip-select.
+            if raw != PIN_UNUSED && raw != 0 && raw != cs {
                 Some(raw)
             } else {
                 None
@@ -1406,6 +1410,31 @@ mod tests {
             ResolvedDisplayBus::try_from_blob(&blob3[..len3], &[0, 1, 9, 10, 18], 47, 8_000_000)
                 .unwrap();
         assert_eq!(res3.cs2, None);
+
+        // Legacy pre-v1.4 `cs_pin_2 == 0` (`reserved_pin_2 = 0`) is also treated as single-CS
+        // so it cannot steal GPIO0 (e.g. Xteink X4 battery ADC1_CH0).
+        disp.set_cs_pin_2(0);
+        let (blob3b, len3b) =
+            encode_packets_for_test(&[(DisplayConfig::<()>::ID, disp.as_bytes())]);
+        let res3b = ResolvedDisplayBus::try_from_blob(&blob3b[..len3b], &[18, 19], 21, 8_000_000)
+            .unwrap_err();
+        assert_eq!(res3b, DisplayBusError::PinOutOfRange(45));
+        let mut x4_disp = DisplayConfig::zeroed();
+        x4_disp.set_clk_pin(8);
+        x4_disp.set_data_pin(10);
+        x4_disp.set_cs_pin(21);
+        x4_disp.set_cs_pin_2(0);
+        x4_disp.set_dc_pin(4);
+        x4_disp.set_reset_pin(5);
+        x4_disp.set_busy_pin(6);
+        let (blob3c, len3c) =
+            encode_packets_for_test(&[(DisplayConfig::<()>::ID, x4_disp.as_bytes())]);
+        let res3c =
+            ResolvedDisplayBus::try_from_blob(&blob3c[..len3c], &[18, 19], 21, 20_000_000).unwrap();
+        assert_eq!(res3c.cs2, None);
+        let (used3c, used3c_len) = res3c.used_pins();
+        assert!(!used3c[..used3c_len].contains(&0));
+        disp.set_cs_pin_2(44);
 
         // Speed-only SPI DataBus (pin_1..=pin_3 all 0) must not claim GPIO 0 as MISO.
         let mut speed_only_spi = DataBus::zeroed();
