@@ -26,6 +26,12 @@ pub const DEFAULT_TCP_PIPE_LIMITS: PipeLimits = PipeLimits {
     max_frame: wire::PIPE_MAX_FRAME as u16,
 };
 
+/// Rodie wire extension (`0x00A6`): 2-byte UDP upload abort datagram
+/// (`[0x00, 0xA6]`) sent best-effort by the active UDP peer on client cancel so
+/// the device immediately releases its display lease instead of waiting for
+/// [`UDP_PEER_TIMEOUT_MS`]. See `docs/specs/protocol-extensions.md`.
+pub const CMD_UPLOAD_ABORT: u8 = 0xA6;
+
 use crate::cadence::RadioCadence;
 use crate::framing::{read_frame, write_frame, StreamFrameError};
 
@@ -769,6 +775,16 @@ impl<P: Copy + Eq> UdpSession<P> {
                 }
             }
             return UdpStep::Busy;
+        }
+        if frame.len() == 2 && frame[0] == 0x00 && frame[1] == CMD_UPLOAD_ABORT {
+            if self.gen_id.is_some() {
+                self.expire_now(t_rx, device, sink, control, ota_sink, cfg_writer)
+                    .await;
+                let _ = send_reply(&[0x00, CMD_UPLOAD_ABORT]).await;
+            } else {
+                self.owner.release(peer);
+            }
+            return UdpStep::Idle;
         }
         let gen_id = match self.gen_id {
             Some(g) => g,

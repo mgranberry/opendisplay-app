@@ -23,7 +23,7 @@ Follows the [repository architecture rule](../../AGENTS.md#architecture-and-owne
 
 ### Shared Policy vs. Transport Path Differences
 
-- **TCP vs. UDP**: `serve_tcp_connection` frames messages with `u16` LE length prefixes (`framing.rs`), uses `DEFAULT_TCP_PIPE_LIMITS` (`max_window = 8`, `max_frame = 244`), and ties auth/SEC2 lifetime to the TCP connection. `UdpSession` is datagram-framed (no 2-byte length prefix), gates peers behind `PeerOwnership<P>` with inactivity expiry, uses `frag_max = 100` for SEC2 fragments, and retires `auth` + `sec2` + `SharedDevice` generation together when idle (`A2`).
+- **TCP vs. UDP**: `serve_tcp_connection` frames messages with `u16` LE length prefixes (`framing.rs`), uses `DEFAULT_TCP_PIPE_LIMITS` (`max_window = 8`, `max_frame = 244`), and ties auth/SEC2 lifetime to the TCP connection. `UdpSession` is datagram-framed (no 2-byte length prefix), gates peers behind `PeerOwnership<P>` with inactivity expiry and immediate active-peer `CMD_UPLOAD_ABORT (0x00A6)` teardown, uses `frag_max = 100` for SEC2 fragments, and retires `auth` + `sec2` + `SharedDevice` generation together when idle (`A2`).
 - **Wi-Fi mDNS vs. Thread SRP**: Both share `NetDeviceIdentity`, `encode_dns_sd_txt`, and `DiscoveryPublisherState`, differing only in `DiscoveryPolicy` (`mdns_default`: `2 s..60 s` exponential backoff vs. `thread_srp_default`: fixed `30 s` retry floor `T4`) and wire sink (`mdns::encode_mdns_service_announcement` vs. OpenThread SRP).
 
 ## Architecture Diagram

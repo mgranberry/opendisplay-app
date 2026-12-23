@@ -16,7 +16,7 @@ use od_device::{
 };
 use od_device_net::cadence::{RadioCadence, RadioCadenceConfig, RadioCadenceState};
 use od_device_net::framing::StreamFrameError;
-use od_device_net::session::{UdpSession, UdpStep, UDP_PEER_TIMEOUT_MS};
+use od_device_net::session::{UdpSession, UdpStep, CMD_UPLOAD_ABORT, UDP_PEER_TIMEOUT_MS};
 use od_device_net::telemetry_push::{
     decode_device_telemetry_control, encode_telemetry_push_ack, encode_telemetry_subscribe,
     TelemetryDeviceControl, TelemetryPushConfig, TelemetryPushDatagram, TelemetryPushReason,
@@ -772,4 +772,128 @@ fn thread_dataset_hex_and_flex_upsert_roundtrip() {
         .expect("0xF0 TLV present");
     assert_eq!(decoded, updated_tlv);
     assert_eq!(THREAD_DATASET_TLV_ID, 0xF0);
+}
+
+#[test]
+fn udp_upload_abort_releases_active_peer_immediately_and_rejects_foreign_peer() {
+    let display = test_display();
+    let mut device = SharedDevice::<FRAME_BYTES>::new(display).unwrap();
+    let mut sink = RecordingSink::new();
+    let mut control = RecordingControl {
+        display,
+        config_blob: Vec::new(),
+    };
+    let mut ota_sink = NoopOtaSink;
+    let mut cfg_writer = ConfigWriteReassembler::new();
+    let mut cadence = RadioCadence::new(RadioCadenceConfig {
+        idle_poll_ms: 3_000,
+        active_poll_ms: 15,
+        grace_ms: 2_000,
+    });
+    let mut chunk_buf = [0u8; 512];
+    let mut cfg_scratch = [0u8; 512];
+    let mut session = UdpSession::<u16>::new(
+        UDP_PEER_TIMEOUT_MS,
+        PipeLimits {
+            max_window: 6,
+            max_ack_every: 1,
+            max_frame: 260,
+        },
+    );
+
+    // Peer 1 starts a Pipe upload -> holds session & SharedDevice upload.
+    let start = build_pipe_start(FRAME_BYTES as u32, 260, 4, 1);
+    let step = futures::executor::block_on(session.handle_datagram(
+        1,
+        &start,
+        1_000,
+        &mut device,
+        &mut sink,
+        &mut control,
+        &mut ota_sink,
+        &mut cfg_writer,
+        &mut cadence,
+        &mut chunk_buf,
+        &mut cfg_scratch,
+        || 1_000,
+        async |_| -> Result<(), StreamFrameError<()>> { Ok(()) },
+    ));
+    assert_eq!(step, UdpStep::Active);
+    assert!(session.is_busy());
+    assert!(device.is_upload_active());
+
+    // Foreign peer 2 sending CMD_UPLOAD_ABORT is rejected with Busy NACK and does NOT abort Peer 1.
+    let abort_frame = [0x00u8, CMD_UPLOAD_ABORT];
+    let mut foreign_reply = Vec::new();
+    let step_foreign = futures::executor::block_on(session.handle_datagram(
+        2,
+        &abort_frame,
+        1_050,
+        &mut device,
+        &mut sink,
+        &mut control,
+        &mut ota_sink,
+        &mut cfg_writer,
+        &mut cadence,
+        &mut chunk_buf,
+        &mut cfg_scratch,
+        || 1_050,
+        async |reply| -> Result<(), StreamFrameError<()>> {
+            foreign_reply.extend_from_slice(reply);
+            Ok(())
+        },
+    ));
+    assert_eq!(step_foreign, UdpStep::Busy);
+    assert_eq!(foreign_reply, [wire::RESP_NACK as u8, CMD_UPLOAD_ABORT]);
+    assert!(session.is_busy());
+    assert!(device.is_upload_active());
+
+    // Active peer 1 sending CMD_UPLOAD_ABORT immediately tears down the upload and releases ownership.
+    let mut owner_reply = Vec::new();
+    let step_abort = futures::executor::block_on(session.handle_datagram(
+        1,
+        &abort_frame,
+        1_100,
+        &mut device,
+        &mut sink,
+        &mut control,
+        &mut ota_sink,
+        &mut cfg_writer,
+        &mut cadence,
+        &mut chunk_buf,
+        &mut cfg_scratch,
+        || 1_100,
+        async |reply| -> Result<(), StreamFrameError<()>> {
+            owner_reply.extend_from_slice(reply);
+            Ok(())
+        },
+    ));
+    assert_eq!(step_abort, UdpStep::Idle);
+    assert_eq!(owner_reply, [0x00, CMD_UPLOAD_ABORT]);
+    assert!(!session.is_busy());
+    assert!(!device.is_upload_active());
+
+    // Duplicate abort datagram (2nd best-effort copy) is a harmless Idle no-op.
+    let mut dup_reply = Vec::new();
+    let step_dup = futures::executor::block_on(session.handle_datagram(
+        1,
+        &abort_frame,
+        1_115,
+        &mut device,
+        &mut sink,
+        &mut control,
+        &mut ota_sink,
+        &mut cfg_writer,
+        &mut cadence,
+        &mut chunk_buf,
+        &mut cfg_scratch,
+        || 1_115,
+        async |reply| -> Result<(), StreamFrameError<()>> {
+            dup_reply.extend_from_slice(reply);
+            Ok(())
+        },
+    ));
+    assert_eq!(step_dup, UdpStep::Idle);
+    assert!(dup_reply.is_empty());
+    assert!(!session.is_busy());
 }

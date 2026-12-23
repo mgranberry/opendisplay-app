@@ -262,11 +262,15 @@ extension _DisplayCardStages on _DisplayStudioCardState {
     final icon = ok
         ? Icons.check_circle_rounded
         : (uncertain ? Icons.warning_amber_rounded : Icons.error_outline_rounded);
+    final rawErr = report.error ?? '';
+    final friendlyErr = rawErr.contains('StartRejected')
+        ? 'Display is busy with another transfer — try again in a moment'
+        : (rawErr.isNotEmpty ? rawErr : 'Transfer did not complete');
     final message = ok
         ? 'Sent to ${widget.tag.localName ?? "display"}'
         : (uncertain
               ? 'Display state uncertain — verify screen before resending'
-              : (report.error ?? 'Transfer did not complete'));
+              : friendlyErr);
     final actionLabel = ok ? 'Done' : (uncertain ? 'Acknowledge' : 'Dismiss');
     return Padding(
       key: const ValueKey('report_stage'),

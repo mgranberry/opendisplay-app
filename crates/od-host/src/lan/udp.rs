@@ -37,6 +37,11 @@ use super::tcp::SystemAsyncClock;
 /// on Office vs `8,715 ms / 5.38 KB/s` at `244 B`).
 pub const UDP_THREAD_MAX_PAYLOAD: usize = wire::PIPE_MAX_FRAME as usize;
 
+/// Rodie wire extension (`0x00A6`): 2-byte upload abort datagram sent
+/// best-effort before closing a cancelled UDP session so the device releases
+/// its display lease immediately (`docs/specs/protocol-extensions.md`).
+pub const CMD_UPLOAD_ABORT: u8 = 0xA6;
+
 /// Inter-datagram pacing delay between consecutive `CMD_PIPE_WRITE_DATA` sends.
 /// Measured on Bedroom Mono (48 KB random, `(6,3,244)`): 10 ms reached 6.18 KB/s with
 /// 0 retransmissions vs 5.49 KB/s unpaced.
@@ -204,6 +209,23 @@ impl UdpTransport {
                 });
             }
         })
+    }
+
+    /// Best-effort wire abort for a cancelled UDP session: sends
+    /// `[0x00, CMD_UPLOAD_ABORT]` twice (15 ms apart) from the active bound
+    /// socket so the device immediately releases its display lease instead of
+    /// waiting for the UDP inactivity timeout, then stops the reader thread.
+    pub fn send_abort_and_close(&self) {
+        if let Some(mut active) = self.link.lock().unwrap().take() {
+            let abort_frame = [0x00u8, CMD_UPLOAD_ABORT];
+            let _ = active.socket.send(&abort_frame);
+            thread::sleep(Duration::from_millis(15));
+            let _ = active.socket.send(&abort_frame);
+            active.stop.store(true, Ordering::Release);
+            if let Some(jh) = active.reader.take() {
+                let _ = jh.join();
+            }
+        }
     }
 }
 

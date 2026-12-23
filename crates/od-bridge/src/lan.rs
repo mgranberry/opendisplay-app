@@ -139,8 +139,9 @@ impl LanTransport {
     }
 
     fn cancel_pending_connect(&self) {
-        if let LanTransportInner::Tcp(t) = &self.inner {
-            t.cancel_pending_connect();
+        match &self.inner {
+            LanTransportInner::Tcp(t) => t.cancel_pending_connect(),
+            LanTransportInner::Udp(u) => u.send_abort_and_close(),
         }
     }
 }
