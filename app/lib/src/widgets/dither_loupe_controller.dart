@@ -184,7 +184,7 @@ class DitherLoupeController extends ChangeNotifier {
     bool initialSplitComparison = true,
     double initialCurtainPosition = 0.5,
     Duration debounce = Duration.zero,
-    Duration refineDelay = const Duration(milliseconds: 250),
+    Duration refineDelay = const Duration(milliseconds: 75),
     StudioBridge? bridge,
     RgbaPreviewRenderer? renderRgba,
     EncodedPreviewRenderer? renderEncoded,
@@ -241,6 +241,7 @@ class DitherLoupeController extends ChangeNotifier {
 
   static const double minZoom = 1.0;
   static const double maxZoom = 8.0;
+  static const int interactiveDbsMaxPasses = 2;
 
   static bool _isColorScheme(int wire) =>
       wire == 1 || wire == 2 || wire == 3 || wire == 4 || wire == 7;
@@ -268,6 +269,7 @@ class DitherLoupeController extends ChangeNotifier {
   Uint8List? _encodedBytes;
   Uint8List? _cachedDecodedSourceRgba;
   (int, int, int, String)? _cachedDecodedKey;
+  BigInt? _cachedSourceHandle;
   BigInt _sourceDecodeGen = BigInt.zero;
 
   BigInt _generation = BigInt.zero;
@@ -313,6 +315,7 @@ class DitherLoupeController extends ChangeNotifier {
   bool get isRefined => _isRefined;
   bool get supportsDbsRefinement => _isColorScheme(_colorSchemeWire);
   bool get hasCachedDecodedSource => _cachedDecodedSourceRgba != null;
+  BigInt? get cachedSourceHandle => _cachedSourceHandle;
   String? get activePaletteId => _latestResponse?.paletteId;
   String? get previewError => _previewError;
   frb.PreviewResponse? get latestResponse => _latestResponse;
@@ -349,6 +352,7 @@ class DitherLoupeController extends ChangeNotifier {
     _encodedBytes = null;
     _cachedDecodedSourceRgba = null;
     _cachedDecodedKey = null;
+    _cachedSourceHandle = null;
     _sourceRgba = rgba;
     _sourceDecodeGen = _sourceDecodeGen + BigInt.one;
     final srcGen = _sourceDecodeGen;
@@ -381,6 +385,7 @@ class DitherLoupeController extends ChangeNotifier {
     _sourceRgba = null;
     _cachedDecodedSourceRgba = null;
     _cachedDecodedKey = null;
+    _cachedSourceHandle = null;
     _encodedBytes = encodedBytes;
     await _scheduleRender(immediate: true);
   }
@@ -408,6 +413,7 @@ class DitherLoupeController extends ChangeNotifier {
     if (dimensionsChanged) {
       _cachedDecodedSourceRgba = null;
       _cachedDecodedKey = null;
+      _cachedSourceHandle = null;
     }
     if (hasSource) {
       await _scheduleRender(immediate: true);
@@ -542,6 +548,7 @@ class DitherLoupeController extends ChangeNotifier {
         next.fitMode != _params.fitMode) {
       _cachedDecodedSourceRgba = null;
       _cachedDecodedKey = null;
+      _cachedSourceHandle = null;
     }
     _params = next;
     onParamsChanged?.call(_params);
@@ -613,33 +620,85 @@ class DitherLoupeController extends ChangeNotifier {
     final bool? refineFlag = supportsDbsRefinement
         ? isRefinePass
         : null;
+    final int? dbsMaxPasses =
+        (supportsDbsRefinement && isRefinePass) ? interactiveDbsMaxPasses : null;
+    final stopwatch = Stopwatch()..start();
 
     try {
-      final frb.PreviewResponse response;
+      frb.PreviewResponse response;
       final cachedDecoded = _usableCachedDecodedRgba;
       final encoded = _encodedBytes;
       final rgba = _sourceRgba ?? cachedDecoded;
       final bool usedEncoded = rgba == null && encoded != null;
       final decodeKeyAtDispatch = _currentDecodeKey;
+      final activeHandle = _cachedSourceHandle;
 
       if (rgba != null) {
-        response = await _renderRgba(
-          frb.PreviewRequest(
-            generation: requestGen,
-            width: _panelWidth,
-            height: _panelHeight,
-            rgba: rgba,
-            colorSchemeWire: _colorSchemeWire,
-            paletteName: _paletteName,
-            algorithm: _params.algorithm,
-            contrast: _params.contrast,
-            exposure: _params.exposure,
-            saturation: _params.saturation,
-            autoContrast: _params.autoContrast,
-            toneMapKnee: _params.toneMapKnee,
-            refineDithering: refineFlag,
-          ),
-        );
+        if (activeHandle != null) {
+          try {
+            response = await _renderRgba(
+              frb.PreviewRequest(
+                generation: requestGen,
+                width: _panelWidth,
+                height: _panelHeight,
+                rgba: Uint8List(0),
+                colorSchemeWire: _colorSchemeWire,
+                paletteName: _paletteName,
+                algorithm: _params.algorithm,
+                contrast: _params.contrast,
+                exposure: _params.exposure,
+                saturation: _params.saturation,
+                autoContrast: _params.autoContrast,
+                toneMapKnee: _params.toneMapKnee,
+                refineDithering: refineFlag,
+                dbsMaxPasses: dbsMaxPasses,
+                sourceHandle: activeHandle,
+              ),
+            );
+          } catch (_) {
+            // Handle was evicted from Rust's 4-entry LRU: fall back cleanly to full RGBA.
+            if (_cachedSourceHandle == activeHandle) {
+              _cachedSourceHandle = null;
+            }
+            response = await _renderRgba(
+              frb.PreviewRequest(
+                generation: requestGen,
+                width: _panelWidth,
+                height: _panelHeight,
+                rgba: rgba,
+                colorSchemeWire: _colorSchemeWire,
+                paletteName: _paletteName,
+                algorithm: _params.algorithm,
+                contrast: _params.contrast,
+                exposure: _params.exposure,
+                saturation: _params.saturation,
+                autoContrast: _params.autoContrast,
+                toneMapKnee: _params.toneMapKnee,
+                refineDithering: refineFlag,
+                dbsMaxPasses: dbsMaxPasses,
+              ),
+            );
+          }
+        } else {
+          response = await _renderRgba(
+            frb.PreviewRequest(
+              generation: requestGen,
+              width: _panelWidth,
+              height: _panelHeight,
+              rgba: rgba,
+              colorSchemeWire: _colorSchemeWire,
+              paletteName: _paletteName,
+              algorithm: _params.algorithm,
+              contrast: _params.contrast,
+              exposure: _params.exposure,
+              saturation: _params.saturation,
+              autoContrast: _params.autoContrast,
+              toneMapKnee: _params.toneMapKnee,
+              refineDithering: refineFlag,
+              dbsMaxPasses: dbsMaxPasses,
+            ),
+          );
+        }
       } else if (encoded != null) {
         response = await _renderEncoded(
           frb.EncodedPreviewRequest(
@@ -658,11 +717,19 @@ class DitherLoupeController extends ChangeNotifier {
             autoContrast: _params.autoContrast,
             toneMapKnee: _params.toneMapKnee,
             refineDithering: refineFlag,
+            dbsMaxPasses: dbsMaxPasses,
           ),
         );
       } else {
         return;
       }
+
+      stopwatch.stop();
+      debugPrint(
+        '[loupe] pass=${isRefinePass ? "dbs" : "fast"} '
+        'renderMs=${stopwatch.elapsedMilliseconds} '
+        'maxPasses=${dbsMaxPasses ?? 0}',
+      );
 
       if (_disposed || response.generation != _generation) {
         _staleResponsesDropped += 1;
@@ -675,6 +742,10 @@ class DitherLoupeController extends ChangeNotifier {
           decodeKeyAtDispatch == _currentDecodeKey) {
         _cachedDecodedSourceRgba = normalizedSource;
         _cachedDecodedKey = decodeKeyAtDispatch;
+      }
+      if (response.sourceHandle != null &&
+          decodeKeyAtDispatch == _currentDecodeKey) {
+        _cachedSourceHandle = response.sourceHandle;
       }
 
       _latestResponse = response;
@@ -742,6 +813,7 @@ class DitherLoupeController extends ChangeNotifier {
     _encodedBytes = null;
     _cachedDecodedSourceRgba = null;
     _cachedDecodedKey = null;
+    _cachedSourceHandle = null;
     _latestResponse = null;
     super.dispose();
   }

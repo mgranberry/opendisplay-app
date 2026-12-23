@@ -16,6 +16,8 @@ import 'package:opendisplay_studio/src/theme/studio_theme.dart';
 import 'package:opendisplay_studio/src/widgets/physical_epaper_preview.dart';
 import 'package:opendisplay_studio/src/widgets/split_curtain_dither_loupe.dart';
 
+import 'support/rust_mirror_store_test_helper.dart';
+
 /// Synchronous deterministic 1x1 `ui.Image` decoder for fast widget tests.
 void _testRgbaDecoder(
   Uint8List pixels,
@@ -69,6 +71,10 @@ Widget _wrapStudio(Widget child, {required Size size}) {
 }
 
 void main() {
+  setUpAll(() async {
+    await ensureTestRustLib();
+  });
+
   group('OD-130 Photo Studio mobile 2-step flow (< 768 px)', () {
     testWidgets(
       'Step 1 Select & Rotate -> Step 2 E-Paper Filter -> Send to Tag',
@@ -78,6 +84,7 @@ void main() {
 
         final controller = PhotoStudioController(
           debounce: Duration.zero,
+          autoLoadInitialSample: false,
           imageDecoder: _testRgbaDecoder,
           onShowAllGallery: () => showAllTapped = true,
           onSendToTag: (req) async {
@@ -88,6 +95,9 @@ void main() {
           },
         );
         addTearDown(controller.dispose);
+        await tester.runAsync(
+          () => controller.selectSampleAsset(controller.sampleAssets.first.id),
+        );
 
         await tester.binding.setSurfaceSize(const Size(412, 892));
         addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -164,9 +174,15 @@ void main() {
         await tester.pumpAndSettle();
         expect(controller.selectedAlgorithm, 'ordered');
 
+        // Wait for real Rust smart-crop + dither preview to finish.
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 250)),
+        );
+        await tester.pumpAndSettle();
+
         // Tap Send to Tag CTA and verify exact request + status banner.
         await tester.tap(find.byKey(const ValueKey('mobile_send_to_tag_cta')));
-        await tester.pumpAndSettle();
+        await tester.pump(const Duration(milliseconds: 50));
 
         expect(capturedSend, isNotNull);
         expect(capturedSend!.palette, PhotoStudioColorPalette.classicBw);
@@ -179,7 +195,7 @@ void main() {
 
         // Navigate back to Step 1.
         await tester.tap(find.byKey(const ValueKey('mobile_filter_back_btn')));
-        await tester.pumpAndSettle();
+        await tester.pump(const Duration(milliseconds: 50));
         expect(find.byKey(const ValueKey('photo_studio_mobile_step_select')), findsOneWidget);
       },
     );
@@ -196,6 +212,7 @@ void main() {
 
         final controller = PhotoStudioController(
           debounce: Duration.zero,
+          autoLoadInitialSample: false,
           imageDecoder: _testRgbaDecoder,
           onImportPhoto: () => importTapped = true,
           onBrowseGallery: () => browseTapped = true,
@@ -210,6 +227,9 @@ void main() {
           },
         );
         addTearDown(controller.dispose);
+        await tester.runAsync(
+          () => controller.selectSampleAsset(controller.sampleAssets.first.id),
+        );
 
         await tester.binding.setSurfaceSize(const Size(1360, 900));
         addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -261,7 +281,11 @@ void main() {
         expect(controller.loupe.splitComparisonEnabled, isTrue);
         expect(find.byType(SplitCurtainViewport), findsOneWidget);
 
-        // Right column: all 5 algorithm cards with live mini-dithered RawImage thumbnails.
+        // Right column: wait for real Rust thumbnail renders to finish, then verify all 5.
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 300)),
+        );
+        await tester.pump(const Duration(milliseconds: 50));
         for (final spec in kPhotoStudioAlgorithmCards) {
           expect(find.byKey(ValueKey('algo_card_${spec.id}')), findsOneWidget);
           expect(controller.algorithmThumbnail(spec.id), isNotNull);
@@ -269,7 +293,7 @@ void main() {
 
         // Select Atkinson (High Contrast) card and verify metadata strip updates.
         await tester.tap(find.byKey(const ValueKey('algo_card_atkinson')));
-        await tester.pumpAndSettle();
+        await tester.pump(const Duration(milliseconds: 50));
         expect(controller.selectedAlgorithm, 'atkinson');
         expect(find.textContaining('Dither: Atkinson'), findsOneWidget);
 
@@ -278,7 +302,7 @@ void main() {
           find.byKey(const ValueKey('desktop_overlay_header_switch')),
         );
         await tester.tap(find.byKey(const ValueKey('desktop_overlay_header_switch')));
-        await tester.pumpAndSettle();
+        await tester.pump(const Duration(milliseconds: 50));
         expect(controller.overlayHeaderEnabled, isTrue);
 
         // Sticky footer: Send to Connected Tag (BLE) & Save Preset.
@@ -287,14 +311,14 @@ void main() {
           findsOneWidget,
         );
         await tester.tap(find.byKey(const ValueKey('desktop_send_ble_cta')));
-        await tester.pumpAndSettle();
+        await tester.pump(const Duration(milliseconds: 50));
         expect(capturedSend, isNotNull);
         expect(capturedSend!.algorithm, 'atkinson');
         expect(capturedSend!.overlayHeaderEnabled, isTrue);
         expect(find.text('Dispatched atkinson via BLE'), findsOneWidget);
 
         await tester.tap(find.byKey(const ValueKey('desktop_save_preset_cta')));
-        await tester.pumpAndSettle();
+        await tester.pump(const Duration(milliseconds: 50));
         expect(capturedPreset, isNotNull);
         expect(capturedPreset!.algorithm, 'atkinson');
         expect(capturedPreset!.presetName, 'Family Red-Black');

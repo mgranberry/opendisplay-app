@@ -9,7 +9,7 @@ import '../bridge/studio_bridge.dart';
 import '../rust/api.dart' as frb;
 import '../shell/preview_image_cache.dart';
 import '../widgets/dither_loupe_controller.dart' show RgbaPreviewRenderer;
-import 'smart_crop_engine.dart';
+import 'smart_crop_bridge.dart';
 import 'smart_crop_models.dart';
 
 /// Single authoritative owner for OD-56 exact-size smart crop, radial rotation,
@@ -29,6 +29,7 @@ class SmartCropController extends ChangeNotifier {
     double toneMapKnee = 0.0,
     bool autoContrast = false,
     StudioBridge? bridge,
+    SmartCropBridge? cropBridge,
     RgbaPreviewRenderer? renderRgba,
     RgbaPreviewDecoder? imageDecoder,
     this.onSend,
@@ -40,6 +41,7 @@ class SmartCropController extends ChangeNotifier {
        _saturation = saturation,
        _toneMapKnee = toneMapKnee,
        _autoContrast = autoContrast,
+       _cropBridge = cropBridge ?? const RustSmartCropBridge(),
        _renderRgba =
            renderRgba ??
            (bridge != null
@@ -75,6 +77,7 @@ class SmartCropController extends ChangeNotifier {
     );
   }
 
+  final SmartCropBridge _cropBridge;
   final RgbaPreviewRenderer _renderRgba;
   final SmartCropSendHandler? onSend;
 
@@ -175,7 +178,7 @@ class SmartCropController extends ChangeNotifier {
     _rawRgba = Uint8List.fromList(rgba);
     _exifOrientation = exifOrientation;
     _transform = _transform.copyWith(isManualCrop: false);
-    _rebuildOrientedSource(recomputeCrop: true);
+    await _rebuildOrientedSource(recomputeCrop: true);
     await _renderExactPanelPreview();
   }
 
@@ -190,10 +193,10 @@ class SmartCropController extends ChangeNotifier {
     _device = device;
     if (hasSource) {
       if (rotationChanged) {
-        _rebuildOrientedSource(recomputeCrop: true);
+        await _rebuildOrientedSource(recomputeCrop: true);
       } else if (!_transform.isManualCrop ||
           _transform.aspectPreset == SmartCropAspectPreset.panel) {
-        _recomputeAutoCropRect();
+        await _recomputeAutoCropRect();
       }
       await _renderExactPanelPreview();
     } else {
@@ -211,7 +214,7 @@ class SmartCropController extends ChangeNotifier {
     if ((_transform.rotationDeg - clamped).abs() < 1e-4) return;
     _transform = _transform.copyWith(rotationDeg: clamped);
     if (hasSource) {
-      _rebuildOrientedSource(recomputeCrop: !_transform.isManualCrop);
+      await _rebuildOrientedSource(recomputeCrop: !_transform.isManualCrop);
       await _renderExactPanelPreview();
     } else {
       _safeNotify();
@@ -251,7 +254,7 @@ class SmartCropController extends ChangeNotifier {
       flipHorizontal: !_transform.flipHorizontal,
     );
     if (hasSource) {
-      _rebuildOrientedSource(recomputeCrop: !_transform.isManualCrop);
+      await _rebuildOrientedSource(recomputeCrop: !_transform.isManualCrop);
       await _renderExactPanelPreview();
     } else {
       _safeNotify();
@@ -263,7 +266,7 @@ class SmartCropController extends ChangeNotifier {
     if (_disposed) return;
     _transform = _transform.copyWith(flipVertical: !_transform.flipVertical);
     if (hasSource) {
-      _rebuildOrientedSource(recomputeCrop: !_transform.isManualCrop);
+      await _rebuildOrientedSource(recomputeCrop: !_transform.isManualCrop);
       await _renderExactPanelPreview();
     } else {
       _safeNotify();
@@ -282,7 +285,7 @@ class SmartCropController extends ChangeNotifier {
     );
     if (hasSource) {
       if (fitMode == SmartCropFitMode.cover) {
-        _recomputeAutoCropRect();
+        await _recomputeAutoCropRect();
       } else {
         _transform = _transform.copyWith(cropRect: SmartCropRect.full);
       }
@@ -301,7 +304,7 @@ class SmartCropController extends ChangeNotifier {
       isManualCrop: false,
     );
     if (hasSource) {
-      _recomputeAutoCropRect();
+      await _recomputeAutoCropRect();
       await _renderExactPanelPreview();
     } else {
       _safeNotify();
@@ -334,7 +337,7 @@ class SmartCropController extends ChangeNotifier {
       fitMode: SmartCropFitMode.cover,
     );
     if (hasSource) {
-      _recomputeAutoCropRect();
+      await _recomputeAutoCropRect();
       await _renderExactPanelPreview();
     } else {
       _safeNotify();
@@ -486,11 +489,11 @@ class SmartCropController extends ChangeNotifier {
     }
   }
 
-  void _rebuildOrientedSource({required bool recomputeCrop}) {
+  Future<void> _rebuildOrientedSource({required bool recomputeCrop}) async {
     final raw = _rawRgba;
     if (raw == null || _rawWidth <= 0 || _rawHeight <= 0) return;
 
-    final oriented = SmartCropEngine.prepareOrientedSource(
+    final oriented = await _cropBridge.prepareOrientedSource(
       srcWidth: _rawWidth,
       srcHeight: _rawHeight,
       srcRgba: raw,
@@ -500,6 +503,7 @@ class SmartCropController extends ChangeNotifier {
       flipVertical: _transform.flipVertical,
       userRotationDeg: _transform.rotationDeg,
     );
+    if (_disposed) return;
     _orientedWidth = oriented.width;
     _orientedHeight = oriented.height;
     _orientedRgba = oriented.rgba;
@@ -514,11 +518,11 @@ class SmartCropController extends ChangeNotifier {
     );
 
     if (recomputeCrop) {
-      _recomputeAutoCropRect();
+      await _recomputeAutoCropRect();
     }
   }
 
-  void _recomputeAutoCropRect() {
+  Future<void> _recomputeAutoCropRect() async {
     final oriented = _orientedRgba;
     if (oriented == null || _orientedWidth <= 0 || _orientedHeight <= 0) {
       return;
@@ -531,28 +535,22 @@ class SmartCropController extends ChangeNotifier {
         effectiveAspectRatio ??
         (_device.panelWidth / math.max(1, _device.panelHeight));
     if (_transform.saliencyEnabled) {
-      final saliency = SmartCropEngine.analyzeSaliency(
+      final saliency = await _cropBridge.analyzeSaliency(
         width: _orientedWidth,
         height: _orientedHeight,
         rgba: oriented,
         targetAspectRatio: ratio,
       );
+      if (_disposed) return;
       _latestSaliency = saliency;
       _transform = _transform.copyWith(cropRect: saliency.suggestedCrop);
     } else {
-      final (fw, fh) = SmartCropEngine.coverCropFraction(
-        _orientedWidth,
-        _orientedHeight,
-        ratio,
+      final coverRect = _cropBridge.coverCropRect(
+        srcWidth: _orientedWidth,
+        srcHeight: _orientedHeight,
+        targetRatio: ratio,
       );
-      _transform = _transform.copyWith(
-        cropRect: SmartCropRect(
-          x: (1.0 - fw) * 0.5,
-          y: (1.0 - fh) * 0.5,
-          width: fw,
-          height: fh,
-        ),
-      );
+      _transform = _transform.copyWith(cropRect: coverRect);
     }
   }
 
@@ -566,7 +564,7 @@ class SmartCropController extends ChangeNotifier {
     final schemeWire = _device.colorSchemeWire;
     final paletteName = _device.paletteName;
 
-    final croppedRgba = SmartCropEngine.cropAndResizeToExactPanel(
+    final croppedRgba = await _cropBridge.cropAndResizeToExactPanel(
       srcWidth: _orientedWidth,
       srcHeight: _orientedHeight,
       srcRgba: oriented,
@@ -574,7 +572,9 @@ class SmartCropController extends ChangeNotifier {
       targetHeight: targetH,
       cropRect: _transform.cropRect,
       fitMode: _transform.fitMode,
+      aspectPreset: _transform.aspectPreset,
     );
+    if (_disposed) return;
 
     final gen = ++_generation;
     _previewBusy = true;
@@ -596,6 +596,7 @@ class SmartCropController extends ChangeNotifier {
           autoContrast: _autoContrast,
           saturation: _saturation,
           toneMapKnee: _toneMapKnee,
+          refineDithering: false,
         ),
       );
       if (_disposed || gen != _generation) return;

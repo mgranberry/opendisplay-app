@@ -11,8 +11,8 @@ import 'lease.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `cancel_state`, `cancelled_summary`, `execute_scripted_upload_inner`, `hex_encode`, `is_cancelled`, `next_job_counter`, `parse_aspect_preset`, `parse_device_rotation`, `register`, `resolve_preview_render_settings`, `resolve_render_settings`, `rgb_to_rgba`, `rgba_to_rgb_over_bg`
-// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `JobGuard`
+// These functions are ignored because they are not marked as `pub`: `cancel_state`, `cancelled_summary`, `execute_scripted_upload_inner`, `get`, `hex_encode`, `insert`, `is_cancelled`, `new`, `next_job_counter`, `parse_aspect_preset`, `parse_device_rotation`, `preview_source_cache`, `register`, `resolve_preview_render_settings`, `resolve_render_settings`, `rgb_to_rgba`, `rgba_to_rgb_over_bg`
+// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `CachedPreviewSource`, `JobGuard`, `PreviewSourceCache`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `drop`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`
 
 /// Allocate a fresh monotonic job identifier for Flutter upload requests.
@@ -127,8 +127,24 @@ bool transportIsTargetLeased({required String canonicalTargetId}) => RustLib
 List<BridgeDeviceInfo> listScriptedDevices() =>
     RustLib.instance.api.crateApiListScriptedDevices();
 
+/// Registers an RGBA8888 source buffer in the bounded 4-entry Rust preview
+/// source LRU cache and returns its opaque handle for zero-copy slider ticks.
+Future<BigInt> registerPreviewSourceRgba({
+  required int width,
+  required int height,
+  required List<int> rgba,
+}) => RustLib.instance.api.crateApiRegisterPreviewSourceRgba(
+  width: width,
+  height: height,
+  rgba: rgba,
+);
+
 /// Dither an RGBA8888 buffer in Rust (`od-photo`) and return both the preview RGBA
 /// and canonical pixel indices tagged with `req.generation` for stale-preview suppression.
+///
+/// When `req.rgba` is empty and `req.source_handle` is provided, renders directly
+/// from the bounded 4-entry Rust preview source LRU cache without re-copying the
+/// source buffer across FFI.
 Future<PreviewResponse> renderPreviewRgba({required PreviewRequest req}) =>
     RustLib.instance.api.crateApiRenderPreviewRgba(req: req);
 
@@ -391,6 +407,18 @@ Future<String> fleetExportDeviceKeyHex({
   slot: slot,
 );
 
+/// Canonicalizes any route alias or hardware identifier (`ble:...`, `lan:...`,
+/// `proxy:...`, mixed case, surrounding whitespace) into the Rust SSOT
+/// [`crate::cache::PhysicalTargetId`] string.
+String canonicalizePhysicalTargetId({required String raw}) =>
+    RustLib.instance.api.crateApiCanonicalizePhysicalTargetId(raw: raw);
+
+/// Validates a user-supplied device key input (32-char hex, 16-byte base64,
+/// or `opendisplay.org/l/?...` boot QR URL) using Rust's single parser.
+/// Returns `None` when valid, or `Some(error_message)` when invalid.
+String? fleetValidateKeyInput({required String raw}) =>
+    RustLib.instance.api.crateApiFleetValidateKeyInput(raw: raw);
+
 /// Imports a user-supplied 32-char hex device key (ignoring optional whitespace,
 /// colons, and leading `0x`) into the `OD-33` SQLite vault via
 /// `AeadKeyProtector`, marks the device claimed/keyed, and returns the redacted
@@ -622,6 +650,10 @@ class EncodedPreviewRequest {
   /// When `Some(true)` or `None` on color panels, runs full DBS refinement.
   final bool? refineDithering;
 
+  /// Optional upper bound on DBS refinement passes (`DbsParams::max_passes`).
+  /// Interactive loupe previews pass `Some(2)`; final uploads leave `None` (`10`).
+  final int? dbsMaxPasses;
+
   const EncodedPreviewRequest({
     required this.generation,
     required this.width,
@@ -638,6 +670,7 @@ class EncodedPreviewRequest {
     required this.autoContrast,
     this.toneMapKnee,
     this.refineDithering,
+    this.dbsMaxPasses,
   });
 
   @override
@@ -656,7 +689,8 @@ class EncodedPreviewRequest {
       saturation.hashCode ^
       autoContrast.hashCode ^
       toneMapKnee.hashCode ^
-      refineDithering.hashCode;
+      refineDithering.hashCode ^
+      dbsMaxPasses.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -677,7 +711,8 @@ class EncodedPreviewRequest {
           saturation == other.saturation &&
           autoContrast == other.autoContrast &&
           toneMapKnee == other.toneMapKnee &&
-          refineDithering == other.refineDithering;
+          refineDithering == other.refineDithering &&
+          dbsMaxPasses == other.dbsMaxPasses;
 }
 
 /// Request to render a live e-paper preview from an RGBA8888 buffer decoded by Flutter.
@@ -704,6 +739,17 @@ class PreviewRequest {
   /// When `Some(true)` or `None` on color panels, runs full DBS refinement.
   final bool? refineDithering;
 
+  /// Optional upper bound on DBS refinement passes (`DbsParams::max_passes`).
+  /// Interactive loupe previews pass `Some(2)`; final uploads leave `None` (`10`).
+  final int? dbsMaxPasses;
+
+  /// Optional Rust-cached decoded RGBA source handle returned by a prior
+  /// [`render_preview_encoded`], [`render_preview_rgba`], or
+  /// [`register_preview_source_rgba`] call. When `rgba` is empty and
+  /// `source_handle` is valid, Rust renders directly from the cached buffer
+  /// without re-copying megabytes of pixels across FFI.
+  final BigInt? sourceHandle;
+
   const PreviewRequest({
     required this.generation,
     required this.width,
@@ -718,6 +764,8 @@ class PreviewRequest {
     required this.autoContrast,
     this.toneMapKnee,
     this.refineDithering,
+    this.dbsMaxPasses,
+    this.sourceHandle,
   });
 
   @override
@@ -734,7 +782,9 @@ class PreviewRequest {
       saturation.hashCode ^
       autoContrast.hashCode ^
       toneMapKnee.hashCode ^
-      refineDithering.hashCode;
+      refineDithering.hashCode ^
+      dbsMaxPasses.hashCode ^
+      sourceHandle.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -753,7 +803,9 @@ class PreviewRequest {
           saturation == other.saturation &&
           autoContrast == other.autoContrast &&
           toneMapKnee == other.toneMapKnee &&
-          refineDithering == other.refineDithering;
+          refineDithering == other.refineDithering &&
+          dbsMaxPasses == other.dbsMaxPasses &&
+          sourceHandle == other.sourceHandle;
 }
 
 /// Preview and canonical pixel result returned by [`render_preview_rgba`] and
@@ -773,6 +825,11 @@ class PreviewResponse {
   /// for synchronized split-curtain comparison).
   final Uint8List? sourceRgba;
 
+  /// Opaque handle referencing the Rust-cached normalized RGBA source buffer
+  /// (bounded 4-entry LRU) so subsequent loupe slider renders avoid copying
+  /// `source_rgba` back across FFI.
+  final BigInt? sourceHandle;
+
   const PreviewResponse({
     required this.generation,
     required this.width,
@@ -783,6 +840,7 @@ class PreviewResponse {
     required this.canonicalPixels,
     required this.fingerprintHex,
     this.sourceRgba,
+    this.sourceHandle,
   });
 
   @override
@@ -795,7 +853,8 @@ class PreviewResponse {
       previewRgba.hashCode ^
       canonicalPixels.hashCode ^
       fingerprintHex.hashCode ^
-      sourceRgba.hashCode;
+      sourceRgba.hashCode ^
+      sourceHandle.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -810,7 +869,8 @@ class PreviewResponse {
           previewRgba == other.previewRgba &&
           canonicalPixels == other.canonicalPixels &&
           fingerprintHex == other.fingerprintHex &&
-          sourceRgba == other.sourceRgba;
+          sourceRgba == other.sourceRgba &&
+          sourceHandle == other.sourceHandle;
 }
 
 /// Request to execute an upload against a scripted Rust device (`OD-42` A1 shell).
@@ -888,6 +948,7 @@ class SmartCropEncodedPreviewRequest {
   final bool autoContrast;
   final double? toneMapKnee;
   final bool? refineDithering;
+  final int? dbsMaxPasses;
 
   const SmartCropEncodedPreviewRequest({
     required this.generation,
@@ -911,6 +972,7 @@ class SmartCropEncodedPreviewRequest {
     required this.autoContrast,
     this.toneMapKnee,
     this.refineDithering,
+    this.dbsMaxPasses,
   });
 
   @override
@@ -935,7 +997,8 @@ class SmartCropEncodedPreviewRequest {
       saturation.hashCode ^
       autoContrast.hashCode ^
       toneMapKnee.hashCode ^
-      refineDithering.hashCode;
+      refineDithering.hashCode ^
+      dbsMaxPasses.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -962,7 +1025,8 @@ class SmartCropEncodedPreviewRequest {
           saturation == other.saturation &&
           autoContrast == other.autoContrast &&
           toneMapKnee == other.toneMapKnee &&
-          refineDithering == other.refineDithering;
+          refineDithering == other.refineDithering &&
+          dbsMaxPasses == other.dbsMaxPasses;
 }
 
 /// Request to apply EXIF orientation, device 90-deg rotation, flip H/V, and

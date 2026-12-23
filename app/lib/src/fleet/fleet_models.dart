@@ -5,103 +5,10 @@
 // timestamps) crosses the Rust <-> Flutter boundary.
 
 import '../ble/device_registry_models.dart' show LanEndpoint, LanLinkClass;
-
-/// Validates a user-supplied device key in any supported format:
-/// - 32-char hex (ignoring optional whitespace, colons, and leading `0x`),
-/// - 16-byte standard or URL-safe base64 (22 unpadded or 24 padded chars), or
-/// - an `opendisplay.org/l/?...` boot QR / claim URL.
-///
-/// Returns `null` if valid, or a human-readable validation error.
-String? validateDeviceKeyHexInput(String raw) {
-  final trimmed = raw.trim();
-  if (trimmed.isEmpty) {
-    return 'Enter a 32-character hex key, 16-byte base64 key, or opendisplay.org/l/?... URL.';
-  }
-
-  // 1. opendisplay.org/l/?... URL.
-  if (trimmed.toLowerCase().contains('opendisplay.org/l/')) {
-    final qIdx = trimmed.indexOf('?');
-    if (qIdx < 0) {
-      return 'Invalid opendisplay.org/l/ URL: missing ? query payload.';
-    }
-    var query = trimmed.substring(qIdx + 1);
-    final hashIdx = query.indexOf('#');
-    if (hashIdx >= 0) {
-      query = query.substring(0, hashIdx);
-    }
-    query = query.trim();
-    if (query.isEmpty) {
-      return 'Invalid opendisplay.org/l/ URL: empty query payload.';
-    }
-    final parts = query.split('&');
-    if (parts.any((p) => p.toLowerCase().startsWith('f='))) {
-      return 'Setup URL (f=1) does not contain a device key; use Scan & Claim instead.';
-    }
-    return null;
-  }
-
-  // 2. Explicit hex markers (`0x` or colons) -> validate strictly as hex.
-  final explicitHex =
-      trimmed.startsWith('0x') ||
-      trimmed.startsWith('0X') ||
-      trimmed.contains(':');
-  if (!explicitHex) {
-    // 3. Check 16-byte standard/URL-safe base64 (22 unpadded or 24 padded chars).
-    final compact = trimmed.replaceAll(RegExp(r'\s+'), '');
-    if (compact.length == 22 ||
-        (compact.length == 24 && compact.endsWith('=='))) {
-      final body = compact.endsWith('==')
-          ? compact.substring(0, 22)
-          : compact;
-      if (RegExp(r'^[A-Za-z0-9+/_-]{22}$').hasMatch(body)) {
-        return null;
-      }
-    }
-  }
-
-  // 4. Validate 32-char hex.
-  var cleaned = trimmed;
-  if (cleaned.startsWith('0x') || cleaned.startsWith('0X')) {
-    cleaned = cleaned.substring(2);
-  }
-  final buf = StringBuffer();
-  for (var i = 0; i < cleaned.length; i++) {
-    final code = cleaned.codeUnitAt(i);
-    // Ignore ASCII whitespace and colons.
-    if (code == 0x20 ||
-        code == 0x09 ||
-        code == 0x0A ||
-        code == 0x0D ||
-        code == 0x3A) {
-      continue;
-    }
-    final isDigit = code >= 0x30 && code <= 0x39;
-    final isUpperHex = code >= 0x41 && code <= 0x46;
-    final isLowerHex = code >= 0x61 && code <= 0x66;
-    if (!isDigit && !isUpperHex && !isLowerHex) {
-      return 'Invalid hex character (use 32-char hex, 16-byte base64, or opendisplay.org/l/?... URL).';
-    }
-    buf.writeCharCode(code);
-  }
-  if (buf.length != 32) {
-    return 'Key must be 32 hex characters (16 bytes), got ${buf.length}.';
-  }
-  return null;
-}
+import '../widgets/display_badges.dart' show colorSchemeLabel, lanRouteLabel;
 
 /// Default staleness threshold for device telemetry observations.
 const Duration kDefaultTelemetryStaleThreshold = Duration(minutes: 15);
-
-/// Canonicalizes a route-prefixed or mixed-case device key (`ble:AA:BB:...`,
-/// `lan:aa:bb:...`, `proxy:...`) to its physical hardware key so a device
-/// remains identifiable across BLE/LAN switches and reconnects.
-String canonicalizeFleetHardwareKey(String rawKey) {
-  final lower = rawKey.trim().toLowerCase();
-  if (lower.startsWith('ble:')) return lower.substring(4);
-  if (lower.startsWith('lan:')) return lower.substring(4);
-  if (lower.startsWith('proxy:')) return lower.substring(6);
-  return lower;
-}
 
 /// Persisted claiming state mirrored from `od-host::vault::ClaimState`.
 enum FleetClaimState {
@@ -213,15 +120,8 @@ class FleetCompatibility {
   final int? panelHeight;
   final int? colorSchemeWire;
 
-  String get colorLabel => switch (colorSchemeWire) {
-    0 => 'Mono',
-    1 => 'BWR',
-    2 => 'BWY',
-    3 => 'BWRY',
-    4 => 'Gray4',
-    5 => 'Spectra 6',
-    _ => 'E-Paper',
-  };
+  String get colorLabel =>
+      colorSchemeWire != null ? colorSchemeLabel(colorSchemeWire!) : 'E-Paper';
 
   List<String> get activeBadges {
     final badges = <String>[];
@@ -465,10 +365,5 @@ class FleetTagEntry {
 
   /// Human-readable label for the reachable LAN transport (`Thread`, `Wi-Fi`,
   /// or legacy/unknown `LAN`), matching `DisplayStudioCard`.
-  String get lanTransportLabel {
-    final ep = lanEndpoint;
-    if (ep != null && ep.isThreadLink) return 'Thread';
-    if (ep != null && ep.linkClass == LanLinkClass.wifi) return 'Wi-Fi';
-    return 'LAN';
-  }
+  String get lanTransportLabel => lanRouteLabel(lanEndpoint);
 }

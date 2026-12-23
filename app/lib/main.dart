@@ -1,8 +1,10 @@
 // ignore_for_file: deprecated_member_use
 import 'dart:async';
+import 'dart:io' show Directory, Platform;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 
 import 'src/android/android_mirror_feature.dart';
@@ -15,21 +17,31 @@ import 'src/android/quick_send_bridge.dart';
 import 'src/android/quick_send_coordinator.dart';
 import 'src/android/widget_layout_composer.dart';
 import 'src/android/widget_mirror_bridge.dart';
+import 'src/battery/battery_soc.dart';
 import 'src/ble/universal_ble_adapter.dart';
 import 'src/bridge/studio_bridge.dart';
+import 'src/gallery/gallery_asset_store.dart';
+import 'src/gallery/gallery_settings.dart';
+import 'src/gallery/playlist_models.dart';
+import 'src/gallery/playlist_runtime.dart';
+import 'src/gallery/playlist_schedule_screen.dart';
+import 'src/gallery/playlist_scheduler.dart';
+import 'src/gallery/playlist_transport.dart';
 import 'src/intake/image_intake.dart';
 import 'src/mock/studio_mocks.dart';
-import 'src/platform/studio_platform_config.dart';
 import 'src/rust/api.dart' as frb;
 import 'src/rust/ble.dart' as frb_ble;
 import 'src/screens/display_screen_widgets.dart';
+import 'src/screens/photo_studio_screen.dart';
 import 'src/screens/presets_screen.dart';
 import 'src/screens/settings_screen.dart';
 import 'src/screens/studio_screen.dart';
 import 'src/screens/tags_screen.dart';
 import 'src/shell/preview_image_cache.dart';
 import 'src/shell/studio_shell.dart';
+import 'src/studio/photo_studio_models.dart';
 import 'src/theme/studio_theme.dart';
+import 'src/widgets/display_badges.dart';
 import 'src/widgets/dither_loupe_controller.dart';
 import 'src/widgets/split_curtain_dither_loupe.dart';
 
@@ -147,6 +159,8 @@ class _StudioShellPageState extends State<StudioShellPage>
 
   AndroidMirrorFeature? _androidMirror;
   QuickSendCoordinator? _quickSendCoordinator;
+  PlaylistRuntime? _playlistRuntime;
+  RustTargetLeaseAdmissionGate? _playlistAdmissionGate;
 
   late StudioDestination _destination;
   int _colorModeWire = 0xFF;
@@ -359,20 +373,7 @@ class _StudioShellPageState extends State<StudioShellPage>
     );
   }
 
-  static String _schemeLabel(int wire) {
-    return switch (wire) {
-      0 => 'Mono',
-      1 => 'BWR',
-      2 => 'BWY',
-      3 => 'BWRY',
-      4 => 'Spectra 6',
-      5 => 'Gray4',
-      6 => 'Gray16',
-      7 => '7-Color',
-      10 => 'BWRY 16',
-      _ => 'Scheme $wire',
-    };
-  }
+  static String _schemeLabel(int wire) => colorSchemeLabel(wire);
 
   void _onBleChanged() {
     final selectedKey = _ble.selectedTag?.deviceKey;
@@ -573,6 +574,9 @@ class _StudioShellPageState extends State<StudioShellPage>
         rotationDeg: request.rotationDeg,
         fitMode: request.fitMode,
         contrast: request.contrast,
+        exposure: request.exposure,
+        saturation: request.saturation,
+        toneMapKnee: request.toneMapKnee,
         autoContrast: request.autoContrast,
         trigger: request.trigger,
       );
@@ -638,6 +642,9 @@ class _StudioShellPageState extends State<StudioShellPage>
       rotationDeg: _intake.rotationDeg,
       fitMode: fitModeOverride ?? _intake.fitMode,
       contrast: contrastOverride ?? _intake.contrast,
+      exposure: _intake.exposure,
+      saturation: _intake.saturation,
+      toneMapKnee: _intake.toneMapKnee,
       autoContrast: _intake.autoContrast,
       trigger: trigger,
     );
@@ -649,6 +656,176 @@ class _StudioShellPageState extends State<StudioShellPage>
     );
   }
 
+  String _resolvePlaylistStorePath() {
+    final configured = _platformConfig.playlistStatePath;
+    if (configured != null && configured.isNotEmpty) return configured;
+    if (!kIsWeb) {
+      final envHome =
+          Platform.environment['XDG_DATA_HOME'] ?? Platform.environment['HOME'];
+      if (envHome != null && envHome.isNotEmpty) {
+        return '$envHome/.local/share/opendisplay_studio/playlist_schedule_v1.json';
+      }
+      return '${Directory.systemTemp.path}/opendisplay_studio/playlist_schedule_v1.json';
+    }
+    return 'playlist_schedule_v1.json';
+  }
+
+  PlaylistRuntime _ensurePlaylistRuntime() {
+    final existing = _playlistRuntime;
+    if (existing != null && !existing.isDisposed) return existing;
+
+    final clock = const SystemPlaylistClock();
+    final store = kIsWeb
+        ? InMemoryPlaylistStateStore()
+        : FilePlaylistStateStore(filePath: _resolvePlaylistStorePath());
+    final gate = RustTargetLeaseAdmissionGate();
+    _playlistAdmissionGate = gate;
+    final transport = PlatformAdapterPlaylistTransport(
+      capabilities: _platformConfig,
+      transportKind: kIsWeb
+          ? PlaylistTransportKind.webBluetooth
+          : PlaylistTransportKind.ble,
+      evidenceKind: VerificationEvidenceKind.physical,
+      delegate: BleControllerPlaylistTransport(ble: _ble),
+      clock: clock,
+    );
+    final targetProfiles = <String, TargetDisplayProfile>{};
+    for (final tag in _ble.visibleTags) {
+      final cfg = _ble.cachedConfigFor(tag.deviceKey);
+      final wire = cfg?.colorSchemeWire ?? 0;
+      targetProfiles[tag.deviceKey] = TargetDisplayProfile(
+        targetId: tag.deviceKey,
+        width: cfg?.panelWidth ?? 800,
+        height: cfg?.panelHeight ?? 480,
+        colorSchemeWire: wire,
+        supportsColor: wire != 0 && wire != 5 && wire != 6,
+      );
+    }
+    final scheduler = PlaylistScheduler(
+      assetStore: InMemoryGalleryAssetStore(),
+      transport: transport,
+      admissionGate: gate,
+      clock: clock,
+      stateStore: store,
+      targetProfiles: targetProfiles,
+    );
+    if (scheduler.playlistOf('studio-default') == null) {
+      scheduler.registerPlaylist(
+        PlaylistDefinition(
+          id: 'studio-default',
+          name: 'Studio Schedule',
+          assetIds: const [],
+          targetIds: targetProfiles.keys.toList(),
+          interval: const Duration(minutes: 15),
+          playbackMode: PlaylistPlaybackMode.manual,
+        ),
+      );
+    }
+    final runtime = PlaylistRuntime(
+      scheduler: scheduler,
+      clock: clock,
+      capabilities: _platformConfig,
+      adapterTransport: transport,
+      bindWidgetsLifecycle: false,
+    );
+    _playlistRuntime = runtime;
+    return runtime;
+  }
+
+  List<PhotoStudioPanelOption> _buildPhotoStudioPanels() {
+    final tags = _ble.visibleTags;
+    if (tags.isEmpty) return const [];
+    return [
+      for (final tag in tags)
+        () {
+          final cfg = _ble.cachedConfigFor(tag.deviceKey);
+          final w = cfg?.panelWidth ?? 800;
+          final h = cfg?.panelHeight ?? 480;
+          final wire = cfg?.colorSchemeWire ?? 0;
+          final pct =
+              estimateBatteryPercent(
+                batteryMv: tag.batteryMv,
+                capacityEstimatorWire: cfg?.capacityEstimatorWire ?? 0,
+              ) ??
+              100;
+          return PhotoStudioPanelOption(
+            id: tag.deviceKey,
+            name: cfg?.friendlyName ?? tag.localName ?? tag.deviceKey,
+            panelLabel: '${colorSchemeLabel(wire)} $w×$h',
+            width: w,
+            height: h,
+            colorSchemeWire: wire,
+            batteryPct: pct,
+            connected:
+                _ble.isHeard(tag.deviceKey) ||
+                _ble.isLanReachable(tag.deviceKey),
+          );
+        }(),
+    ];
+  }
+
+  Future<void> _openPhotoWorkbench() async {
+    if (!mounted) return;
+    final livePanels = _buildPhotoStudioPanels();
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (routeContext) => Scaffold(
+          appBar: AppBar(title: const Text('Photo Studio Workbench')),
+          body: PhotoStudioScreen(
+            panels: livePanels.isNotEmpty ? livePanels : null,
+            bridge: widget.bridge ?? RustStudioBridge(),
+            onBack: () => Navigator.of(routeContext).pop(),
+            onSendToTag: (req) async {
+              final bytes = _intake.selectedBytes;
+              if (bytes == null) {
+                return PhotoStudioSendResult(
+                  summaryMessage:
+                      'Select a photo to send to ${req.panel.name}.',
+                );
+              }
+              final ov = req.galleryOverrides;
+              final report = await _ble.sendTestPattern(
+                deviceKeyOverride: req.panel.id,
+                refreshMode: 'full',
+                algorithm: req.algorithm,
+                colorSchemeWire: req.palette.colorSchemeWire,
+                encodedImage: bytes,
+                rotationDeg: ov.rotationDeg ?? 0,
+                fitMode: ov.fitMode ?? 'cover',
+                contrast: ov.contrast ?? 1.0,
+                exposure: ov.exposure ?? 1.0,
+                saturation: ov.saturation ?? 1.0,
+                toneMapKnee: ov.toneMapKnee ?? 0.0,
+                trigger: 'photo_workbench',
+              );
+              return PhotoStudioSendResult(
+                summaryMessage: report != null && report.outcome == 'completed'
+                    ? 'Sent to ${req.panel.name}'
+                    : (report?.error ?? 'Send ${report?.outcome ?? "failed"}'),
+              );
+            },
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _openPlaylistSchedule() async {
+    if (!mounted) return;
+    final runtime = _ensurePlaylistRuntime();
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => Scaffold(
+          appBar: AppBar(title: const Text('Playlists & Schedules')),
+          body: PlaylistScheduleScreen(
+            runtime: runtime,
+            playlistId: 'studio-default',
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
@@ -656,6 +833,10 @@ class _StudioShellPageState extends State<StudioShellPage>
     _quickSendCoordinator = null;
     _androidMirror?.dispose();
     _androidMirror = null;
+    _playlistRuntime?.dispose();
+    _playlistRuntime = null;
+    _playlistAdmissionGate?.dispose();
+    _playlistAdmissionGate = null;
 
     _controller.removeListener(_onControllerChanged);
     _controller.dispose();
@@ -767,6 +948,8 @@ class _StudioShellPageState extends State<StudioShellPage>
           StudioDestination.studio => StudioScreen(
             ble: _ble,
             cardCallbacks: cardCallbacks,
+            onOpenPhotoWorkbench: () => unawaited(_openPhotoWorkbench()),
+            onOpenPlaylistSchedule: () => unawaited(_openPlaylistSchedule()),
           ),
           StudioDestination.tags => TagsScreen(
             ble: _ble,

@@ -1,11 +1,19 @@
 import 'dart:async';
 
-import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 
+import '../platform/studio_platform_config.dart';
 import 'playlist_models.dart';
 import 'playlist_scheduler.dart';
 import 'playlist_transport.dart';
+
+export '../platform/studio_platform_config.dart'
+    show
+        PlatformTransportCapability,
+        PlaylistTransportKind,
+        StudioPlatformConfig,
+        StudioRuntimePlatform,
+        TransportSupportState;
 
 /// Minimal cancellable timer handle for [PlaylistRuntime] so tests can drive
 /// deterministic clocks without real wall-clock timers (`OD-151`).
@@ -30,314 +38,12 @@ class _DartPlaylistTimer implements PlaylistTimerHandle {
 typedef PlaylistTimerFactory =
     PlaylistTimerHandle Function(Duration delay, void Function() callback);
 
-/// Studio runtime platforms supported by the portable gallery schedule runner
-/// (`OD-151`).
-enum StudioRuntimePlatform {
-  web,
-  ios,
-  android,
-  macos,
-  windows,
-  linux;
-
-  /// Resolves the active Flutter runtime platform.
-  static StudioRuntimePlatform current() {
-    if (kIsWeb) return StudioRuntimePlatform.web;
-    return switch (defaultTargetPlatform) {
-      TargetPlatform.iOS => StudioRuntimePlatform.ios,
-      TargetPlatform.android => StudioRuntimePlatform.android,
-      TargetPlatform.macOS => StudioRuntimePlatform.macos,
-      TargetPlatform.windows => StudioRuntimePlatform.windows,
-      TargetPlatform.linux || TargetPlatform.fuchsia =>
-        StudioRuntimePlatform.linux,
-    };
-  }
-
-  String get displayName => switch (this) {
-    StudioRuntimePlatform.web => 'Web',
-    StudioRuntimePlatform.ios => 'iOS',
-    StudioRuntimePlatform.android => 'Android',
-    StudioRuntimePlatform.macos => 'macOS',
-    StudioRuntimePlatform.windows => 'Windows',
-    StudioRuntimePlatform.linux => 'Linux',
-  };
-
-  bool get isDesktop =>
-      this == StudioRuntimePlatform.macos ||
-      this == StudioRuntimePlatform.windows ||
-      this == StudioRuntimePlatform.linux;
-}
-
-/// Physical or browser transport adapters available across Studio platforms.
-enum PlaylistTransportKind {
-  ble,
-  webBluetooth,
-  threadTcp,
-  threadUdp,
-  serialUsb,
-}
-
-/// Support level of a transport on a specific [StudioRuntimePlatform].
-enum TransportSupportState {
-  supported,
-  foregroundOnly,
-  unsupported,
-}
-
 /// Verification provenance so physical, simulator, and scripted send results
 /// are never conflated (`OD-151`).
 enum VerificationEvidenceKind {
   physical,
   simulator,
   scripted,
-}
-
-/// Describes whether one transport is supported on a platform and why it may
-/// be restricted or unavailable.
-@immutable
-class PlatformTransportCapability {
-  const PlatformTransportCapability({
-    required this.kind,
-    required this.label,
-    required this.support,
-    this.limitationReason,
-  });
-
-  final PlaylistTransportKind kind;
-  final String label;
-  final TransportSupportState support;
-  final String? limitationReason;
-
-  bool get isUsable => support != TransportSupportState.unsupported;
-  bool get isUnsupported => support == TransportSupportState.unsupported;
-}
-
-/// Immutable capability card for running gallery schedules on a platform
-/// (`OD-151`, `OD-147`).
-@immutable
-class PlaylistPlatformCapabilities {
-  const PlaylistPlatformCapabilities({
-    required this.platform,
-    required this.androidMirrorAvailable,
-    required this.supportsBackgroundScheduling,
-    required this.backgroundLimitationSummary,
-    required this.transports,
-  });
-
-  /// Canonical capability descriptor for [platform].
-  factory PlaylistPlatformCapabilities.forPlatform(
-    StudioRuntimePlatform platform, {
-    bool? androidMirrorAvailable,
-  }) {
-    return switch (platform) {
-      StudioRuntimePlatform.web => const PlaylistPlatformCapabilities(
-        platform: StudioRuntimePlatform.web,
-        androidMirrorAvailable: false,
-        supportsBackgroundScheduling: false,
-        backgroundLimitationSummary:
-            'Web browsers suspend background tabs. Playlists advance on local '
-            'timers while this tab is active and re-evaluate to one current '
-            'slot on resume.',
-        transports: [
-          PlatformTransportCapability(
-            kind: PlaylistTransportKind.webBluetooth,
-            label: 'Web Bluetooth',
-            support: TransportSupportState.foregroundOnly,
-            limitationReason:
-                'Requires an active foreground tab and browser Bluetooth permission.',
-          ),
-          PlatformTransportCapability(
-            kind: PlaylistTransportKind.ble,
-            label: 'Native BLE',
-            support: TransportSupportState.unsupported,
-            limitationReason:
-                'Native BLE sockets are unavailable in browser sandboxes; use Web Bluetooth.',
-          ),
-          PlatformTransportCapability(
-            kind: PlaylistTransportKind.threadTcp,
-            label: 'Thread TCP',
-            support: TransportSupportState.unsupported,
-            limitationReason:
-                'Raw TCP sockets are unavailable in browser sandboxes.',
-          ),
-          PlatformTransportCapability(
-            kind: PlaylistTransportKind.threadUdp,
-            label: 'Thread UDP',
-            support: TransportSupportState.unsupported,
-            limitationReason:
-                'Raw UDP sockets are unavailable in browser sandboxes.',
-          ),
-          PlatformTransportCapability(
-            kind: PlaylistTransportKind.serialUsb,
-            label: 'USB Serial',
-            support: TransportSupportState.unsupported,
-            limitationReason:
-                'USB Serial gallery transport is not enabled on Web.',
-          ),
-        ],
-      ),
-      StudioRuntimePlatform.ios => const PlaylistPlatformCapabilities(
-        platform: StudioRuntimePlatform.ios,
-        androidMirrorAvailable: false,
-        supportsBackgroundScheduling: false,
-        backgroundLimitationSummary:
-            'iOS suspends app timers in the background. Playlists advance '
-            'while OpenDisplay Studio is active in the foreground and skip '
-            'missed slots to one current slot on resume.',
-        transports: [
-          PlatformTransportCapability(
-            kind: PlaylistTransportKind.ble,
-            label: 'CoreBluetooth BLE',
-            support: TransportSupportState.foregroundOnly,
-            limitationReason:
-                'Scheduled playlist sends run while the app is foregrounded.',
-          ),
-          PlatformTransportCapability(
-            kind: PlaylistTransportKind.threadTcp,
-            label: 'Thread TCP',
-            support: TransportSupportState.foregroundOnly,
-            limitationReason:
-                'Local network sockets suspend when iOS backgrounds the app.',
-          ),
-          PlatformTransportCapability(
-            kind: PlaylistTransportKind.threadUdp,
-            label: 'Thread UDP',
-            support: TransportSupportState.foregroundOnly,
-            limitationReason:
-                'Local network sockets suspend when iOS backgrounds the app.',
-          ),
-          PlatformTransportCapability(
-            kind: PlaylistTransportKind.serialUsb,
-            label: 'USB Serial',
-            support: TransportSupportState.unsupported,
-            limitationReason:
-                'iOS does not expose raw USB serial adapters to Studio.',
-          ),
-          PlatformTransportCapability(
-            kind: PlaylistTransportKind.webBluetooth,
-            label: 'Web Bluetooth',
-            support: TransportSupportState.unsupported,
-            limitationReason: 'Web Bluetooth is only used on Web.',
-          ),
-        ],
-      ),
-      StudioRuntimePlatform.android => PlaylistPlatformCapabilities(
-        platform: StudioRuntimePlatform.android,
-        androidMirrorAvailable: androidMirrorAvailable ?? true,
-        supportsBackgroundScheduling: false,
-        backgroundLimitationSummary:
-            'Android foreground runtime executes playlist timers independently '
-            'of notification and widget mirroring. Background execution when '
-            'the app is suspended requires native background scheduling.',
-        transports: const [
-          PlatformTransportCapability(
-            kind: PlaylistTransportKind.ble,
-            label: 'Android BLE',
-            support: TransportSupportState.supported,
-          ),
-          PlatformTransportCapability(
-            kind: PlaylistTransportKind.threadTcp,
-            label: 'Thread TCP',
-            support: TransportSupportState.supported,
-          ),
-          PlatformTransportCapability(
-            kind: PlaylistTransportKind.threadUdp,
-            label: 'Thread UDP',
-            support: TransportSupportState.supported,
-          ),
-          PlatformTransportCapability(
-            kind: PlaylistTransportKind.serialUsb,
-            label: 'USB Serial',
-            support: TransportSupportState.supported,
-          ),
-          PlatformTransportCapability(
-            kind: PlaylistTransportKind.webBluetooth,
-            label: 'Web Bluetooth',
-            support: TransportSupportState.unsupported,
-            limitationReason: 'Use Android BLE instead of Web Bluetooth.',
-          ),
-        ],
-      ),
-      StudioRuntimePlatform.macos ||
-      StudioRuntimePlatform.windows ||
-      StudioRuntimePlatform.linux => PlaylistPlatformCapabilities(
-        platform: platform,
-        androidMirrorAvailable: false,
-        supportsBackgroundScheduling: true,
-        backgroundLimitationSummary:
-            '${platform.displayName} schedules run while OpenDisplay Studio '
-            'is open. System sleep or app exit suspends timers and re-evaluates '
-            'to one current slot on wake.',
-        transports: const [
-          PlatformTransportCapability(
-            kind: PlaylistTransportKind.ble,
-            label: 'Desktop BLE',
-            support: TransportSupportState.supported,
-          ),
-          PlatformTransportCapability(
-            kind: PlaylistTransportKind.threadTcp,
-            label: 'Thread TCP',
-            support: TransportSupportState.supported,
-          ),
-          PlatformTransportCapability(
-            kind: PlaylistTransportKind.threadUdp,
-            label: 'Thread UDP',
-            support: TransportSupportState.supported,
-          ),
-          PlatformTransportCapability(
-            kind: PlaylistTransportKind.serialUsb,
-            label: 'USB Serial',
-            support: TransportSupportState.supported,
-          ),
-          PlatformTransportCapability(
-            kind: PlaylistTransportKind.webBluetooth,
-            label: 'Web Bluetooth',
-            support: TransportSupportState.unsupported,
-            limitationReason: 'Use Desktop BLE instead of Web Bluetooth.',
-          ),
-        ],
-      ),
-    };
-  }
-
-  factory PlaylistPlatformCapabilities.current({bool? androidMirrorAvailable}) =>
-      PlaylistPlatformCapabilities.forPlatform(
-        StudioRuntimePlatform.current(),
-        androidMirrorAvailable: androidMirrorAvailable,
-      );
-
-  final StudioRuntimePlatform platform;
-  final bool androidMirrorAvailable;
-  final bool supportsBackgroundScheduling;
-  final String backgroundLimitationSummary;
-  final List<PlatformTransportCapability> transports;
-
-  String get platformLabel => platform.displayName;
-
-  List<PlatformTransportCapability> get supportedTransports => List.unmodifiable(
-    transports.where((t) => t.isUsable),
-  );
-
-  List<PlatformTransportCapability> get unsupportedTransports =>
-      List.unmodifiable(transports.where((t) => t.isUnsupported));
-
-  bool get hasBackgroundLimitation => !supportsBackgroundScheduling;
-
-  bool get hasUnsupportedTransports => unsupportedTransports.isNotEmpty;
-
-  bool supportsTransport(PlaylistTransportKind kind) {
-    for (final transport in transports) {
-      if (transport.kind == kind) return transport.isUsable;
-    }
-    return false;
-  }
-
-  PlatformTransportCapability? transportOf(PlaylistTransportKind kind) {
-    for (final transport in transports) {
-      if (transport.kind == kind) return transport;
-    }
-    return null;
-  }
 }
 
 /// Immutable verification record produced when a send runs through a
@@ -376,7 +82,7 @@ class PlatformSendVerificationRecord {
 }
 
 /// Platform-aware [PlaylistTransport] adapter that validates transport support
-/// against [PlaylistPlatformCapabilities] and records distinct physical,
+/// against [StudioPlatformConfig] and records distinct physical,
 /// simulator, or scripted verification evidence (`OD-151`).
 class PlatformAdapterPlaylistTransport implements PlaylistTransport {
   PlatformAdapterPlaylistTransport({
@@ -388,7 +94,7 @@ class PlatformAdapterPlaylistTransport implements PlaylistTransport {
   }) : _delegate = delegate, // ignore: prefer_initializing_formals
        _clock = clock; // ignore: prefer_initializing_formals
 
-  final PlaylistPlatformCapabilities capabilities;
+  final StudioPlatformConfig capabilities;
   final PlaylistTransportKind transportKind;
   final VerificationEvidenceKind evidenceKind;
   final PlaylistTransport _delegate;
@@ -487,7 +193,7 @@ class PlaylistRuntime extends ChangeNotifier with WidgetsBindingObserver {
 
   final PlaylistScheduler scheduler;
   final PlaylistClock clock;
-  final PlaylistPlatformCapabilities capabilities;
+  final StudioPlatformConfig capabilities;
   final PlatformAdapterPlaylistTransport? adapterTransport;
   final PlaylistTimerFactory _timerFactory;
 

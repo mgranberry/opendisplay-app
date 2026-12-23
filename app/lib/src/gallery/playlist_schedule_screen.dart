@@ -1,4 +1,5 @@
-import 'package:material_ui/material_ui.dart';
+// ignore_for_file: deprecated_member_use
+import 'package:flutter/material.dart';
 
 import 'playlist_models.dart';
 import 'playlist_runtime.dart';
@@ -115,7 +116,7 @@ class _PlatformCapabilityCard extends StatelessWidget {
     required this.armedDeadlineUtc,
   });
 
-  final PlaylistPlatformCapabilities capabilities;
+  final StudioPlatformConfig capabilities;
   final AppLifecycleState lifecycleState;
   final DateTime? armedDeadlineUtc;
 

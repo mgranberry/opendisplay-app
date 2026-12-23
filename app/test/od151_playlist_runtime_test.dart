@@ -1,10 +1,13 @@
+// ignore_for_file: deprecated_member_use
 import 'dart:math';
 import 'dart:typed_data';
 
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:material_ui/material_ui.dart';
 import 'package:opendisplay_studio/src/android/foreground_mirror_scheduler.dart';
 import 'package:opendisplay_studio/src/gallery/gallery.dart';
+
+import 'support/rust_mirror_store_test_helper.dart';
 
 class _ScheduledFakeTimer implements PlaylistTimerHandle, MirrorTimerHandle {
   _ScheduledFakeTimer({
@@ -158,18 +161,24 @@ PlaylistScheduler _createScheduler({
   InMemoryGalleryAssetStore? assetStore,
   Random? random,
 }) {
+  final gate = RustTargetLeaseAdmissionGate();
+  addTearDown(gate.dispose);
   return PlaylistScheduler(
     clock: clock,
     assetStore: assetStore ?? _seedAssets(),
     transport: transport,
     stateStore: InMemoryPlaylistStateStore(),
-    admissionGate: InMemoryHostAdmissionGate(),
+    admissionGate: gate,
     targetProfiles: const {'tag-alpha': _targetA, 'tag-beta': _targetB},
     random: random ?? Random(42),
   );
 }
 
 void main() {
+  setUpAll(() async {
+    await ensureTestRustLib();
+  });
+
   final t0 = DateTime.utc(2026, 6, 1, 12, 0, 0);
 
   group('OD-151 Web & iOS ordered and shuffled schedules (mirroring absent)', () {
@@ -184,7 +193,7 @@ void main() {
           final clock = FakePlaylistClock(t0);
           final wheel = _FakeTimerWheel(clock);
           final transport = _ScriptedTransport();
-          final caps = PlaylistPlatformCapabilities.forPlatform(platform);
+          final caps = StudioPlatformConfig.forPlatform(platform);
           expect(caps.androidMirrorAvailable, isFalse);
           expect(caps.supportsBackgroundScheduling, isFalse);
 
@@ -267,7 +276,7 @@ void main() {
           final clock = FakePlaylistClock(t0);
           final wheel = _FakeTimerWheel(clock);
           final transport = _ScriptedTransport();
-          final caps = PlaylistPlatformCapabilities.forPlatform(platform);
+          final caps = StudioPlatformConfig.forPlatform(platform);
 
           final scheduler = _createScheduler(
             clock: clock,
@@ -335,7 +344,7 @@ void main() {
         final runtime = PlaylistRuntime(
           scheduler: scheduler,
           clock: clock,
-          capabilities: PlaylistPlatformCapabilities.forPlatform(
+          capabilities: StudioPlatformConfig.forPlatform(
             StudioRuntimePlatform.web,
           ),
           timerFactory: wheel.schedulePlaylist,
@@ -407,7 +416,7 @@ void main() {
         final runtime = PlaylistRuntime(
           scheduler: scheduler,
           clock: clock,
-          capabilities: PlaylistPlatformCapabilities.forPlatform(
+          capabilities: StudioPlatformConfig.forPlatform(
             StudioRuntimePlatform.android,
             androidMirrorAvailable: true,
           ),
@@ -478,7 +487,7 @@ void main() {
           final clock = FakePlaylistClock(t0);
           final wheel = _FakeTimerWheel(clock);
           final transport = _ScriptedTransport();
-          final caps = PlaylistPlatformCapabilities.forPlatform(
+          final caps = StudioPlatformConfig.forPlatform(
             desktopPlatform,
           );
           expect(caps.androidMirrorAvailable, isFalse);
@@ -544,7 +553,7 @@ void main() {
           required VerificationEvidenceKind evidenceKind,
           required bool expectSupported,
         }) async {
-          final caps = PlaylistPlatformCapabilities.forPlatform(platform);
+          final caps = StudioPlatformConfig.forPlatform(platform);
           final delegate = _ScriptedTransport();
           final adapter = PlatformAdapterPlaylistTransport(
             capabilities: caps,
@@ -659,7 +668,7 @@ void main() {
         final clock = FakePlaylistClock(t0);
         final wheel = _FakeTimerWheel(clock);
         final delegate = _ScriptedTransport();
-        final caps = PlaylistPlatformCapabilities.forPlatform(
+        final caps = StudioPlatformConfig.forPlatform(
           StudioRuntimePlatform.web,
         );
         final adapter = PlatformAdapterPlaylistTransport(

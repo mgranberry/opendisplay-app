@@ -1922,6 +1922,7 @@ fn dither_upload_input(
         Some(tone_knee),
         input.auto_contrast,
         None,
+        None,
     );
     let rendered = if !input.encoded_image.is_empty() {
         let user_rotation = match input.rotation_deg % 360 {

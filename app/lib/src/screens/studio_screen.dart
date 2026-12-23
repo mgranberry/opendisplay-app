@@ -13,10 +13,14 @@ class StudioScreen extends StatelessWidget {
     super.key,
     required this.ble,
     required this.cardCallbacks,
+    this.onOpenPhotoWorkbench,
+    this.onOpenPlaylistSchedule,
   });
 
   final BleBridgeController ble;
   final DisplayCardViewCallbacks cardCallbacks;
+  final VoidCallback? onOpenPhotoWorkbench;
+  final VoidCallback? onOpenPlaylistSchedule;
 
   @override
   Widget build(BuildContext context) {
@@ -36,6 +40,32 @@ class StudioScreen extends StatelessWidget {
               ble.discoverAndPrefetchConfigs(requestPermissions: true),
             ),
           ),
+          if (onOpenPhotoWorkbench != null ||
+              onOpenPlaylistSchedule != null) ...[
+            Padding(
+              padding: const EdgeInsets.only(bottom: 12),
+              child: Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  if (onOpenPhotoWorkbench != null)
+                    OutlinedButton.icon(
+                      key: const ValueKey('open_photo_studio_workbench_button'),
+                      onPressed: onOpenPhotoWorkbench,
+                      icon: const Icon(Icons.crop_rotate_outlined, size: 17),
+                      label: const Text('Photo Workbench'),
+                    ),
+                  if (onOpenPlaylistSchedule != null)
+                    OutlinedButton.icon(
+                      key: const ValueKey('open_playlist_schedule_button'),
+                      onPressed: onOpenPlaylistSchedule,
+                      icon: const Icon(Icons.schedule_outlined, size: 17),
+                      label: const Text('Playlists & Schedules'),
+                    ),
+                ],
+              ),
+            ),
+          ],
           if (ble.lastError != null) ...[
             Padding(
               padding: const EdgeInsets.only(bottom: 12),

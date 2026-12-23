@@ -34,15 +34,19 @@ class FleetController extends ChangeNotifier {
   FleetClaimFlowState get claimFlow => _claimFlow;
   DateTime get now => _clock();
 
+  String canonicalizeTargetId(String raw) => _bridge.canonicalizeTargetId(raw);
+
+  String? validateKeyInput(String raw) => _bridge.validateKeyInput(raw);
+
   FleetVaultDevice? vaultDeviceFor(String deviceKey) {
-    final hw = canonicalizeFleetHardwareKey(deviceKey);
+    final hw = _bridge.canonicalizeTargetId(deviceKey);
     return _vaultByHardwareKey[hw];
   }
 
   /// Resolves a device's telemetry state (re-evaluating staleness against the
   /// current clock so stale badges stay accurate over time).
   FleetTelemetryState telemetryFor(String deviceKey) {
-    final hw = canonicalizeFleetHardwareKey(deviceKey);
+    final hw = _bridge.canonicalizeTargetId(deviceKey);
     final existing = _telemetryByHardwareKey[hw];
     if (existing == null) {
       return FleetTelemetryState(hardwareKey: hw);
@@ -129,7 +133,7 @@ class FleetController extends ChangeNotifier {
     String routeKind = 'ble',
     int? sessionTtlMs,
   }) async {
-    final hw = canonicalizeFleetHardwareKey(deviceKey);
+    final hw = _bridge.canonicalizeTargetId(deviceKey);
     final generation = ++_activeClaimGeneration;
     final jobId = _bridge.allocateJobId();
     _claimFlow = FleetClaimFlowState(
@@ -298,26 +302,42 @@ class FleetController extends ChangeNotifier {
     return outcome;
   }
 
+  /// Explicitly removes only local vault credentials for [deviceKey] without
+  /// contacting or unclaiming the physical device.
+  Future<FleetClaimOutcome> forgetLocalKey(String deviceKey) async {
+    final outcome = await _bridge.forgetLocalKey(
+      deviceKey: deviceKey,
+      nowMs: _clock().millisecondsSinceEpoch,
+    );
+    if (!_disposed) {
+      if (outcome.device != null) {
+        _upsertVaultDevice(outcome.device!);
+      }
+      _safeNotify();
+    }
+    return outcome;
+  }
+
   /// Explicitly exports the 32-char lowercase hex key for [deviceKey] in [slot]
   /// for user-initiated Home Assistant copy-paste. Never cached or logged.
   Future<String> exportDeviceKeyHex(String deviceKey, {int slot = 0}) {
-    final hw = canonicalizeFleetHardwareKey(deviceKey);
+    final hw = _bridge.canonicalizeTargetId(deviceKey);
     return _bridge.exportDeviceKeyHex(hardwareId: hw, slot: slot);
   }
 
-  /// Explicitly imports a 32-char hex key from Home Assistant or `od` CLI into
-  /// the protected SQLite vault and refreshes the redacted device summary.
+  /// Explicitly imports a device key (hex, base64, or `opendisplay.org/l/?...`
+  /// QR URL) into the protected SQLite vault via Rust's single parser.
   Future<FleetVaultDevice> importDeviceKeyHex({
     required String deviceKey,
     int slot = 0,
     required String keyHex,
     String? displayName,
   }) async {
-    final validationError = validateDeviceKeyHexInput(keyHex);
+    final validationError = _bridge.validateKeyInput(keyHex);
     if (validationError != null) {
       throw FormatException(validationError);
     }
-    final hw = canonicalizeFleetHardwareKey(deviceKey);
+    final hw = _bridge.canonicalizeTargetId(deviceKey);
     if (hw.isEmpty) {
       throw const FormatException('Hardware ID must not be empty.');
     }

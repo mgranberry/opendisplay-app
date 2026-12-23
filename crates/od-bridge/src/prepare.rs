@@ -373,6 +373,7 @@ pub(crate) fn dither_upload_source(
         Some(tone_knee),
         settings.auto_contrast,
         None,
+        None,
     );
     let rendered = match source {
         UploadImageSource::Fixture(_) => unreachable!(),

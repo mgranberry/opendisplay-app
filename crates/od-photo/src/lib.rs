@@ -300,6 +300,9 @@ pub struct RenderSettings {
     pub anchor: bool,
     pub snap: bool,
     pub refine_dithering: bool,
+    /// Optional upper bound on DBS refinement passes (`DbsParams::max_passes`).
+    /// When `None`, uses `DbsParams::default().max_passes` (`10`).
+    pub dbs_max_passes: Option<u32>,
 }
 
 impl Default for RenderSettings {
@@ -319,6 +322,7 @@ impl Default for RenderSettings {
             anchor: core.anchor,
             snap: core.snap,
             refine_dithering: false,
+            dbs_max_passes: None,
         }
     }
 }
@@ -356,7 +360,13 @@ impl RenderSettings {
             highlights: self.highlights,
             tone: self.tone,
             gamut: self.gamut,
-            dbs: self.refine_dithering.then(DbsParams::default),
+            dbs: self.refine_dithering.then(|| {
+                let mut params = DbsParams::default();
+                if let Some(max_passes) = self.dbs_max_passes {
+                    params.max_passes = max_passes;
+                }
+                params
+            }),
             anchor: self.anchor,
             snap: self.snap,
         }
@@ -926,6 +936,13 @@ fn compute_fingerprint(
         u8::from(settings.snap),
         u8::from(settings.refine_dithering),
     ]);
+    match settings.dbs_max_passes {
+        Some(passes) => {
+            hasher.update([1u8]);
+            hasher.update(passes.to_le_bytes());
+        }
+        None => hasher.update([0u8]),
+    }
     hasher.update(canonical_pixels);
     hasher.finalize().into()
 }

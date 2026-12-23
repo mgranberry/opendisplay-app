@@ -11,9 +11,12 @@ import 'package:opendisplay_studio/src/fleet/fleet_controller.dart';
 import 'package:opendisplay_studio/src/fleet/fleet_models.dart';
 import 'package:opendisplay_studio/src/fleet/telemetry_charts.dart';
 import 'package:opendisplay_studio/src/intake/image_intake.dart';
+import 'package:opendisplay_studio/src/rust/api.dart' as frb;
 import 'package:opendisplay_studio/src/screens/display_screen_widgets.dart';
 import 'package:opendisplay_studio/src/screens/fleet_screen.dart';
 import 'package:opendisplay_studio/src/theme/studio_theme.dart';
+
+import 'support/rust_mirror_store_test_helper.dart';
 
 /// Deterministic in-memory [FleetVaultBridge] mirroring the Rust `od-bridge`
 /// SQLite vault contract with strictly redacted metadata (zero secret bytes).
@@ -30,6 +33,20 @@ class _FakeFleetVaultBridge implements FleetVaultBridge {
 
   @override
   bool get isAvailable => true;
+
+  @override
+  String canonicalizeTargetId(String raw) =>
+      frb.canonicalizePhysicalTargetId(raw: raw);
+
+  @override
+  String? validateKeyInput(String raw) =>
+      frb.fleetValidateKeyInput(raw: raw);
+
+  @override
+  Future<FleetClaimOutcome> forgetLocalKey({
+    required String deviceKey,
+    required int nowMs,
+  }) => unclaimDevice(deviceKey: deviceKey, nowMs: nowMs);
 
   @override
   BigInt allocateJobId() => BigInt.from(_nextJobId++);
@@ -85,7 +102,7 @@ class _FakeFleetVaultBridge implements FleetVaultBridge {
 
   @override
   Future<FleetVaultDevice?> fetchDeviceVaultSummary(String deviceKey) async {
-    return _devices[canonicalizeFleetHardwareKey(deviceKey)];
+    return _devices[canonicalizeTargetId(deviceKey)];
   }
 
   @override
@@ -98,7 +115,7 @@ class _FakeFleetVaultBridge implements FleetVaultBridge {
     BigInt? jobId,
     required int nowMs,
   }) async {
-    final hw = canonicalizeFleetHardwareKey(deviceKey);
+    final hw = canonicalizeTargetId(deviceKey);
     final existing = _devices[hw];
     final aliases = <FleetRouteAlias>[
       ...?existing?.aliases.where((a) => a.routeKey != deviceKey),
@@ -211,7 +228,7 @@ class _FakeFleetVaultBridge implements FleetVaultBridge {
     required String deviceKey,
     required int nowMs,
   }) async {
-    final hw = canonicalizeFleetHardwareKey(deviceKey);
+    final hw = canonicalizeTargetId(deviceKey);
     final existing = _devices[hw];
     final unclaimed = FleetVaultDevice(
       hardwareKey: hw,
@@ -242,7 +259,7 @@ class _FakeFleetVaultBridge implements FleetVaultBridge {
     required int slot,
     required int nowMs,
   }) async {
-    final hw = canonicalizeFleetHardwareKey(deviceKey);
+    final hw = canonicalizeTargetId(deviceKey);
     final existing = _devices[hw];
     if (existing == null || existing.claimState != FleetClaimState.claimed) {
       return FleetClaimOutcome(
@@ -303,7 +320,7 @@ class _FakeFleetVaultBridge implements FleetVaultBridge {
     required String routeKind,
     required int nowMs,
   }) async {
-    final hw = canonicalizeFleetHardwareKey(deviceKey);
+    final hw = canonicalizeTargetId(deviceKey);
     final existing = _devices[hw];
     final locked = FleetVaultDevice(
       hardwareKey: hw,
@@ -342,7 +359,7 @@ class _FakeFleetVaultBridge implements FleetVaultBridge {
     required String hardwareId,
     int slot = 0,
   }) async {
-    final hw = canonicalizeFleetHardwareKey(hardwareId);
+    final hw = canonicalizeTargetId(hardwareId);
     final hex = _secretKeys[hw]?[slot];
     if (hex == null) {
       throw StateError('No key stored for $hw in slot $slot.');
@@ -357,7 +374,7 @@ class _FakeFleetVaultBridge implements FleetVaultBridge {
     required String keyHex,
     String? displayName,
   }) async {
-    final err = validateDeviceKeyHexInput(keyHex);
+    final err = validateKeyInput(keyHex);
     if (err != null) {
       throw FormatException(err);
     }
@@ -368,7 +385,7 @@ class _FakeFleetVaultBridge implements FleetVaultBridge {
     final normalizedHex = cleaned
         .replaceAll(RegExp(r'[\s:]'), '')
         .toLowerCase();
-    final hw = canonicalizeFleetHardwareKey(hardwareId);
+    final hw = canonicalizeTargetId(hardwareId);
     final existing = _devices[hw];
     _secretKeys.putIfAbsent(hw, () => {})[slot] = normalizedHex;
 
@@ -419,7 +436,7 @@ class _FakeFleetVaultBridge implements FleetVaultBridge {
     required DateTime now,
     Duration staleThreshold = kDefaultTelemetryStaleThreshold,
   }) {
-    final hw = canonicalizeFleetHardwareKey(deviceKey);
+    final hw = canonicalizeTargetId(deviceKey);
     final pct = batteryMv == null
         ? null
         : (((batteryMv - 3300) / (4200 - 3300)) * 100).round().clamp(0, 100);
@@ -510,6 +527,10 @@ Widget _wrapFleetScreen({
 }
 
 void main() {
+  setUpAll(() async {
+    await ensureTestRustLib();
+  });
+
   group('OD-50 FleetController & Telemetry Stale Detection', () {
     test('detects fresh vs stale telemetry at exact threshold boundary', () {
       var currentTime = DateTime.utc(2026, 12, 22, 12, 0, 0);
@@ -1121,7 +1142,8 @@ void main() {
 
         expect(copiedClipboardText, seededHex);
         expect(find.text('Device key copied for Home Assistant'), findsOneWidget);
-        // Close detail sheet.
+        // Close detail sheet (scroll back to top if needed so Close icon is in viewport).
+        await tester.ensureVisible(find.byTooltip('Close'));
         await tester.tap(find.byTooltip('Close'));
         await tester.pumpAndSettle();
 
@@ -1193,25 +1215,25 @@ void main() {
     );
 
     test(
-      'validateDeviceKeyHexInput accepts opendisplay.org/l/?... URL & base64 and rejects f=1 setup URL',
+      'Rust fleetValidateKeyInput accepts opendisplay.org/l/?... URL & base64 and rejects f=1 setup URL',
       () {
         expect(
-          validateDeviceKeyHexInput(
-            'https://opendisplay.org/l/?AAD2j6UQI0VniavN7_7cuph2VDIQAAA',
+          frb.fleetValidateKeyInput(
+            raw: 'https://opendisplay.org/l/?AAD2j6UQI0VniavN7_7cuph2VDIQAAA',
           ),
           isNull,
         );
         expect(
-          validateDeviceKeyHexInput('ASNFZ4mrze8AESIzRFVmdw=='),
+          frb.fleetValidateKeyInput(raw: 'ASNFZ4mrze8AESIzRFVmdw=='),
           isNull,
         );
         expect(
-          validateDeviceKeyHexInput('ECNFZ4mrze_-3LqYdlQyEA'),
+          frb.fleetValidateKeyInput(raw: 'ECNFZ4mrze_-3LqYdlQyEA'),
           isNull,
         );
         expect(
-          validateDeviceKeyHexInput(
-            'https://opendisplay.org/l/?f=1&k=1&i=1A2B3C&t=3&v=3.0.0',
+          frb.fleetValidateKeyInput(
+            raw: 'https://opendisplay.org/l/?f=1&k=1&i=1A2B3C&t=3&v=3.0.0',
           ),
           contains('Setup URL'),
         );

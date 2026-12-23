@@ -3,6 +3,8 @@ import 'package:flutter/material.dart';
 
 import '../theme/studio_theme.dart';
 
+export 'display_badges.dart';
+
 /// Rounded warm-paper tag context pill shown in headers and desktop top bars.
 class ActiveTagContextPill extends StatelessWidget {
   const ActiveTagContextPill({

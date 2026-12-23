@@ -66,6 +66,15 @@ pub struct PreviewRequest {
     /// When `Some(false)`, skips slow iterative DBS refinement for fast interactive previews.
     /// When `Some(true)` or `None` on color panels, runs full DBS refinement.
     pub refine_dithering: Option<bool>,
+    /// Optional upper bound on DBS refinement passes (`DbsParams::max_passes`).
+    /// Interactive loupe previews pass `Some(2)`; final uploads leave `None` (`10`).
+    pub dbs_max_passes: Option<u32>,
+    /// Optional Rust-cached decoded RGBA source handle returned by a prior
+    /// [`render_preview_encoded`], [`render_preview_rgba`], or
+    /// [`register_preview_source_rgba`] call. When `rgba` is empty and
+    /// `source_handle` is valid, Rust renders directly from the cached buffer
+    /// without re-copying megabytes of pixels across FFI.
+    pub source_handle: Option<u64>,
 }
 
 /// Request to decode and dither encoded image bytes (`PNG`, `JPEG`, `WebP`, `BMP`)
@@ -92,6 +101,9 @@ pub struct EncodedPreviewRequest {
     /// When `Some(false)`, skips slow iterative DBS refinement for fast interactive previews.
     /// When `Some(true)` or `None` on color panels, runs full DBS refinement.
     pub refine_dithering: Option<bool>,
+    /// Optional upper bound on DBS refinement passes (`DbsParams::max_passes`).
+    /// Interactive loupe previews pass `Some(2)`; final uploads leave `None` (`10`).
+    pub dbs_max_passes: Option<u32>,
 }
 
 /// Preview and canonical pixel result returned by [`render_preview_rgba`] and
@@ -110,6 +122,10 @@ pub struct PreviewResponse {
     /// `preview_rgba` pixel-for-pixel (populated by [`render_preview_encoded`]
     /// for synchronized split-curtain comparison).
     pub source_rgba: Option<Vec<u8>>,
+    /// Opaque handle referencing the Rust-cached normalized RGBA source buffer
+    /// (bounded 4-entry LRU) so subsequent loupe slider renders avoid copying
+    /// `source_rgba` back across FFI.
+    pub source_handle: Option<u64>,
 }
 
 /// Request to execute an upload against a scripted Rust device (`OD-42` A1 shell).
@@ -409,6 +425,7 @@ pub(crate) fn resolve_preview_render_settings(
     tone_map_knee: Option<f64>,
     auto_contrast: bool,
     refine_dithering: Option<bool>,
+    dbs_max_passes: Option<u32>,
 ) -> RenderSettings {
     let mut settings = resolve_render_settings(
         scheme,
@@ -424,6 +441,9 @@ pub(crate) fn resolve_preview_render_settings(
     if let Some(refine) = refine_dithering {
         settings.refine_dithering = refine;
     }
+    if let Some(max_passes) = dbs_max_passes {
+        settings.dbs_max_passes = Some(max_passes);
+    }
     if let Some(tone) = tone_map_knee {
         settings.tone = tone;
     }
@@ -431,6 +451,77 @@ pub(crate) fn resolve_preview_render_settings(
         settings.contrast = contrast;
     }
     settings
+}
+
+const PREVIEW_SOURCE_CACHE_CAP: usize = 4;
+
+struct CachedPreviewSource {
+    handle: u64,
+    width: u16,
+    height: u16,
+    rgba: Arc<Vec<u8>>,
+}
+
+struct PreviewSourceCache {
+    next_handle: u64,
+    /// Ordered oldest-used first, most-recently-used last (bounded to 4 entries).
+    entries: Vec<CachedPreviewSource>,
+}
+
+impl PreviewSourceCache {
+    fn new() -> Self {
+        Self {
+            next_handle: 1,
+            entries: Vec::with_capacity(PREVIEW_SOURCE_CACHE_CAP),
+        }
+    }
+
+    fn insert(&mut self, width: u16, height: u16, rgba: Vec<u8>) -> u64 {
+        let handle = self.next_handle;
+        self.next_handle = self.next_handle.wrapping_add(1).max(1);
+        if self.entries.len() >= PREVIEW_SOURCE_CACHE_CAP {
+            self.entries.remove(0);
+        }
+        self.entries.push(CachedPreviewSource {
+            handle,
+            width,
+            height,
+            rgba: Arc::new(rgba),
+        });
+        handle
+    }
+
+    fn get(&mut self, handle: u64) -> Option<(u16, u16, Arc<Vec<u8>>)> {
+        let idx = self.entries.iter().position(|e| e.handle == handle)?;
+        let entry = self.entries.remove(idx);
+        let result = (entry.width, entry.height, Arc::clone(&entry.rgba));
+        self.entries.push(entry);
+        Some(result)
+    }
+}
+
+fn preview_source_cache() -> &'static Mutex<PreviewSourceCache> {
+    static CACHE: OnceLock<Mutex<PreviewSourceCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(PreviewSourceCache::new()))
+}
+
+/// Registers an RGBA8888 source buffer in the bounded 4-entry Rust preview
+/// source LRU cache and returns its opaque handle for zero-copy slider ticks.
+pub fn register_preview_source_rgba(width: u16, height: u16, rgba: Vec<u8>) -> Result<u64, String> {
+    let expected = usize::from(width)
+        .checked_mul(usize::from(height))
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "preview source dimensions overflow".to_owned())?;
+    if width == 0 || height == 0 || rgba.len() != expected {
+        return Err(format!(
+            "invalid preview RGBA length: expected {expected} bytes for {width}x{height}, got {}",
+            rgba.len()
+        ));
+    }
+    let mut cache = preview_source_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    Ok(cache.insert(width, height, rgba))
 }
 
 fn rgb_to_rgba(rgb: &[u8]) -> Vec<u8> {
@@ -443,6 +534,10 @@ fn rgb_to_rgba(rgb: &[u8]) -> Vec<u8> {
 
 /// Dither an RGBA8888 buffer in Rust (`od-photo`) and return both the preview RGBA
 /// and canonical pixel indices tagged with `req.generation` for stale-preview suppression.
+///
+/// When `req.rgba` is empty and `req.source_handle` is provided, renders directly
+/// from the bounded 4-entry Rust preview source LRU cache without re-copying the
+/// source buffer across FFI.
 pub fn render_preview_rgba(req: PreviewRequest) -> Result<PreviewResponse, String> {
     let scheme = ColorScheme::from_display_config(req.color_scheme_wire)
         .ok_or_else(|| format!("unsupported color_scheme_wire {}", req.color_scheme_wire))?;
@@ -463,8 +558,52 @@ pub fn render_preview_rgba(req: PreviewRequest) -> Result<PreviewResponse, Strin
         req.tone_map_knee,
         req.auto_contrast,
         req.refine_dithering,
+        req.dbs_max_passes,
     );
-    let rendered = dither_rgba(req.width, req.height, &req.rgba, &palette, &settings)
+
+    let (cached_arc, out_handle): (Option<Arc<Vec<u8>>>, Option<u64>) = if req.rgba.is_empty() {
+        let handle = req
+            .source_handle
+            .ok_or_else(|| "preview request has empty rgba and no source_handle".to_owned())?;
+        let mut cache = preview_source_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (cw, ch, buf) = cache
+            .get(handle)
+            .ok_or_else(|| format!("preview source handle {handle} expired or not found"))?;
+        if cw != req.width || ch != req.height {
+            return Err(format!(
+                "preview source handle {handle} dimensions {cw}x{ch} do not match requested {}x{}",
+                req.width, req.height
+            ));
+        }
+        (Some(buf), Some(handle))
+    } else {
+        let handle = match req.source_handle {
+            Some(existing) => Some(existing),
+            None => {
+                let expected = usize::from(req.width)
+                    .saturating_mul(usize::from(req.height))
+                    .saturating_mul(4);
+                if req.width > 0 && req.height > 0 && req.rgba.len() == expected {
+                    let mut cache = preview_source_cache()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    Some(cache.insert(req.width, req.height, req.rgba.clone()))
+                } else {
+                    None
+                }
+            }
+        };
+        (None, handle)
+    };
+
+    let rgba_slice: &[u8] = match cached_arc.as_deref() {
+        Some(buf) => buf.as_slice(),
+        None => req.rgba.as_slice(),
+    };
+
+    let rendered = dither_rgba(req.width, req.height, rgba_slice, &palette, &settings)
         .map_err(|e| e.to_string())?;
     let preview_rgba = rendered.preview_rgba();
     let fingerprint_hex = hex_encode(&rendered.fingerprint);
@@ -479,6 +618,7 @@ pub fn render_preview_rgba(req: PreviewRequest) -> Result<PreviewResponse, Strin
         canonical_pixels: rendered.canonical_pixels,
         fingerprint_hex,
         source_rgba: None,
+        source_handle: out_handle,
     })
 }
 
@@ -524,6 +664,7 @@ pub fn render_preview_encoded(req: EncodedPreviewRequest) -> Result<PreviewRespo
         req.tone_map_knee,
         req.auto_contrast,
         req.refine_dithering,
+        req.dbs_max_passes,
     );
     let (norm, rendered) = dither_image_bytes(
         &req.bytes,
@@ -536,7 +677,14 @@ pub fn render_preview_encoded(req: EncodedPreviewRequest) -> Result<PreviewRespo
     )
     .map_err(|e| format!("{e:?}"))?;
     let preview_rgba = rendered.preview_rgba();
-    let source_rgba = Some(rgb_to_rgba(&norm.rgb));
+    let decoded_rgba = rgb_to_rgba(&norm.rgb);
+    let source_handle = {
+        let mut cache = preview_source_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Some(cache.insert(rendered.width, rendered.height, decoded_rgba.clone()))
+    };
+    let source_rgba = Some(decoded_rgba);
     let fingerprint_hex = hex_encode(&rendered.fingerprint);
 
     Ok(PreviewResponse {
@@ -549,6 +697,7 @@ pub fn render_preview_encoded(req: EncodedPreviewRequest) -> Result<PreviewRespo
         canonical_pixels: rendered.canonical_pixels,
         fingerprint_hex,
         source_rgba,
+        source_handle,
     })
 }
 
@@ -1082,6 +1231,24 @@ pub fn fleet_export_device_key_hex(hardware_id: String, slot: u8) -> Result<Stri
     crate::fleet::fleet_export_device_key_hex(hardware_id, slot)
 }
 
+/// Canonicalizes any route alias or hardware identifier (`ble:...`, `lan:...`,
+/// `proxy:...`, mixed case, surrounding whitespace) into the Rust SSOT
+/// [`crate::cache::PhysicalTargetId`] string.
+#[flutter_rust_bridge::frb(sync)]
+pub fn canonicalize_physical_target_id(raw: String) -> String {
+    crate::cache::PhysicalTargetId::canonicalize(&crate::cache::RouteAlias::new(raw))
+        .as_str()
+        .to_owned()
+}
+
+/// Validates a user-supplied device key input (32-char hex, 16-byte base64,
+/// or `opendisplay.org/l/?...` boot QR URL) using Rust's single parser.
+/// Returns `None` when valid, or `Some(error_message)` when invalid.
+#[flutter_rust_bridge::frb(sync)]
+pub fn fleet_validate_key_input(raw: String) -> Option<String> {
+    crate::fleet::fleet_validate_key_input(raw)
+}
+
 /// Imports a user-supplied 32-char hex device key (ignoring optional whitespace,
 /// colons, and leading `0x`) into the `OD-33` SQLite vault via
 /// `AeadKeyProtector`, marks the device claimed/keyed, and returns the redacted
@@ -1253,6 +1420,7 @@ pub struct SmartCropEncodedPreviewRequest {
     pub auto_contrast: bool,
     pub tone_map_knee: Option<f64>,
     pub refine_dithering: Option<bool>,
+    pub dbs_max_passes: Option<u32>,
 }
 
 fn rgba_to_rgb_over_bg(rgba: &[u8], bg: [u8; 3]) -> Result<Vec<u8>, String> {
@@ -1448,6 +1616,7 @@ pub fn smart_crop_render_encoded(
         req.tone_map_knee,
         req.auto_contrast,
         req.refine_dithering,
+        req.dbs_max_passes,
     );
     let (norm, rendered) = dither_smart_crop_bytes(
         &req.bytes,
@@ -1460,7 +1629,14 @@ pub fn smart_crop_render_encoded(
     )
     .map_err(|e| e.to_string())?;
     let preview_rgba = rendered.preview_rgba();
-    let source_rgba = Some(rgb_to_rgba(&norm.rgb));
+    let decoded_rgba = rgb_to_rgba(&norm.rgb);
+    let source_handle = {
+        let mut cache = preview_source_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Some(cache.insert(rendered.width, rendered.height, decoded_rgba.clone()))
+    };
+    let source_rgba = Some(decoded_rgba);
     let fingerprint_hex = hex_encode(&rendered.fingerprint);
 
     Ok(PreviewResponse {
@@ -1473,6 +1649,7 @@ pub fn smart_crop_render_encoded(
         canonical_pixels: rendered.canonical_pixels,
         fingerprint_hex,
         source_rgba,
+        source_handle,
     })
 }
 
@@ -1506,6 +1683,8 @@ mod tests {
             auto_contrast: false,
             tone_map_knee: None,
             refine_dithering: None,
+            dbs_max_passes: None,
+            source_handle: None,
         })
         .unwrap();
         assert_eq!(prev.generation, 42);
@@ -1629,6 +1808,8 @@ mod tests {
             auto_contrast: false,
             tone_map_knee: Some(0.0),
             refine_dithering: None,
+            dbs_max_passes: None,
+            source_handle: None,
         })
         .unwrap();
         assert_eq!(base.generation, 1);
@@ -1648,6 +1829,8 @@ mod tests {
             auto_contrast: false,
             tone_map_knee: Some(0.6),
             refine_dithering: None,
+            dbs_max_passes: None,
+            source_handle: None,
         })
         .unwrap();
         assert_eq!(with_knee.generation, 2);
@@ -1667,6 +1850,8 @@ mod tests {
             auto_contrast: false,
             tone_map_knee: Some(0.0),
             refine_dithering: None,
+            dbs_max_passes: None,
+            source_handle: None,
         })
         .unwrap();
         assert_ne!(base.fingerprint_hex, with_atkinson.fingerprint_hex);
@@ -1686,6 +1871,8 @@ mod tests {
             auto_contrast: false,
             tone_map_knee: Some(-0.25),
             refine_dithering: None,
+            dbs_max_passes: None,
+            source_handle: None,
         });
         assert!(invalid.is_err());
     }
@@ -1709,6 +1896,7 @@ mod tests {
                 None,
                 true,
                 None,
+                None,
             );
             assert!(
                 default_color.auto_contrast,
@@ -1718,6 +1906,7 @@ mod tests {
                 default_color.refine_dithering,
                 "None refine_dithering must default to DBS on {scheme:?}"
             );
+            assert_eq!(default_color.dbs_max_passes, None);
 
             // Fast interactive pass: refine_dithering: Some(false) skips DBS.
             let fast_color = resolve_preview_render_settings(
@@ -1729,11 +1918,12 @@ mod tests {
                 None,
                 true,
                 Some(false),
+                None,
             );
             assert!(fast_color.auto_contrast);
             assert!(!fast_color.refine_dithering);
 
-            // Explicit refine_dithering: Some(true) + auto_contrast: false.
+            // Explicit refine_dithering: Some(true) + auto_contrast: false + dbs_max_passes: Some(2).
             let refined_no_ac = resolve_preview_render_settings(
                 scheme,
                 DitherAlgorithm::FloydSteinberg,
@@ -1743,9 +1933,11 @@ mod tests {
                 None,
                 false,
                 Some(true),
+                Some(2),
             );
             assert!(!refined_no_ac.auto_contrast);
             assert!(refined_no_ac.refine_dithering);
+            assert_eq!(refined_no_ac.dbs_max_passes, Some(2));
         }
 
         // Mono panel defaults to no DBS when None, honors auto_contrast and explicit refine override.
@@ -1757,6 +1949,7 @@ mod tests {
             1.0,
             None,
             true,
+            None,
             None,
         );
         assert!(mono_default.auto_contrast);
@@ -1794,6 +1987,8 @@ mod tests {
             auto_contrast: false,
             tone_map_knee: None,
             refine_dithering: Some(false),
+            dbs_max_passes: None,
+            source_handle: None,
         })
         .unwrap();
         assert_eq!(fast_no_ac.palette_id, "spectra_7_3_6color_v2");
@@ -1813,6 +2008,8 @@ mod tests {
             auto_contrast: true,
             tone_map_knee: None,
             refine_dithering: Some(false),
+            dbs_max_passes: None,
+            source_handle: None,
         })
         .unwrap();
         assert_eq!(fast_with_ac.palette_id, "spectra_7_3_6color_v2");
@@ -1836,6 +2033,8 @@ mod tests {
             auto_contrast: true,
             tone_map_knee: None,
             refine_dithering: Some(true),
+            dbs_max_passes: Some(2),
+            source_handle: None,
         })
         .unwrap();
         assert_eq!(refined.palette_id, "spectra_7_3_6color_v2");
@@ -1855,6 +2054,8 @@ mod tests {
             auto_contrast: false,
             tone_map_knee: None,
             refine_dithering: Some(false),
+            dbs_max_passes: None,
+            source_handle: None,
         })
         .unwrap();
         assert_eq!(bwry.palette_id, "ideal_bwry");
@@ -1873,6 +2074,8 @@ mod tests {
             auto_contrast: false,
             tone_map_knee: None,
             refine_dithering: Some(false),
+            dbs_max_passes: None,
+            source_handle: None,
         })
         .unwrap();
         assert_eq!(seven.palette_id, "ideal_seven_color");
@@ -1930,6 +2133,8 @@ mod tests {
             auto_contrast: true,
             tone_map_knee: Some(0.5),
             refine_dithering: None,
+            dbs_max_passes: None,
+            source_handle: None,
         })
         .unwrap();
 
@@ -2046,5 +2251,114 @@ mod tests {
         assert_eq!(cropped.width, 4);
         assert_eq!(cropped.height, 4);
         assert_eq!(cropped.rgba.len(), 4 * 4 * 4);
+    }
+
+    #[test]
+    fn preview_source_handle_cache_matches_rgba_byte_for_byte_and_handles_eviction() {
+        let width = 12u16;
+        let height = 8u16;
+        let mut rgba = Vec::with_capacity(usize::from(width) * usize::from(height) * 4);
+        for y in 0..height {
+            for x in 0..width {
+                rgba.extend_from_slice(&[
+                    (x as u8).wrapping_mul(20),
+                    (y as u8).wrapping_mul(30),
+                    120,
+                    255,
+                ]);
+            }
+        }
+
+        let direct = render_preview_rgba(PreviewRequest {
+            generation: 1,
+            width,
+            height,
+            rgba: rgba.clone(),
+            color_scheme_wire: 1,
+            palette_name: None,
+            algorithm: "floyd_steinberg".to_owned(),
+            contrast: 1.15,
+            exposure: 1.05,
+            saturation: 1.2,
+            auto_contrast: false,
+            tone_map_knee: Some(0.25),
+            refine_dithering: Some(false),
+            dbs_max_passes: None,
+            source_handle: None,
+        })
+        .unwrap();
+        let handle = direct
+            .source_handle
+            .expect("render_preview_rgba must return a cached source_handle");
+
+        // Zero-copy cached render (empty rgba + source_handle) must match byte-for-byte.
+        let cached = render_preview_rgba(PreviewRequest {
+            generation: 2,
+            width,
+            height,
+            rgba: Vec::new(),
+            color_scheme_wire: 1,
+            palette_name: None,
+            algorithm: "floyd_steinberg".to_owned(),
+            contrast: 1.15,
+            exposure: 1.05,
+            saturation: 1.2,
+            auto_contrast: false,
+            tone_map_knee: Some(0.25),
+            refine_dithering: Some(false),
+            dbs_max_passes: None,
+            source_handle: Some(handle),
+        })
+        .unwrap();
+        assert_eq!(cached.preview_rgba, direct.preview_rgba);
+        assert_eq!(cached.canonical_pixels, direct.canonical_pixels);
+        assert_eq!(cached.fingerprint_hex, direct.fingerprint_hex);
+        assert_eq!(cached.source_handle, Some(handle));
+
+        // Fill 4 new entries to evict `handle` from the bounded 4-entry LRU.
+        for _ in 0..PREVIEW_SOURCE_CACHE_CAP {
+            let h = register_preview_source_rgba(width, height, rgba.clone()).unwrap();
+            assert_ne!(h, handle);
+        }
+
+        // Evicted handle returns a clean error rather than panicking.
+        let evicted = render_preview_rgba(PreviewRequest {
+            generation: 3,
+            width,
+            height,
+            rgba: Vec::new(),
+            color_scheme_wire: 1,
+            palette_name: None,
+            algorithm: "floyd_steinberg".to_owned(),
+            contrast: 1.0,
+            exposure: 1.0,
+            saturation: 1.0,
+            auto_contrast: false,
+            tone_map_knee: None,
+            refine_dithering: Some(false),
+            dbs_max_passes: None,
+            source_handle: Some(handle),
+        });
+        assert!(evicted.is_err());
+
+        // Unknown handle also fails cleanly.
+        let unknown = render_preview_rgba(PreviewRequest {
+            generation: 4,
+            width,
+            height,
+            rgba: Vec::new(),
+            color_scheme_wire: 1,
+            palette_name: None,
+            algorithm: "floyd_steinberg".to_owned(),
+            contrast: 1.0,
+            exposure: 1.0,
+            saturation: 1.0,
+            auto_contrast: false,
+            tone_map_knee: None,
+            refine_dithering: Some(false),
+            dbs_max_passes: None,
+            source_handle: Some(u64::MAX),
+        });
+        assert!(unknown.is_err());
     }
 }

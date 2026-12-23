@@ -5,6 +5,14 @@ import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:opendisplay_studio/src/gallery/gallery.dart';
 
+import 'support/rust_mirror_store_test_helper.dart';
+
+RustTargetLeaseAdmissionGate _newAdmissionGate() {
+  final gate = RustTargetLeaseAdmissionGate();
+  addTearDown(gate.dispose);
+  return gate;
+}
+
 class _ScriptedTransport implements PlaylistTransport {
   _ScriptedTransport({
     Future<TransportSendOutcome> Function(PlaylistSendRequest req)? onSend,
@@ -100,6 +108,10 @@ InMemoryGalleryAssetStore _seedThreeAssets({String playlistId = 'p1'}) {
 }
 
 void main() {
+  setUpAll(() async {
+    await ensureTestRustLib();
+  });
+
   final t0 = DateTime.utc(2026, 5, 1, 10, 0, 0);
 
   group('OD-52: 3 images + 2 targets playback & group fan-out', () {
@@ -108,7 +120,7 @@ void main() {
       final assetStore = _seedThreeAssets();
       final transport = _ScriptedTransport();
       final stateStore = InMemoryPlaylistStateStore();
-      final gate = InMemoryHostAdmissionGate();
+      final gate = _newAdmissionGate();
 
       final scheduler = PlaylistScheduler(
         clock: clock,
@@ -171,7 +183,7 @@ void main() {
         final assetStore = _seedThreeAssets();
         final transport = _ScriptedTransport();
         final stateStore = InMemoryPlaylistStateStore();
-        final gate = InMemoryHostAdmissionGate();
+        final gate = _newAdmissionGate();
 
         const playlist = PlaylistDefinition(
           id: 'p1',
@@ -227,7 +239,7 @@ void main() {
         final clock = FakePlaylistClock(t0);
         final assetStore = _seedThreeAssets();
         final stateStore = InMemoryPlaylistStateStore();
-        final gate = InMemoryHostAdmissionGate();
+        final gate = _newAdmissionGate();
         final t2Hang = Completer<TransportSendOutcome>();
         String? persistedBeforeFirstSend;
 
@@ -277,9 +289,11 @@ void main() {
           isNull,
         );
 
-        // Restart into a brand-new scheduler & fresh admission gate from persisted JSON.
+        // Restart into a brand-new scheduler & fresh admission gate from persisted JSON
+        // (retiring the crashed process's leases in Rust TargetLeaseRegistry).
+        gate.dispose();
         final transport2 = _ScriptedTransport();
-        final gate2 = InMemoryHostAdmissionGate();
+        final gate2 = _newAdmissionGate();
         clock.advance(const Duration(minutes: 2)); // Still inside the 10-minute slot.
 
         final scheduler2 = PlaylistScheduler(
@@ -316,7 +330,7 @@ void main() {
         final clock = FakePlaylistClock(t0);
         final assetStore = _seedThreeAssets();
         final stateStore = InMemoryPlaylistStateStore();
-        final gate = InMemoryHostAdmissionGate();
+        final gate = _newAdmissionGate();
 
         var t2Attempt = 0;
         final transport = _ScriptedTransport(
@@ -406,7 +420,7 @@ void main() {
       final assetStore = _seedThreeAssets();
       final transport = _ScriptedTransport();
       final stateStore = InMemoryPlaylistStateStore();
-      final gate = InMemoryHostAdmissionGate();
+      final gate = _newAdmissionGate();
 
       final scheduler = PlaylistScheduler(
         clock: clock,
@@ -499,7 +513,7 @@ void main() {
           final assetStore = _seedThreeAssets();
           final transport = _ScriptedTransport();
           final stateStore = InMemoryPlaylistStateStore();
-          final gate = InMemoryHostAdmissionGate();
+          final gate = _newAdmissionGate();
 
           final scheduler = PlaylistScheduler(
             clock: clock,
@@ -631,7 +645,7 @@ void main() {
             reason: 'Cloud picker grant expired',
           );
 
-          final gate = InMemoryHostAdmissionGate();
+          final gate = _newAdmissionGate();
           final stateStore = InMemoryPlaylistStateStore();
           var t2Offline = true;
 
@@ -743,7 +757,7 @@ void main() {
         final assetStore = _seedThreeAssets();
         final transport = _ScriptedTransport();
         final stateStore = InMemoryPlaylistStateStore();
-        final gate = InMemoryHostAdmissionGate();
+        final gate = _newAdmissionGate();
 
         final scheduler = PlaylistScheduler(
           clock: clock,
@@ -796,7 +810,7 @@ void main() {
           final clock = FakePlaylistClock(t0);
           final assetStore = _seedThreeAssets();
           final stateStore = InMemoryPlaylistStateStore();
-          final gate = InMemoryHostAdmissionGate();
+          final gate = _newAdmissionGate();
 
           final firstSendCompleter = Completer<TransportSendOutcome>();
           final secondSendCompleter = Completer<TransportSendOutcome>();
@@ -887,7 +901,7 @@ void main() {
           final clock = FakePlaylistClock(t0);
           final assetStore = _seedThreeAssets();
           final stateStore = InMemoryPlaylistStateStore();
-          final gate = InMemoryHostAdmissionGate();
+          final gate = _newAdmissionGate();
           final transport1 = _ScriptedTransport();
 
           const playlist = PlaylistDefinition(
@@ -920,7 +934,7 @@ void main() {
             assetStore: assetStore,
             transport: transport2,
             stateStore: stateStore,
-            admissionGate: InMemoryHostAdmissionGate(),
+            admissionGate: _newAdmissionGate(),
             targetProfiles: {'t1': _monoProfile},
           );
           scheduler2.registerPlaylist(playlist);
@@ -954,7 +968,7 @@ void main() {
           final assetStore = _seedThreeAssets();
           final transport = _ScriptedTransport();
           final stateStore = InMemoryPlaylistStateStore();
-          final gate = InMemoryHostAdmissionGate();
+          final gate = _newAdmissionGate();
 
           final scheduler = PlaylistScheduler(
             clock: clock,
@@ -1028,7 +1042,7 @@ void main() {
           final clock = FakePlaylistClock(t0);
           final assetStore = _seedThreeAssets();
           final stateStore = InMemoryPlaylistStateStore();
-          final gate = InMemoryHostAdmissionGate();
+          final gate = _newAdmissionGate();
           final slowSlot1 = Completer<TransportSendOutcome>();
           var pExpCalls = 0;
 

@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
 
 import '../theme/studio_theme.dart';
+import 'display_badges.dart';
 
 /// Physical refresh waveform class matched to panel color scheme and refresh mode.
 enum EpaperRefreshWaveform {
@@ -234,19 +235,7 @@ class _PhysicalEpaperPreviewState extends State<PhysicalEpaperPreview>
     return 0.0;
   }
 
-  String _schemeLabel(int wire) {
-    return switch (wire) {
-      0 => 'Mono',
-      1 => 'BWR',
-      2 => 'BWY',
-      3 => 'BWRY',
-      4 => 'Spectra 6',
-      5 => 'Gray4',
-      6 => 'Gray16',
-      7 => '7-Color',
-      _ => 'Panel',
-    };
-  }
+  String _schemeLabel(int wire) => colorSchemeLabel(wire);
 
   @override
   Widget build(BuildContext context) {

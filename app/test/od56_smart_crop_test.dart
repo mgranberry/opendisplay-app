@@ -7,11 +7,13 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:opendisplay_studio/src/rust/api.dart' as frb;
 import 'package:opendisplay_studio/src/studio/radial_rotation_dial.dart';
+import 'package:opendisplay_studio/src/studio/smart_crop_bridge.dart';
 import 'package:opendisplay_studio/src/studio/smart_crop_controller.dart';
-import 'package:opendisplay_studio/src/studio/smart_crop_engine.dart';
 import 'package:opendisplay_studio/src/studio/smart_crop_models.dart';
 import 'package:opendisplay_studio/src/studio/smart_crop_viewport.dart';
 import 'package:opendisplay_studio/src/theme/studio_theme.dart';
+
+import 'support/rust_mirror_store_test_helper.dart';
 
 /// Deterministic synthetic RGBA8888 fixture with a light neutral canvas and a
 /// high-contrast red/black checkerboard subject at `(bx, by, bw, bh)`.
@@ -123,7 +125,11 @@ const _device29Legacy = SmartCropTargetDevice(
 );
 
 void main() {
-  group('OD-56 SmartCropEngine & SmartCropController framing', () {
+  setUpAll(() async {
+    await ensureTestRustLib();
+  });
+
+  group('OD-56 Rust SmartCropBridge & SmartCropController framing', () {
     test(
       'portrait, wide, rotated (EXIF + radial), and low-res inputs return exact panel dimensions',
       () async {
@@ -232,7 +238,7 @@ void main() {
 
     test(
       'EXIF orientation=6 rotates source before canonical palette conversion',
-      () {
+      () async {
         // 4x2 image: top row black, bottom row white.
         final src = Uint8List(4 * 2 * 4);
         for (var y = 0; y < 2; y++) {
@@ -245,10 +251,10 @@ void main() {
             src[idx + 3] = 255;
           }
         }
-        final oriented = SmartCropEngine.applyExifOrientation(
-          width: 4,
-          height: 2,
-          rgba: src,
+        final oriented = await const RustSmartCropBridge().prepareOrientedSource(
+          srcWidth: 4,
+          srcHeight: 2,
+          srcRgba: src,
           exifOrientation: 6,
         );
         expect(oriented.width, 2);
@@ -285,10 +291,12 @@ void main() {
         );
         addTearDown(ctrl.dispose);
 
-        await ctrl.loadSourceRgba(
-          width: 160,
-          height: 120,
-          rgba: _makeSubjectRgba(160, 120, 30, 20, 80, 60),
+        await tester.runAsync(
+          () => ctrl.loadSourceRgba(
+            width: 160,
+            height: 120,
+            rgba: _makeSubjectRgba(160, 120, 30, 20, 80, 60),
+          ),
         );
         final previewedFrame = ctrl.renderedFrame!;
 
@@ -379,10 +387,12 @@ void main() {
         );
         addTearDown(ctrl.dispose);
 
-        await ctrl.loadSourceRgba(
-          width: 100,
-          height: 80,
-          rgba: _makeSubjectRgba(100, 80, 10, 10, 50, 50),
+        await tester.runAsync(
+          () => ctrl.loadSourceRgba(
+            width: 100,
+            height: 80,
+            rgba: _makeSubjectRgba(100, 80, 10, 10, 50, 50),
+          ),
         );
 
         await tester.pumpWidget(
@@ -439,10 +449,12 @@ void main() {
         );
         addTearDown(ctrl.dispose);
 
-        await ctrl.loadSourceRgba(
-          width: 160,
-          height: 120,
-          rgba: _makeSubjectRgba(160, 120, 20, 20, 60, 60),
+        await tester.runAsync(
+          () => ctrl.loadSourceRgba(
+            width: 160,
+            height: 120,
+            rgba: _makeSubjectRgba(160, 120, 20, 20, 60, 60),
+          ),
         );
 
         // Desktop layout (>= 768px) shows Rotate 90 CCW/CW, 180, Straighten.

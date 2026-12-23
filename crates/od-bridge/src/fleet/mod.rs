@@ -45,7 +45,7 @@ pub(crate) use telemetry::{
 };
 pub use vault_api::{
     fleet_device_vault_summary, fleet_export_device_key_hex, fleet_export_redacted_vault_json,
-    fleet_import_device_key_hex, fleet_vault_init, fleet_vault_summary,
+    fleet_import_device_key_hex, fleet_validate_key_input, fleet_vault_init, fleet_vault_summary,
 };
 
 /// Redacted key-slot metadata safe for Flutter UI (zero secret key bytes).

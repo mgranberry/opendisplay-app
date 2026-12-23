@@ -143,19 +143,7 @@ class _PreviewCard extends StatefulWidget {
 class _PreviewCardState extends State<_PreviewCard> {
   Size _lastViewportSize = Size.zero;
 
-  String _schemeLabel(int wire) {
-    return switch (wire) {
-      0 => 'Mono',
-      1 => 'BWR',
-      2 => 'BWY',
-      3 => 'BWRY',
-      4 => 'Spectra 6',
-      5 => 'Gray4',
-      6 => 'Gray16',
-      7 => '7-Color',
-      _ => 'E-Paper',
-    };
-  }
+  String _schemeLabel(int wire) => colorSchemeLabel(wire);
 
   String _algorithmShortLabel(String id) {
     for (final opt in kDitherAlgorithmCatalog) {

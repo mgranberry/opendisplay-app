@@ -1,5 +1,10 @@
+import 'dart:io';
+
 import 'package:flutter/foundation.dart';
 
+import '../ble/universal_ble_adapter.dart';
+import '../rust/api.dart' as frb;
+import '../rust/frb_generated.dart' show RustLib;
 import 'gallery_settings.dart';
 import 'playlist_models.dart';
 
@@ -94,15 +99,32 @@ abstract class HostAdmissionGate {
   bool isTargetBusy(String targetId);
 }
 
-/// Exclusive per-target host admission gate.
-class InMemoryHostAdmissionGate implements HostAdmissionGate {
-  final Map<String, String> _activeJobByTarget = {};
+/// Process-wide per-target host admission gate backed directly by the Rust
+/// `TargetLeaseRegistry` (`crates/od-bridge/src/lease.rs`, `OD-149`).
+class RustTargetLeaseAdmissionGate implements HostAdmissionGate {
+  RustTargetLeaseAdmissionGate({BigInt? ownerId, this.routeKind = 'playlist'})
+    : _ownerId =
+          ownerId ??
+          (RustLib.instance.initialized
+              ? frb.bleAllocateOwnerId()
+              : BigInt.from(99001));
+
+  final BigInt _ownerId;
+  final String routeKind;
+  int _nextAttemptSeq = 1;
+
+  String _canonical(String targetId) {
+    if (!RustLib.instance.initialized) return targetId.trim().toLowerCase();
+    return frb.canonicalizePhysicalTargetId(raw: targetId);
+  }
 
   @override
-  bool isTargetBusy(String targetId) =>
-      _activeJobByTarget.containsKey(targetId);
-
-  String? activeJobFor(String targetId) => _activeJobByTarget[targetId];
+  bool isTargetBusy(String targetId) {
+    if (!RustLib.instance.initialized) return false;
+    return frb.transportIsTargetLeased(
+      canonicalTargetId: _canonical(targetId),
+    );
+  }
 
   @override
   HostAdmissionResult tryAcquire({
@@ -110,25 +132,54 @@ class InMemoryHostAdmissionGate implements HostAdmissionGate {
     required String jobId,
     required HostJobKind kind,
   }) {
-    final existing = _activeJobByTarget[targetId];
-    if (existing != null) {
+    if (!RustLib.instance.initialized) {
       return HostAdmissionResult.denied(
-        'Target "$targetId" busy with job "$existing"',
+        'Native Rust TargetLeaseRegistry is not initialized.',
       );
     }
-    _activeJobByTarget[targetId] = jobId;
+    final canonical = _canonical(targetId);
+    final attemptId = BigInt.from(_nextAttemptSeq++);
+    final rustJobId = frb.allocateJobId();
+    final grant = frb.transportTryAcquireTargetLease(
+      canonicalTargetId: canonical,
+      ownerId: _ownerId,
+      attemptId: attemptId,
+      jobId: rustJobId,
+      routeKind: '$routeKind:${kind.name}',
+    );
+    if (!grant.acquired) {
+      frb.releaseJobId(jobId: rustJobId);
+      return HostAdmissionResult.denied(
+        'Target "$canonical" busy (holder owner=${grant.holderOwnerId}, '
+        'route=${grant.holderRoute ?? "unknown"})',
+      );
+    }
+    final generation = grant.connectionGeneration;
     return HostAdmissionResult.admitted(
       HostAdmissionLease(
         targetId: targetId,
         jobId: jobId,
         kind: kind,
         onRelease: () {
-          if (_activeJobByTarget[targetId] == jobId) {
-            _activeJobByTarget.remove(targetId);
+          if (RustLib.instance.initialized) {
+            frb.transportReleaseTargetLease(
+              canonicalTargetId: canonical,
+              ownerId: _ownerId,
+              attemptId: attemptId,
+              connectionGeneration: generation,
+            );
+            frb.releaseJobId(jobId: rustJobId);
           }
         },
       ),
     );
+  }
+
+  /// Forcibly releases all leases owned by this gate (e.g., on disposal).
+  void dispose() {
+    if (RustLib.instance.initialized) {
+      frb.transportRetireOwnerLeases(ownerId: _ownerId);
+    }
   }
 }
 
@@ -231,14 +282,98 @@ abstract class PlaylistTransport {
   void cancel(int attemptId);
 }
 
+/// Production [PlaylistTransport] adapter routing playlist deliveries through
+/// the real [BleBridgeController] / `TransportRunner` (`BLE` / `Wi-Fi` / `Thread`).
+class BleControllerPlaylistTransport implements PlaylistTransport {
+  BleControllerPlaylistTransport({required this.ble});
+
+  final BleBridgeController ble;
+  final Map<int, String> _activeTargetByAttempt = {};
+
+  @override
+  Future<TransportSendOutcome> send(PlaylistSendRequest request) async {
+    final targetId = request.targetProfile.targetId;
+    _activeTargetByAttempt[request.attemptId] = targetId;
+    try {
+      final s = request.resolvedSettings;
+      final report = await ble.sendTestPattern(
+        deviceKeyOverride: targetId,
+        refreshMode: 'full',
+        algorithm: s.algorithm,
+        encodedImage: request.assetBytes,
+        rotationDeg: s.rotationDeg,
+        fitMode: s.fitMode,
+        contrast: s.contrast,
+        exposure: s.exposure,
+        saturation: s.saturation,
+        toneMapKnee: s.toneMapKnee,
+        trigger: 'playlist',
+      );
+      if (report == null) {
+        return TransportSendOutcome.offline('Display "$targetId" not found.');
+      }
+      return switch (report.outcome) {
+        'completed' => TransportSendOutcome.refreshCompleted,
+        'cancelled' => TransportSendOutcome.cancelled,
+        'busy' => TransportSendOutcome.busy(report.error),
+        'route_unavailable' => TransportSendOutcome.offline(report.error),
+        'uncertain' => TransportSendOutcome.transportAckOnly,
+        _ => TransportSendOutcome.failed(
+          report.error ?? 'Upload failed (${report.outcome})',
+        ),
+      };
+    } catch (err) {
+      return TransportSendOutcome.failed(err.toString());
+    } finally {
+      _activeTargetByAttempt.remove(request.attemptId);
+    }
+  }
+
+  @override
+  void cancel(int attemptId) {
+    final targetId = _activeTargetByAttempt.remove(attemptId);
+    if (targetId != null) {
+      ble.cancelUpload(deviceKey: targetId);
+    }
+  }
+}
+
 /// Durable persistence boundary for [PlaylistSchedulerSnapshot].
 abstract class PlaylistStateStore {
   void save(PlaylistSchedulerSnapshot snapshot);
   PlaylistSchedulerSnapshot? load();
 }
 
-/// In-memory JSON-backed [PlaylistStateStore] that exercises full JSON
-/// round-trip serialization on every save/load.
+/// Durable JSON file-backed [PlaylistStateStore] using atomic temp-file rename.
+class FilePlaylistStateStore implements PlaylistStateStore {
+  FilePlaylistStateStore({required this.filePath});
+
+  final String filePath;
+
+  @override
+  void save(PlaylistSchedulerSnapshot snapshot) {
+    final file = File(filePath);
+    file.parent.createSync(recursive: true);
+    final tmp = File('$filePath.tmp');
+    tmp.writeAsStringSync(snapshot.encodeJson(), flush: true);
+    tmp.renameSync(filePath);
+  }
+
+  @override
+  PlaylistSchedulerSnapshot? load() {
+    final file = File(filePath);
+    if (!file.existsSync()) return null;
+    try {
+      final raw = file.readAsStringSync();
+      if (raw.trim().isEmpty) return null;
+      return PlaylistSchedulerSnapshot.decodeJson(raw);
+    } catch (_) {
+      return null;
+    }
+  }
+}
+
+/// In-memory JSON-backed [PlaylistStateStore] for deterministic unit tests.
 class InMemoryPlaylistStateStore implements PlaylistStateStore {
   String? _encodedJson;
   int _saveCount = 0;

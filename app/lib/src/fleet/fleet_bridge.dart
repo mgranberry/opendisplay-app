@@ -10,6 +10,9 @@ import 'fleet_models.dart';
 abstract class FleetVaultBridge {
   bool get isAvailable;
 
+  String canonicalizeTargetId(String raw);
+  String? validateKeyInput(String raw);
+
   BigInt allocateJobId();
   bool cancelJob(BigInt jobId);
   void releaseJobId(BigInt jobId);
@@ -29,6 +32,11 @@ abstract class FleetVaultBridge {
   });
 
   Future<FleetClaimOutcome> unclaimDevice({
+    required String deviceKey,
+    required int nowMs,
+  });
+
+  Future<FleetClaimOutcome> forgetLocalKey({
     required String deviceKey,
     required int nowMs,
   });
@@ -105,6 +113,20 @@ class RustFleetVaultBridge implements FleetVaultBridge {
   bool get isAvailable => RustLib.instance.initialized;
 
   @override
+  String canonicalizeTargetId(String raw) {
+    if (!isAvailable) return raw.trim().toLowerCase();
+    return frb.canonicalizePhysicalTargetId(raw: raw);
+  }
+
+  @override
+  String? validateKeyInput(String raw) {
+    if (!isAvailable) {
+      return raw.trim().isEmpty ? 'Key input must not be empty.' : null;
+    }
+    return frb.fleetValidateKeyInput(raw: raw);
+  }
+
+  @override
   BigInt allocateJobId() {
     if (!isAvailable) return BigInt.zero;
     return frb.allocateJobId();
@@ -155,7 +177,7 @@ class RustFleetVaultBridge implements FleetVaultBridge {
   }) async {
     if (!isAvailable) {
       return FleetClaimOutcome(
-        hardwareKey: canonicalizeFleetHardwareKey(deviceKey),
+        hardwareKey: canonicalizeTargetId(deviceKey),
         outcome: 'error',
         claimState: FleetClaimState.unclaimed,
         message: 'Native Rust vault bridge is not initialized.',
@@ -164,7 +186,7 @@ class RustFleetVaultBridge implements FleetVaultBridge {
     final executor = liveClaim;
     if (executor == null) {
       return FleetClaimOutcome(
-        hardwareKey: canonicalizeFleetHardwareKey(deviceKey),
+        hardwareKey: canonicalizeTargetId(deviceKey),
         outcome: 'error',
         claimState: FleetClaimState.unclaimed,
         message:
@@ -190,13 +212,33 @@ class RustFleetVaultBridge implements FleetVaultBridge {
   }) async {
     if (!isAvailable) {
       return FleetClaimOutcome(
-        hardwareKey: canonicalizeFleetHardwareKey(deviceKey),
+        hardwareKey: canonicalizeTargetId(deviceKey),
         outcome: 'error',
         claimState: FleetClaimState.unclaimed,
         message: 'Native Rust vault bridge is not initialized.',
       );
     }
     final raw = await frb.fleetUnclaimDevice(
+      deviceKey: deviceKey,
+      nowMs: BigInt.from(nowMs),
+    );
+    return _mapClaimOutcome(raw);
+  }
+
+  @override
+  Future<FleetClaimOutcome> forgetLocalKey({
+    required String deviceKey,
+    required int nowMs,
+  }) async {
+    if (!isAvailable) {
+      return FleetClaimOutcome(
+        hardwareKey: canonicalizeTargetId(deviceKey),
+        outcome: 'error',
+        claimState: FleetClaimState.unclaimed,
+        message: 'Native Rust vault bridge is not initialized.',
+      );
+    }
+    final raw = await frb.fleetForgetLocalKey(
       deviceKey: deviceKey,
       nowMs: BigInt.from(nowMs),
     );
@@ -211,7 +253,7 @@ class RustFleetVaultBridge implements FleetVaultBridge {
   }) async {
     if (!isAvailable) {
       return FleetClaimOutcome(
-        hardwareKey: canonicalizeFleetHardwareKey(deviceKey),
+        hardwareKey: canonicalizeTargetId(deviceKey),
         outcome: 'error',
         claimState: FleetClaimState.unclaimed,
         message: 'Native Rust vault bridge is not initialized.',
@@ -235,7 +277,7 @@ class RustFleetVaultBridge implements FleetVaultBridge {
   }) async {
     if (!isAvailable) {
       return FleetClaimOutcome(
-        hardwareKey: canonicalizeFleetHardwareKey(deviceKey),
+        hardwareKey: canonicalizeTargetId(deviceKey),
         outcome: 'error',
         claimState: FleetClaimState.locked,
         message: 'Native Rust vault bridge is not initialized.',
@@ -294,7 +336,7 @@ class RustFleetVaultBridge implements FleetVaultBridge {
     Duration staleThreshold = kDefaultTelemetryStaleThreshold,
   }) {
     if (!isAvailable) {
-      final hw = canonicalizeFleetHardwareKey(deviceKey);
+      final hw = canonicalizeTargetId(deviceKey);
       final eval = evaluateTelemetryFreshness(
         latestTimestampMs: timestampMs,
         now: now,

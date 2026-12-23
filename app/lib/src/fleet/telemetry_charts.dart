@@ -4,6 +4,7 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 
 import '../theme/studio_theme.dart';
+import '../widgets/display_badges.dart';
 import 'fleet_models.dart';
 
 /// Compact color-coded battery health bar matching the desktop mockup's
@@ -222,9 +223,11 @@ class DeviceTelemetryChartsPanel extends StatelessWidget {
   const DeviceTelemetryChartsPanel({
     super.key,
     required this.telemetry,
+    this.countryCodeOverride,
   });
 
   final FleetTelemetryState telemetry;
+  final String? countryCodeOverride;
 
   @override
   Widget build(BuildContext context) {
@@ -236,9 +239,16 @@ class DeviceTelemetryChartsPanel extends StatelessWidget {
           s.batteryMv!.toDouble(),
     ];
     final usesPercent = telemetry.samples.any((s) => s.batteryPercent != null);
+    final tempUnit = temperatureUnitLabel(
+      countryCodeOverride: countryCodeOverride,
+    );
     final tempValues = <double>[
       for (final s in telemetry.samples)
-        if (s.temperatureC != null) s.temperatureC!.toDouble(),
+        if (s.temperatureC != null)
+          convertTemperatureFromCelsius(
+            s.temperatureC!.toDouble(),
+            countryCodeOverride: countryCodeOverride,
+          ),
     ];
 
     return Column(
@@ -257,7 +267,7 @@ class DeviceTelemetryChartsPanel extends StatelessWidget {
         TelemetryHistoryChart(
           key: ValueKey('temp_chart_${telemetry.hardwareKey}'),
           title: 'Temperature History',
-          unit: '°C',
+          unit: tempUnit,
           values: tempValues,
           accentColor: StudioColors.terracotta,
           isStale: telemetry.isStale,

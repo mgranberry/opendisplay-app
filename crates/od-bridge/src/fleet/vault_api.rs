@@ -296,6 +296,13 @@ pub(crate) fn parse_device_key_input(raw: &str) -> Result<KeyMaterial, String> {
     parse_device_key_hex_strict(trimmed)
 }
 
+/// Validates a user-supplied device key input (32-char hex, 16-byte base64,
+/// or `opendisplay.org/l/?...` boot QR URL) without mutating the vault.
+/// Returns `None` when valid, or `Some(error_message)` when invalid.
+pub fn fleet_validate_key_input(raw: String) -> Option<String> {
+    parse_device_key_input(&raw).err()
+}
+
 /// Explicitly exports a stored 16-byte device key as a lowercase 32-char hex
 /// string for user-initiated copy-paste into Home Assistant.
 ///

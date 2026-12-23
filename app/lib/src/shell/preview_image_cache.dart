@@ -17,6 +17,9 @@ class PreparedStudioSendRequest {
     required this.rotationDeg,
     required this.fitMode,
     required this.contrast,
+    this.exposure = 1.0,
+    this.saturation = 1.0,
+    this.toneMapKnee = 0.0,
     required this.autoContrast,
     required this.trigger,
   });
@@ -30,6 +33,9 @@ class PreparedStudioSendRequest {
   final int rotationDeg;
   final String fitMode;
   final double contrast;
+  final double exposure;
+  final double saturation;
+  final double toneMapKnee;
   final bool autoContrast;
   final String trigger;
 }

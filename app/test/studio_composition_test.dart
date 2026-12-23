@@ -233,6 +233,9 @@ class _ControllableBleController extends BleBridgeController {
     int rotationDeg = 0,
     String fitMode = 'cover',
     double contrast = 1.0,
+    double exposure = 1.0,
+    double saturation = 1.0,
+    double toneMapKnee = 0.0,
     bool autoContrast = false,
     String trigger = 'foreground',
   }) async {
