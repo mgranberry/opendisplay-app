@@ -23,7 +23,7 @@ pub(crate) mod telemetry;
 pub(crate) mod vault_api;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use crate::cache::{PhysicalTargetId, RouteAlias};
 

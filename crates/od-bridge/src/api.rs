@@ -2030,6 +2030,7 @@ mod tests {
 
     #[test]
     fn discovery_preview_scripted_upload_cancel_and_resend() {
+        let _guard = crate::fleet::tests::vault_test_lock();
         let devices = list_scripted_devices();
         assert!(devices.iter().any(|d| d.id == "scripted-mono-odd"));
         assert!(devices.iter().any(|d| d.id == "scripted-pipe-24x8"));
@@ -2162,6 +2163,7 @@ mod tests {
 
     #[test]
     fn preview_render_binds_exposure_contrast_saturation_tone_knee_and_algorithm() {
+        let _guard = crate::fleet::tests::vault_test_lock();
         let width = 16u16;
         let height = 16u16;
         let mut rgba = Vec::with_capacity(usize::from(width) * usize::from(height) * 4);
@@ -2375,6 +2377,7 @@ mod tests {
 
     #[test]
     fn preview_render_returns_measured_palette_id_and_honors_fast_vs_refined_and_auto_contrast() {
+        let _guard = crate::fleet::tests::vault_test_lock();
         let width = 16u16;
         let height = 16u16;
         // Low-contrast gradient (90..150) so auto_contrast produces a distinct output.
@@ -2568,6 +2571,7 @@ mod tests {
 
     #[test]
     fn od48_upload_prep_matches_preview_canonical_pixels_with_tone_controls() {
+        let _guard = crate::fleet::tests::vault_test_lock();
         let width = 16u16;
         let height = 16u16;
         let mut rgba = Vec::with_capacity(usize::from(width) * usize::from(height) * 4);
@@ -2731,6 +2735,7 @@ mod tests {
 
     #[test]
     fn preview_source_handle_cache_matches_rgba_byte_for_byte_and_handles_eviction() {
+        let _guard = crate::fleet::tests::vault_test_lock();
         let width = 12u16;
         let height = 8u16;
         let mut rgba = Vec::with_capacity(usize::from(width) * usize::from(height) * 4);

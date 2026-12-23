@@ -5,7 +5,7 @@ use od_proto::crypto::CRYPTO_KEY_LEN;
 
 use super::*;
 
-fn vault_test_lock() -> std::sync::MutexGuard<'static, ()> {
+pub(crate) fn vault_test_lock() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| Mutex::new(()))
         .lock()
@@ -310,6 +310,7 @@ fn locked_device_rejects_claim_and_remains_identifiable() {
 
 #[test]
 fn telemetry_history_bounds_ring_buffer_and_canonicalizes_routes() {
+    let _guard = vault_test_lock();
     let key_ble = "ble:11:22:33:44:55:66".to_owned();
     let key_lan = "lan:11:22:33:44:55:66".to_owned();
 
@@ -340,6 +341,7 @@ fn telemetry_history_bounds_ring_buffer_and_canonicalizes_routes() {
 
 #[test]
 fn od185_telemetry_uses_probed_capacity_estimator_and_lan_discovery_feeds_telemetry() {
+    let _guard = vault_test_lock();
     let key = "lan:aa:bb:cc:dd:18:85";
     let target = crate::cache::PhysicalTargetId::canonicalize(&crate::cache::RouteAlias::new(key));
     {

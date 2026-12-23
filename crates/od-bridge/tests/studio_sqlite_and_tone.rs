@@ -6,6 +6,7 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 use od_bridge::api::{
     fleet_record_telemetry, fleet_telemetry_snapshot, fleet_vault_init, get_app_prefs,
@@ -18,6 +19,9 @@ use od_bridge::fleet::MAX_TELEMETRY_SAMPLES_PER_DEVICE;
 use od_imaging::ColorScheme;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+// `fleet_vault_init` replaces the process-wide SQLite vault singleton, so tests in this binary
+// that reinitialize it must not race each other across threads.
+static VAULT_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 fn temp_store_path(label: &str) -> (PathBuf, String) {
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -34,6 +38,7 @@ fn temp_store_path(label: &str) -> (PathBuf, String) {
 
 #[test]
 fn telemetry_persists_across_reopen_throttles_unchanged_and_prunes_to_500() {
+    let _guard = VAULT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (dir_a, store_a) = temp_store_path("telemetry_a");
     let (dir_b, store_b) = temp_store_path("telemetry_b");
 
@@ -126,6 +131,7 @@ fn telemetry_persists_across_reopen_throttles_unchanged_and_prunes_to_500() {
 
 #[test]
 fn last_sent_preview_persists_across_reopen_and_warms_source_handle() {
+    let _guard = VAULT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (dir, store) = temp_store_path("preview");
     fleet_vault_init(store.clone()).expect("init vault");
 
@@ -169,6 +175,7 @@ fn last_sent_preview_persists_across_reopen_and_warms_source_handle() {
 
 #[test]
 fn app_prefs_validate_and_persist_across_reopen() {
+    let _guard = VAULT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (dir, store) = temp_store_path("prefs");
     fleet_vault_init(store.clone()).expect("init vault");
 
