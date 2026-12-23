@@ -4,6 +4,43 @@ Authoritative contract checklist for adding a new board crate or silicon family 
 
 Keep policy in `od-device` (`od-device-ble`, `od-device-net`) and keep the platform/board crate limited to HAL adaptation, linker layout, and composition.
 
+## Responsibility Boundary: `od-device` vs. Platform/Board Crates
+
+To prevent policy drift, duplicate bugs, and power regressions across boards, every responsibility has one layer that owns it:
+
+| Concern | Owns It: `od-device` (Device Level) | Owns It: Platform (`od-nrf`, `od-esp32`, `od-efr32`) & Board Crates |
+| :--- | :--- | :--- |
+| **Protocol, security & transfer state** | `TransferMux`, `ConnectionSecurity`, `ClaimWindow`, `CommandOutcome`, `OtaReceiver`/`SmpOtaReceiver`, `OtaSlotGuard`/`OtaSlotLease`, `SharedDisplayPool` | Wire framing adapter (`ble`/`net`) and flash/display trait impls; never re-implement auth, claim, or slot-arbitration state machines |
+| **Config & pin resolution** | FlexTLV parsing (`DevicePowerConfig`, `ResolvedDisplayBus`, `SleepPinPlan`), conflict/range validation, `PersistentConfigStore` boot-loop rollback | Provide `HW_RESERVED_PINS`, `MAX_PIN`, board fallback defaults, and `NorFlashRegion`/`AsyncNorFlashRegion` |
+| **Peripheral dormancy & power** | `DormantPeripheral<P, H>`, `PeripheralDormancy<P>`, `ActivePeripheral`, `PanelPowerGate` trait, `BatterySamplerPolicy`, `BoardTelemetry`, `WakeScheduler` | Silicon-specific `enter_dormant`/`wake` register sequences, `PSEL`/GPIO-mux detach, silicon errata (e.g., nRF52840 Anomaly 122), DC/DC & clock ownership (`SharedHfclk`, `UsbWakeLock`) |
+| **Boot screen & telemetry policy** | `render_timed_boot_screen`, `is_battery_safe_for_write_for`, `TEMPERATURE_INTERVAL_SECS`, `telemetry_sample_interval_ms` | Read raw ADC/temp/VBUS/charger hardware and feed `BoardTelemetry`; keep routine sensor updates off heavy IP re-registrations |
+| **Crypto** | `BoardCrypto` trait, `verify_block_cipher128_matches_software`, SW fallbacks | Hardware TRNG/AES/SHA/ECC adapters; fall back cleanly to SW if boot parity check fails |
+| **Crash diagnostics & memory map** | `OtaPartitionSummary`, `OtaConfirmOutcome` | Linker scripts (`memory.x`), WDT arming, retained RAM crash/reset log (`reset_log` / `RTC_RAM` / `BURAM`) with slot bounds matching linker layout |
+
+```mermaid
+flowchart LR
+    subgraph OdDevice["od-device (Shared Device Policy & RAII Contracts)"]
+        Proto["TransferMux / ConnectionSecurity / ClaimWindow"]
+        Cfg["FlexTLV Config / ResolvedDisplayBus / PersistentConfigStore"]
+        Pwr["DormantPeripheral / PanelPowerGate / BatterySamplerPolicy / BoardTelemetry"]
+        Epd["FlexDisplaySink / BootScreen / OtaReceiver + OtaSlotGuard"]
+    end
+
+    subgraph Platform["Platform & Board Crates (od-nrf / od-esp32 / od-efr32 / board)"]
+        Hal["HAL Drivers + Dormancy Hooks (QSPI/SAADC/SPIM/SPI2/TSENS)"]
+        Mux["Pin Muxing, Power Rail, Errata, DC/DC & Single-Owner Clocks"]
+        Flash["Linker Map (memory.x), NorFlashRegion, WDT & Retained Crash Log"]
+        Crypto["HW TRNG / AES / SHA / ECC + Boot Parity Check"]
+    end
+
+    Proto --> Crypto
+    Cfg --> Flash
+    Pwr --> Hal
+    Pwr --> Mux
+    Epd --> Hal
+    Epd --> Flash
+```
+
 ## 1. Crate Structure & Documentation
 - [ ] Create crate-root `AGENTS.md` (linking the root [AGENTS.md](../../AGENTS.md) and [od-device/AGENTS.md](AGENTS.md)) and `ARCHITECTURE.md` with an Ownership Registry, Mermaid diagram, stateful lifecycles, and verified idle hardware states for every peripheral.
 - [ ] Align linker/partition layout (`memory.x` / partition table) with the stage-2 bootloader or vendor AppLoader so active app, DFU staging, config store (`3 × 4 KiB`), bond journal, and any radio settings sectors are strictly disjoint.

@@ -58,10 +58,11 @@ flowchart TB
     Sec --> Crypto["od-crypto-rust (v1 + SEC2 ECDH/CCM)"]
     Store --> Flash["Board NorFlashRegion / AsyncNorFlashRegion"]
 
-    BoardTasks["Board Power / Sensor / Wake Tasks"] --> Power["power::{BoardTelemetry, SleepLock, Debouncers}"]
+    BoardTasks["Board Power / Sensor / Wake Tasks"] --> Power["power::{BoardTelemetry, BatterySamplerPolicy, SleepLock, DormantPeripheral, Debouncers}"]
     BoardTasks --> Wake["wake_hooks::WakeScheduler"]
     BoardTasks --> Rtc["rtc_margin::Estimator"]
     Power --> Control
+    Power -.->|PeripheralDormancy / PanelPowerGate| Hal["Platform HAL Dormancy & Rail Gates (od-nrf / od-esp32 / future od-efr32)"]
 ```
 
 ## Stateful Flow Lifecycles
