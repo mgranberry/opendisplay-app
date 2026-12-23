@@ -751,11 +751,29 @@ pub mod storage {
 
 pub mod adc {
     use embassy_nrf::gpio::{Level, Output};
+    use embassy_nrf::pac;
     use embassy_nrf::saadc::Saadc;
     use embassy_time::{Duration, Timer};
+    use od_device::power::{DormantPeripheral, PeripheralDormancy};
 
     /// Number of SAADC samples averaged per battery reading.
     pub const SAADC_AVG_SAMPLES: usize = 8;
+
+    /// nRF52840 SAADC dormancy hooks for [`DormantPeripheral`].
+    pub struct SaadcDormancy;
+
+    impl<'d> PeripheralDormancy<Saadc<'d, 1>> for SaadcDormancy {
+        fn enter_dormant(_inner: &mut Saadc<'d, 1>) {
+            pac::SAADC.enable().write(|w| w.set_enable(false));
+        }
+
+        fn wake(_inner: &mut Saadc<'d, 1>) {
+            pac::SAADC.enable().write(|w| w.set_enable(true));
+        }
+    }
+
+    /// Single-channel `Saadc` kept disabled (`SAADC.ENABLE = 0`) between readings.
+    pub type DormantSaadc<'d> = DormantPeripheral<Saadc<'d, 1>, SaadcDormancy>;
 
     /// Map an nRF52840 GPIO pin number (`0..=47`) to its SAADC/LPCOMP analog
     /// channel index (`AIN0..=AIN7`), or `None` if the pin is not an analog input.
@@ -783,28 +801,13 @@ pub mod adc {
         ((raw as u32) * 3600 / 4096) as u16
     }
 
-    /// Sample a 1-channel SAADC `SAADC_AVG_SAMPLES` times and return averaged mV.
-    ///
-    /// Enables `SAADC` only for the duration of the burst and disables it via an
-    /// RAII guard so idle current and analog-mux leakage stay zero between reads.
-    pub async fn read_pin_mv(saadc: &mut Saadc<'_, 1>) -> u16 {
-        struct SaadcDisableGuard;
-        impl Drop for SaadcDisableGuard {
-            fn drop(&mut self) {
-                embassy_nrf::pac::SAADC
-                    .enable()
-                    .write(|w| w.set_enable(false));
-            }
-        }
-        embassy_nrf::pac::SAADC
-            .enable()
-            .write(|w| w.set_enable(true));
-        let _guard = SaadcDisableGuard;
-
+    /// Sample a 1-channel [`DormantSaadc`] `SAADC_AVG_SAMPLES` times and return averaged mV.
+    pub async fn read_pin_mv(saadc: &mut DormantSaadc<'_>) -> u16 {
+        let mut active = saadc.acquire();
         let mut sum: i32 = 0;
         let mut buf = [0i16; 1];
         for _ in 0..SAADC_AVG_SAMPLES {
-            saadc.sample(&mut buf).await;
+            active.sample(&mut buf).await;
             sum = sum.saturating_add(i32::from(buf[0].max(0)));
         }
         raw_12bit_gain1_6_to_mv((sum / SAADC_AVG_SAMPLES as i32) as i16)
@@ -813,7 +816,7 @@ pub mod adc {
     /// Enable a switched battery divider (`battery_sense_enable_pin`), wait 10 ms for
     /// settling, sample SAADC, and disable the divider again to avoid quiescent bleed.
     pub async fn read_pin_mv_with_enable(
-        saadc: &mut Saadc<'_, 1>,
+        saadc: &mut DormantSaadc<'_>,
         enable_pin: &mut Output<'_>,
         enable_inverted: bool,
     ) -> u16 {
@@ -829,9 +832,9 @@ pub mod adc {
         mv
     }
 
-    /// Sample a 1-channel SAADC with an optional switched divider enable pin.
+    /// Sample a 1-channel [`DormantSaadc`] with an optional switched divider enable pin.
     pub async fn read_pin_mv_with_optional_enable(
-        saadc: &mut Saadc<'_, 1>,
+        saadc: &mut DormantSaadc<'_>,
         enable_pin: Option<&mut Output<'_>>,
         enable_inverted: bool,
     ) -> u16 {

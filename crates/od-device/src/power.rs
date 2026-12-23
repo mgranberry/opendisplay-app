@@ -734,6 +734,148 @@ impl<const N: usize> BoardInputPoller<N> {
     }
 }
 
+/// Hardware-specific sleep/wake hooks for [`DormantPeripheral`].
+///
+/// Implement this zero-sized marker trait for any HAL peripheral whose `Drop`
+/// performs low-power teardown (`Qspi`, `Spim`, `Saadc`, `Twim`, `Tsens`, etc.)
+/// so long-lived / `'static` instances stay in `<1 uA` dormancy whenever no
+/// operation is actively holding an [`ActivePeripheral`] guard.
+pub trait PeripheralDormancy<P> {
+    /// Set to `true` when `P`'s own `Drop` requires the peripheral to be awake
+    /// (for example, `embassy_nrf::qspi::Qspi::drop` polls `STATUS.DPM` while
+    /// `ENABLE == 1`).
+    const WAKE_ON_DROP: bool = false;
+
+    /// Place `inner` into its low-power dormant state (disable peripheral,
+    /// disconnect `PSEL`/muxes, enter external flash DPM, apply silicon errata).
+    fn enter_dormant(inner: &mut P);
+
+    /// Wake `inner` from dormancy before an active operation begins.
+    fn wake(inner: &mut P);
+}
+
+/// Allocation-free RAII wrapper that keeps a long-lived hardware peripheral
+/// dormant whenever no [`ActivePeripheral`] guard is held.
+///
+/// [`DormantPeripheral::new`] immediately calls [`PeripheralDormancy::enter_dormant`]
+/// so a peripheral cannot be forgotten awake at boot. Callers can only access
+/// `&mut P` through [`DormantPeripheral::acquire`], whose returned
+/// [`ActivePeripheral`] guard unconditionally restores dormancy on `Drop`
+/// (including on early `?` returns and cancelled async futures).
+///
+/// ```compile_fail
+/// use od_device::power::{ActivePeripheral, PeripheralDormancy};
+///
+/// struct Dummy;
+/// struct Hooks;
+/// impl PeripheralDormancy<Dummy> for Hooks {
+///     fn enter_dormant(_: &mut Dummy) {}
+///     fn wake(_: &mut Dummy) {}
+/// }
+///
+/// fn forge<'a>(guard: ActivePeripheral<'a, Dummy, Hooks>) {
+///     let _dup = guard.clone();
+/// }
+/// ```
+///
+/// ```
+/// use od_device::power::{DormantPeripheral, PeripheralDormancy};
+///
+/// struct Dummy { awake: bool }
+/// struct Hooks;
+/// impl PeripheralDormancy<Dummy> for Hooks {
+///     fn enter_dormant(d: &mut Dummy) { d.awake = false; }
+///     fn wake(d: &mut Dummy) { d.awake = true; }
+/// }
+///
+/// let mut p = DormantPeripheral::<Dummy, Hooks>::new(Dummy { awake: true });
+/// assert!(p.is_dormant());
+/// {
+///     let mut active = p.acquire();
+///     assert!(active.awake);
+/// }
+/// assert!(p.is_dormant());
+/// assert!(!p.inner_ref().awake);
+/// ```
+pub struct DormantPeripheral<P, H: PeripheralDormancy<P>> {
+    inner: P,
+    dormant: bool,
+    _hooks: core::marker::PhantomData<H>,
+}
+
+/// RAII wake guard returned by [`DormantPeripheral::acquire`].
+///
+/// Non-`Clone`, non-`Copy`, and `#[must_use]`: dropping this guard immediately
+/// calls [`PeripheralDormancy::enter_dormant`].
+#[must_use = "dropping ActivePeripheral immediately returns the peripheral to dormant state"]
+pub struct ActivePeripheral<'a, P, H: PeripheralDormancy<P>> {
+    owner: &'a mut DormantPeripheral<P, H>,
+}
+
+impl<P, H: PeripheralDormancy<P>> DormantPeripheral<P, H> {
+    /// Wrap `inner` and immediately place it into its dormant state.
+    pub fn new(mut inner: P) -> Self {
+        H::enter_dormant(&mut inner);
+        Self {
+            inner,
+            dormant: true,
+            _hooks: core::marker::PhantomData,
+        }
+    }
+
+    /// Returns `true` while the peripheral is in its dormant state.
+    pub const fn is_dormant(&self) -> bool {
+        self.dormant
+    }
+
+    /// Read-only access to the wrapped peripheral for metadata queries
+    /// (such as flash `capacity()`) that do not touch powered hardware.
+    pub const fn inner_ref(&self) -> &P {
+        &self.inner
+    }
+
+    /// Wake the peripheral and return an RAII guard that restores dormancy on `Drop`.
+    pub fn acquire(&mut self) -> ActivePeripheral<'_, P, H> {
+        if self.dormant {
+            H::wake(&mut self.inner);
+            self.dormant = false;
+        }
+        ActivePeripheral { owner: self }
+    }
+}
+
+impl<P, H: PeripheralDormancy<P>> Drop for DormantPeripheral<P, H> {
+    fn drop(&mut self) {
+        if H::WAKE_ON_DROP && self.dormant {
+            H::wake(&mut self.inner);
+            self.dormant = false;
+        }
+    }
+}
+
+impl<P, H: PeripheralDormancy<P>> core::ops::Deref for ActivePeripheral<'_, P, H> {
+    type Target = P;
+
+    fn deref(&self) -> &Self::Target {
+        &self.owner.inner
+    }
+}
+
+impl<P, H: PeripheralDormancy<P>> core::ops::DerefMut for ActivePeripheral<'_, P, H> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.owner.inner
+    }
+}
+
+impl<P, H: PeripheralDormancy<P>> Drop for ActivePeripheral<'_, P, H> {
+    fn drop(&mut self) {
+        if !self.owner.dormant {
+            H::enter_dormant(&mut self.owner.inner);
+            self.owner.dormant = true;
+        }
+    }
+}
+
 /// Telemetry sampling interval (ms) while USB-powered.
 pub const TELEMETRY_ACTIVE_INTERVAL_MS: u32 = 5_000;
 /// Telemetry sampling interval (ms) on battery (connected or not) to minimize ADC/HFXO wakeups.
@@ -1876,5 +2018,79 @@ mod tests {
         assert!(settled.is_some());
         assert_eq!(tel.snapshot().battery_mv, settled.unwrap());
         assert!(!tel.snapshot().usb_powered);
+    }
+
+    #[test]
+    fn dormant_peripheral_enforces_initial_sleep_raii_wake_and_wake_on_drop() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+
+        struct FakeHw {
+            awake: bool,
+            wakes: usize,
+            sleeps: usize,
+        }
+
+        struct StandardHooks;
+        impl PeripheralDormancy<FakeHw> for StandardHooks {
+            fn enter_dormant(hw: &mut FakeHw) {
+                hw.awake = false;
+                hw.sleeps += 1;
+            }
+            fn wake(hw: &mut FakeHw) {
+                hw.awake = true;
+                hw.wakes += 1;
+            }
+        }
+
+        let mut p = DormantPeripheral::<FakeHw, StandardHooks>::new(FakeHw {
+            awake: true,
+            wakes: 0,
+            sleeps: 0,
+        });
+        assert!(p.is_dormant());
+        assert!(!p.inner_ref().awake);
+        assert_eq!(p.inner_ref().sleeps, 1);
+        assert_eq!(p.inner_ref().wakes, 0);
+
+        {
+            let mut active = p.acquire();
+            assert!(active.awake);
+            assert_eq!(active.wakes, 1);
+            active.awake = true;
+        }
+        assert!(p.is_dormant());
+        assert!(!p.inner_ref().awake);
+        assert_eq!(p.inner_ref().sleeps, 2);
+
+        // Verify WAKE_ON_DROP wakes dormant peripheral before inner Drop runs.
+        static DROPPED_AWAKE: AtomicUsize = AtomicUsize::new(0);
+        struct DropCheckedHw {
+            awake: bool,
+        }
+        impl Drop for DropCheckedHw {
+            fn drop(&mut self) {
+                if self.awake {
+                    DROPPED_AWAKE.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }
+        struct WakeOnDropHooks;
+        impl PeripheralDormancy<DropCheckedHw> for WakeOnDropHooks {
+            const WAKE_ON_DROP: bool = true;
+            fn enter_dormant(hw: &mut DropCheckedHw) {
+                hw.awake = false;
+            }
+            fn wake(hw: &mut DropCheckedHw) {
+                hw.awake = true;
+            }
+        }
+        {
+            let p2 = DormantPeripheral::<DropCheckedHw, WakeOnDropHooks>::new(DropCheckedHw {
+                awake: true,
+            });
+            assert!(p2.is_dormant());
+            assert!(!p2.inner_ref().awake);
+        }
+        assert_eq!(DROPPED_AWAKE.load(Ordering::SeqCst), 1);
     }
 }

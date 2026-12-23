@@ -338,7 +338,7 @@ async fn button_task(mut pin: Input<'static>, id: u8, inverted: bool) {
 #[embassy_executor::task]
 async fn board_monitor_task(
     mpsl: &'static mpsl::MultiprotocolServiceLayer<'static>,
-    mut saadc: Saadc<'static, 1>,
+    mut saadc: od_nrf::adc::DormantSaadc<'static>,
     mut batt_en: Option<Output<'static>>,
     batt_inverted: bool,
     internal_vdd: bool,
@@ -888,7 +888,7 @@ async fn main(spawner: Spawner) {
     let mut ch_cfg = ChannelConfig::single_ended(saadc_input);
     ch_cfg.gain = Gain::Gain1_6;
     ch_cfg.reference = Reference::Internal;
-    let mut saadc = Saadc::new(p.SAADC, Irqs, saadc_cfg, [ch_cfg]);
+    let mut saadc = od_nrf::adc::DormantSaadc::new(Saadc::new(p.SAADC, Irqs, saadc_cfg, [ch_cfg]));
     let mut batt_en = batt_en_pin_num
         .and_then(|pin| pin_pool[pin as usize].take())
         .map(|pin| {
