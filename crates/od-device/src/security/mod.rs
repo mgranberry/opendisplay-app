@@ -11,6 +11,7 @@
 
 pub mod claim_window;
 pub mod connection;
+pub mod ot_plat_crypto;
 pub mod sec2_dispatch;
 #[cfg(feature = "sec2-ecdh")]
 pub mod sec2_live;

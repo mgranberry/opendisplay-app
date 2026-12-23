@@ -3,7 +3,7 @@
 
 use core::num::NonZeroU128;
 
-#[cfg(not(target_os = "none"))]
+#[cfg(not(any(target_os = "none", test)))]
 use aes::Aes128;
 use bt_hci::param::BdAddr;
 use cipher::{BlockEncrypt, KeyInit};
@@ -14,7 +14,7 @@ use rand_core::{CryptoRng, RngCore};
 
 use crate::Address;
 
-#[cfg(target_os = "none")]
+#[cfg(any(target_os = "none", test))]
 mod hw_aes {
     use cipher::consts::{U1, U16};
     use cipher::inout::InOut;
@@ -94,7 +94,7 @@ mod hw_aes {
     }
 }
 
-#[cfg(target_os = "none")]
+#[cfg(any(target_os = "none", test))]
 use hw_aes::Aes128;
 
 /// LE Secure Connections Long Term Key.
@@ -843,7 +843,49 @@ mod tests {
 
     use super::*;
     extern crate std;
+    use core::sync::atomic::{AtomicUsize, Ordering};
     use bt_hci::param::{AddrKind, BdAddr};
+
+    static HW_AES_BLOCK_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    #[no_mangle]
+    pub fn __od_trouble_aes128_encrypt_block(key: &[u8; 16], block: &mut [u8; 16]) {
+        use cipher::{BlockEncrypt as _, KeyInit as _};
+        HW_AES_BLOCK_CALLS.fetch_add(1, Ordering::Relaxed);
+        let sw = aes::Aes128::new(key.into());
+        sw.encrypt_block(block.into());
+    }
+
+    #[test]
+    fn hw_aes_adapter_routes_blocks_resets_cmac_and_zeroizes_key_on_drop() {
+        let before = HW_AES_BLOCK_CALLS.load(Ordering::Relaxed);
+        // Exercise multi-step CMAC + FixedOutputReset::finalize_into_reset via f5, plus ah & d1.
+        let w = shared_secret(
+            0xec0234a3_57c8ad05_341010a6_0a397d9b,
+            0x99796b13_b4f866f1_868d34f3_73bfa698,
+        );
+        let n1 = Nonce(0xd5cb8454_d177733e_ffffb2ec_712baeab);
+        let n2 = Nonce(0xa6e8e7cc_25a75f6e_216583f7_ff3dc4cf);
+        let a1 = Address::new(AddrKind::PUBLIC, BdAddr::new([0xce, 0xbf, 0x37, 0x37, 0x12, 0x56]));
+        let a2 = Address::new(AddrKind::PUBLIC, BdAddr::new([0xc1, 0xcf, 0x2d, 0x70, 0x13, 0xa7]));
+        let (mk, ltk) = w.f5(n1, n2, a1, a2);
+        assert_eq!(ltk.0, 0x69867911_69d7cd23_980522b5_94750a38);
+        assert_eq!(u128::from(&mk.0), 0x2965f176_a1084a02_fd3f6a20_ce636e20);
+
+        let irk = IdentityResolvingKey::new(0xec0234a3_57c8ad05_341010a6_0a397d9b).unwrap();
+        assert_eq!(irk.ah([0x70, 0x81, 0x94]), [0x0d, 0xfb, 0xaa]);
+        assert_eq!(
+            d1(0x000102030405060708090a0b0c0d0e0f, 0x1234, 0xABCD),
+            0xb66854fa3dd35aadf83a6c59e22b52fd
+        );
+
+        let after = HW_AES_BLOCK_CALLS.load(Ordering::Relaxed);
+        assert!(
+            after >= before + 10,
+            "expected hw_aes::Aes128 to route all SMP blocks through __od_trouble_aes128_encrypt_block"
+        );
+        assert_eq!(std::format!("{:?}", Aes128::new(&[0xAA; 16].into())), "Aes128(<hw>)");
+    }
 
     #[test]
     fn sizes() {

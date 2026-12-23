@@ -416,6 +416,39 @@ fn check_crypto_manifests(root: &Path, findings: &mut Vec<Finding>) -> Result<()
             }
         }
     }
+
+    let trouble_manifest = root.join("vendor/trouble-host/Cargo.toml");
+    if trouble_manifest.is_file() {
+        let text = fs::read_to_string(&trouble_manifest)
+            .map_err(|err| format!("{}: {err}", trouble_manifest.display()))?;
+        let mut in_unconditional_deps = false;
+        for (idx, raw_line) in text.lines().enumerate() {
+            let line_no = idx + 1;
+            let code = raw_line.split('#').next().unwrap_or("").trim();
+            if code.starts_with('[') && code.ends_with(']') {
+                if code == "[dependencies.aes]" {
+                    findings.push(Finding {
+                        rule: CRYPTO_RULE,
+                        rel_path: "vendor/trouble-host/Cargo.toml".to_string(),
+                        line: line_no,
+                        column: 1,
+                        message: "`vendor/trouble-host` must gate `aes` under `[target.'cfg(not(target_os = \"none\"))'.dependencies]` so bare-metal targets use platform hardware AES.".to_string(),
+                    });
+                }
+                in_unconditional_deps = code == "[dependencies]";
+                continue;
+            }
+            if in_unconditional_deps && (code.starts_with("aes ") || code.starts_with("aes=")) {
+                findings.push(Finding {
+                    rule: CRYPTO_RULE,
+                    rel_path: "vendor/trouble-host/Cargo.toml".to_string(),
+                    line: line_no,
+                    column: 1,
+                    message: "`vendor/trouble-host` must gate `aes` under `[target.'cfg(not(target_os = \"none\"))'.dependencies]` so bare-metal targets use platform hardware AES.".to_string(),
+                });
+            }
+        }
+    }
     Ok(())
 }
 
@@ -782,5 +815,24 @@ mod tests {
         assert_eq!(findings.len(), 2);
         assert!(findings.iter().any(|f| f.contains("devices/od-nrf/Cargo.toml") && f.contains("`sw-aes`")));
         assert!(findings.iter().any(|f| f.contains("devices/od-esp32/Cargo.toml") && f.contains("`sw-sha256`")));
+        fs::remove_file(root.0.join("devices/od-nrf/Cargo.toml")).unwrap();
+        fs::remove_file(root.0.join("devices/od-esp32/Cargo.toml")).unwrap();
+
+        // 6. vendor/trouble-host re-introducing unconditional `aes` on bare-metal is rejected.
+        fs::create_dir_all(root.0.join("vendor/trouble-host")).unwrap();
+        fs::write(
+            root.0.join("vendor/trouble-host/Cargo.toml"),
+            "[dependencies.aes]\nversion = \"0.8.2\"\noptional = true\n",
+        )
+        .unwrap();
+        let findings = check(&root.0).unwrap();
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].contains("vendor/trouble-host/Cargo.toml"));
+        fs::write(
+            root.0.join("vendor/trouble-host/Cargo.toml"),
+            "[target.'cfg(not(target_os = \"none\"))'.dependencies.aes]\nversion = \"0.8.2\"\noptional = true\n",
+        )
+        .unwrap();
+        assert!(check(&root.0).unwrap().is_empty());
     }
 }
