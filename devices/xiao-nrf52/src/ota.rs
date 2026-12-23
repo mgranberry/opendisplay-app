@@ -9,6 +9,7 @@ use embassy_sync::mutex::Mutex;
 use embassy_sync::once_lock::OnceLock;
 use od_device::ota::OtaConfirmOutcome;
 use od_nrf::ota::{NrfOtaChannel, OtaProgressHooks, OtaProgressPhase};
+use od_nrf::qspi::DormantQspi;
 use od_nrf::storage::SharedFlash;
 use od_nrf::timeslot_flash::TimeslotFlash;
 use static_cell::StaticCell;
@@ -17,7 +18,7 @@ use static_cell::StaticCell;
 const ACTIVE_SLOT_SIZE: u32 = 892 * 1024;
 const BUILD_IDENTITY: &[u8] = env!("OD_BUILD_IDENTITY").as_bytes();
 
-pub type SharedQspiDfu = Mutex<NoopRawMutex, Qspi<'static>>;
+pub type SharedQspiDfu = Mutex<NoopRawMutex, DormantQspi<'static>>;
 
 /// Single-core executor pointer wrapper so `&'static Mutex<NoopRawMutex, Qspi>`
 /// can be registered once at boot and retrieved from OTA tasks on the same executor.
@@ -53,7 +54,7 @@ impl OtaProgressHooks for ResetLogHooks {
 }
 
 pub type NrfOtaSink<'a> =
-    od_nrf::ota::NrfOtaSink<'a, Qspi<'static>, TimeslotFlash<'static>, ResetLogHooks>;
+    od_nrf::ota::NrfOtaSink<'a, DormantQspi<'static>, TimeslotFlash<'static>, ResetLogHooks>;
 
 #[allow(dead_code)]
 pub fn new_sink(state_flash: &SharedFlash) -> NrfOtaSink<'_> {
@@ -71,10 +72,11 @@ pub fn new_sink_for_transport(state_flash: &SharedFlash, transport_tag: u8) -> N
     )
 }
 
-/// Register the onboard QSPI NOR flash as the `embassy-boot` DFU staging store.
+/// Register the onboard QSPI NOR flash as the `embassy-boot` DFU staging store
+/// and immediately place QSPI + `P25Q16H` into `<1 uA` dormant DPM state.
 /// Must be called once during boot before spawning [`erase_worker`] or starting OTA.
 pub fn init_qspi_dfu(qspi: Qspi<'static>) -> &'static SharedQspiDfu {
-    let shared = QSPI_DFU_CELL.init(Mutex::new(qspi));
+    let shared = QSPI_DFU_CELL.init(Mutex::new(DormantQspi::new(qspi)));
     let _ = QSPI_DFU_REF.init(SingleCoreQspiRef(shared));
     shared
 }
@@ -171,7 +173,7 @@ pub async fn save_ot_settings(data: &[u8]) -> od_device_net::thread_config::OtSe
 /// Erase one 4 KiB QSPI sector ahead of incoming OTA writes.
 #[embassy_executor::task]
 pub async fn erase_worker(dfu_flash: &'static SharedQspiDfu, state_flash: &'static SharedFlash) {
-    od_nrf::ota::run_erase_worker::<Qspi<'static>, TimeslotFlash<'static>, ResetLogHooks>(
+    od_nrf::ota::run_erase_worker::<DormantQspi<'static>, TimeslotFlash<'static>, ResetLogHooks>(
         &OTA_CHANNEL,
         dfu_flash,
         state_flash,

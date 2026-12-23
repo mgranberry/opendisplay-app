@@ -7,6 +7,7 @@ pub mod crypto;
 pub mod hfclk;
 #[cfg(feature = "ota")]
 pub mod ota;
+pub mod qspi;
 pub mod timeslot_flash;
 
 pub mod power {
@@ -299,6 +300,7 @@ pub mod power {
         cs2_pin: Option<u8>,
         sck_pin: u8,
         mosi_pin: u8,
+        miso_pin: Option<u8>,
         busy_pin: u8,
         powered: bool,
         clock: Option<&'static crate::hfclk::SharedHfclk>,
@@ -320,6 +322,7 @@ pub mod power {
                 cs2_pin: None,
                 sck_pin,
                 mosi_pin,
+                miso_pin: None,
                 busy_pin,
                 powered: initially_powered,
                 clock: None,
@@ -334,10 +337,51 @@ pub mod power {
             self
         }
 
+        /// Track an optional `DataBus` MISO pin so `SPIM2.PSEL.MISO` is disconnected
+        /// and reconnected cleanly across `power_off()` / `power_on()`.
+        pub const fn with_miso(mut self, miso_pin: Option<u8>) -> Self {
+            self.miso_pin = miso_pin;
+            self
+        }
+
         /// Request `HFXO` via MPSL while the panel is awake and release it on `power_off()`.
         pub const fn with_hfclk(mut self, clock: &'static crate::hfclk::SharedHfclk) -> Self {
             self.clock = Some(clock);
             self
+        }
+
+        fn enable_spim2(&self) {
+            const PSEL_DISCONNECTED: pac::shared::regs::Psel = pac::shared::regs::Psel(0xFFFF_FFFF);
+            let spim = pac::SPIM2;
+            if spim.enable().read().enable() == pac::spim::vals::Enable::Enabled {
+                return;
+            }
+            if let Some(miso) = self.miso_pin {
+                connect_pin_input(miso);
+                spim.psel()
+                    .miso()
+                    .write_value(pac::shared::regs::Psel(u32::from(miso)));
+            } else {
+                spim.psel().miso().write_value(PSEL_DISCONNECTED);
+            }
+            spim.psel()
+                .sck()
+                .write_value(pac::shared::regs::Psel(u32::from(self.sck_pin)));
+            spim.psel()
+                .mosi()
+                .write_value(pac::shared::regs::Psel(u32::from(self.mosi_pin)));
+            spim.enable()
+                .write(|w| w.set_enable(pac::spim::vals::Enable::Enabled));
+        }
+
+        fn disable_spim2(&self) {
+            const PSEL_DISCONNECTED: pac::shared::regs::Psel = pac::shared::regs::Psel(0xFFFF_FFFF);
+            let spim = pac::SPIM2;
+            spim.enable()
+                .write(|w| w.set_enable(pac::spim::vals::Enable::Disabled));
+            spim.psel().sck().write_value(PSEL_DISCONNECTED);
+            spim.psel().mosi().write_value(PSEL_DISCONNECTED);
+            spim.psel().miso().write_value(PSEL_DISCONNECTED);
         }
     }
 
@@ -352,25 +396,27 @@ pub mod power {
                     self.hfclk = clock.acquire().await.ok();
                 }
             }
-            let Some(rail) = self.rail else {
-                return;
-            };
-            if self.powered {
-                return;
+            if let Some(rail) = self.rail {
+                if !self.powered {
+                    drive_pin_level(rail.pin, !rail.active_low);
+                    Timer::after_millis(PANEL_RAIL_WAKE_SETTLE_MS).await;
+                    connect_pin_input(self.busy_pin);
+                    drive_pin_level(self.cs_pin, true);
+                    if let Some(cs2) = self.cs2_pin {
+                        drive_pin_level(cs2, true);
+                    }
+                    drive_pin_level(self.sck_pin, false);
+                    drive_pin_level(self.mosi_pin, false);
+                    self.powered = true;
+                }
             }
-            drive_pin_level(rail.pin, !rail.active_low);
-            Timer::after_millis(PANEL_RAIL_WAKE_SETTLE_MS).await;
-            connect_pin_input(self.busy_pin);
-            drive_pin_level(self.cs_pin, true);
-            if let Some(cs2) = self.cs2_pin {
-                drive_pin_level(cs2, true);
-            }
-            drive_pin_level(self.sck_pin, false);
-            drive_pin_level(self.mosi_pin, false);
-            self.powered = true;
+            self.enable_spim2();
         }
 
         async fn power_off(&mut self) {
+            // Disable SPIM2 and disconnect PSEL before parking SCK/MOSI LOW so
+            // SPIM2 cannot override GPIO levels or hold idle clock/EasyDMA active.
+            self.disable_spim2();
             if let Some(rail) = self.rail {
                 disconnect_pin_input(self.busy_pin);
                 drive_pin_level(self.cs_pin, false);
@@ -379,6 +425,9 @@ pub mod power {
                 }
                 drive_pin_level(self.sck_pin, false);
                 drive_pin_level(self.mosi_pin, false);
+                if let Some(miso) = self.miso_pin {
+                    disconnect_pin_input(miso);
+                }
                 Timer::after_millis(1).await;
                 drive_pin_level(rail.pin, rail.active_low);
                 self.powered = false;
@@ -735,7 +784,23 @@ pub mod adc {
     }
 
     /// Sample a 1-channel SAADC `SAADC_AVG_SAMPLES` times and return averaged mV.
+    ///
+    /// Enables `SAADC` only for the duration of the burst and disables it via an
+    /// RAII guard so idle current and analog-mux leakage stay zero between reads.
     pub async fn read_pin_mv(saadc: &mut Saadc<'_, 1>) -> u16 {
+        struct SaadcDisableGuard;
+        impl Drop for SaadcDisableGuard {
+            fn drop(&mut self) {
+                embassy_nrf::pac::SAADC
+                    .enable()
+                    .write(|w| w.set_enable(false));
+            }
+        }
+        embassy_nrf::pac::SAADC
+            .enable()
+            .write(|w| w.set_enable(true));
+        let _guard = SaadcDisableGuard;
+
         let mut sum: i32 = 0;
         let mut buf = [0i16; 1];
         for _ in 0..SAADC_AVG_SAMPLES {

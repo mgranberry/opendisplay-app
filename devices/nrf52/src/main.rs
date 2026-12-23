@@ -429,10 +429,11 @@ fn select_spim_frequency(hz: u32) -> Frequency {
 #[embassy_executor::main]
 async fn main(spawner: Spawner) {
     let mut nrf_cfg = od_nrf::power::init_low_power_config();
-    // Seeed XIAO nRF52840 Plus has both 32.768 kHz and 32 MHz crystals; MPSL takes over
-    // CLOCK right after init and powers HFXO down when idle on battery.
+    // Seeed XIAO nRF52840 Plus has an external 32.768 kHz LFCLK crystal; keep
+    // HFCLK on Internal so MPSL is the sole owner of HFXO (requested on demand
+    // by radio events and `SharedHfclk` for USB/EPD).
     nrf_cfg.lfclk_source = embassy_nrf::config::LfclkSource::ExternalXtal;
-    nrf_cfg.hfclk_source = embassy_nrf::config::HfclkSource::ExternalXtal;
+    nrf_cfg.hfclk_source = embassy_nrf::config::HfclkSource::Internal;
     let boot_usb = od_nrf::power::usb_vbus_present();
     let p = embassy_nrf::init(nrf_cfg);
     reset_log::report_and_arm();
@@ -476,7 +477,7 @@ async fn main(spawner: Spawner) {
         qspi_cfg.capacity = 2 * 1024 * 1024;
         qspi_cfg.deep_power_down = Some(DeepPowerDownConfig {
             enter_time: 1,
-            exit_time: 2,
+            exit_time: 3,
         });
         let mut ext_qspi = Qspi::new(
             p.QSPI, Irqs, p.P0_21, p.P0_25, p.P0_20, p.P0_24, p.P0_22, p.P0_23, qspi_cfg,
@@ -837,6 +838,7 @@ async fn main(spawner: Spawner) {
         false,
     )
     .with_cs2(display_bus.cs2)
+    .with_miso(display_bus.miso)
     .with_hfclk(clock);
 
     // Park EPD control pins safely: LOW when a switched rail starts OFF (no phantom powering),
