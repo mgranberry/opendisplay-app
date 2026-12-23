@@ -1,0 +1,58 @@
+# `od-dither-lab` Architecture and Ownership Registry
+
+**Single source of truth** — [`all_methods()`](src/lib.rs) is the sole registry of experimental halftoning method IDs, display names, and summaries consumed by `od-bridge` and Flutter Studio. [`color::PaletteModel`](src/color.rs) is the sole owner of mapping `od_photo::DisplayPalette` canonical inks into active linear-light and opponent-color coordinates.
+
+Crate rules: [AGENTS.md](AGENTS.md) and [repository architecture rule](../../AGENTS.md#architecture-and-ownership-registry).
+
+`od-dither-lab` is an isolated, host-only experimental halftoning crate for A/B testing perceptual pre-processing and halftoning algorithms on real OpenDisplay panels (Spectra 6, BWRY, Mono, Gray4, SevenColor) without altering `od-photo`'s production rendering path. All algorithms are pure, deterministic functions from `(width, height, rgba, DisplayPalette, LabTuneParams)` to `LabRenderOutput` (wrapping `od_photo::RenderResult`).
+
+## Architecture Diagram
+
+```mermaid
+flowchart TD
+    Caller["od-bridge (src/lab.rs & src/prepare.rs)"] -->|"run_experiment / all_methods"| Lib["src/lib.rs (LabMethod, LabTuneParams, Dispatch, Timing)"]
+    Lib -->|"tone, gamma, vibrance, sharpen, matte"| Pre["src/preprocess.rs (OKLab Perceptual Pre-Processor)"]
+    Lib -->|"PaletteModel & RenderResult assembly"| Color["src/color.rs (sRGB/OKLab/YyCxCz Math & PaletteModel)"]
+
+    Lib -->|"BaselineAtkinsonDbs"| Photo["od-photo (dither_rgba Atkinson + DBS)"]
+    Lib -->|"SimplexBlueNoise"| Simplex["src/simplex.rs (Gamut Simplex + 64x64 Blue-Noise Table)"]
+    Lib -->|"EdgeAlignedDiffusion"| Edge["src/edge_diffusion.rs (Structure Tensor + Edge-Steered Diffusion)"]
+    Lib -->|"FisherRaoManifold"| Fisher["src/fisher_rao.rs (Entropic Mirror-Descent on Simplex)"]
+    Lib -->|"FastEdgeDbs"| FastDbs["src/fast_dbs.rs (Separable c_pe + Active-Set Edge DBS)"]
+
+    Edge -->|"local gamut simplex"| Simplex
+    Fisher -->|"initial weights & blue-noise rounding"| Simplex
+    FastDbs -->|"initial halftone & coherence map"| Edge
+    Simplex -->|"linear opponent coords"| Color
+    Edge -->|"linear opponent coords"| Color
+    Fisher -->|"linear opponent coords"| Color
+    FastDbs -->|"linear opponent coords"| Color
+    Pre -->|"OKLab conversions"| Color
+```
+
+## Ownership Registry
+
+| Responsibility / Resource | Authoritative Module & Symbol | Owned State | Writers | Callers / Readers / Effects |
+| --- | --- | --- | --- | --- |
+| Public experiment API, method catalog SSOT, parameter validation, dispatch, and wall-clock timing | [src/lib.rs](src/lib.rs) (`LabMethod`, `LabMethodInfo`, `all_methods`, `LabTuneParams`, `LabRenderOutput`, `LabError`, `run_experiment`) | Stateless (`const METHODS: &[LabMethodInfo]`) | None | `od-bridge` (`src/lab.rs`, `src/prepare.rs`); returns `od_photo::RenderResult` with deterministic SHA-256 fingerprint |
+| Color-space conversions (sRGB, linear RGB, OKLab, linear YyCxCz), active canonical ink extraction, and `RenderResult` assembly | [src/color.rs](src/color.rs) (`PaletteModel`, `srgb_u8_to_linear`, `linear_to_srgb_u8`, `linear_rgb_to_oklab`, `oklab_to_gamut_linear_rgb`, `linear_rgb_to_ycc`, `build_render_result`) | Stateless (`OnceLock<[f32; 256]>` read-only sRGB-to-linear LUT) | One-time lazy init | All algorithm modules and `preprocess.rs`; guarantees emitted indices stay within active canonical palette bounds (excluding unused slot 3 on 3-ink dual-plane schemes) |
+| Shared OKLab perceptual pre-processing (auto-contrast, contrast, midtone gamma, skin-safe vibrance, separable unsharp mask, gallery matte border) | [src/preprocess.rs](src/preprocess.rs) (`preprocess_rgba`) | Stateless | None | Invoked by `run_experiment` before every method (including `BaselineAtkinsonDbs`) so A/B comparisons share identical tone preparation |
+| Deterministic 64×64 void-and-cluster blue-noise rank matrix | [src/blue_noise.rs](src/blue_noise.rs) (`blue_noise_rank`) | `OnceLock<[f32; 4096]>` read-only deterministic 64×64 rank table | One-time deterministic init | `simplex.rs` and `fisher_rao.rs`; zero runtime RNG |
+| Minimum-brightness-variance gamut simplex projection and O(1) thresholding | [src/simplex.rs](src/simplex.rs) (`GamutSimplices`, `dither_simplex_blue_noise`, `simplex_weight_field`) | Stateless | None | `lib.rs`, `edge_diffusion.rs`, and `fisher_rao.rs` |
+| 2-D Sobel structure-tensor coherence estimation and edge-aligned serpentine error diffusion | [src/edge_diffusion.rs](src/edge_diffusion.rs) (`compute_structure_field`, `dither_edge_aligned`) | Stateless | None | `lib.rs` and `fast_dbs.rs`; steers error weights along edge tangents weighted by `edge_weight * coherence` |
+| Fisher-Rao entropic mirror-descent on the ink probability simplex with separable HVS Gaussian blur | [src/fisher_rao.rs](src/fisher_rao.rs) (`dither_fisher_rao`) | Stateless | None | `lib.rs`; initializes from `simplex::simplex_weight_field` and rounds with `simplex::blue_noise_rank` |
+| Fast `f32` separable-correlation Direct Binary Search with active-set dirty tracking and edge-preserving luminance weight | [src/fast_dbs.rs](src/fast_dbs.rs) (`dither_fast_edge_dbs`) | Stateless | None | `lib.rs`; initializes from `edge_diffusion::dither_edge_aligned` and refines for `params.dbs_passes` passes |
+
+## Stateful Lifecycles
+
+All algorithms in `od-dither-lab` are pure and stateless aside from two process-global immutable `OnceLock` lookup tables (`SRGB_LUT: [f32; 256]` in `src/color.rs` and `BLUE_NOISE_64: [f32; 4096]` in `src/simplex.rs`). Neither table mutates after initialization, and both are completely deterministic across runs and platforms.
+
+## Invariants and Evidence
+
+| Invariant | Enforcement | Evidence | Gaps / Notes |
+| --- | --- | --- | --- |
+| Every method is deterministic and produces canonical indices strictly within `palette.provenance().scheme` active ink bounds | `PaletteModel::active_indices` + bounds check in `color::build_render_result` | Unit tests in [src/tests.rs](src/tests.rs) covering all 5 methods across `spectra_7_3_6color_v2`, `ideal_bwry`, and `ideal_mono` | None |
+| OKLab midtone gamma pins `0.0` and `1.0` and lifts midtones monotonically for `gamma > 1.0` | Formula `L.clamp(0.0, 1.0).powf(1.0 / gamma)` in [src/preprocess.rs](src/preprocess.rs) | `gamma_pins_endpoints_and_lifts_midtones_monotonically` in [src/tests.rs](src/tests.rs) | None |
+| Skin-safe vibrance boosts muted cool hues more than already-saturated reds/oranges | Hue- and chroma-attenuated boost in [src/preprocess.rs](src/preprocess.rs) | `vibrance_protects_saturated_red_more_than_muted_blue` in [src/tests.rs](src/tests.rs) | None |
+| Gallery matte border produces pure paper-white pixels on all four border edges | Matte compositing after inner tone processing in [src/preprocess.rs](src/preprocess.rs) | `matte_border_produces_pure_white_frame` in [src/tests.rs](src/tests.rs) | None |
+| `all_methods()` covers every `LabMethod` variant with unique stable IDs | Exhaustive `LabMethod::from_id` / `LabMethod::id` round-trip | `all_methods_round_trip_ids` in [src/tests.rs](src/tests.rs) | None |

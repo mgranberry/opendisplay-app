@@ -28,6 +28,9 @@ pub use crate::fleet::{
     DeviceTelemetrySnapshot, FleetClaimActionResult, FleetCompatibilityInfo, FleetDeviceAliasInfo,
     FleetKeySlotInfo, FleetVaultDeviceSummary, FleetVaultSummary, TelemetrySample,
 };
+pub use crate::lab::{
+    DitherLabMethodInfo, DitherLabParams, DitherLabRenderRequest, DitherLabRenderResponse,
+};
 pub use crate::lan::{LanDiscoveredTag, LanUploadRequest};
 
 /// Device summary returned by Rust discovery (`OD-42`).
@@ -505,6 +508,20 @@ fn preview_source_cache() -> &'static Mutex<PreviewSourceCache> {
     CACHE.get_or_init(|| Mutex::new(PreviewSourceCache::new()))
 }
 
+pub(crate) fn insert_preview_source(width: u16, height: u16, rgba: Vec<u8>) -> u64 {
+    let mut cache = preview_source_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    cache.insert(width, height, rgba)
+}
+
+pub(crate) fn lookup_preview_source(handle: u64) -> Option<(u16, u16, Arc<Vec<u8>>)> {
+    let mut cache = preview_source_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    cache.get(handle)
+}
+
 /// Registers an RGBA8888 source buffer in the bounded 4-entry Rust preview
 /// source LRU cache and returns its opaque handle for zero-copy slider ticks.
 pub fn register_preview_source_rgba(width: u16, height: u16, rgba: Vec<u8>) -> Result<u64, String> {
@@ -524,7 +541,7 @@ pub fn register_preview_source_rgba(width: u16, height: u16, rgba: Vec<u8>) -> R
     Ok(cache.insert(width, height, rgba))
 }
 
-fn rgb_to_rgba(rgb: &[u8]) -> Vec<u8> {
+pub(crate) fn rgb_to_rgba(rgb: &[u8]) -> Vec<u8> {
     let mut rgba = Vec::with_capacity((rgb.len() / 3) * 4);
     for px in rgb.as_chunks::<3>().0 {
         rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
@@ -836,7 +853,7 @@ fn cancelled_summary(job_id: u64, device_id: String, raw_bytes: u64) -> UploadSu
     }
 }
 
-fn hex_encode(bytes: &[u8]) -> String {
+pub(crate) fn hex_encode(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
@@ -844,6 +861,17 @@ fn hex_encode(bytes: &[u8]) -> String {
         out.push(HEX[usize::from(b & 0x0F)] as char);
     }
     out
+}
+
+/// List all experimental halftoning methods from `od-dither-lab` SSOT.
+#[flutter_rust_bridge::frb(sync)]
+pub fn dither_lab_list_methods() -> Vec<DitherLabMethodInfo> {
+    crate::lab::dither_lab_list_methods()
+}
+
+/// Render an experimental halftoning preview using `od-dither-lab`.
+pub fn dither_lab_render(req: DitherLabRenderRequest) -> Result<DitherLabRenderResponse, String> {
+    crate::lab::dither_lab_render(req)
 }
 
 /// Start a new BLE scan generation in Rust (`OD-104`).
@@ -2155,6 +2183,8 @@ mod tests {
                 auto_contrast: true,
                 algorithm: "floyd_steinberg".to_owned(),
                 refresh_mode: "full".to_owned(),
+                lab_method: None,
+                lab_params: None,
             },
         )
         .unwrap();

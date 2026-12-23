@@ -18,6 +18,7 @@ pub mod fleet;
     unused_variables
 )]
 mod frb_generated;
+pub mod lab;
 pub mod lan;
 pub mod lease;
 pub mod mirror_store;

@@ -6,12 +6,13 @@
 import 'ble.dart';
 import 'fleet.dart';
 import 'frb_generated.dart';
+import 'lab.dart';
 import 'lan.dart';
 import 'lease.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `cancel_state`, `cancelled_summary`, `execute_scripted_upload_inner`, `get`, `hex_encode`, `insert`, `is_cancelled`, `new`, `next_job_counter`, `parse_aspect_preset`, `parse_device_rotation`, `preview_source_cache`, `register`, `resolve_preview_render_settings`, `resolve_render_settings`, `rgb_to_rgba`, `rgba_to_rgb_over_bg`
+// These functions are ignored because they are not marked as `pub`: `cancel_state`, `cancelled_summary`, `execute_scripted_upload_inner`, `get`, `hex_encode`, `insert_preview_source`, `insert`, `is_cancelled`, `lookup_preview_source`, `new`, `next_job_counter`, `parse_aspect_preset`, `parse_device_rotation`, `preview_source_cache`, `register`, `resolve_preview_render_settings`, `resolve_render_settings`, `rgb_to_rgba`, `rgba_to_rgb_over_bg`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `CachedPreviewSource`, `JobGuard`, `PreviewSourceCache`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `drop`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`
 
@@ -164,6 +165,15 @@ Stream<UploadProgressEvent> runScriptedUpload({
 Future<UploadSummary> runScriptedUploadOnce({
   required ScriptedUploadRequest req,
 }) => RustLib.instance.api.crateApiRunScriptedUploadOnce(req: req);
+
+/// List all experimental halftoning methods from `od-dither-lab` SSOT.
+List<DitherLabMethodInfo> ditherLabListMethods() =>
+    RustLib.instance.api.crateApiDitherLabListMethods();
+
+/// Render an experimental halftoning preview using `od-dither-lab`.
+Future<DitherLabRenderResponse> ditherLabRender({
+  required DitherLabRenderRequest req,
+}) => RustLib.instance.api.crateApiDitherLabRender(req: req);
 
 /// Start a new BLE scan generation in Rust (`OD-104`).
 BigInt bleScanStart() => RustLib.instance.api.crateApiBleScanStart();

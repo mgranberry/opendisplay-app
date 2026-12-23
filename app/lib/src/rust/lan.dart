@@ -4,6 +4,7 @@
 // ignore_for_file: invalid_use_of_internal_member, unused_import, unnecessary_import
 
 import 'frb_generated.dart';
+import 'lab.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
@@ -88,6 +89,8 @@ class LanUploadRequest {
   final String algorithm;
   final String refreshMode;
   final bool useUdp;
+  final String? labMethod;
+  final DitherLabParams? labParams;
 
   const LanUploadRequest({
     required this.jobId,
@@ -109,6 +112,8 @@ class LanUploadRequest {
     required this.algorithm,
     required this.refreshMode,
     required this.useUdp,
+    this.labMethod,
+    this.labParams,
   });
 
   @override
@@ -131,7 +136,9 @@ class LanUploadRequest {
       autoContrast.hashCode ^
       algorithm.hashCode ^
       refreshMode.hashCode ^
-      useUdp.hashCode;
+      useUdp.hashCode ^
+      labMethod.hashCode ^
+      labParams.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -156,5 +163,7 @@ class LanUploadRequest {
           autoContrast == other.autoContrast &&
           algorithm == other.algorithm &&
           refreshMode == other.refreshMode &&
-          useUdp == other.useUdp;
+          useUdp == other.useUdp &&
+          labMethod == other.labMethod &&
+          labParams == other.labParams;
 }

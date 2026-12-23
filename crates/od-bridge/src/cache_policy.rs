@@ -53,6 +53,7 @@ pub struct ImageSettingsKey {
     pub refresh_mode: u8,
     pub source_len: u64,
     pub source_hash: u64,
+    pub lab_hash: u64,
 }
 
 /// Complete compatibility key for a prepared upload frame.

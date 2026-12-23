@@ -33,11 +33,8 @@ use od_host::scripted::load_named_fixture;
 use od_host::update::{
     AsyncClock, AsyncTransport, Diff, Display, IndexedFrame, UpdateError, UpdateKind, UpdateOptions,
 };
-use od_imaging::{ColorScheme, FrameLayout};
-use od_photo::{
-    dither_image_bytes, dither_rgba, CalibrationEntry, DecodeLimits, DisplayPalette,
-    DitherAlgorithm, FitMode, Rotation, SourceTransform,
-};
+use od_imaging::ColorScheme;
+use od_photo::{CalibrationEntry, DisplayPalette};
 use od_proto::generated::wire_constants as wire;
 
 use crate::frb_generated::StreamSink;
@@ -166,6 +163,8 @@ pub struct BleUploadSessionRequest {
     pub auto_contrast: bool,
     pub algorithm: String,
     pub refresh_mode: String,
+    pub lab_method: Option<String>,
+    pub lab_params: Option<crate::lab::DitherLabParams>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -402,6 +401,8 @@ pub fn ble_prepare_upload_frame(req: BleUploadSessionRequest) -> Result<bool, St
             auto_contrast: req.auto_contrast,
             algorithm: req.algorithm,
             refresh_mode: req.refresh_mode,
+            lab_method: req.lab_method,
+            lab_params: req.lab_params,
         },
     })
 }
@@ -986,6 +987,8 @@ impl BleLinkHandle {
                     tone_map_knee: req.tone_map_knee,
                     auto_contrast: req.auto_contrast,
                     algorithm: req.algorithm.clone(),
+                    lab_method: req.lab_method.clone(),
+                    lab_params: req.lab_params.clone(),
                 },
             )
         });
@@ -1058,6 +1061,8 @@ impl BleLinkHandle {
                 auto_contrast: req.auto_contrast,
                 algorithm: req.algorithm.clone(),
                 refresh_mode: req.refresh_mode.clone(),
+                lab_method: req.lab_method.clone(),
+                lab_params: req.lab_params.clone(),
             },
         };
         let req_ref = &req;
@@ -1101,6 +1106,8 @@ impl BleLinkHandle {
                                 tone_map_knee: req_ref.tone_map_knee,
                                 auto_contrast: req_ref.auto_contrast,
                                 algorithm: req_ref.algorithm.clone(),
+                                lab_method: req_ref.lab_method.clone(),
+                                lab_params: req_ref.lab_params.clone(),
                             },
                         )
                         .wait()
@@ -1845,6 +1852,8 @@ struct DitherInput {
     tone_map_knee: f32,
     auto_contrast: bool,
     algorithm: String,
+    lab_method: Option<String>,
+    lab_params: Option<crate::lab::DitherLabParams>,
 }
 
 pub(crate) fn resolve_device_palette(
@@ -1889,89 +1898,25 @@ fn dither_upload_input(
     palette: &DisplayPalette,
     input: &DitherInput,
 ) -> Result<IndexedFrame, String> {
-    let algorithm = input
-        .algorithm
-        .parse::<DitherAlgorithm>()
-        .unwrap_or(DitherAlgorithm::Burkes);
-    let contrast = if input.contrast.is_finite() && input.contrast >= 0.0 {
-        input.contrast
-    } else {
-        1.0
-    };
-    let exposure = if input.exposure.is_finite() && input.exposure > 0.0 {
-        f64::from(input.exposure)
-    } else {
-        1.0
-    };
-    let saturation = if input.saturation.is_finite() && input.saturation >= 0.0 {
-        f64::from(input.saturation)
-    } else {
-        1.0
-    };
-    let tone_knee = if input.tone_map_knee.is_finite() && input.tone_map_knee >= 0.0 {
-        f64::from(input.tone_map_knee)
-    } else {
-        0.0
-    };
-    let settings = crate::api::resolve_preview_render_settings(
-        scheme,
-        algorithm,
-        contrast,
-        exposure,
-        saturation,
-        Some(tone_knee),
-        input.auto_contrast,
+    let source = crate::prepare::UploadImageSource::from_parts(
         None,
-        None,
+        input.rgba.clone(),
+        input.encoded_image.clone(),
     );
-    let rendered = if !input.encoded_image.is_empty() {
-        let user_rotation = match input.rotation_deg % 360 {
-            90 => Rotation::Deg90,
-            180 => Rotation::Deg180,
-            270 => Rotation::Deg270,
-            _ => Rotation::Deg0,
-        };
-        let fit = input.fit_mode.parse::<FitMode>().unwrap_or(FitMode::Cover);
-        let transform = SourceTransform {
-            device_rotation: Rotation::Deg0,
-            user_rotation,
-            fit,
-            background_rgb: [255, 255, 255],
-        };
-        let (_norm, res) = dither_image_bytes(
-            &input.encoded_image,
-            panel_w,
-            panel_h,
-            transform,
-            DecodeLimits::default(),
-            palette,
-            &settings,
-        )
-        .map_err(|e| format!("{e:?}"))?;
-        res
-    } else {
-        let expected_rgba = usize::from(panel_w) * usize::from(panel_h) * 4;
-        let synthetic;
-        let rgba: &[u8] = if input.rgba.is_empty() {
-            synthetic = synthetic_panel_rgba(panel_w, panel_h);
-            &synthetic
-        } else if input.rgba.len() == expected_rgba {
-            &input.rgba
-        } else {
-            return Err(format!(
-                "invalid rgba length {}, expected {expected_rgba}",
-                input.rgba.len()
-            ));
-        };
-        dither_rgba(panel_w, panel_h, rgba, palette, &settings).map_err(|e| e.to_string())?
+    let settings = crate::prepare::UploadImageSettings {
+        rotation_deg: input.rotation_deg,
+        fit_mode: input.fit_mode.clone(),
+        contrast: input.contrast,
+        exposure: input.exposure,
+        saturation: input.saturation,
+        tone_map_knee: input.tone_map_knee,
+        auto_contrast: input.auto_contrast,
+        algorithm: input.algorithm.clone(),
+        refresh_mode: "full".to_owned(),
+        lab_method: input.lab_method.clone(),
+        lab_params: input.lab_params.clone(),
     };
-    Ok(IndexedFrame {
-        width: rendered.width,
-        height: rendered.height,
-        scheme: rendered.scheme,
-        layout: FrameLayout::default(),
-        pixels: rendered.canonical_pixels,
-    })
+    crate::prepare::dither_upload_source(panel_w, panel_h, scheme, palette, &source, &settings)
 }
 
 fn spawn_dither_task(
@@ -2809,6 +2754,8 @@ mod tests {
                 auto_contrast: false,
                 algorithm: "ordered".to_owned(),
                 refresh_mode: "full".to_owned(),
+                lab_method: None,
+                lab_params: None,
             },
             cancel,
         ))
@@ -2863,6 +2810,8 @@ mod tests {
             auto_contrast: false,
             algorithm: "ordered".to_owned(),
             refresh_mode: "full".to_owned(),
+            lab_method: None,
+            lab_params: None,
         };
 
         let t_a = std::thread::spawn(move || {
@@ -3124,6 +3073,8 @@ mod tests {
                 auto_contrast: false,
                 algorithm: "ordered".to_owned(),
                 refresh_mode: "full".to_owned(),
+                lab_method: None,
+                lab_params: None,
             },
             cancel,
         ))
@@ -3264,6 +3215,8 @@ mod tests {
             auto_contrast: false,
             algorithm: "ordered".to_owned(),
             refresh_mode: "full".to_owned(),
+            lab_method: None,
+            lab_params: None,
         };
         assert!(ble_prepare_upload_frame(req.clone()).unwrap());
 
@@ -3342,6 +3295,8 @@ mod tests {
             auto_contrast: false,
             algorithm: "ordered".to_owned(),
             refresh_mode: "full".to_owned(),
+            lab_method: None,
+            lab_params: None,
         };
         assert!(ble_prepare_upload_frame(req.clone()).unwrap());
         {
@@ -3371,6 +3326,8 @@ mod tests {
                 auto_contrast: false,
                 algorithm: "ordered".to_owned(),
                 refresh_mode: "full".to_owned(),
+                lab_method: None,
+                lab_params: None,
             },
         };
         let snap_b = make_snap(map_b);
@@ -3470,6 +3427,8 @@ mod tests {
                 auto_contrast: false,
                 algorithm: "ordered".to_owned(),
                 refresh_mode: "full".to_owned(),
+                lab_method: None,
+                lab_params: None,
             },
             cancel,
         ))
