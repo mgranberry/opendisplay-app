@@ -26,7 +26,7 @@ use esp_hal::tsens::{Config as TsensConfig, TemperatureSensor};
 use esp_hal::{dma_rx_buffer, dma_tx_buffer};
 use esp_rtos::sleep::DeepSleep;
 use od_device::config::{
-    BatterySenseSource, DevicePowerConfig, InputPull, PowerLatchMode, ResolvedDisplayBus,
+    BatterySenseSource, DevicePowerConfig, PinReservationSet, PowerLatchMode, ResolvedDisplayBus,
     MAX_DIGITAL_INPUTS,
 };
 use od_device::epd::WRITE_STAGE_LEN;
@@ -36,7 +36,7 @@ use od_device::power::{
     SleepPinPlan, MSD_BUTTON_PRESS_COUNT_MASK,
 };
 use od_device::wake_hooks::{HookOutcome, HookSpec, WakePhase, WakeQueue, WakeScheduler};
-use od_esp32::power::ESP32C3_MAX_PIN;
+use od_esp32::power::{to_esp_pull, ESP32C3_MAX_PIN};
 use od_esp32::storage::EspFlashRegion;
 use static_cell::StaticCell;
 
@@ -107,14 +107,6 @@ const LADDER_DEBOUNCE_SAMPLES: u8 = 2;
 const LADDER_IDLE_FAST_THRESHOLD: u16 = 3900;
 /// Non-assignable ESP32-C3 hardware pins (USB-Serial/JTAG D-/D+).
 const ESP32C3_HW_RESERVED_PINS: &[u8] = &[18, 19];
-
-fn to_esp_pull(pull: InputPull) -> Pull {
-    match pull {
-        InputPull::None => Pull::None,
-        InputPull::Up => Pull::Up,
-        InputPull::Down => Pull::Down,
-    }
-}
 
 /// Calibrated ESP32-C3 `ADC1` battery-sense pin resolved dynamically from `PowerOption.battery_sense_pin`
 /// (any of `GPIO0..=GPIO4`), falling back to X4's `GPIO0` when unconfigured.
@@ -825,37 +817,26 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
     );
     let spi_speed_hz = display_bus.speed_hz;
 
-    let mut reserved_pins = [0xFFu8; 22];
-    let mut reserved_len = 0usize;
-    let push_reserved = |list: &mut [u8], len: &mut usize, pin: u8| {
-        if *len < list.len() && !list[..*len].contains(&pin) {
-            list[*len] = pin;
-            *len += 1;
-        }
-    };
-    for &pin in ESP32C3_HW_RESERVED_PINS {
-        push_reserved(&mut reserved_pins, &mut reserved_len, pin);
-    }
+    let mut reserved_pins = PinReservationSet::<22>::new();
+    reserved_pins.reserve_all(ESP32C3_HW_RESERVED_PINS);
     let (bus_pins, bus_pin_len) = display_bus.used_pins();
-    for &pin in &bus_pins[..bus_pin_len] {
-        push_reserved(&mut reserved_pins, &mut reserved_len, pin);
-    }
+    reserved_pins.reserve_all(&bus_pins[..bus_pin_len]);
 
     // Reserve configured power rail, charger, and power latch pins before resolving ADC/inputs,
     // and drive switched `pwr_pin` rails immediately to their inactive level.
     let rail_cfg = power_cfg
         .power_rail(ESP32C3_MAX_PIN)
-        .filter(|r| !reserved_pins[..reserved_len].contains(&r.pin));
+        .filter(|r| !reserved_pins.contains(r.pin));
     if let Some(rail) = rail_cfg {
         od_esp32::power::drive_pin_level(rail.pin, rail.active_low);
-        push_reserved(&mut reserved_pins, &mut reserved_len, rail.pin);
+        reserved_pins.reserve(rail.pin);
     }
-    let charger_cfg = power_cfg.charger_config(&reserved_pins[..reserved_len], ESP32C3_MAX_PIN);
+    let charger_cfg = power_cfg.charger_config(reserved_pins.as_slice(), ESP32C3_MAX_PIN);
     if let Some(en) = charger_cfg.enable {
-        push_reserved(&mut reserved_pins, &mut reserved_len, en.pin);
+        reserved_pins.reserve(en.pin);
     }
     if let Some(st) = charger_cfg.state {
-        push_reserved(&mut reserved_pins, &mut reserved_len, st.pin);
+        reserved_pins.reserve(st.pin);
     }
     od_esp32::power::apply_charger_enable(charger_cfg);
 
@@ -865,28 +846,19 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
             enable_pin,
             button_pin,
         } => {
-            let latch =
-                (!reserved_pins[..reserved_len].contains(&enable_pin)).then_some(enable_pin);
-            if let Some(p) = latch {
-                push_reserved(&mut reserved_pins, &mut reserved_len, p);
-            }
-            let btn = button_pin.filter(|p| !reserved_pins[..reserved_len].contains(p));
-            if let Some(p) = btn {
-                push_reserved(&mut reserved_pins, &mut reserved_len, p);
-            }
+            let latch = reserved_pins.try_claim(enable_pin).then_some(enable_pin);
+            let btn = button_pin.filter(|&p| reserved_pins.try_claim(p));
             (latch, btn)
         }
         PowerLatchMode::Dff {
             data_pin,
             clock_pin,
         } => {
-            if !reserved_pins[..reserved_len].contains(&data_pin) {
+            if reserved_pins.try_claim(data_pin) {
                 od_esp32::power::drive_pin_level(data_pin, true);
-                push_reserved(&mut reserved_pins, &mut reserved_len, data_pin);
             }
-            if !reserved_pins[..reserved_len].contains(&clock_pin) {
+            if reserved_pins.try_claim(clock_pin) {
                 od_esp32::power::drive_pin_level(clock_pin, false);
-                push_reserved(&mut reserved_pins, &mut reserved_len, clock_pin);
             }
             (None, None)
         }
@@ -902,8 +874,7 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
     let mut gpio4 = Some(peripherals.GPIO4);
 
     let mut adc1_cfg = AdcConfig::new();
-    let batt_source =
-        power_cfg.battery_sense_source(&reserved_pins[..reserved_len], ESP32C3_MAX_PIN);
+    let batt_source = power_cfg.battery_sense_source(reserved_pins.as_slice(), ESP32C3_MAX_PIN);
     let (batt_pin_num, batt_en_pin_num, batt_inverted) = match batt_source {
         BatterySenseSource::ExternalPin {
             pin,
@@ -911,7 +882,7 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
             enable_inverted,
         } => (Some(pin), enable_pin, enable_inverted),
         BatterySenseSource::InternalVdd => (
-            (!reserved_pins[..reserved_len].contains(&0)).then_some(0),
+            (!reserved_pins.contains(0)).then_some(0),
             None,
             false,
         ),
@@ -961,14 +932,14 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
         _ => None,
     };
     if let (Some(_), Some(pin)) = (batt_pin.as_ref(), batt_pin_num) {
-        push_reserved(&mut reserved_pins, &mut reserved_len, pin);
+        reserved_pins.reserve(pin);
         if let Some(en) = batt_en_pin_num {
-            push_reserved(&mut reserved_pins, &mut reserved_len, en);
+            reserved_pins.reserve(en);
         }
     }
-    let mut l1_pin = if !reserved_pins[..reserved_len].contains(&1) {
+    let mut l1_pin = if !reserved_pins.contains(1) {
         if let Some(p) = gpio1.take() {
-            push_reserved(&mut reserved_pins, &mut reserved_len, 1);
+            reserved_pins.reserve(1);
             Some(adc1_cfg.enable_pin(p, Attenuation::_11dB))
         } else {
             None
@@ -976,9 +947,9 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
     } else {
         None
     };
-    let mut l2_pin = if !reserved_pins[..reserved_len].contains(&2) {
+    let mut l2_pin = if !reserved_pins.contains(2) {
         if let Some(p) = gpio2.take() {
-            push_reserved(&mut reserved_pins, &mut reserved_len, 2);
+            reserved_pins.reserve(2);
             Some(adc1_cfg.enable_pin(p, Attenuation::_11dB))
         } else {
             None
@@ -1014,7 +985,7 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
     let pwr_latch = pwr_latch_pin_num
         .and_then(|p| pin_pool[p as usize].take())
         .map(od_esp32::power::hold_power_latch);
-    let sd_cs = if !reserved_pins[..reserved_len].contains(&12) {
+    let sd_cs = if !reserved_pins.contains(12) {
         pin_pool[12].take().map(od_esp32::power::park_pin_high)
     } else {
         None
@@ -1022,7 +993,7 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
     let usb_sense_pin_num = charger_cfg
         .state
         .map(|s| s.pin)
-        .or_else(|| (!reserved_pins[..reserved_len].contains(&20)).then_some(20));
+        .or_else(|| (!reserved_pins.contains(20)).then_some(20));
     let usb_sense = usb_sense_pin_num
         .and_then(|p| pin_pool[p as usize].take())
         .map(|p| Input::new(p, InputConfig::default().with_pull(Pull::None)));
@@ -1123,13 +1094,13 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
 
     // Resolve any additional FlexTLV `BinaryInputs` digital buttons from remaining free pins.
     let (resolved_inputs, resolved_input_count) =
-        power_cfg.resolve_digital_inputs(&reserved_pins[..reserved_len], ESP32C3_MAX_PIN);
+        power_cfg.resolve_digital_inputs(reserved_pins.as_slice(), ESP32C3_MAX_PIN);
     let mut extra_buttons: [Option<ExtraDigitalButton>; MAX_DIGITAL_INPUTS] =
         [const { None }; MAX_DIGITAL_INPUTS];
     let mut extra_button_count = 0usize;
     for input in resolved_inputs[..resolved_input_count].iter().flatten() {
         if let Some(pin) = pin_pool[input.pin as usize].take() {
-            push_reserved(&mut reserved_pins, &mut reserved_len, input.pin);
+            reserved_pins.reserve(input.pin);
             extra_buttons[extra_button_count] = Some(ExtraDigitalButton {
                 id: input.id,
                 pin: Input::new(
@@ -1156,7 +1127,7 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
 
     let sleep_plan = SleepPinPlan::from_config(
         &power_cfg,
-        &reserved_pins[..reserved_len],
+        reserved_pins.as_slice(),
         ESP32C3_MAX_PIN,
         false,
     );

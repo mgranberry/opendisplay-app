@@ -19,6 +19,7 @@ const OWNER_APIS: [&str; 3] = [
 const EXCEPTIONS_FILE: &str = "tools/deicide/exceptions.txt";
 const RULE: &str = "OD159-GATT";
 const CRYPTO_RULE: &str = "OD193-CRYPTO";
+const DORMANT_RULE: &str = "OD192-DORMANT";
 
 const FORBIDDEN_FLAG_MANIFESTS: [&str; 7] = [
     "crates/od-ota/Cargo.toml",
@@ -452,6 +453,89 @@ fn check_crypto_manifests(root: &Path, findings: &mut Vec<Finding>) -> Result<()
     Ok(())
 }
 
+#[derive(Default)]
+struct RawDormantHalCalls(Vec<(usize, usize, String)>);
+
+impl<'ast> Visit<'ast> for RawDormantHalCalls {
+    fn visit_item_mod(&mut self, item: &'ast ItemMod) {
+        if !test_only(&item.attrs) {
+            visit::visit_item_mod(self, item);
+        }
+    }
+
+    fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
+        if !test_only(&item.attrs) {
+            visit::visit_item_fn(self, item);
+        }
+    }
+
+    fn visit_item_impl(&mut self, item: &'ast syn::ItemImpl) {
+        if !test_only(&item.attrs) {
+            visit::visit_item_impl(self, item);
+        }
+    }
+
+    fn visit_expr_path(&mut self, expr: &'ast ExprPath) {
+        let len = expr.path.segments.len();
+        if len >= 2 {
+            let ty = &expr.path.segments[len - 2].ident;
+            let ctor = &expr.path.segments[len - 1].ident;
+            if (ty == "Qspi" || ty == "Saadc") && ctor.to_string().starts_with("new") {
+                let start = ty.span().start();
+                self.0
+                    .push((start.line, start.column + 1, format!("{ty}::{ctor}")));
+            }
+        }
+        visit::visit_expr_path(self, expr);
+    }
+}
+
+fn scan_board_dormant_dir(
+    root: &Path,
+    dir: &Path,
+    findings: &mut Vec<Finding>,
+) -> Result<(), String> {
+    let mut entries = fs::read_dir(dir)
+        .map_err(|err| format!("{}: {err}", dir.display()))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| err.to_string())?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let path = entry.path();
+        let ty = entry.file_type().map_err(|err| err.to_string())?;
+        if ty.is_dir() {
+            if !matches!(
+                entry.file_name().to_str(),
+                Some("generated" | "vendor" | "target" | "build")
+            ) {
+                scan_board_dormant_dir(root, &path, findings)?;
+            }
+        } else if ty.is_file() && path.extension().is_some_and(|ext| ext == "rs") {
+            let source =
+                fs::read_to_string(&path).map_err(|err| format!("{}: {err}", path.display()))?;
+            let mut visitor = RawDormantHalCalls::default();
+            visitor.visit_file(&syn::parse_file(&source).map_err(|err| format!("{}: {err}", path.display()))?);
+            let rel_path = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            for (line, column, ctor) in visitor.0 {
+                findings.push(Finding {
+                    rule: DORMANT_RULE,
+                    rel_path: rel_path.clone(),
+                    line,
+                    column,
+                    message: format!(
+                        "board crate calls raw non-dormant HAL constructor `{ctor}`. Use the platform `Dormant*` constructor (e.g. `DormantQspi::new_with_jedec_probe`, `od_nrf::adc::init_dormant_saadc`)."
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 fn scan(root: &Path, dir: &Path, owner: &Path, findings: &mut Vec<Finding>) -> Result<(), String> {
     let mut entries = fs::read_dir(dir)
         .map_err(|err| format!("{}: {err}", dir.display()))?
@@ -536,6 +620,13 @@ fn check(root: &Path) -> Result<Vec<String>, String> {
             let src_dir = entry.path().join("src");
             if src_dir.is_dir() {
                 scan_embedded_crypto_dir(root, &src_dir, &mut raw_findings)?;
+                let crate_name = entry.file_name();
+                let is_platform_or_bootloader = crate_name
+                    .to_str()
+                    .is_some_and(|name| name.starts_with("od-") || name.ends_with("-boot"));
+                if !is_platform_or_bootloader {
+                    scan_board_dormant_dir(root, &src_dir, &mut raw_findings)?;
+                }
             }
         }
     }
@@ -834,5 +925,40 @@ mod tests {
         )
         .unwrap();
         assert!(check(&root.0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn dormant_rule_forbids_raw_hal_constructors_in_board_crates() {
+        let root = temp_repo("dormant");
+        fs::write(root.0.join(SOURCE).join(OWNER), OWNER_FIXTURE).unwrap();
+
+        let board_src = root.0.join("devices/nrf52/src");
+        let platform_src = root.0.join("devices/od-nrf/src");
+        fs::create_dir_all(&board_src).unwrap();
+        fs::create_dir_all(&platform_src).unwrap();
+
+        // Platform crates are allowed to call raw HAL constructors inside Dormant* wrappers.
+        fs::write(
+            platform_src.join("qspi.rs"),
+            "fn init() { let _ = Qspi::new(); let _ = Saadc::new(); }",
+        )
+        .unwrap();
+        // Board crates using Dormant* wrappers and test-only raw calls pass.
+        fs::write(
+            board_src.join("main.rs"),
+            "fn boot() { let _ = DormantQspi::new_with_jedec_probe(); let _ = od_nrf::adc::init_dormant_saadc(); }\n#[cfg(test)] mod tests { fn t() { let _ = Saadc::new(); } }",
+        )
+        .unwrap();
+        assert!(check(&root.0).unwrap().is_empty());
+
+        // Board crates calling raw Qspi::new or Saadc::new are rejected.
+        fs::write(
+            board_src.join("main.rs"),
+            "fn boot() { let _ = Qspi::new(); let _ = embassy_nrf::saadc::Saadc::new(); }",
+        )
+        .unwrap();
+        let findings = check(&root.0).unwrap();
+        assert_eq!(findings.len(), 2);
+        assert!(findings.iter().all(|f| f.contains("OD192-DORMANT")));
     }
 }

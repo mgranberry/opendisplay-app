@@ -230,20 +230,11 @@ async fn run_timed_boot_screen<S: DisplaySink>(
     display: DisplayConfiguration,
     info: &od_device::boot_screen::BootScreenInfo<'_>,
 ) {
-    if !TELEMETRY.is_safe_for_write() {
-        crate::usb_println!(
-            "boot_screen skipped: low battery ({}mV, usb={})",
-            info.battery_mv,
-            info.usb_powered
-        );
-        return;
-    }
-    let temp_c = od_device::temp_c_from_half_c(TELEMETRY.snapshot().temperature_half_c);
-    TELEMETRY.set_epd_refresh_active(true);
-    let report =
-        od_device::boot_screen::render_timed_boot_screen(sink, display, info, temp_c, now_us).await;
-    TELEMETRY.set_epd_refresh_active(false);
-    crate::usb_println!("{report}");
+    let outcome = od_device::boot_screen::run_guarded_timed_boot_screen(
+        sink, &TELEMETRY, display, info, now_us,
+    )
+    .await;
+    crate::usb_println!("{outcome}");
 }
 
 /// Panel bus (primary + optional dual-CS secondary SPI device), control pins,
@@ -437,6 +428,7 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
     );
     run_timed_boot_screen(&mut sink, boot_display, &boot_info).await;
     sink.power_off_idle().await;
+    crate::usb_println!("{}", od_nrf::power::audit_idle_peripherals());
     let Some(device) = init_shared_device(app_cfg.display) else {
         crate::usb_println!("ble: init_shared_device failed, rebooting");
         od_nrf::power::reboot();
@@ -626,6 +618,7 @@ pub async fn run_thread_only<'d, SPI, DC, RST, BUSY, PWR, P>(
     );
     run_timed_boot_screen(&mut sink, boot_display, &boot_info).await;
     sink.power_off_idle().await;
+    crate::usb_println!("{}", od_nrf::power::audit_idle_peripherals());
 
     let Some(device) = init_shared_device(display) else {
         crate::usb_println!("thread: init_shared_device failed, rebooting");

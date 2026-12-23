@@ -229,6 +229,64 @@ pub mod power {
         Some(if st.active_low { !high } else { high })
     }
 
+    /// One-shot, zero-ongoing-power register probe checking ESP32-C3 idle leakage
+    /// indicators after `power_off_idle()` (`OD-192`).
+    ///
+    /// `raw_detail` bit layout:
+    /// - `bit 0`: `epd_sck` still routed to peripheral mux (not GPIO `0x80`) with switched rail off
+    /// - `bit 1`: `epd_mosi` still routed to peripheral mux (not GPIO `0x80`) with switched rail off
+    /// - `bit 2`: `epd_busy` `IO_MUX.fun_ie` left enabled with switched rail off
+    /// - `bit 3`: `APB_SARADC.apb_tsens_ctrl.tsens_pu` left powered on continuously
+    pub fn audit_idle_peripherals(
+        epd_sck: u8,
+        epd_mosi: u8,
+        epd_busy: u8,
+        switched_rail: bool,
+    ) -> od_device::power::IdleAuditReport {
+        use od_device::power::{IdleAuditReport, IdleLeakFlags};
+
+        let mut leaks = IdleLeakFlags::empty();
+        let mut raw_detail = 0u32;
+
+        if switched_rail {
+            let gpio = GPIO::regs();
+            if epd_sck <= ESP32C3_MAX_PIN
+                && gpio.func_out_sel_cfg(usize::from(epd_sck)).read().out_sel().bits() != 0x80
+            {
+                raw_detail |= 1 << 0;
+                leaks |= IdleLeakFlags::EPD_SPI;
+            }
+            if epd_mosi <= ESP32C3_MAX_PIN
+                && gpio.func_out_sel_cfg(usize::from(epd_mosi)).read().out_sel().bits() != 0x80
+            {
+                raw_detail |= 1 << 1;
+                leaks |= IdleLeakFlags::EPD_SPI;
+            }
+            if epd_busy <= ESP32C3_MAX_PIN
+                && esp_hal::peripherals::IO_MUX::regs()
+                    .gpio(usize::from(epd_busy))
+                    .read()
+                    .fun_ie()
+                    .bit_is_set()
+            {
+                raw_detail |= 1 << 2;
+                leaks |= IdleLeakFlags::GPIO_HIGH_ACC;
+            }
+        }
+
+        if esp_hal::peripherals::APB_SARADC::regs()
+            .tsens_ctrl()
+            .read()
+            .pu()
+            .bit_is_set()
+        {
+            raw_detail |= 1 << 3;
+            leaks |= IdleLeakFlags::TEMP_SENSOR;
+        }
+
+        IdleAuditReport { leaks, raw_detail }
+    }
+
     /// Saved `IO_MUX` and `GPIO.FUNC_OUT_SEL_CFG` words for SPI2 pins across
     /// switched EPD rail power-off/on transitions.
     #[derive(Clone, Copy)]
@@ -290,6 +348,17 @@ pub mod power {
     }
 
     impl EspPanelPowerGate {
+        /// Return `(sck_pin, mosi_pin, busy_pin, switches_power_rail)` for
+        /// [`audit_idle_peripherals`] after `FlexDisplaySink::power_off_idle`.
+        pub const fn idle_audit_pins(&self) -> (u8, u8, u8, bool) {
+            (
+                self.sck_pin,
+                self.mosi_pin,
+                self.busy_pin,
+                self.rail.is_some(),
+            )
+        }
+
         pub const fn new(
             rail: Option<PowerRailConfig>,
             cs_pin: u8,

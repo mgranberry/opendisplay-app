@@ -286,6 +286,86 @@ pub mod power {
         Some(if st.active_low { !high } else { high })
     }
 
+    /// One-shot hardware register audit of nRF52840 peripherals that can leak
+    /// steady-state current in System ON idle.
+    ///
+    /// Reads `QSPI`, `SPIM0..3`, `SAADC`, `UARTE0..1`, `TWIM0..1`,
+    /// `GPIOTE.CONFIG[0..7]` (`Event` mode), `USBD` (when off-VBUS),
+    /// `POWER.DCDCEN`, and `CLOCK.HFCLKSTAT` (Xtal running off-VBUS).
+    /// Zero ongoing power cost (no timers, tasks, or peripheral wakes).
+    pub fn audit_idle_peripherals() -> od_device::power::IdleAuditReport {
+        use od_device::power::{IdleAuditReport, IdleLeakFlags};
+
+        let mut leaks = IdleLeakFlags::default();
+        let mut detail: u32 = 0;
+
+        if pac::QSPI.enable().read().0 != 0 {
+            leaks |= IdleLeakFlags::EXT_FLASH;
+            detail |= 1 << 0;
+        }
+        let spims = [
+            pac::SPIM0.enable().read().0,
+            pac::SPIM1.enable().read().0,
+            pac::SPIM2.enable().read().0,
+            pac::SPIM3.enable().read().0,
+        ];
+        for (i, en) in spims.into_iter().enumerate() {
+            if en != 0 {
+                leaks |= IdleLeakFlags::EPD_SPI;
+                detail |= 1 << (1 + i);
+            }
+        }
+        if pac::SAADC.enable().read().0 != 0 {
+            leaks |= IdleLeakFlags::ADC;
+            detail |= 1 << 5;
+        }
+        if pac::UARTE0.enable().read().0 != 0 {
+            leaks |= IdleLeakFlags::AUX_BUS;
+            detail |= 1 << 6;
+        }
+        if pac::UARTE1.enable().read().0 != 0 {
+            leaks |= IdleLeakFlags::AUX_BUS;
+            detail |= 1 << 7;
+        }
+        if pac::TWIM0.enable().read().0 != 0 {
+            leaks |= IdleLeakFlags::AUX_BUS;
+            detail |= 1 << 8;
+        }
+        if pac::TWIM1.enable().read().0 != 0 {
+            leaks |= IdleLeakFlags::AUX_BUS;
+            detail |= 1 << 9;
+        }
+        let mut ch = 0usize;
+        while ch < 8 {
+            // GPIOTE.CONFIG[n].MODE bits 1:0 == 1 => Event (high-accuracy IN[n]).
+            if (pac::GPIOTE.config(ch).read().0 & 0x3) == 1 {
+                leaks |= IdleLeakFlags::GPIO_HIGH_ACC;
+                detail |= 1 << (10 + ch);
+            }
+            ch += 1;
+        }
+        let vbus = usb_vbus_present();
+        if !vbus && pac::USBD.enable().read().0 != 0 {
+            leaks |= IdleLeakFlags::USB_OFF_VBUS;
+            detail |= 1 << 18;
+        }
+        if (pac::POWER.dcdcen().read().0 & 1) == 0 {
+            leaks |= IdleLeakFlags::DCDC_OFF;
+            detail |= 1 << 19;
+        }
+        let hf = pac::CLOCK.hfclkstat().read().0;
+        // Bit 16 = STATE (Running), Bit 0 = SRC (1 = Xtal).
+        if !vbus && (hf & (1 << 16)) != 0 && (hf & 1) != 0 {
+            leaks |= IdleLeakFlags::HF_CLOCK;
+            detail |= 1 << 20;
+        }
+
+        IdleAuditReport {
+            leaks,
+            raw_detail: detail,
+        }
+    }
+
     /// Config-driven [`PanelPowerGate`] for nRF52840 boards (`SystemConfig.pwr_pin`).
     ///
     /// When `rail` is `None`, all operations are no-ops. When `Some(rail)`,
@@ -804,6 +884,23 @@ pub mod adc {
     /// immediately disables `SAADC` and disconnects `CH[0].PSELP`.
     pub fn new_dormant_saadc(saadc: Saadc<'_, 1>) -> DormantSaadc<'_> {
         DormantSaadc::new(ConfiguredSaadc::new(saadc))
+    }
+
+    /// Initialize a 1-channel [`Saadc`] and immediately wrap it in a
+    /// [`DormantSaadc`] so board crates never hold a raw active `Saadc`.
+    pub fn init_dormant_saadc<'d, I>(
+        saadc: embassy_nrf::Peri<'d, embassy_nrf::peripherals::SAADC>,
+        irq: I,
+        config: embassy_nrf::saadc::Config,
+        channel_configs: [embassy_nrf::saadc::ChannelConfig<'d>; 1],
+    ) -> DormantSaadc<'d>
+    where
+        I: embassy_nrf::interrupt::typelevel::Binding<
+                embassy_nrf::interrupt::typelevel::SAADC,
+                embassy_nrf::saadc::InterruptHandler,
+            > + 'd,
+    {
+        new_dormant_saadc(Saadc::new(saadc, irq, config, channel_configs))
     }
 
     /// Map an nRF52840 GPIO pin number (`0..=47`) to its SAADC/LPCOMP analog

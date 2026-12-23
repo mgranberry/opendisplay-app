@@ -1481,6 +1481,158 @@ impl LeakageSchedule {
     }
 }
 
+/// Cross-chip idle-power peripheral leak bitmask (`OD-192`).
+///
+/// Each bit flags a peripheral class left powered, clocked, or configured in a
+/// high-current mode after startup `power_off_idle()` or during idle diagnostics.
+/// Probing is one-shot (register read only, 0 µA ongoing cost).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IdleLeakFlags(u16);
+
+impl IdleLeakFlags {
+    /// External QSPI / SPI NOR flash controller left enabled or out of Deep Power-Down.
+    pub const EXT_FLASH: Self = Self(1 << 0);
+    /// E-paper SPI controller left enabled or pin-muxed while panel is idle.
+    pub const EPD_SPI: Self = Self(1 << 1);
+    /// SAR / incremental ADC left enabled while idle.
+    pub const ADC: Self = Self(1 << 2);
+    /// Internal temperature sensor left powered on continuously.
+    pub const TEMP_SENSOR: Self = Self(1 << 3);
+    /// High-frequency crystal / PLL clock left active off USB.
+    pub const HF_CLOCK: Self = Self(1 << 4);
+    /// High-accuracy clocked GPIO event channel (e.g. nRF `GPIOTE.Event`) left armed.
+    pub const GPIO_HIGH_ACC: Self = Self(1 << 5);
+    /// Auxiliary serial/I2C bus (`UARTE`/`TWIM`/`I2C`) left enabled while idle.
+    pub const AUX_BUS: Self = Self(1 << 6);
+    /// USB controller left enabled while VBUS is absent.
+    pub const USB_OFF_VBUS: Self = Self(1 << 7);
+    /// On-chip DC/DC buck regulator disabled (falling back to LDO).
+    pub const DCDC_OFF: Self = Self(1 << 8);
+
+    /// Empty (clean) leak mask.
+    #[inline]
+    pub const fn empty() -> Self {
+        Self(0)
+    }
+
+    /// Constructs flags from a raw `u16` bitmask.
+    #[inline]
+    pub const fn from_bits(bits: u16) -> Self {
+        Self(bits)
+    }
+
+    /// Returns the raw `u16` bitmask.
+    #[inline]
+    pub const fn bits(self) -> u16 {
+        self.0
+    }
+
+    /// Returns `true` when zero leaks are flagged.
+    #[inline]
+    pub const fn is_clean(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Returns `true` when all bits in `other` are set.
+    #[inline]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    /// Sets all bits in `other`.
+    #[inline]
+    pub fn insert(&mut self, other: Self) {
+        self.0 |= other.0;
+    }
+
+    /// Conditionally sets `flag` when `active` is `true`.
+    #[inline]
+    pub fn set(&mut self, flag: Self, active: bool) {
+        if active {
+            self.0 |= flag.0;
+        }
+    }
+}
+
+impl core::ops::BitOr for IdleLeakFlags {
+    type Output = Self;
+
+    #[inline]
+    fn bitor(self, rhs: Self) -> Self::Output {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl core::ops::BitOrAssign for IdleLeakFlags {
+    #[inline]
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
+impl core::fmt::Display for IdleLeakFlags {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        if self.is_clean() {
+            return f.write_str("clean");
+        }
+        const NAMES: [(IdleLeakFlags, &str); 9] = [
+            (IdleLeakFlags::EXT_FLASH, "EXT_FLASH"),
+            (IdleLeakFlags::EPD_SPI, "EPD_SPI"),
+            (IdleLeakFlags::ADC, "ADC"),
+            (IdleLeakFlags::TEMP_SENSOR, "TEMP_SENSOR"),
+            (IdleLeakFlags::HF_CLOCK, "HF_CLOCK"),
+            (IdleLeakFlags::GPIO_HIGH_ACC, "GPIO_HIGH_ACC"),
+            (IdleLeakFlags::AUX_BUS, "AUX_BUS"),
+            (IdleLeakFlags::USB_OFF_VBUS, "USB_OFF_VBUS"),
+            (IdleLeakFlags::DCDC_OFF, "DCDC_OFF"),
+        ];
+        let mut first = true;
+        for (flag, name) in NAMES {
+            if self.contains(flag) {
+                if !first {
+                    f.write_str(",")?;
+                }
+                f.write_str(name)?;
+                first = false;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Portable one-shot idle-power peripheral audit snapshot (`OD-192`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IdleAuditReport {
+    /// Standardized cross-chip leak bits.
+    pub leaks: IdleLeakFlags,
+    /// Platform-specific raw register detail mask (e.g., per-instance SPIM/GPIOTE bits).
+    pub raw_detail: u32,
+}
+
+impl IdleAuditReport {
+    /// Returns `true` when zero idle power leaks were detected.
+    #[inline]
+    pub const fn is_clean(&self) -> bool {
+        self.leaks.is_clean()
+    }
+}
+
+impl core::fmt::Display for IdleAuditReport {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        if self.is_clean() {
+            write!(f, "idle_audit: clean (raw={:#x})", self.raw_detail)
+        } else {
+            write!(
+                f,
+                "idle_audit: LEAKS=[{}] (bits={:#06x} raw={:#x})",
+                self.leaks,
+                self.leaks.bits(),
+                self.raw_detail
+            )
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1498,6 +1650,35 @@ mod tests {
         assert!(!board.is_safe_for_write());
         board.update_power_from_nordic_adc_mv(1600, true);
         assert!(board.is_safe_for_write());
+    }
+
+    #[test]
+    fn idle_audit_report_and_flags_format_clean_and_leaks() {
+        extern crate std;
+
+        let clean = IdleAuditReport::default();
+        assert!(clean.is_clean());
+        assert_eq!(std::format!("{}", clean.leaks), "clean");
+        assert_eq!(std::format!("{clean}"), "idle_audit: clean (raw=0x0)");
+
+        let mut flags = IdleLeakFlags::empty();
+        flags.set(IdleLeakFlags::EXT_FLASH, true);
+        flags.set(IdleLeakFlags::ADC, false);
+        flags |= IdleLeakFlags::EPD_SPI | IdleLeakFlags::DCDC_OFF;
+        assert!(!flags.is_clean());
+        assert!(flags.contains(IdleLeakFlags::EXT_FLASH));
+        assert!(flags.contains(IdleLeakFlags::EPD_SPI));
+        assert!(!flags.contains(IdleLeakFlags::ADC));
+
+        let report = IdleAuditReport {
+            leaks: flags,
+            raw_detail: 0x0104,
+        };
+        assert!(!report.is_clean());
+        assert_eq!(
+            std::format!("{report}"),
+            "idle_audit: LEAKS=[EXT_FLASH,EPD_SPI,DCDC_OFF] (bits=0x0103 raw=0x104)"
+        );
     }
 
     #[test]

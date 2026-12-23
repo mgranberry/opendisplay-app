@@ -25,12 +25,12 @@ use embassy_nrf::peripherals::QSPI;
 use embassy_nrf::peripherals::{RNG, SPI2, USBD};
 #[cfg(od_board_qspi_dfu)]
 use embassy_nrf::qspi::{
-    self, AddressMode, Config as QspiConfig, DeepPowerDownConfig, Frequency as QspiFrequency, Qspi,
+    self, AddressMode, Config as QspiConfig, DeepPowerDownConfig, Frequency as QspiFrequency,
     ReadOpcode, SpiMode, WriteOpcode, WritePageSize,
 };
 use embassy_nrf::saadc::{
     AnyInput, ChannelConfig, Config as SaadcConfig, Gain, Input as SaadcInput, Reference,
-    Resolution, Saadc, VddInput,
+    Resolution, VddInput,
 };
 use embassy_nrf::spim::{self, Frequency, Spim};
 use embassy_nrf::usb::{self, vbus_detect::SoftwareVbusDetect, Driver as UsbDriver};
@@ -45,8 +45,8 @@ use embassy_time::{Instant, Timer};
 use nrf_sdc as sdc;
 use nrf_sdc::mpsl;
 use od_device::config::{
-    BatterySenseSource, ChargerConfig, DevicePowerConfig, InputPull, PowerLatchMode,
-    ResolvedDisplayBus,
+    BatterySenseSource, ChargerConfig, DevicePowerConfig, InputPull, PinReservationSet,
+    PowerLatchMode, ResolvedDisplayBus,
 };
 use od_device::epd::WRITE_STAGE_LEN;
 use od_device::power::{telemetry_sample_interval_ms, SleepPinPlan};
@@ -493,16 +493,10 @@ async fn main(spawner: Spawner) {
             enter_time: 1,
             exit_time: 3,
         });
-        let mut ext_qspi = Qspi::new(
+        let (dormant_qspi, jedec, qspi_present) = od_nrf::qspi::DormantQspi::new_with_jedec_probe(
             p.QSPI, Irqs, p.P0_21, p.P0_25, p.P0_20, p.P0_24, p.P0_22, p.P0_23, qspi_cfg,
         );
-        // Release P25Q16H from Deep Power-Down (0xAB) left by stage-2 bootloader drop.
-        let _ = ext_qspi.blocking_custom_instruction(0xAB, &[], &mut []);
-        cortex_m::asm::delay(3200); // >30 us tRES1 at 64 MHz
-        let mut jedec = [0u8; 3];
-        let _ = ext_qspi.blocking_custom_instruction(0x9F, &[], &mut jedec);
-        let qspi_present = jedec != [0x00, 0x00, 0x00] && jedec != [0xFF, 0xFF, 0xFF];
-        (jedec, qspi_present, ota::init_qspi_dfu(ext_qspi))
+        (jedec, qspi_present, ota::init_qspi_dfu(dormant_qspi))
     };
 
     // XIAO nRF52840 Plus RGB LEDs (active-low: Red=P0.26, Green=P0.30, Blue=P0.06).
@@ -642,21 +636,10 @@ async fn main(spawner: Spawner) {
     );
     let spi_speed_hz = display_bus.speed_hz;
 
-    let mut reserved_pins = [0xFFu8; 32];
-    let mut reserved_len = 0usize;
-    let push_reserved = |list: &mut [u8], len: &mut usize, pin: u8| {
-        if *len < list.len() && !list[..*len].contains(&pin) {
-            list[*len] = pin;
-            *len += 1;
-        }
-    };
-    for &pin in HW_RESERVED_PINS {
-        push_reserved(&mut reserved_pins, &mut reserved_len, pin);
-    }
+    let mut reserved_pins = PinReservationSet::<32>::new();
+    reserved_pins.reserve_all(HW_RESERVED_PINS);
     let (bus_pins, bus_pin_len) = display_bus.used_pins();
-    for &pin in &bus_pins[..bus_pin_len] {
-        push_reserved(&mut reserved_pins, &mut reserved_len, pin);
-    }
+    reserved_pins.reserve_all(&bus_pins[..bus_pin_len]);
 
     // On generic internal-NVMC builds, only put the XIAO onboard QSPI NOR flash (P0.20..P0.25)
     // into Deep Power-Down when `OD_DEVICE_FLAG_XIAO_INIT` is set and none of those pins are
@@ -664,15 +647,9 @@ async fn main(spawner: Spawner) {
     #[cfg(not(od_board_qspi_dfu))]
     let preserve_xiao_qspi_csn = {
         const XIAO_QSPI_PINS: [u8; 6] = [20, 21, 22, 23, 24, 25];
-        if power_cfg.has_xiao_init()
-            && !XIAO_QSPI_PINS
-                .iter()
-                .any(|p| reserved_pins[..reserved_len].contains(p))
-        {
+        if power_cfg.has_xiao_init() && !reserved_pins.any_reserved(&XIAO_QSPI_PINS) {
             od_nrf::power::qspi_flash_deep_power_down(21, 25, 20, 24, 22, 23);
-            for pin in XIAO_QSPI_PINS {
-                push_reserved(&mut reserved_pins, &mut reserved_len, pin);
-            }
+            reserved_pins.reserve_all(&XIAO_QSPI_PINS);
             true
         } else {
             false
@@ -686,17 +663,17 @@ async fn main(spawner: Spawner) {
     // floats before `FlexDisplaySink::power_off_idle()` runs.
     let rail_cfg = power_cfg
         .power_rail(NRF52840_MAX_PIN)
-        .filter(|r| !reserved_pins[..reserved_len].contains(&r.pin));
+        .filter(|r| !reserved_pins.contains(r.pin));
     if let Some(rail) = rail_cfg {
         od_nrf::power::drive_pin_level(rail.pin, rail.active_low);
-        push_reserved(&mut reserved_pins, &mut reserved_len, rail.pin);
+        reserved_pins.reserve(rail.pin);
     }
-    let charger_cfg = power_cfg.charger_config(&reserved_pins[..reserved_len], NRF52840_MAX_PIN);
+    let charger_cfg = power_cfg.charger_config(reserved_pins.as_slice(), NRF52840_MAX_PIN);
     if let Some(en) = charger_cfg.enable {
-        push_reserved(&mut reserved_pins, &mut reserved_len, en.pin);
+        reserved_pins.reserve(en.pin);
     }
     if let Some(st) = charger_cfg.state {
-        push_reserved(&mut reserved_pins, &mut reserved_len, st.pin);
+        reserved_pins.reserve(st.pin);
     }
     od_nrf::power::apply_charger_enable(charger_cfg);
 
@@ -706,33 +683,29 @@ async fn main(spawner: Spawner) {
             enable_pin,
             button_pin,
         } => {
-            if !reserved_pins[..reserved_len].contains(&enable_pin) {
+            if reserved_pins.try_claim(enable_pin) {
                 od_nrf::power::drive_pin_level(enable_pin, true);
-                push_reserved(&mut reserved_pins, &mut reserved_len, enable_pin);
             }
-            if let Some(btn) = button_pin.filter(|p| !reserved_pins[..reserved_len].contains(p)) {
-                push_reserved(&mut reserved_pins, &mut reserved_len, btn);
+            if let Some(btn) = button_pin {
+                reserved_pins.try_claim(btn);
             }
         }
         PowerLatchMode::Dff {
             data_pin,
             clock_pin,
         } => {
-            if !reserved_pins[..reserved_len].contains(&data_pin)
-                && !reserved_pins[..reserved_len].contains(&clock_pin)
-            {
+            if !reserved_pins.contains(data_pin) && !reserved_pins.contains(clock_pin) {
                 od_nrf::power::drive_pin_level(data_pin, true);
                 od_nrf::power::drive_pin_level(clock_pin, false);
-                push_reserved(&mut reserved_pins, &mut reserved_len, data_pin);
-                push_reserved(&mut reserved_pins, &mut reserved_len, clock_pin);
+                reserved_pins.reserve(data_pin);
+                reserved_pins.reserve(clock_pin);
             }
         }
     }
 
     // Resolve battery sense source: any unreserved nRF52840 AIN0..AIN7 pin (with optional enable)
     // or internal VDD fallback.
-    let batt_source =
-        power_cfg.battery_sense_source(&reserved_pins[..reserved_len], NRF52840_MAX_PIN);
+    let batt_source = power_cfg.battery_sense_source(reserved_pins.as_slice(), NRF52840_MAX_PIN);
     let mut p0_02 = Some(p.P0_02);
     let mut p0_03 = Some(p.P0_03);
     let mut p0_04 = Some(p.P0_04);
@@ -768,9 +741,9 @@ async fn main(spawner: Spawner) {
                 // Ensure the analog pin is high-Z `Input/Disconnect` (clearing any
                 // early-boot USB status LED output drive on `P0.30` / `AIN6`).
                 od_nrf::power::disconnect_pin_input(pin);
-                push_reserved(&mut reserved_pins, &mut reserved_len, pin);
+                reserved_pins.reserve(pin);
                 if let Some(en) = enable_pin {
-                    push_reserved(&mut reserved_pins, &mut reserved_len, en);
+                    reserved_pins.reserve(en);
                 }
                 (input, enable_pin, enable_inverted, false)
             } else {
@@ -835,7 +808,7 @@ async fn main(spawner: Spawner) {
     // then mark each spawned button pin reserved so post-boot USB LED cleanup cannot touch it.
     let sleep_plan = SleepPinPlan::from_config(
         &power_cfg,
-        &reserved_pins[..reserved_len],
+        reserved_pins.as_slice(),
         NRF52840_MAX_PIN,
         false,
     );
@@ -843,10 +816,10 @@ async fn main(spawner: Spawner) {
 
     // Resolve all 8 logical digital inputs with conflict/duplicate avoidance.
     let (resolved_inputs, input_count) =
-        power_cfg.resolve_digital_inputs(&reserved_pins[..reserved_len], NRF52840_MAX_PIN);
+        power_cfg.resolve_digital_inputs(reserved_pins.as_slice(), NRF52840_MAX_PIN);
     for input in resolved_inputs[..input_count].iter().flatten() {
         if let Some(pin) = pin_pool[input.pin as usize].take() {
-            push_reserved(&mut reserved_pins, &mut reserved_len, input.pin);
+            reserved_pins.reserve(input.pin);
             spawner.spawn(
                 button_task(
                     Input::new(pin, to_embassy_pull(input.pull)),
@@ -920,7 +893,7 @@ async fn main(spawner: Spawner) {
     let mut ch_cfg = ChannelConfig::single_ended(saadc_input);
     ch_cfg.gain = Gain::Gain1_6;
     ch_cfg.reference = Reference::Internal;
-    let mut saadc = od_nrf::adc::new_dormant_saadc(Saadc::new(p.SAADC, Irqs, saadc_cfg, [ch_cfg]));
+    let mut saadc = od_nrf::adc::init_dormant_saadc(p.SAADC, Irqs, saadc_cfg, [ch_cfg]);
     let mut batt_en = batt_en_pin_num
         .and_then(|pin| pin_pool[pin as usize].take())
         .map(|pin| {
@@ -991,7 +964,7 @@ async fn main(spawner: Spawner) {
     }
 
     if boot_usb {
-        if power_cfg.has_xiao_init() && !reserved_pins[..reserved_len].contains(&30) {
+        if power_cfg.has_xiao_init() && !reserved_pins.contains(30) {
             od_nrf::power::drive_pin_level(30, false); // Brief Green blink: BLE started
             Timer::after_millis(100).await;
         }
@@ -999,7 +972,7 @@ async fn main(spawner: Spawner) {
         // (`P0.06` Blue, `P0.26` Red, `P0.30` Green) to high-Z `Input/Disconnect` regardless
         // of `OD_DEVICE_FLAG_XIAO_INIT` so `P0.06` cannot stay lit if USB is unplugged.
         for led_pin in [6u8, 26, 30] {
-            if !reserved_pins[..reserved_len].contains(&led_pin) {
+            if !reserved_pins.contains(led_pin) {
                 od_nrf::power::drive_pin_level(led_pin, true);
                 od_nrf::power::disconnect_pin_input(led_pin);
             }

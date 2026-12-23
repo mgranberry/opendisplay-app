@@ -2005,6 +2005,64 @@ pub async fn render_timed_boot_screen<S: DisplaySink>(
     }
 }
 
+/// Outcome of [`run_guarded_timed_boot_screen`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BootScreenOutcome {
+    /// Skipped because [`crate::power::BoardTelemetry::is_safe_for_write`] returned `false`
+    /// (battery below safe EPD-write threshold while off USB).
+    SkippedLowBattery { battery_mv: u16, usb_powered: bool },
+    /// Rendered through [`TimedBootSink`] while holding `epd_refresh_active = true`.
+    Rendered(BootScreenReport),
+}
+
+impl core::fmt::Display for BootScreenOutcome {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match *self {
+            Self::SkippedLowBattery {
+                battery_mv,
+                usb_powered,
+            } => write!(
+                f,
+                "boot_screen skipped: low battery ({battery_mv}mV, usb={usb_powered})"
+            ),
+            Self::Rendered(report) => write!(f, "{report}"),
+        }
+    }
+}
+
+struct EpdRefreshActiveGuard<'a>(&'a crate::power::BoardTelemetry);
+
+impl Drop for EpdRefreshActiveGuard<'_> {
+    fn drop(&mut self) {
+        self.0.set_epd_refresh_active(false);
+    }
+}
+
+/// Shared board boot-screen orchestration (`OD-192`):
+/// 1. Checks [`crate::power::BoardTelemetry::is_safe_for_write`]; skips cleanly on low battery off USB.
+/// 2. Converts live `temperature_half_c` to `i8` °C via [`crate::temp_c_from_half_c`].
+/// 3. Marks `epd_refresh_active = true` via an RAII drop guard (cleared even on cancellation).
+/// 4. Renders through [`render_timed_boot_screen`] and returns [`BootScreenOutcome`].
+pub async fn run_guarded_timed_boot_screen<S: DisplaySink>(
+    sink: &mut S,
+    telemetry: &crate::power::BoardTelemetry,
+    display: DisplayConfiguration,
+    info: &BootScreenInfo<'_>,
+    now_us: fn() -> u64,
+) -> BootScreenOutcome {
+    if !telemetry.is_safe_for_write() {
+        return BootScreenOutcome::SkippedLowBattery {
+            battery_mv: info.battery_mv,
+            usb_powered: info.usb_powered,
+        };
+    }
+    let temp_c = crate::temp_c_from_half_c(telemetry.snapshot().temperature_half_c);
+    telemetry.set_epd_refresh_active(true);
+    let _guard = EpdRefreshActiveGuard(telemetry);
+    let report = render_timed_boot_screen(sink, display, info, temp_c, now_us).await;
+    BootScreenOutcome::Rendered(report)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2612,5 +2670,130 @@ mod tests {
         let formatted = std::format!("{report}");
         assert!(formatted.contains("boot_screen ok=true"));
         assert!(formatted.contains("init=10ms refresh=50ms"));
+    }
+
+    #[test]
+    fn guarded_timed_boot_screen_skips_low_battery_and_resets_refresh_guard() {
+        extern crate std;
+        use crate::power::BoardTelemetry;
+        use core::sync::atomic::{AtomicU64, Ordering};
+
+        static CLOCK_US: AtomicU64 = AtomicU64::new(0);
+        fn fake_clock() -> u64 {
+            CLOCK_US.fetch_add(1_000, Ordering::Relaxed)
+        }
+
+        let display = DisplayConfiguration {
+            width: 128,
+            height: 64,
+            color_scheme: wire::ColorScheme::Mono as u8,
+            supports_partial: false,
+        };
+        let info = BootScreenInfo {
+            name: "OD-TEST",
+            mac: [1, 2, 3, 4, 5, 6],
+            board: "test",
+            target: "Host",
+            fw_version: "3.0",
+            battery_mv: 3100,
+            temperature_half_c: 46,
+            usb_powered: false,
+            charging: false,
+            animate_frames: 0,
+            boot_key: None,
+            tag_type: 0,
+            manufacturer_id: 0,
+        };
+
+        // 1. Low battery off USB skips without touching the sink or leaving refresh active.
+        let telemetry = BoardTelemetry::new();
+        telemetry.update_power_direct_mv(3100, false);
+        let mut sink = CountingSink::new();
+        let skipped = block_on_ready(run_guarded_timed_boot_screen(
+            &mut sink, &telemetry, display, &info, fake_clock,
+        ));
+        assert_eq!(
+            skipped,
+            BootScreenOutcome::SkippedLowBattery {
+                battery_mv: 3100,
+                usb_powered: false,
+            }
+        );
+        assert_eq!(sink.begins, 0);
+        assert!(!telemetry.is_epd_refresh_active());
+        assert!(std::format!("{skipped}")
+            .contains("boot_screen skipped: low battery (3100mV, usb=false)"));
+
+        // 2. Healthy battery renders through TimedBootSink and clears refresh active on return.
+        telemetry.update_power_direct_mv(4000, false);
+        telemetry.update_temperature_half_c(46);
+        let healthy_info = BootScreenInfo {
+            battery_mv: 4000,
+            ..info
+        };
+        let rendered = block_on_ready(run_guarded_timed_boot_screen(
+            &mut sink,
+            &telemetry,
+            display,
+            &healthy_info,
+            fake_clock,
+        ));
+        match rendered {
+            BootScreenOutcome::Rendered(report) => {
+                assert!(report.ok);
+                assert!(std::format!("{rendered}").contains("boot_screen ok=true"));
+            }
+            other => panic!("expected Rendered, got {other:?}"),
+        }
+        assert_eq!(sink.begins, 1);
+        assert_eq!(sink.refreshes, 1);
+        assert!(!telemetry.is_epd_refresh_active());
+
+        // 3. Dropping the future mid-render unconditionally clears `epd_refresh_active`.
+        struct PendingOnBeginSink;
+        impl DisplaySink for PendingOnBeginSink {
+            type Error = ();
+            async fn begin_frame(
+                &mut self,
+                _display: DisplayConfiguration,
+                _partial_rect: Option<crate::display_types::PartialRect>,
+            ) -> Result<(), ()> {
+                core::future::pending().await
+            }
+            async fn write_chunk(&mut self, _offset: usize, _data: &[u8]) -> Result<(), ()> {
+                Ok(())
+            }
+            async fn refresh(
+                &mut self,
+                _mode: crate::display_types::RefreshMode,
+            ) -> Result<(), ()> {
+                Ok(())
+            }
+            async fn abort(&mut self) {}
+        }
+
+        const VTABLE: core::task::RawWakerVTable = core::task::RawWakerVTable::new(
+            |_| core::task::RawWaker::new(core::ptr::null(), &VTABLE),
+            |_| {},
+            |_| {},
+            |_| {},
+        );
+        let waker = unsafe {
+            core::task::Waker::from_raw(core::task::RawWaker::new(core::ptr::null(), &VTABLE))
+        };
+        let mut cx = core::task::Context::from_waker(&waker);
+        let mut pending_sink = PendingOnBeginSink;
+        {
+            let mut fut = core::pin::pin!(run_guarded_timed_boot_screen(
+                &mut pending_sink,
+                &telemetry,
+                display,
+                &healthy_info,
+                fake_clock,
+            ));
+            assert!(core::future::Future::poll(fut.as_mut(), &mut cx).is_pending());
+            assert!(telemetry.is_epd_refresh_active());
+        }
+        assert!(!telemetry.is_epd_refresh_active());
     }
 }

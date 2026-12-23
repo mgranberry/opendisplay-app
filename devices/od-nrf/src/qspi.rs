@@ -8,14 +8,20 @@
 //! deactivated (with nRF52840 Anomaly 122 applied) and the external NOR flash
 //! stays in Deep Power-Down (`0xB9`) whenever no operation is in flight.
 
+use embassy_nrf::gpio::Pin;
+use embassy_nrf::interrupt::typelevel::Binding;
 use embassy_nrf::pac;
-use embassy_nrf::qspi::{Error, Qspi};
+use embassy_nrf::peripherals;
+use embassy_nrf::qspi::{Config, Error, InterruptHandler, Qspi};
+use embassy_nrf::Peri;
 use embedded_storage::nor_flash::ErrorType;
 use embedded_storage_async::nor_flash::{NorFlash, ReadNorFlash};
 use od_device::power::{DormantPeripheral, PeripheralDormancy};
 
 /// JEDEC Release from Deep Power-Down opcode (`P25Q16H` / `MX25R`).
 const JEDEC_CMD_RELEASE_DPD: u8 = 0xAB;
+/// JEDEC Read Identification (`RDID`) opcode.
+const JEDEC_CMD_RDID: u8 = 0x9F;
 /// Bounded poll limit while waiting for `QSPI.STATUS.DPM` to assert.
 const DPM_POLL_LIMIT: u32 = 100_000;
 /// nRF52840 Anomaly 122 documented power-down workaround register address.
@@ -73,6 +79,37 @@ impl<'d> DormantQspi<'d> {
     /// and the nRF52840 QSPI peripheral into `<1 uA` dormant state.
     pub fn new(inner: Qspi<'d>) -> Self {
         Self(DormantPeripheral::new(inner))
+    }
+
+    /// Construct an nRF52840 `Qspi` driver, wake any external NOR flash left in
+    /// Deep Power-Down by a stage-2 bootloader (`0xAB`), probe its 3-byte JEDEC ID
+    /// (`0x9F`), and immediately place QSPI into `<1 uA` dormant state (`OD-192`).
+    ///
+    /// Board crates must use this constructor instead of calling raw `Qspi::new` directly
+    /// (enforced by `tools/deicide` `OD192-DORMANT`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_jedec_probe<I>(
+        qspi: Peri<'d, peripherals::QSPI>,
+        irq: I,
+        sck: Peri<'d, impl Pin>,
+        csn: Peri<'d, impl Pin>,
+        io0: Peri<'d, impl Pin>,
+        io1: Peri<'d, impl Pin>,
+        io2: Peri<'d, impl Pin>,
+        io3: Peri<'d, impl Pin>,
+        config: Config,
+    ) -> (Self, [u8; 3], bool)
+    where
+        I: Binding<embassy_nrf::interrupt::typelevel::QSPI, InterruptHandler<peripherals::QSPI>>
+            + 'd,
+    {
+        let mut ext_qspi = Qspi::new(qspi, irq, sck, csn, io0, io1, io2, io3, config);
+        let _ = ext_qspi.blocking_custom_instruction(JEDEC_CMD_RELEASE_DPD, &[], &mut []);
+        cortex_m::asm::delay(3200); // >30 us tRES1 at 64 MHz
+        let mut jedec = [0u8; 3];
+        let _ = ext_qspi.blocking_custom_instruction(JEDEC_CMD_RDID, &[], &mut jedec);
+        let present = jedec != [0x00, 0x00, 0x00] && jedec != [0xFF, 0xFF, 0xFF];
+        (Self::new(ext_qspi), jedec, present)
     }
 
     /// Read from external QSPI NOR flash, waking QSPI only for this operation.

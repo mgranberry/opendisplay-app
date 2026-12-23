@@ -9,6 +9,104 @@ use od_proto::generated::wire_constants as wire;
 /// Sentinel pin number indicating an unused GPIO in OpenDisplay config TLVs.
 pub const PIN_UNUSED: u8 = 0xFF;
 
+/// Fixed-capacity `no_std` set of reserved GPIO pin numbers (`OD-192`), replacing
+/// ad-hoc board `reserved_pins` arrays so FlexTLV conflict-resolution order is
+/// identical across nRF52, ESP32, and future board crates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PinReservationSet<const N: usize> {
+    pins: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> Default for PinReservationSet<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const N: usize> PinReservationSet<N> {
+    /// Creates an empty reservation set.
+    pub const fn new() -> Self {
+        Self {
+            pins: [PIN_UNUSED; N],
+            len: 0,
+        }
+    }
+
+    /// Returns the number of reserved pins.
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Returns `true` when no pins are reserved.
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Returns the reserved pins as a contiguous slice.
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        &self.pins[..self.len]
+    }
+
+    /// Returns `true` if `pin` is already reserved.
+    #[inline]
+    pub const fn contains(&self, pin: u8) -> bool {
+        let mut i = 0usize;
+        while i < self.len {
+            if self.pins[i] == pin {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// Returns `true` if any pin in `pins` is already reserved.
+    #[inline]
+    pub const fn any_reserved(&self, pins: &[u8]) -> bool {
+        let mut i = 0usize;
+        while i < pins.len() {
+            if self.contains(pins[i]) {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// Reserves `pin` if not [`PIN_UNUSED`], not already present, and capacity remains.
+    /// Returns `true` if newly inserted.
+    pub fn reserve(&mut self, pin: u8) -> bool {
+        if pin == PIN_UNUSED || self.contains(pin) || self.len >= N {
+            return false;
+        }
+        self.pins[self.len] = pin;
+        self.len += 1;
+        true
+    }
+
+    /// Reserves every pin in `pins` (ignoring [`PIN_UNUSED`] and duplicates).
+    pub fn reserve_all(&mut self, pins: &[u8]) {
+        let mut i = 0usize;
+        while i < pins.len() {
+            let _ = self.reserve(pins[i]);
+            i += 1;
+        }
+    }
+
+    /// Reserves `pin` only if it is not currently reserved and returns `true` if claimed.
+    #[inline]
+    pub fn try_claim(&mut self, pin: u8) -> bool {
+        if pin == PIN_UNUSED || self.contains(pin) {
+            return false;
+        }
+        self.reserve(pin)
+    }
+}
+
 /// Maximum number of logical digital inputs in `BinaryInputs` (`0x25`).
 pub const MAX_DIGITAL_INPUTS: usize = 8;
 
@@ -1458,5 +1556,126 @@ mod tests {
         i2c.set_bus_speed_hz(100_000);
         let (b, l) = encode_packets_for_test(&[(DataBus::<()>::ID, i2c.as_bytes())]);
         assert_eq!(spi_speed_hz_from_blob(&b[..l], 20_000_000), 20_000_000);
+    }
+
+    #[test]
+    fn pin_reservation_set_deduplicates_bounds_and_ignores_unused() {
+        let mut set = PinReservationSet::<4>::new();
+        assert!(set.is_empty());
+        assert!(!set.reserve(PIN_UNUSED));
+        assert!(set.reserve(1));
+        assert!(!set.reserve(1));
+        assert!(set.try_claim(2));
+        assert!(!set.try_claim(2));
+        set.reserve_all(&[2, 3, PIN_UNUSED, 4, 5]);
+        assert_eq!(set.as_slice(), &[1, 2, 3, 4]);
+        assert_eq!(set.len(), 4);
+        assert!(set.contains(4));
+        assert!(!set.contains(5));
+        assert!(set.any_reserved(&[9, 3]));
+        assert!(!set.any_reserved(&[9, 10]));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    const CAPACITY: usize = 4;
+    const SENTINEL_UNUSED: u8 = 0xFF;
+
+    fn assert_valid_reservation_set(set: &PinReservationSet<CAPACITY>) {
+        assert!(set.len <= CAPACITY);
+        let mut i = 0usize;
+        while i < CAPACITY {
+            if i < set.len {
+                assert!(set.pins[i] != SENTINEL_UNUSED);
+                let mut j = i + 1;
+                while j < set.len {
+                    assert!(set.pins[i] != set.pins[j]);
+                    j += 1;
+                }
+            } else {
+                assert!(set.pins[i] == SENTINEL_UNUSED);
+            }
+            i += 1;
+        }
+    }
+
+    #[kani::proof]
+    fn proof_pin_reservation_set_uniqueness_bounds_and_sentinel() {
+        // Base case: new() produces a valid empty set.
+        let empty = PinReservationSet::<CAPACITY>::new();
+        assert!(empty.is_empty());
+        assert_valid_reservation_set(&empty);
+
+        // Symbolic inductive state satisfying the set invariant.
+        let len: usize = kani::any();
+        kani::assume(len <= CAPACITY);
+        let mut pins = [SENTINEL_UNUSED; CAPACITY];
+        let mut i = 0usize;
+        while i < CAPACITY {
+            if i < len {
+                let p: u8 = kani::any();
+                kani::assume(p != SENTINEL_UNUSED);
+                let mut j = 0usize;
+                while j < i {
+                    kani::assume(p != pins[j]);
+                    j += 1;
+                }
+                pins[i] = p;
+            }
+            i += 1;
+        }
+        let before = PinReservationSet::<CAPACITY> { pins, len };
+        assert_valid_reservation_set(&before);
+
+        let candidate: u8 = kani::any();
+        let use_try_claim: bool = kani::any();
+        let was_present = before.contains(candidate);
+
+        let mut after = before;
+        let inserted = if use_try_claim {
+            after.try_claim(candidate)
+        } else {
+            after.reserve(candidate)
+        };
+
+        assert_valid_reservation_set(&after);
+
+        let should_insert = candidate != SENTINEL_UNUSED && !was_present && len < CAPACITY;
+        assert!(inserted == should_insert);
+        assert!(!after.contains(SENTINEL_UNUSED));
+
+        if should_insert {
+            assert!(after.len() == len + 1);
+            assert!(after.contains(candidate));
+            assert!(after.any_reserved(&[SENTINEL_UNUSED, candidate]));
+            let mut k = 0usize;
+            while k < len {
+                assert!(after.pins[k] == before.pins[k]);
+                k += 1;
+            }
+            assert!(after.pins[len] == candidate);
+        } else {
+            assert!(after == before);
+        }
+
+        kani::cover!(
+            candidate == SENTINEL_UNUSED && !inserted,
+            "sentinel 0xFF pin is rejected"
+        );
+        kani::cover!(
+            candidate != SENTINEL_UNUSED && was_present && !inserted,
+            "duplicate pin is rejected"
+        );
+        kani::cover!(
+            len + 1 == CAPACITY && inserted,
+            "exact-capacity reservation succeeds"
+        );
+        kani::cover!(
+            len == CAPACITY && candidate != SENTINEL_UNUSED && !was_present && !inserted,
+            "overflow at full capacity leaves set unchanged"
+        );
     }
 }

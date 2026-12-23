@@ -253,20 +253,11 @@ async fn run_timed_boot_screen<S: DisplaySink>(
     display: DisplayConfiguration,
     info: &od_device::boot_screen::BootScreenInfo<'_>,
 ) {
-    if !TELEMETRY.is_safe_for_write() {
-        esp_println::println!(
-            "boot_screen skipped: low battery ({}mV, usb={})",
-            info.battery_mv,
-            info.usb_powered
-        );
-        return;
-    }
-    let temp_c = od_device::temp_c_from_half_c(TELEMETRY.snapshot().temperature_half_c);
-    TELEMETRY.set_epd_refresh_active(true);
-    let report =
-        od_device::boot_screen::render_timed_boot_screen(sink, display, info, temp_c, now_us).await;
-    TELEMETRY.set_epd_refresh_active(false);
-    esp_println::println!("{report}");
+    let outcome = od_device::boot_screen::run_guarded_timed_boot_screen(
+        sink, &TELEMETRY, display, info, now_us,
+    )
+    .await;
+    esp_println::println!("{outcome}");
 }
 
 #[cfg(feature = "wifi")]
@@ -498,6 +489,7 @@ pub async fn run(
     // Borrowed static inflater for compressed Flex drive modes/LUTs (`OD-179`).
     static FLEX_INFLATER: ConstStaticCell<BoundedZlibInflater> =
         ConstStaticCell::new(BoundedZlibInflater::new());
+    let (audit_sck, audit_mosi, audit_busy, audit_switched_rail) = power_gate.idle_audit_pins();
     let mut sink =
         FlexDisplaySink::with_power_gate(spi, dc, rst, busy, power_gate, stage, active_slice)
             .with_optional_secondary_spi(spi2)
@@ -508,6 +500,15 @@ pub async fn run(
         .for_boot_screen(sink.has_color_scheme(wire::ColorScheme::Gray4 as u8));
     run_timed_boot_screen(&mut sink, boot_display, &boot_info).await;
     sink.power_off_idle().await;
+    esp_println::println!(
+        "{}",
+        od_esp32::power::audit_idle_peripherals(
+            audit_sck,
+            audit_mosi,
+            audit_busy,
+            audit_switched_rail,
+        )
+    );
     let Some(device) = init_shared_device(app_cfg.display) else {
         esp_println::println!("ble: shared device init failed, rebooting");
         od_esp32::power::reboot();

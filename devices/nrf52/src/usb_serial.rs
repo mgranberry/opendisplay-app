@@ -224,6 +224,7 @@ fn dump_diag() {
         egu_ev2,
         egu_ev3,
     );
+    crate::usb_println!("diag: {}", od_nrf::power::audit_idle_peripherals());
 
     #[cfg(feature = "thread")]
     {

@@ -3,7 +3,6 @@
 //! (`P25Q16H`) and `BOOTLOADER_STATE` on internal NVMC (`od_nrf::storage::SharedFlash`).
 
 use crate::reset_log::{self, Phase};
-use embassy_nrf::qspi::Qspi;
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_sync::mutex::Mutex;
 use embassy_sync::once_lock::OnceLock;
@@ -72,11 +71,11 @@ pub fn new_sink_for_transport(state_flash: &SharedFlash, transport_tag: u8) -> N
     )
 }
 
-/// Register the onboard QSPI NOR flash as the `embassy-boot` DFU staging store
-/// and immediately place QSPI + `P25Q16H` into `<1 uA` dormant DPM state.
-/// Must be called once during boot before spawning [`erase_worker`] or starting OTA.
-pub fn init_qspi_dfu(qspi: Qspi<'static>) -> &'static SharedQspiDfu {
-    let shared = QSPI_DFU_CELL.init(Mutex::new(DormantQspi::new(qspi)));
+/// Register the already-dormant onboard QSPI NOR flash as the `embassy-boot`
+/// DFU staging store. Must be called once during boot before spawning
+/// [`erase_worker`] or starting OTA.
+pub fn init_qspi_dfu(qspi: DormantQspi<'static>) -> &'static SharedQspiDfu {
+    let shared = QSPI_DFU_CELL.init(Mutex::new(qspi));
     let _ = QSPI_DFU_REF.init(SingleCoreQspiRef(shared));
     shared
 }
