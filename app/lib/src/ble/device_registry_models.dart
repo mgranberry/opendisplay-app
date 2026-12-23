@@ -20,20 +20,17 @@ LanLinkClass? parseLanLinkClass(String? raw) {
 class LanEndpoint {
   final String host;
   final int port;
-  final bool supportsUdp;
   final LanLinkClass? linkClass;
 
   const LanEndpoint._(
     this.host,
     this.port, {
-    this.supportsUdp = false,
     this.linkClass,
   });
 
   static LanEndpoint? tryParse(
     String rawHost,
     int port, {
-    bool supportsUdp = false,
     LanLinkClass? linkClass,
   }) {
     final trimmed = rawHost.trim();
@@ -43,7 +40,6 @@ class LanEndpoint {
     return LanEndpoint._(
       trimmed,
       port,
-      supportsUdp: supportsUdp,
       linkClass: linkClass,
     );
   }
@@ -64,14 +60,13 @@ class LanEndpoint {
       other is LanEndpoint &&
           host == other.host &&
           port == other.port &&
-          supportsUdp == other.supportsUdp &&
           linkClass == other.linkClass;
 
   @override
-  int get hashCode => Object.hash(host, port, supportsUdp, linkClass);
+  int get hashCode => Object.hash(host, port, linkClass);
 
   @override
-  String toString() => supportsUdp ? '$host:$port (udp)' : '$host:$port';
+  String toString() => '$host:$port';
 }
 
 /// Live reachability snapshot for a target's BLE and LAN/Thread/Wi-Fi routes
@@ -297,7 +292,6 @@ class VerifiedRouteBinding {
     if (lanEndpoint != null) ...{
       'lanHost': lanEndpoint!.host,
       'lanPort': lanEndpoint!.port,
-      if (lanEndpoint!.supportsUdp) 'lanSupportsUdp': true,
       if (lanEndpoint!.linkClass != null)
         'lanLinkClass': lanEndpoint!.linkClass!.name,
     },
@@ -317,7 +311,6 @@ class VerifiedRouteBinding {
       endpoint = LanEndpoint.tryParse(
         host,
         port,
-        supportsUdp: raw['lanSupportsUdp'] == true,
         linkClass: parseLanLinkClass(raw['lanLinkClass'] as String?),
       );
     }

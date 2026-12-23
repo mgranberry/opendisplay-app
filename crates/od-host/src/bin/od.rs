@@ -25,10 +25,7 @@ use od_host::coordinator::types::{
     RouteSelection, TerminalOutcome, TimeoutPhase,
 };
 use od_host::coordinator::{Coordinator, CoordinatorEvent, WakePlan};
-use od_host::lan::{
-    discover_mdns_once, discover_mdns_udp_once, SystemAsyncClock, TcpTransport, UdpTransport,
-    LAN_MAX_PAYLOAD, UDP_THREAD_MAX_PAYLOAD,
-};
+use od_host::lan::{discover_mdns_once, SystemAsyncClock, TcpTransport, LAN_MAX_PAYLOAD};
 use od_host::report::{
     json_escape, ClockKind, TransportBackend, TransportMetrics, UploadAttemptReport,
     REPORT_SCHEMA_VERSION,
@@ -64,10 +61,10 @@ fn main() -> ExitCode {
         Some("--help") | Some("-h") | None => {
             eprintln!(
                 "usage:\n  \
-                 od scan [--transport scripted|ble|tcp|udp] [--timeout-ms <N>] [--adapter <ID>] [--jsonl]\n  \
-                 od info --device <ID> [--transport scripted|ble|tcp|udp] [--timeout-ms <N>] [--adapter <ID>] [--mtu <N>] [--encryption-key <HEX32>] [--jsonl]\n  \
+                 od scan [--transport scripted|ble|tcp] [--timeout-ms <N>] [--adapter <ID>] [--jsonl]\n  \
+                 od info --device <ID> [--transport scripted|ble|tcp] [--timeout-ms <N>] [--adapter <ID>] [--mtu <N>] [--encryption-key <HEX32>] [--jsonl]\n  \
                  od upload --device <ID> <FIXTURE|IMAGE_PATH|pattern:checker|pattern:stripes|pattern:bars|pattern:solid|pattern:orientation> \
-                  [--transport scripted|ble|tcp|udp] [--adapter <ID>] [--mtu <N>] [--encryption-key <HEX32>] \
+                  [--transport scripted|ble|tcp] [--adapter <ID>] [--mtu <N>] [--encryption-key <HEX32>] \
                   [--refresh-mode full|fast|partial] [--before <FIXTURE>] [--region x,y,w,h]... \
                   [--seed <FIXTURE>] [--establish-baseline] [--compression auto|prefer|none] \
                   [--dither <MODE>] [--palette <PATH|NAME>] [--fit cover|contain|stretch] [--refine] \
@@ -100,9 +97,8 @@ fn parse_transport(val: &str) -> Result<TransportBackend, String> {
         "scripted" => Ok(TransportBackend::Scripted),
         "ble" => Ok(TransportBackend::Ble),
         "tcp" => Ok(TransportBackend::Tcp),
-        "udp" => Ok(TransportBackend::Udp),
         other => Err(format!(
-            "unknown transport '{other}' (expected scripted, ble, tcp, or udp)"
+            "unknown transport '{other}' (expected scripted, ble, or tcp)"
         )),
     }
 }
@@ -238,44 +234,36 @@ fn run_scan(args: &[String]) -> u8 {
             }
             EXIT_OK
         }
-        TransportBackend::Tcp | TransportBackend::Udp => {
-            let is_udp = transport == TransportBackend::Udp;
-            let discover = if is_udp {
-                discover_mdns_udp_once(timeout_ms.unwrap_or(2_000))
-            } else {
-                discover_mdns_once(timeout_ms.unwrap_or(2_000))
-            };
-            match discover {
-                Ok(records) => {
-                    for rec in records {
-                        if jsonl {
-                            println!(
-                                "{{\"schema_version\":{},\"transport\":{},\"device_id\":{},\"host\":{},\"port\":{},\"tls\":{}}}",
-                                REPORT_SCHEMA_VERSION,
-                                json_escape(transport.as_str()),
-                                json_escape(&format!("{}:{}", rec.host, rec.port)),
-                                json_escape(&rec.host),
-                                rec.port,
-                                rec.tls
-                            );
-                        } else {
-                            println!(
-                                "{}:{}\t{}\ttls={}",
-                                rec.host, rec.port, rec.instance_name, rec.tls
-                            );
-                        }
-                    }
-                    EXIT_OK
-                }
-                Err(e) => {
-                    eprintln!("error: mdns scan failed: {e}");
+        TransportBackend::Tcp => match discover_mdns_once(timeout_ms.unwrap_or(2_000)) {
+            Ok(records) => {
+                for rec in records {
                     if jsonl {
-                        emit_cli_json_error("mdns_scan_failed", &e);
+                        println!(
+                            "{{\"schema_version\":{},\"transport\":{},\"device_id\":{},\"host\":{},\"port\":{},\"tls\":{}}}",
+                            REPORT_SCHEMA_VERSION,
+                            json_escape(transport.as_str()),
+                            json_escape(&format!("{}:{}", rec.host, rec.port)),
+                            json_escape(&rec.host),
+                            rec.port,
+                            rec.tls
+                        );
+                    } else {
+                        println!(
+                            "{}:{}\t{}\ttls={}",
+                            rec.host, rec.port, rec.instance_name, rec.tls
+                        );
                     }
-                    EXIT_RUNTIME
                 }
+                EXIT_OK
             }
-        }
+            Err(e) => {
+                eprintln!("error: mdns scan failed: {e}");
+                if jsonl {
+                    emit_cli_json_error("mdns_scan_failed", &e);
+                }
+                EXIT_RUNTIME
+            }
+        },
         TransportBackend::Ble => {
             run_scan_ble(timeout_ms.unwrap_or(10_000), adapter.as_deref(), jsonl)
         }
@@ -427,16 +415,10 @@ fn run_info(args: &[String]) -> u8 {
             }
             EXIT_OK
         }
-        TransportBackend::Tcp | TransportBackend::Udp => match parse_tcp_endpoint(&device_id) {
+        TransportBackend::Tcp => match parse_tcp_endpoint(&device_id) {
             Ok((host, port)) => {
-                let is_udp = transport == TransportBackend::Udp;
                 let ep = format!("{host}:{port}");
-                let default_mtu = if is_udp {
-                    UDP_THREAD_MAX_PAYLOAD
-                } else {
-                    LAN_MAX_PAYLOAD
-                };
-                let max_payload = mtu.unwrap_or(default_mtu).min(LAN_MAX_PAYLOAD);
+                let max_payload = mtu.unwrap_or(LAN_MAX_PAYLOAD).min(LAN_MAX_PAYLOAD);
                 let effective_payload = match effective_cli_payload(
                     max_payload,
                     cli_protection_overhead(encryption_key.as_ref()),
@@ -477,32 +459,18 @@ fn run_info(args: &[String]) -> u8 {
                     .expect("lan discovery");
                 let mut clock = SystemAsyncClock::new();
                 let mut auth = build_cli_authenticator(dev, &ep, encryption_key);
-                let probe_res = if is_udp {
-                    let raw_transport = UdpTransport::new(ep.clone(), clock.clone());
-                    let mut sec_transport =
-                        VaultAuthTransport::new(raw_transport, auth.auth_handle(), max_payload);
-                    block_on_single(probe_device(
-                        &mut coord,
-                        dev,
-                        &mut sec_transport,
-                        &mut clock,
-                        &mut auth,
-                        true,
-                    ))
-                } else {
-                    let raw_transport = TcpTransport::new(ep.clone(), clock.clone())
-                        .with_connect_timeout(std::time::Duration::from_millis(probe_ms));
-                    let mut sec_transport =
-                        VaultAuthTransport::new(raw_transport, auth.auth_handle(), max_payload);
-                    block_on_single(probe_device(
-                        &mut coord,
-                        dev,
-                        &mut sec_transport,
-                        &mut clock,
-                        &mut auth,
-                        true,
-                    ))
-                };
+                let raw_transport = TcpTransport::new(ep.clone(), clock.clone())
+                    .with_connect_timeout(std::time::Duration::from_millis(probe_ms));
+                let mut sec_transport =
+                    VaultAuthTransport::new(raw_transport, auth.auth_handle(), max_payload);
+                let probe_res = block_on_single(probe_device(
+                    &mut coord,
+                    dev,
+                    &mut sec_transport,
+                    &mut clock,
+                    &mut auth,
+                    true,
+                ));
                 match probe_res {
                     Ok(snap) => {
                         emit_snapshot_info(transport.as_str(), &ep, max_payload, &snap, jsonl);
@@ -1104,8 +1072,7 @@ fn run_upload(args: &[String]) -> u8 {
                 .await
             })
         }
-        TransportBackend::Tcp | TransportBackend::Udp => {
-            let is_udp = opts.transport == TransportBackend::Udp;
+        TransportBackend::Tcp => {
             let (host, port) = match parse_tcp_endpoint(&device_id) {
                 Ok(hp) => hp,
                 Err(msg) => {
@@ -1133,12 +1100,7 @@ fn run_upload(args: &[String]) -> u8 {
                     ClockKind::Hardware
                 };
             let ep = format!("{host}:{port}");
-            let default_mtu = if is_udp {
-                UDP_THREAD_MAX_PAYLOAD
-            } else {
-                LAN_MAX_PAYLOAD
-            };
-            let max_payload = opts.mtu.unwrap_or(default_mtu).min(LAN_MAX_PAYLOAD);
+            let max_payload = opts.mtu.unwrap_or(LAN_MAX_PAYLOAD).min(LAN_MAX_PAYLOAD);
             let effective_payload = match effective_cli_payload(
                 max_payload,
                 cli_protection_overhead(opts.encryption_key.as_ref()),
@@ -1183,80 +1145,6 @@ fn run_upload(args: &[String]) -> u8 {
                 .expect("lan discovery");
             let mut clock = SystemAsyncClock::new();
             let mut auth = build_cli_authenticator(dev, &ep, opts.encryption_key);
-            if is_udp {
-                let raw_transport = UdpTransport::new(ep, clock.clone());
-                let mut transport =
-                    VaultAuthTransport::new(raw_transport.clone(), auth.auth_handle(), max_payload);
-                let snap = match block_on_single(probe_device(
-                    &mut coord,
-                    dev,
-                    &mut transport,
-                    &mut clock,
-                    &mut auth,
-                    false,
-                )) {
-                    Ok(s) => s,
-                    Err(msg) => {
-                        eprintln!("error: {msg}");
-                        if opts.jsonl {
-                            let r = UploadAttemptReport::from_pre_error(
-                                "od-cli",
-                                TransportBackend::Udp,
-                                clock_kind,
-                                device_id,
-                                Some(fixture_name.to_string()),
-                                opts.refresh_mode,
-                                "probe_failed",
-                                msg,
-                            );
-                            emit_report(&r, true);
-                        }
-                        return EXIT_RUNTIME;
-                    }
-                };
-                let (frame, resolved_drive_mode, multipass) =
-                    match resolve_upload_frame(fixture_name, named_frame, &snap, &opts) {
-                        Ok(f) => f,
-                        Err(msg) => {
-                            eprintln!("error: {msg}");
-                            if opts.jsonl {
-                                let r = UploadAttemptReport::from_pre_error(
-                                    "od-cli",
-                                    TransportBackend::Udp,
-                                    clock_kind,
-                                    device_id,
-                                    Some(fixture_name.to_string()),
-                                    opts.refresh_mode,
-                                    "panel_unknown",
-                                    msg,
-                                );
-                                emit_report(&r, true);
-                            }
-                            return EXIT_RUNTIME;
-                        }
-                    };
-                let require_auth = auth.device_requires_auth(dev);
-                let (display, mut driver) =
-                    Display::new(dev, CallerId::new("od-cli"), coord, auth, transport, clock);
-                driver.set_require_auth(require_auth);
-                return block_on_pair(driver.run(), async {
-                    run_upload_session(
-                        &display,
-                        || raw_transport.metrics_snapshot(),
-                        || raw_transport.reset_attempt_metrics(),
-                        clock_kind,
-                        &opts,
-                        &device_id,
-                        fixture_name,
-                        &frame,
-                        before_frame.as_ref(),
-                        seed_frame.as_ref(),
-                        resolved_drive_mode,
-                        multipass.as_ref(),
-                    )
-                    .await
-                });
-            }
             let raw_transport = TcpTransport::new(ep, clock.clone())
                 .with_connect_timeout(std::time::Duration::from_millis(upload_timeout_ms));
             let mut transport =

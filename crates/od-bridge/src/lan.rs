@@ -17,10 +17,7 @@ use od_host::coordinator::types::{
     RouteCapabilities, RouteKind, RouteSelection, TerminalOutcome, TimeoutPhase,
 };
 use od_host::coordinator::Coordinator;
-use od_host::lan::{
-    discover_mdns_once, discover_mdns_udp_once, SystemAsyncClock, TcpTransport, UdpTransport,
-    LAN_MAX_PAYLOAD, UDP_THREAD_MAX_PAYLOAD,
-};
+use od_host::lan::{discover_mdns_once, SystemAsyncClock, TcpTransport, LAN_MAX_PAYLOAD};
 use od_host::update::{
     AsyncClock, AsyncTransport, Diff, Display, UpdateError, UpdateEventKind, UpdateKind,
     UpdateOptions,
@@ -75,7 +72,6 @@ pub struct LanDiscoveredTag {
     pub has_msd: bool,
     pub battery_mv: Option<u16>,
     pub temperature_c: Option<i8>,
-    pub supports_udp: bool,
     /// Optional `net=` DNS-SD/SRP TXT link class (`"wifi"` or `"thread"`, `OD-183`).
     pub link_class: Option<String>,
 }
@@ -106,30 +102,18 @@ pub struct LanUploadRequest {
     pub matte_px: Option<u16>,
     pub algorithm: String,
     pub refresh_mode: String,
-    pub use_udp: bool,
-}
-
-#[derive(Clone)]
-enum LanTransportInner {
-    Tcp(TcpTransport),
-    Udp(UdpTransport),
 }
 
 #[derive(Clone)]
 struct LanTransport {
-    inner: LanTransportInner,
+    inner: TcpTransport,
     connected_observed: Arc<AtomicBool>,
 }
 
 impl LanTransport {
-    fn new(endpoint: &str, clock: SystemAsyncClock, use_udp: bool) -> Self {
-        let inner = if use_udp {
-            LanTransportInner::Udp(UdpTransport::new(endpoint, clock))
-        } else {
-            LanTransportInner::Tcp(TcpTransport::new(endpoint, clock))
-        };
+    fn new(endpoint: &str, clock: SystemAsyncClock) -> Self {
         Self {
-            inner,
+            inner: TcpTransport::new(endpoint, clock),
             connected_observed: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -139,9 +123,7 @@ impl LanTransport {
     }
 
     fn cancel_pending_connect(&self) {
-        if let LanTransportInner::Tcp(t) = &self.inner {
-            t.cancel_pending_connect();
-        }
+        self.inner.cancel_pending_connect();
     }
 }
 
@@ -151,17 +133,11 @@ impl AsyncTransport for LanTransport {
         effects: Vec<od_host::coordinator::types::CoordinatorEffect>,
         now_ms: u64,
     ) {
-        match &mut self.inner {
-            LanTransportInner::Tcp(t) => t.dispatch(effects, now_ms).await,
-            LanTransportInner::Udp(u) => u.dispatch(effects, now_ms).await,
-        }
+        self.inner.dispatch(effects, now_ms).await;
     }
 
     async fn next_event(&mut self) -> Option<od_host::coordinator::types::CoordinatorEvent> {
-        let ev = match &mut self.inner {
-            LanTransportInner::Tcp(t) => t.next_event().await,
-            LanTransportInner::Udp(u) => u.next_event().await,
-        };
+        let ev = self.inner.next_event().await;
         if matches!(
             ev,
             Some(od_host::coordinator::types::CoordinatorEvent::Connected { .. })
@@ -177,10 +153,7 @@ impl AsyncTransport for LanTransport {
 /// for 48 KB incompressible noise) with smoother per-chunk progress updates.
 const THREAD_TCP_MAX_PAYLOAD: usize = 1024;
 
-fn effective_lan_max_payload(host: &str, use_udp: bool) -> usize {
-    if use_udp {
-        return UDP_THREAD_MAX_PAYLOAD;
-    }
+fn effective_lan_max_payload(host: &str) -> usize {
     let lower = host.trim().to_ascii_lowercase();
     let unbracketed = lower
         .strip_prefix('[')
@@ -205,17 +178,10 @@ pub fn lan_discover_tags(timeout_ms: u64) -> Result<Vec<LanDiscoveredTag>, Strin
     let clamped = timeout_ms.clamp(250, 10_000);
     let records =
         discover_mdns_once(clamped).map_err(|e| format!("LAN mDNS discovery failed: {e}"))?;
-    let udp_timeout = (clamped / 2).clamp(250, 1_500);
-    let udp_macs: std::collections::HashSet<[u8; 6]> = discover_mdns_udp_once(udp_timeout)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|rec| rec.mac)
-        .collect();
     Ok(records
         .into_iter()
         .map(|rec| {
             let mac_str = format_mac(rec.mac);
-            let supports_udp = rec.supports_udp || udp_macs.contains(&rec.mac);
             let (has_msd, battery_mv, temperature_c) = match rec.msd {
                 Some(msd) => {
                     let temp_c = (msd.temperature_half_c / 2)
@@ -235,7 +201,6 @@ pub fn lan_discover_tags(timeout_ms: u64) -> Result<Vec<LanDiscoveredTag>, Strin
                 has_msd,
                 battery_mv,
                 temperature_c,
-                supports_udp,
                 link_class: rec.link_class.map(|c| c.as_str().to_owned()),
             };
             crate::fleet::record_telemetry_from_lan_discovery(&tag);
@@ -315,7 +280,6 @@ async fn run_lan_probe_phase(
     port: u16,
     device_key: &str,
     panel_hint: Option<(u16, u16)>,
-    use_udp: bool,
     cancel_flag: &AtomicBool,
 ) -> Result<ConnectedLanSession, String> {
     let endpoint = format!("{host}:{port}");
@@ -331,7 +295,7 @@ async fn run_lan_probe_phase(
                     port,
                 },
                 route_caps: RouteCapabilities {
-                    max_payload: effective_lan_max_payload(host, use_udp),
+                    max_payload: effective_lan_max_payload(host),
                     supports_encryption: false,
                     ..RouteCapabilities::default()
                 },
@@ -371,8 +335,8 @@ async fn run_lan_probe_phase(
         )
         .map_err(|e| format!("ReadConfig submit failed: {e:?}"))?;
 
-    let raw_transport = LanTransport::new(&endpoint, clock.clone(), use_udp);
-    let max_payload = effective_lan_max_payload(host, use_udp);
+    let raw_transport = LanTransport::new(&endpoint, clock.clone());
+    let max_payload = effective_lan_max_payload(host);
     let mut transport = VaultAuthTransport::new(raw_transport, auth.auth_handle(), max_payload);
     let mut ident_done: Option<TerminalOutcome> = None;
     let mut cfg_done: Option<TerminalOutcome> = None;
@@ -459,7 +423,7 @@ pub fn lan_probe_tag(
 ) -> Result<ProbedDisplayConfig, String> {
     let _lease = check_or_acquire_route_lease(&device_key, job_id, "lan")?;
     let session = block_on_cancellable(
-        run_lan_probe_phase(&host, port, &device_key, None, false, &cancel_flag),
+        run_lan_probe_phase(&host, port, &device_key, None, &cancel_flag),
         &cancel_flag,
     )??;
     let LanProbeState::Probed {
@@ -476,7 +440,7 @@ pub fn lan_probe_tag(
         &snap,
         false,
     )?;
-    crate::fleet::record_telemetry_from_lan_probe(&device_key, &host, false, &snap);
+    crate::fleet::record_telemetry_from_lan_probe(&device_key, &host, &snap);
     Ok(probed)
 }
 
@@ -509,7 +473,7 @@ pub fn lan_run_upload_session(
                         port: req.port,
                     },
                     route_caps: RouteCapabilities {
-                        max_payload: effective_lan_max_payload(&req.host, req.use_udp),
+                        max_payload: effective_lan_max_payload(&req.host),
                         supports_encryption: false,
                         ..RouteCapabilities::default()
                     },
@@ -523,8 +487,8 @@ pub fn lan_run_upload_session(
             .map_err(|e| format!("LAN discovery failed: {e:?}"))?;
         let endpoint = format!("{}:{}", req.host, req.port);
         let auth = crate::cache::build_bridge_authenticator(dev, &req.device_key);
-        let max_payload = effective_lan_max_payload(&req.host, req.use_udp);
-        let raw_transport = LanTransport::new(&endpoint, clock.clone(), req.use_udp);
+        let max_payload = effective_lan_max_payload(&req.host);
+        let raw_transport = LanTransport::new(&endpoint, clock.clone());
         let transport = VaultAuthTransport::new(raw_transport, auth.auth_handle(), max_payload);
         let route_alias = RouteAlias::new(&req.device_key);
         let target_id = PhysicalTargetId::canonicalize(&route_alias);
@@ -557,7 +521,6 @@ pub fn lan_run_upload_session(
                 req.port,
                 &req.device_key,
                 panel_hint,
-                req.use_udp,
                 &cancel_flag,
             ),
             &cancel_flag,
@@ -598,12 +561,7 @@ pub fn lan_run_upload_session(
             snap,
             false,
         );
-        crate::fleet::record_telemetry_from_lan_probe(
-            &req.device_key,
-            &req.host,
-            req.use_udp,
-            snap,
-        );
+        crate::fleet::record_telemetry_from_lan_probe(&req.device_key, &req.host, snap);
     }
 
     let prep_input = UploadPreparationInput {
@@ -647,16 +605,9 @@ pub fn lan_run_upload_session(
         },
     )?;
 
-    // Resolve live LAN/UDP route budget strictly at send time (`OD-170`).
-    let route_kind = if req.use_udp {
-        RouteKindTag::LanUdp
-    } else {
-        RouteKindTag::LanTcp
-    };
-    let live_budget = RouteBudget::resolve(
-        route_kind,
-        effective_lan_max_payload(&req.host, req.use_udp),
-    )?;
+    // Resolve live LAN route budget strictly at send time (`OD-170`).
+    let live_budget =
+        RouteBudget::resolve(RouteKindTag::LanTcp, effective_lan_max_payload(&req.host))?;
     let send_req = SendRequest::bind_route(prepared.target_id().clone(), prepared, live_budget);
     let frame = send_req.prepared().frame();
     let scheme = frame.scheme;
@@ -1024,7 +975,7 @@ pub fn lan_claim_device_sec2(
     cancel_flag: Arc<AtomicBool>,
 ) -> Result<crate::fleet::FleetClaimActionResult, String> {
     let _lease = check_or_acquire_route_lease(&device_key, job_id, "lan")?;
-    let frag_max = effective_lan_max_payload(&host, false);
+    let frag_max = effective_lan_max_payload(&host);
     let mut link = TcpSec2FrameLink::new(host, port, Arc::clone(&cancel_flag));
     block_on_cancellable(
         crate::fleet::claim_device_sec2_over_link(
@@ -1099,7 +1050,6 @@ mod tests {
                 matte_px: None,
                 algorithm: "burkes".to_owned(),
                 refresh_mode: "full".to_owned(),
-                use_udp: false,
             },
             cancel,
         )
@@ -1434,7 +1384,6 @@ mod tests {
                 matte_px: None,
                 algorithm: "burkes".to_owned(),
                 refresh_mode: "full".to_owned(),
-                use_udp: false,
             },
             Arc::new(AtomicBool::new(false)),
         )
@@ -1491,7 +1440,6 @@ mod tests {
                 matte_px: None,
                 algorithm: "burkes".to_owned(),
                 refresh_mode: "full".to_owned(),
-                use_udp: false,
             },
             Arc::new(AtomicBool::new(false)),
         )
@@ -1553,7 +1501,6 @@ mod tests {
                 matte_px: None,
                 algorithm: "burkes".to_owned(),
                 refresh_mode: "full".to_owned(),
-                use_udp: false,
             },
             cancel,
         )

@@ -1335,7 +1335,6 @@ class TransportRunner {
             mattePx: mattePx,
             algorithm: algorithm,
             refreshMode: refreshMode,
-            useUdp: binding.lanEndpoint!.supportsUdp,
           ),
           suppressPreTransferErrorProgress: allowFallback,
         );

@@ -379,7 +379,6 @@ fn od185_telemetry_uses_probed_capacity_estimator_and_lan_discovery_feeds_teleme
         has_msd: true,
         battery_mv: Some(3000),
         temperature_c: Some(21),
-        supports_udp: true,
         link_class: Some("thread".to_owned()),
     };
     record_telemetry_from_lan_discovery(&tag);

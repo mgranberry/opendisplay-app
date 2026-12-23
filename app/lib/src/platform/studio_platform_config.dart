@@ -53,7 +53,6 @@ enum PlaylistTransportKind {
   ble,
   webBluetooth,
   threadTcp,
-  threadUdp,
   serialUsb,
 }
 
@@ -225,12 +224,6 @@ class StudioPlatformConfig {
         limitationReason: 'Raw TCP sockets are unavailable in browser sandboxes.',
       ),
       PlatformTransportCapability(
-        kind: PlaylistTransportKind.threadUdp,
-        label: 'Thread UDP',
-        support: TransportSupportState.unsupported,
-        limitationReason: 'Raw UDP sockets are unavailable in browser sandboxes.',
-      ),
-      PlatformTransportCapability(
         kind: PlaylistTransportKind.serialUsb,
         label: 'USB Serial',
         support: TransportSupportState.unsupported,
@@ -248,13 +241,6 @@ class StudioPlatformConfig {
       PlatformTransportCapability(
         kind: PlaylistTransportKind.threadTcp,
         label: 'Thread TCP',
-        support: TransportSupportState.foregroundOnly,
-        limitationReason:
-            'Local network sockets suspend when iOS backgrounds the app.',
-      ),
-      PlatformTransportCapability(
-        kind: PlaylistTransportKind.threadUdp,
-        label: 'Thread UDP',
         support: TransportSupportState.foregroundOnly,
         limitationReason:
             'Local network sockets suspend when iOS backgrounds the app.',
@@ -284,11 +270,6 @@ class StudioPlatformConfig {
         support: TransportSupportState.supported,
       ),
       PlatformTransportCapability(
-        kind: PlaylistTransportKind.threadUdp,
-        label: 'Thread UDP',
-        support: TransportSupportState.supported,
-      ),
-      PlatformTransportCapability(
         kind: PlaylistTransportKind.serialUsb,
         label: 'USB Serial',
         support: TransportSupportState.supported,
@@ -311,11 +292,6 @@ class StudioPlatformConfig {
       PlatformTransportCapability(
         kind: PlaylistTransportKind.threadTcp,
         label: 'Thread TCP',
-        support: TransportSupportState.supported,
-      ),
-      PlatformTransportCapability(
-        kind: PlaylistTransportKind.threadUdp,
-        label: 'Thread UDP',
         support: TransportSupportState.supported,
       ),
       PlatformTransportCapability(

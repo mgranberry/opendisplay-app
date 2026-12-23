@@ -183,7 +183,7 @@ impl DiscoveryPublisherState {
     }
 
     /// Records a transport endpoint or advertised-service change (e.g., new DHCPv4
-    /// address or newly bound `_opendisplay._udp` socket, `R5`): supersedes any
+    /// or Thread IPv6 address, `R5`): supersedes any
     /// in-flight attempt, marks dirty, and makes republication immediately due when
     /// bound without bypassing unbound sleep (`R7`).
     pub fn on_endpoint_changed(&mut self) {
@@ -400,14 +400,14 @@ mod tests {
         assert_eq!(mdns.next_deadline_ms(), Some(0));
 
         // 2. Thread SRP trace: boot seed ok -> no-address sleep -> first IPv6 (no extra wake)
-        //    -> UDP bound immediate -> telemetry throttle -> failure 30s floor -> IPv6 lost/regained.
+        //    -> endpoint change immediate -> telemetry throttle -> failure 30s floor -> IPv6 lost/regained.
         let mut srp = DiscoveryPublisherState::new(DiscoveryPolicy::thread_srp_default());
         srp.seed_initial_result(true, 500);
         assert_eq!(srp.next_deadline_ms(), None); // no-address sleep (T4)
         srp.on_bind_state(true);
         assert_eq!(srp.next_deadline_ms(), Some(480_500)); // zero extra wake on first IPv6
 
-        // UDP socket bound triggers immediate SRP republish (R5).
+        // Endpoint/service change triggers immediate SRP republish (R5).
         srp.on_endpoint_changed();
         assert_eq!(srp.next_deadline_ms(), Some(0));
         let t = srp.begin_publish().unwrap();

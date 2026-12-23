@@ -282,16 +282,12 @@ pub(crate) fn record_telemetry_from_adv(tag: &DiscoveredDisplay) {
     );
 }
 
-fn classify_lan_route_kind(
-    link_class: Option<&str>,
-    host: &str,
-    supports_or_uses_udp: bool,
-) -> &'static str {
+fn classify_lan_route_kind(link_class: Option<&str>, host: &str) -> &'static str {
     let parsed = link_class.and_then(od_host::lan::discovery::LanLinkClass::parse);
     if let Some(cls) = parsed {
         return cls.as_str();
     }
-    if supports_or_uses_udp || od_host::route_policy::is_thread_link(host, None) {
+    if od_host::route_policy::is_thread_link(host, None) {
         return "thread";
     }
     let lower_host = host.trim().to_ascii_lowercase();
@@ -304,8 +300,7 @@ fn classify_lan_route_kind(
 
 /// Records battery and route telemetry from a LAN/Thread mDNS discovery record (`OD-50`).
 pub(crate) fn record_telemetry_from_lan_discovery(tag: &LanDiscoveredTag) {
-    let route_kind =
-        classify_lan_route_kind(tag.link_class.as_deref(), &tag.host, tag.supports_udp);
+    let route_kind = classify_lan_route_kind(tag.link_class.as_deref(), &tag.host);
     let estimator = resolve_device_capacity_estimator(&tag.device_key);
     let _ = fleet_record_telemetry(
         tag.device_key.clone(),
@@ -319,13 +314,8 @@ pub(crate) fn record_telemetry_from_lan_discovery(tag: &LanDiscoveredTag) {
 }
 
 /// Records battery and route telemetry from a completed LAN/Thread probe (`OD-50` / `OD-185`).
-pub(crate) fn record_telemetry_from_lan_probe(
-    device_key: &str,
-    host: &str,
-    use_udp: bool,
-    snap: &DeviceSnapshot,
-) {
-    let route_kind = classify_lan_route_kind(None, host, use_udp);
+pub(crate) fn record_telemetry_from_lan_probe(device_key: &str, host: &str, snap: &DeviceSnapshot) {
+    let route_kind = classify_lan_route_kind(None, host);
     let estimator = snap
         .config_metadata
         .as_ref()

@@ -1,5 +1,5 @@
 //! Focused integration tests for `OD-29` (`A1`/`A2`) authentication dispatch
-//! across TCP (`serve_tcp_connection`) and UDP (`UdpSession`).
+//! over TCP (`serve_tcp_connection`).
 
 use core::convert::Infallible;
 
@@ -9,7 +9,7 @@ use od_device::storage::ConfigWriteReassembler;
 use od_device::{DisplayConfiguration, DisplaySink, SharedDevice};
 use od_device_net::cadence::{RadioCadence, RadioCadenceConfig};
 use od_device_net::framing::{encode_framed, LAN_HEADER_LEN};
-use od_device_net::session::{serve_tcp_connection, UdpSession, UdpStep, DEFAULT_TCP_PIPE_LIMITS};
+use od_device_net::session::serve_tcp_connection;
 use od_proto::config::FlexBuilder;
 use od_proto::generated::tlv_schema::SecurityConfig;
 use od_proto::generated::wire_constants::{self as wire, CommandOpcode};
@@ -136,95 +136,6 @@ fn test_display() -> DisplayConfiguration {
         color_scheme: 0,
         supports_partial: false,
     }
-}
-
-#[test]
-fn udp_auth_session_owns_peer_across_challenge_and_isolates_rival() {
-    let key = [0x33u8; 16];
-    let mut blob = [0u8; 256];
-    let config = locked_config_blob(&key, 60, &mut blob);
-    let display = test_display();
-    let mut device = SharedDevice::<64>::new(display).unwrap();
-    let mut sink = NoopDisplaySink;
-    let mut control = LockedControl {
-        display,
-        config,
-        rng_seed: 0x10,
-    };
-    let mut ota_sink = NoopOtaSink;
-    let mut cfg_writer = ConfigWriteReassembler::new();
-    let mut cadence = RadioCadence::new(RadioCadenceConfig::default());
-    let mut chunk_buf = [0u8; 64];
-    let mut scratch = [0u8; 256];
-    let mut session = UdpSession::<u16>::new(10_000, DEFAULT_TCP_PIPE_LIMITS);
-
-    // Peer 1 sends Step 1 CMD_AUTHENTICATE: session MUST stay Active (A2).
-    let mut replies = Vec::new();
-    let step = futures::executor::block_on(session.handle_datagram::<64, _, _, _, (), _>(
-        1,
-        &[0x00, wire::CMD_AUTHENTICATE as u8],
-        1_000,
-        &mut device,
-        &mut sink,
-        &mut control,
-        &mut ota_sink,
-        &mut cfg_writer,
-        &mut cadence,
-        &mut chunk_buf,
-        &mut scratch,
-        || 1_000,
-        async |r| {
-            replies.push(r.to_vec());
-            Ok(())
-        },
-    ));
-    assert_eq!(step, UdpStep::Active);
-    assert_eq!(replies.len(), 1);
-    let decoded = ResponseDecoder::decode(
-        CommandOpcode(wire::CMD_AUTHENTICATE as u16),
-        SessionPhase::AuthChallenge,
-        &replies[0],
-    )
-    .unwrap();
-    assert!(matches!(decoded, Response::AuthChallenge { .. }));
-
-    // Competing peer 2 is blocked while peer 1's challenge is live.
-    let mut rival_replies = Vec::new();
-    let rival_step = futures::executor::block_on(session.handle_datagram::<64, _, _, _, (), _>(
-        2,
-        &[0x00, wire::CMD_AUTHENTICATE as u8],
-        1_500,
-        &mut device,
-        &mut sink,
-        &mut control,
-        &mut ota_sink,
-        &mut cfg_writer,
-        &mut cadence,
-        &mut chunk_buf,
-        &mut scratch,
-        || 1_500,
-        async |r| {
-            rival_replies.push(r.to_vec());
-            Ok(())
-        },
-    ));
-    assert_eq!(rival_step, UdpStep::Busy);
-    assert_eq!(
-        rival_replies,
-        vec![vec![wire::RESP_NACK as u8, wire::CMD_AUTHENTICATE as u8]]
-    );
-
-    // After explicit expiry, peer 2 can start a clean session and never sees peer 1's state.
-    let expired = futures::executor::block_on(session.poll_expire(
-        12_000,
-        &mut device,
-        &mut sink,
-        &mut control,
-        &mut ota_sink,
-        &mut cfg_writer,
-    ));
-    assert!(expired);
-    assert!(!session.is_busy());
 }
 
 #[test]

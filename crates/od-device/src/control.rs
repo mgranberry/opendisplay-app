@@ -387,7 +387,6 @@ pub enum TransferTransport {
     #[default]
     Ble,
     Tcp,
-    Udp,
 }
 
 impl TransferTransport {
@@ -395,13 +394,12 @@ impl TransferTransport {
         match self {
             Self::Ble => "ble",
             Self::Tcp => "tcp",
-            Self::Udp => "udp",
         }
     }
 }
 
-/// Zero-allocation, RAM-only per-upload timing accumulators shared across BLE,
-/// Thread/Wi-Fi TCP, and UDP transports.
+/// Zero-allocation, RAM-only per-upload timing accumulators shared across BLE
+/// and Thread/Wi-Fi TCP transports.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TransferTimings {
     pub transport: TransferTransport,

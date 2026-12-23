@@ -58,9 +58,9 @@ const MAX_CONNECTIONS: usize = 1;
 const MAX_BONDS: usize = 2;
 pub(crate) const CHARACTERISTIC_CAPACITY: usize = 244;
 
-/// Private OD-139 read, pinned in devices/xteink-x4/SLEEP-TRIAL.md.
+/// Private OD-139 read, pinned in `specs/rodie_extensions.yaml` and `devices/xteink-x4/SLEEP-TRIAL.md`.
 #[cfg(feature = "sleep-trace")]
-pub const CMD_SLEEP_TRACE: u8 = 0xA4;
+pub use od_proto::generated::rodie_extensions::CMD_SLEEP_TRACE;
 pub(crate) const OPENDISPLAY_BLE_SERVICE_UUID_16: u16 = 0x2446;
 #[cfg(test)]
 const MAX_PROBE_REPLY_LEN: usize = 128;

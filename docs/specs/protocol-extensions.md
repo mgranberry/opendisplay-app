@@ -1,10 +1,10 @@
 # Rodie OpenDisplay Protocol Extensions Registry
 
-Single source of truth for **rodie-originated wire extensions** and **versioned on-device flash formats** built on top of the upstream OpenDisplay protocol (`0x0001..=0x008F`).
+Single source of truth for **rodie-originated wire extensions** (declared in [`specs/rodie_extensions.yaml`](../../specs/rodie_extensions.yaml) and codegenned into [`crates/od-proto/src/generated/rodie_extensions.rs`](../../crates/od-proto/src/generated/rodie_extensions.rs) via `cargo xtask sync-spec`) and **versioned on-device flash formats** built on top of the upstream OpenDisplay protocol (`0x0001..=0x008F`).
 
-Upstream protocol bugs, ambiguities, and cross-implementation inconsistencies are tracked separately in `OpenDisplay Protocol Issues.md` (Obsidian vault). This document tracks only **intentional extensions created in this repository**.
+Upstream protocol bugs, ambiguities, and cross-implementation inconsistencies are tracked separately in `OpenDisplay Protocol Issues.md` (Obsidian vault). This document tracks only **intentional, user-approved extensions created in this repository**.
 
-> **Opcode space allocation**: Upstream `opendisplay_protocol.h` (v2.9) occupies `0x000F`, `0x0040..=0x0057`, and `0x0070..=0x0085`, and does not define a formal private/vendor opcode block (`0x00FE`/`0x00FF` are response/status prefixes). Rodie allocates custom opcodes in **`0x00A0..=0x00AF`** (currently `0x00A0..=0x00A5`), well clear of upstream's `0x008F` ceiling and response sentinels.
+> **Opcode space allocation**: Upstream `opendisplay_protocol.h` (v2.9) occupies `0x000F`, `0x0040..=0x0057`, and `0x0070..=0x0085`, and does not define a formal private/vendor opcode block (`0x00FE`/`0x00FF` are response/status prefixes). Rodie allocates approved custom opcodes in **`0x00A0..=0x00AF`** (currently `0x00A0..=0x00A4`), well clear of upstream's `0x008F` ceiling and response sentinels. Disjointness from upstream is enforced by `cargo xtask sync-spec --check`, and handwritten `const CMD_*` / `const *_TLV_ID` definitions outside `crates/od-proto/src/generated/` are rejected by `tools/deicide` (`OD-EXT-WIRE`).
 
 ---
 
@@ -12,22 +12,21 @@ Upstream protocol bugs, ambiguities, and cross-implementation inconsistencies ar
 
 | Extension | Opcode / Wire Surface | Scope | Feature / Capability Gate | Authoritative Source | Upstream Status |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| Unified Compressed OTA | `0x00A0..=0x00A3` | BLE `0x2446`, LAN TCP, Thread TCP/UDP | Feature `ota-rodie` (ON by default) across `od-ota`/`od-device`/`od-device-ble`/boards; board provides `OtaSink` | [od-ota/src/wire.rs](../../crates/od-ota/src/wire.rs) | Rodie extension (reserved outside `0x0001..=0x008F`) |
+| Unified Compressed OTA | `0x00A0..=0x00A3` | BLE `0x2446`, LAN TCP, Thread TCP | Feature `ota-rodie` (ON by default) across `od-ota`/`od-device`/`od-device-ble`/boards; board provides `OtaSink` | [rodie_extensions.yaml](../../specs/rodie_extensions.yaml), [od-ota/src/wire.rs](../../crates/od-ota/src/wire.rs) | Rodie extension (reserved outside `0x0001..=0x008F`) |
 | MCUmgr SMP OTA (Upstream Interop) | BLE GATT `8D53DC1D-1DB7-4CD3-868B-8A527460AA84` / `DA2E7828-FBCE-4E01-AE9E-261174997C48` | BLE (SMP v1/v2, `MGMT_GROUP_ID_IMAGE=1`, `MGMT_GROUP_ID_OS=0`) | Feature `ota-smp` (OFF by default); coexists with `ota-rodie` behind shared `OtaSlotLease` | [od-ota/src/smp.rs](../../crates/od-ota/src/smp.rs), [od-device/src/smp_ota.rs](../../crates/od-device/src/smp_ota.rs) | Standard MCUmgr SMP (upstream `py-opendisplay` compatible) |
-| BLE Sleep-Trace Diagnostics | `0x00A4` (`CMD_SLEEP_TRACE`) | BLE `0x2446` (encrypted + bonded only) | `od-device-ble` feature `sleep-trace` (implies `bonding`) | [od-device-ble/src/lib.rs](../../crates/od-device-ble/src/lib.rs#L58) | Diagnostic-only, opt-in |
-| Thread UDPv6 Unframed Transport | `_opendisplay._udp` port `2446` | Thread IPv6 (6LoWPAN) | `devices/nrf52` `thread` feature; host `UdpTransport` | [od-device-net/src/session.rs](../../crates/od-device-net/src/session.rs), [od-host/src/lan/udp.rs](../../crates/od-host/src/lan/udp.rs) | Rodie extension (supplements SECTION 9 TCP) |
-| Thread Unicast UDP Telemetry Push | `0x00A5` (`CMD_TELEMETRY_PUSH`) | Thread UDPv6 port `2446` | `ENABLE_UDP_TELEMETRY` flag in FlexTLV `0xF0` | [od-device-net/src/telemetry_push.rs](../../crates/od-device-net/src/telemetry_push.rs), [od-host/src/lan/udp.rs](../../crates/od-host/src/lan/udp.rs) | Rodie extension (reliable button/telemetry push) |
-| IP Pipe Frame Ceiling | `PIPE_MAX_FRAME_IP = 600` (`0x0080`/`0x0081`) | LAN TCP, Thread TCP/UDP | Negotiated via `CMD_PIPE_WRITE_START` `client_max_frame` | [od-proto/src/pipe.rs](../../crates/od-proto/src/pipe.rs#L13) | Backward-compatible negotiation (`<= 244 B` on BLE) |
+| BLE Sleep-Trace Diagnostics | `0x00A4` (`CMD_SLEEP_TRACE`) | BLE `0x2446` (encrypted + bonded only) | `od-device-ble` feature `sleep-trace` (implies `bonding`) | [rodie_extensions.yaml](../../specs/rodie_extensions.yaml), [od-device-ble/src/lib.rs](../../crates/od-device-ble/src/lib.rs#L63) | Diagnostic-only, opt-in |
+| Thread Dataset FlexTLV | FlexTLV `0xF0` (`THREAD_DATASET_TLV_ID`) | On-device FlexTLV config blob | `devices/nrf52` `thread` feature | [rodie_extensions.yaml](../../specs/rodie_extensions.yaml), [od-device-net/src/thread_config.rs](../../crates/od-device-net/src/thread_config.rs) | Private-use TLV range (`0xF0..=0xFE`) |
+| IP Pipe Frame Ceiling | `PIPE_MAX_FRAME_IP = 600` (`0x0080`/`0x0081`) | LAN TCP, Thread TCP | Negotiated via `CMD_PIPE_WRITE_START` `client_max_frame` | [rodie_extensions.yaml](../../specs/rodie_extensions.yaml), [od-proto/src/pipe.rs](../../crates/od-proto/src/pipe.rs#L13) | Backward-compatible negotiation (`<= 244 B` on BLE) |
 | Drive-Mode (`0x0085`) Pipelined & Partial Semantics | `0x0085` + `DRIVE_WRITE_FLAG_PIPELINED`/`RECT`/`ETAG` | BLE, LAN TCP, Thread | Advertised via FlexTLV drive modes; Direct fallback on `OD_ERR_DRIVE_UNSUPPORTED` | [od-proto/src/image_upload.rs](../../crates/od-proto/src/image_upload.rs), [od-device/src/lib.rs](../../crates/od-device/src/lib.rs#L931-L1035) | Extends upstream FW 3.x `0x0085` |
 | Full-Frame Partial Policy | `PartialUpdateSupport::FullFrame (2)` on `0x0076`/`0x0080`/`0x0085` | BLE, LAN TCP, Thread | Declared in `DisplayConfig.partial_update_support` | [od-proto/src/upload_policy.rs](../../crates/od-proto/src/upload_policy.rs), [od-device/src/lib.rs](../../crates/od-device/src/lib.rs#L153-L162) | Clarifies upstream `FullFrame` enum value |
-| DNS-SD/SRP `net=` Link-Class TXT Key | Optional TXT key `net=wifi` / `net=thread` on `_opendisplay._tcp` / `_opendisplay._udp` | Wi-Fi mDNS & Thread 1.3 SRP | Optional TXT key (RFC 6763 unknown-key ignore) | [od-device-net/src/discovery.rs](../../crates/od-device-net/src/discovery.rs), [od-host/src/lan/discovery.rs](../../crates/od-host/src/lan/discovery.rs) | Backward-compatible RFC 6763 extension (ignored by upstream/HA) |
+| DNS-SD/SRP `net=` Link-Class TXT Key | Optional TXT key `net=wifi` / `net=thread` on `_opendisplay._tcp` | Wi-Fi mDNS & Thread 1.3 SRP | Optional TXT key (RFC 6763 unknown-key ignore) | [rodie_extensions.yaml](../../specs/rodie_extensions.yaml), [od-device-net/src/discovery.rs](../../crates/od-device-net/src/discovery.rs), [od-host/src/lan/discovery.rs](../../crates/od-host/src/lan/discovery.rs) | Backward-compatible RFC 6763 extension (ignored by upstream/HA) |
 | On-Device Flash Formats | `ODCF` / `ODB1` / `ODBN` / `ODB2` / `OTST` | Internal NVMC / QSPI NOR (non-wire) | Board storage drivers | [od-device/src/storage.rs](../../crates/od-device/src/storage.rs), [od-device-ble/src/bond.rs](../../crates/od-device-ble/src/bond.rs), [xiao-nrf52/src/ota.rs](../../devices/xiao-nrf52/src/ota.rs) | Local firmware storage |
 
 ---
 
 ## 1. Unified Compressed OTA (`0x00A0..=0x00A3`)
 
-- **Purpose**: Transport-agnostic, pipelined, SACK-recovered, SHA-256-verified firmware OTA over BLE (`0x2446`), LAN TCP, and Thread TCP/UDP, supporting 512 B-window RFC 1950 zlib compression (`CINFO <= 1`, identical to display image compression).
+- **Purpose**: Transport-agnostic, pipelined, SACK-recovered, SHA-256-verified firmware OTA over BLE (`0x2446`), LAN TCP, and Thread TCP, supporting 512 B-window RFC 1950 zlib compression (`CINFO <= 1`, identical to display image compression).
 - **Source**: [crates/od-ota/src/wire.rs](../../crates/od-ota/src/wire.rs), [crates/od-ota/src/receiver.rs](../../crates/od-ota/src/receiver.rs), [crates/od-host/src/bin/od/ota.rs](../../crates/od-host/src/bin/od/ota.rs).
 - **Wire Version**: `OTA_WIRE_VERSION = 1`.
 - **Commands (Host → Device, 2-byte big-endian opcode + little-endian fields)**:
@@ -60,30 +59,23 @@ Upstream protocol bugs, ambiguities, and cross-implementation inconsistencies ar
 
 ---
 
-## 3. Thread UDPv6 Transport & DNS-SD/SRP Discovery (`OD-137`)
+## 3. Thread TCPv6 Transport & DNS-SD/SRP Discovery (`OD-137`)
 
-- **Purpose**: Low-overhead OpenDisplay transport over IEEE 802.15.4 / Thread 1.3 Sleepy End Devices (SEDs) where TCP handshake/ACK round-trips inflate 6LoWPAN latency.
-- **Source**: [crates/od-device-net/src/udp.rs](../../crates/od-device-net/src/udp.rs), [crates/od-device-net/src/discovery.rs](../../crates/od-device-net/src/discovery.rs), [crates/od-host/src/lan/udp.rs](../../crates/od-host/src/lan/udp.rs), [crates/od-host/src/lan/discovery.rs](../../crates/od-host/src/lan/discovery.rs).
+- **Purpose**: Standard OpenDisplay SECTION 9 TCP transport over IEEE 802.15.4 / Thread 1.3 Sleepy End Devices (SEDs) and Wi-Fi LAN, with DNS-SD/SRP service discovery and private FlexTLV `0xF0` Thread dataset persistence.
+- **Source**: [crates/od-device-net/src/session.rs](../../crates/od-device-net/src/session.rs), [crates/od-device-net/src/discovery.rs](../../crates/od-device-net/src/discovery.rs), [crates/od-device-net/src/thread_config.rs](../../crates/od-device-net/src/thread_config.rs), [crates/od-host/src/lan/discovery.rs](../../crates/od-host/src/lan/discovery.rs).
 - **Framing**:
   - **TCP (`_opendisplay._tcp`, port `2446`)**: Standard SECTION 9 `u16 LE` length-prefixed frames (`OD_LAN_MAX_PAYLOAD = 4094 B`, `OD_LAN_MAX_FRAME = 4096 B`).
-  - **UDP (`_opendisplay._udp`, port `2446`)**: **Raw unprefixed** OpenDisplay frames (one protocol frame per UDP datagram; no `u16` length prefix).
-  - **Payload Cap**: Host caps Thread UDP datagrams to `UDP_THREAD_MAX_PAYLOAD = 244 B` (`wire::PIPE_MAX_FRAME`) with `10 ms` inter-datagram pacing (`UDP_THREAD_PACE_DELAY`) to avoid 6LoWPAN multi-fragment reassembly loss; `PipeReceiver` supports up to `PIPE_MAX_FRAME_IP = 600 B` when negotiated.
-  - **Session Arbitration**: Single active UDP peer at a time; competing TCP accepts are rejected while `UdpSession::is_busy()`, and idle UDP sessions expire after `UDP_PEER_TIMEOUT_MS`.
-- **Unicast Button & Telemetry Push (`0x00A5`)**:
-  - **Subscribe / Unsubscribe** (`Host <-> Device`, 3 bytes): `[0x00, 0xA5, action]` (`1 = subscribe`, `0 = unsubscribe`; device echoes 3-byte ACK).
-  - **Event Push** (`Device -> Subscriber`, 26 bytes): `[0x00, 0xA5, version=1, seq: u16 LE, reason: u8, mac: 6 B, msd: 14 B]` where `reason` bits are `0x01=BUTTON_EDGE`, `0x02=BATTERY_THRESHOLD`, `0x04=TEMP_THRESHOLD`, `0x08=PERIODIC`, and `msd` is the canonical 14-byte MSD telemetry payload.
-  - **Event ACK** (`Subscriber -> Device`, 4 bytes): `[0x00, 0xA5, seq: u16 LE]`. Device retries with exponential backoff up to `max_attempts = 3` and clears its timer on matching ACK or exhaustion to preserve SED deep sleep.
 - **DNS-SD / Thread SRP TXT Keys**:
   - Canonical hostname `od-<last6hex>.local`, instance `OD-<LAST6HEX>`, port `2446`.
   - TXT keys: `mac`, `tls`, `fw`, `pv`, `cm`, `msd` (14-byte hex MSD payload), `id`, `w`, `h`, `cs`, `pipe`, `batt`, and optional `net` (`wifi` or `thread`, `OD-183`).
-  - **`net=` Link-Class Hint (`OD-183`)**: Optional key advertising the physical IP link class (`net=wifi` for Wi-Fi LAN, `net=thread` for 802.15.4 / Thread 6LoWPAN). Clients that recognize `net=` use it to rank reachable routes (`Wi-Fi LAN` > strong-RSSI `BLE` > `Thread LAN` > weak-RSSI `BLE`), falling back to IPv6 ULA (`fd00::/8`) / link-local (`fe80::/10`) heuristics only when `net=` is absent on older firmware. Per RFC 6763 Sections 6.4–6.5, unknown TXT keys and unrecognized `net=` values are silently ignored by upstream `py-opendisplay`, Home Assistant (`ha-opendisplay`), and older clients.
+  - **`net=` Link-Class Hint (`OD-183`)**: Optional key advertising the physical IP link class (`net=wifi` for Wi-Fi LAN, `net=thread` for 802.15.4 / Thread 6LoWPAN). Clients that recognize `net=` use it to rank reachable routes (`Wi-Fi LAN` > strong/unmeasured `BLE` > `Thread LAN` > weak `BLE`), falling back to IPv6 ULA (`fd00::/8`) / link-local (`fe80::/10`) heuristics only when `net=` is absent on older firmware. Per RFC 6763 Sections 6.4–6.5, unknown TXT keys and unrecognized `net=` values are silently ignored by upstream `py-opendisplay`, Home Assistant (`ha-opendisplay`), and older clients.
   - Refresh cadence: Wi-Fi mDNS `DISCOVERY_REFRESH_SECS = 240 s` periodic, Thread SRP `THREAD_SRP_REFRESH_SECS = 480 s` (8 min, inside HA's 10 min freshness budget) periodic, `DISCOVERY_MIN_REPUBLISH_MS = 2 s` event-driven debounce.
 
 ---
 
 ## 4. IP Pipe Frame Ceiling (`PIPE_MAX_FRAME_IP = 600`)
 
-- **Purpose**: Allow larger Pipe DATA frames over IP transports (TCP/UDP) than BLE's 244-byte GATT ceiling while preserving full backwards compatibility with BLE peers.
+- **Purpose**: Allow larger Pipe DATA frames over IP TCP transports than BLE's 244-byte GATT ceiling while preserving full backwards compatibility with BLE peers.
 - **Source**: [crates/od-proto/src/pipe.rs](../../crates/od-proto/src/pipe.rs#L13) (`PIPE_MAX_FRAME_IP = 600`), [crates/od-proto/src/pipe_receiver.rs](../../crates/od-proto/src/pipe_receiver.rs).
 - **Negotiation**:
   - `PipeLimits` injects the per-transport ceiling (`244 B` on BLE, `600 B` on IP).

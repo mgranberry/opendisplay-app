@@ -236,7 +236,6 @@ class BleDiscoveryScanner {
         final endpoint = LanEndpoint.tryParse(
           item.host,
           item.port,
-          supportsUdp: item.supportsUdp,
           linkClass: parseLanLinkClass(item.linkClass),
         );
         if (endpoint == null) continue;

@@ -1,4 +1,4 @@
-//! nRF52840 OpenThread (`embassy-net` IPv6 TCP + UDPv6 + SRP discovery + SED cadence)
+//! nRF52840 OpenThread (`embassy-net` IPv6 TCP + SRP discovery + SED cadence)
 //! adapter bridging `openthread` + `nrf-802154` into [`od_device_net`].
 
 mod session;
@@ -9,8 +9,7 @@ use core::sync::atomic::AtomicBool;
 
 use embassy_futures::join::{join, join4};
 use embassy_net::{Config as NetConfig, StackResources};
-use embassy_sync::blocking_mutex::raw::{CriticalSectionRawMutex, NoopRawMutex};
-use embassy_sync::signal::Signal;
+use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use od_device::control::DeviceControl;
 use od_device::ota::OtaSink;
 use od_device::{DisplayConfiguration, DisplaySink, PipeLimits, SharedDevice};
@@ -67,14 +66,6 @@ const ENET_TX_BUFS: usize = 4;
 /// Pipe negotiation ceilings tuned for Thread TCPv6 (`TCP_RX_BUF_LEN = 4096`).
 pub(super) const THREAD_TCP_PIPE_LIMITS: PipeLimits = DEFAULT_TCP_PIPE_LIMITS;
 
-/// Pipe negotiation ceilings tuned for Thread UDPv6 (`UDP_RX_BUF_LEN = 4096`, `udp_rx_meta = 8`):
-/// allows sweeping up to 6 802.15.4 / 6LoWPAN fragments (~552–560 B) while keeping BLE at 244 B.
-pub(super) const THREAD_UDP_PIPE_LIMITS: PipeLimits = PipeLimits {
-    max_window: 6,
-    max_ack_every: 3,
-    max_frame: od_proto::pipe::PIPE_MAX_FRAME_IP,
-};
-
 /// Extracts the private-use `0xF0` Thread dataset & radio mode TLV from a
 /// validated Flex configuration blob, if present.
 pub fn extract_thread_config(flex_blob: &[u8]) -> Option<ThreadDatasetTlv<'_>> {
@@ -101,8 +92,6 @@ pub struct ThreadServerConfig<'a> {
     pub idle_poll_ms: u16,
     pub active_poll_ms: u16,
     pub display: DisplayConfiguration,
-    /// When `false`, skips binding UDPv6 and advertising `_opendisplay._udp` (`T8`).
-    pub enable_udp: bool,
     /// Optional local transport readiness signal set once radio init, OpenThread
     /// startup, dataset apply, and socket bind succeed (without requiring an
     /// external border router) so Thread-only trial confirmation can proceed (`T7`).
@@ -118,8 +107,8 @@ async fn fail_startup(trial_mode: bool) -> ! {
     unreachable!()
 }
 
-/// Runs OpenThread (SED) + SRP registration (`_opendisplay._tcp` & `_opendisplay._udp`)
-/// + `embassy-net` IPv6 TCP & UDPv6 servers feeding [`od_device_net`].
+/// Runs OpenThread (SED) + SRP registration (`_opendisplay._tcp`)
+/// + `embassy-net` IPv6 TCP server feeding [`od_device_net`].
 pub async fn run_thread_server<
     const CAPACITY: usize,
     D: DisplaySink,
@@ -154,8 +143,8 @@ pub async fn run_thread_server<
 
     static OT_RESOURCES: StaticCell<OtResources> = StaticCell::new();
     let ot_resources = OT_RESOURCES.init_with(OtResources::new);
-    static SRP_RESOURCES: StaticCell<OtSrpResources<2, 640>> = StaticCell::new();
-    let srp_resources = SRP_RESOURCES.init_with(OtSrpResources::<2, 640>::new);
+    static SRP_RESOURCES: StaticCell<OtSrpResources<1, 384>> = StaticCell::new();
+    let srp_resources = SRP_RESOURCES.init_with(OtSrpResources::<1, 384>::new);
     static ENET_STATE: StaticCell<EnetDriverState<ENET_MTU, ENET_RX_BUFS, ENET_TX_BUFS>> =
         StaticCell::new();
     let enet_state = ENET_STATE.init_with(EnetDriverState::new);
@@ -195,19 +184,9 @@ pub async fn run_thread_server<
 
     let ble_addr = od_nrf::ble::ficr_static_random_address();
     let identity = NetDeviceIdentity::from_ble_random_address_le(ble_addr);
-    let device_mac = [
-        ble_addr[5],
-        ble_addr[4],
-        ble_addr[3],
-        ble_addr[2],
-        ble_addr[1],
-        ble_addr[0],
-    ];
     let _ = ot.srp_autostart();
 
-    let udp_service_bound = AtomicBool::new(false);
-    let srp_udp_bound_sig: Signal<CriticalSectionRawMutex, ()> = Signal::new();
-    let registrar = srp::SrpRegistrar::new(&ot, &identity, cfg.display, &udp_service_bound);
+    let registrar = srp::SrpRegistrar::new(&ot, &identity, cfg.display);
     let initial_srp_ok = registrar.register(false);
 
     let (state_runner, mut enet_runner, enet_driver) =
@@ -223,8 +202,8 @@ pub async fn run_thread_server<
         rng_seed[6],
         rng_seed[7],
     ]);
-    static NET_RESOURCES: StaticCell<StackResources<4>> = StaticCell::new();
-    let net_resources = NET_RESOURCES.init_with(StackResources::<4>::new);
+    static NET_RESOURCES: StaticCell<StackResources<2>> = StaticCell::new();
+    let net_resources = NET_RESOURCES.init_with(StackResources::<2>::new);
     let (stack, mut net_runner) =
         embassy_net::new(enet_driver, NetConfig::default(), net_resources, net_seed);
 
@@ -239,25 +218,14 @@ pub async fn run_thread_server<
 
     let settings_fut =
         settings::run_settings_persist(&shared_settings, scratch, last_saved, initial_saved_len);
-    let srp_fut = srp::run_addr_and_srp(
-        &ot,
-        stack,
-        state_runner,
-        &registrar,
-        initial_srp_ok,
-        &srp_udp_bound_sig,
-    );
+    let srp_fut = srp::run_addr_and_srp(&ot, stack, state_runner, &registrar, initial_srp_ok);
     let session_fut = session::run_session_loop(
         &ot,
         stack,
         session::SessionLoopConfig {
             idle_ms,
             active_ms,
-            enable_udp: cfg.enable_udp,
             ready_flag: cfg.ready_flag,
-            udp_service_bound: &udp_service_bound,
-            srp_udp_bound_sig: &srp_udp_bound_sig,
-            device_mac,
         },
         device,
         sink,

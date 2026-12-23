@@ -1,13 +1,10 @@
-//! OpenThread IPv6 address monitoring and SRP (`_opendisplay._tcp` / `_udp`)
+//! OpenThread IPv6 address monitoring and SRP (`_opendisplay._tcp`)
 //! service registration driver.
 
 use core::net::Ipv6Addr;
-use core::sync::atomic::{AtomicBool, Ordering};
 
-use embassy_futures::select::{select, select3, Either, Either3};
+use embassy_futures::select::{select3, Either3};
 use embassy_net::{ConfigV6, Ipv6Cidr, Stack, StaticConfigV6};
-use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
-use embassy_sync::signal::Signal;
 use embassy_time::{Instant, Timer};
 use od_device::DisplayConfiguration;
 use od_device_net::discovery::{
@@ -21,7 +18,6 @@ pub(super) struct SrpRegistrar<'a, 'ot> {
     ot: &'a OpenThread<'ot>,
     identity: &'a NetDeviceIdentity,
     display: DisplayConfiguration,
-    udp_service_bound: &'a AtomicBool,
 }
 
 impl<'a, 'ot> SrpRegistrar<'a, 'ot> {
@@ -29,13 +25,11 @@ impl<'a, 'ot> SrpRegistrar<'a, 'ot> {
         ot: &'a OpenThread<'ot>,
         identity: &'a NetDeviceIdentity,
         display: DisplayConfiguration,
-        udp_service_bound: &'a AtomicBool,
     ) -> Self {
         Self {
             ot,
             identity,
             display,
-            udp_service_bound,
         }
     }
 
@@ -60,29 +54,21 @@ impl<'a, 'ot> SrpRegistrar<'a, 'ot> {
         let formatted = FormattedTxt::from_metadata(&meta);
         let mut pairs = [("", &[][..]); MAX_TXT_ENTRIES];
         let count = formatted.entries(&mut pairs);
-        let services: &[&str] = if self.udp_service_bound.load(Ordering::Acquire) {
-            &["_opendisplay._tcp", "_opendisplay._udp"]
-        } else {
-            &["_opendisplay._tcp"]
-        };
-        let mut ok = true;
-        for &svc_name in services {
-            if let Err(err) = self.ot.srp_add_service(&SrpService {
-                name: svc_name,
-                instance_name: self.identity.instance(),
-                subtype_labels: core::iter::empty(),
-                txt_entries: pairs[..count].iter().copied(),
-                port: OPENDISPLAY_TCP_PORT,
-                priority: 0,
-                weight: 0,
-                lease_secs: 0,
-                key_lease_secs: 0,
-            }) {
-                ok = false;
-                defmt::warn!("thread: srp_add_service {} failed: {:?}", svc_name, err);
-            }
+        if let Err(err) = self.ot.srp_add_service(&SrpService {
+            name: "_opendisplay._tcp",
+            instance_name: self.identity.instance(),
+            subtype_labels: core::iter::empty(),
+            txt_entries: pairs[..count].iter().copied(),
+            port: OPENDISPLAY_TCP_PORT,
+            priority: 0,
+            weight: 0,
+            lease_secs: 0,
+            key_lease_secs: 0,
+        }) {
+            defmt::warn!("thread: srp_add_service _opendisplay._tcp failed: {:?}", err);
+            return false;
         }
-        ok
+        true
     }
 }
 
@@ -106,7 +92,6 @@ pub(super) async fn run_addr_and_srp(
     state_runner: EnetStateRunner<'_>,
     registrar: &SrpRegistrar<'_, '_>,
     initial_srp_ok: bool,
-    srp_udp_bound_sig: &Signal<CriticalSectionRawMutex, ()>,
 ) -> ! {
     let mut last_addr: Option<Ipv6Addr> = None;
     let mut last_role = None;
@@ -185,19 +170,13 @@ pub(super) async fn run_addr_and_srp(
         match select3(
             ot.wait_changed(),
             srp_timer_fut,
-            select(crate::app::wait_msd_changed(), srp_udp_bound_sig.wait()),
+            crate::app::wait_msd_changed(),
         )
         .await
         {
             Either3::First(()) => {}
             Either3::Second(()) => publish_srp(registrar, &mut srp_sched),
-            Either3::Third(Either::Second(())) => {
-                // UDP socket just became bound: republish SRP immediately so
-                // `_opendisplay._udp` does not lag until the 240s refresh (R5).
-                srp_sched.on_endpoint_changed();
-                publish_srp(registrar, &mut srp_sched);
-            }
-            Either3::Third(Either::First(())) => {
+            Either3::Third(()) => {
                 srp_sched.mark_dirty();
                 if srp_sched.should_publish(Instant::now().as_millis()) {
                     publish_srp(registrar, &mut srp_sched);

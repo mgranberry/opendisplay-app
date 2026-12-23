@@ -72,9 +72,7 @@ async fn async_main() {
     let active_poll_ms: u16 = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(15);
 
     let tlv = ThreadDatasetTlv {
-        flags: ThreadTransportFlags(
-            ThreadTransportFlags::ENABLE_THREAD | ThreadTransportFlags::ENABLE_UDP_TELEMETRY,
-        ),
+        flags: ThreadTransportFlags(ThreadTransportFlags::ENABLE_THREAD),
         idle_poll_ms,
         active_poll_ms,
         dataset: &dataset,

@@ -978,7 +978,6 @@ void main() {
           endpoint: LanEndpoint.tryParse(
             'fd00:db8::1',
             2446,
-            supportsUdp: true,
             linkClass: LanLinkClass.thread,
           )!,
         );

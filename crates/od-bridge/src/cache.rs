@@ -193,7 +193,6 @@ impl PhysicalTargetId {
 pub enum RouteKindTag {
     Ble,
     LanTcp,
-    LanUdp,
     Proxy,
 }
 

@@ -1,5 +1,5 @@
 //! Allocation-free RFC 6762 / DNS-SD mDNS responder packet encoder for Wi-Fi
-//! (`_opendisplay._tcp.local.` / `_opendisplay._udp.local.`), reusing
+//! (`_opendisplay._tcp.local.`), reusing
 //! [`crate::discovery::encode_dns_sd_txt`] as the single source of truth for
 //! SECTION 9 TXT records (`OD-158`).
 

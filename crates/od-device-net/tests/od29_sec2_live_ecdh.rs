@@ -809,13 +809,124 @@ fn serve_tcp_connection_completes_sec2_auth_and_sealed_application_command_via_b
     assert_eq!(last_ctr, 1);
 }
 
+struct DispatchTestSession {
+    gen_id: Option<u32>,
+    ota_rx: od_device::ota::OtaReceiver,
+    sec: Option<od_device::security::ConnectionSecurity>,
+    tracker: od_device_net::session::NetTransferTracker,
+    pipe_limits: od_device::PipeLimits,
+}
+
+impl DispatchTestSession {
+    fn new(pipe_limits: od_device::PipeLimits) -> Self {
+        Self {
+            gen_id: None,
+            ota_rx: od_device::ota::OtaReceiver::default(),
+            sec: None,
+            tracker: od_device_net::session::NetTransferTracker::new(
+                od_device::control::TransferTransport::Tcp,
+            ),
+            pipe_limits,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send<
+        const CAP: usize,
+        D: od_device::DisplaySink,
+        C: DeviceControl,
+        O: od_device::ota::OtaSink,
+    >(
+        &mut self,
+        frame: &[u8],
+        t_ms: u64,
+        device: &mut od_device::SharedDevice<CAP>,
+        sink: &mut D,
+        control: &mut C,
+        ota_sink: &mut O,
+        cfg_writer: &mut od_device::storage::ConfigWriteReassembler,
+        cadence: &mut od_device_net::cadence::RadioCadence,
+        chunk_buf: &mut [u8],
+        scratch: &mut [u8],
+    ) -> (od_device_net::session::FrameOutcome, Vec<Vec<u8>>)
+    where
+        D::Error: core::fmt::Debug,
+    {
+        let gen_id = match self.gen_id {
+            Some(g) => g,
+            None => {
+                let _ = device.set_pipe_limits(self.pipe_limits);
+                let g = device.connect().expect("connect");
+                self.gen_id = Some(g);
+                g
+            }
+        };
+        let sec = self.sec.get_or_insert_with(|| {
+            od_device::security::ConnectionSecurity::new_from_control(control, 100)
+        });
+        let mut replies = Vec::new();
+        let outcome = futures::executor::block_on(od_device_net::session::dispatch_frame(
+            gen_id,
+            frame,
+            t_ms,
+            device,
+            sink,
+            control,
+            ota_sink,
+            cfg_writer,
+            &mut self.ota_rx,
+            sec,
+            cadence,
+            &mut self.tracker,
+            chunk_buf,
+            scratch,
+            || t_ms,
+            async |r| -> Result<(), od_device_net::framing::StreamFrameError<()>> {
+                replies.push(r.to_vec());
+                Ok(())
+            },
+        ))
+        .expect("dispatch_frame");
+        (outcome, replies)
+    }
+
+    fn disconnect<
+        const CAP: usize,
+        D: od_device::DisplaySink,
+        C: DeviceControl,
+        O: od_device::ota::OtaSink,
+    >(
+        &mut self,
+        now_ms: u64,
+        device: &mut od_device::SharedDevice<CAP>,
+        sink: &mut D,
+        control: &mut C,
+        ota_sink: &mut O,
+        cfg_writer: &mut od_device::storage::ConfigWriteReassembler,
+    ) {
+        futures::executor::block_on(async {
+            self.ota_rx.abort_if_active(ota_sink).await;
+            cfg_writer.reset();
+            if let Some(mut s) = self.sec.take() {
+                s.on_disconnect();
+            }
+            if let Some(g) = self.gen_id.take() {
+                if device.disconnect(g) {
+                    sink.abort().await;
+                }
+            }
+            self.tracker.on_abort(now_ms, control);
+        });
+    }
+}
+
 #[test]
-fn udp_session_completes_sec2_auth_multi_chunk_config_read_and_upload_via_board_aes() {
+fn tcp_dispatch_completes_sec2_auth_multi_chunk_config_read_and_upload_via_board_aes() {
     use od_device::ota::NoopOtaSink;
     use od_device::storage::ConfigWriteReassembler;
     use od_device::{DisplaySink, PartialRect, RefreshMode, SharedDevice, PIPE_BLE_LIMITS};
     use od_device_net::cadence::{RadioCadence, RadioCadenceConfig};
-    use od_device_net::session::{UdpSession, UdpStep, UDP_PEER_TIMEOUT_MS};
+    use od_device_net::session::FrameOutcome;
     use od_proto::config::FlexBuilder;
 
     struct NoopSink;
@@ -929,10 +1040,9 @@ fn udp_session_completes_sec2_auth_multi_chunk_config_read_and_upload_via_board_
     let mut cadence = RadioCadence::new(RadioCadenceConfig::default());
     let mut chunk_buf = [0u8; 512];
     let mut scratch = [0u8; 512];
-    let mut udp: UdpSession<u32> = UdpSession::new(UDP_PEER_TIMEOUT_MS, PIPE_BLE_LIMITS);
-    let peer = 1u32;
+    let mut udp = DispatchTestSession::new(PIPE_BLE_LIMITS);
 
-    let send_udp = |udp: &mut UdpSession<u32>,
+    let send_udp = |udp: &mut DispatchTestSession,
                     frame: &[u8],
                     t_ms: u64,
                     device: &mut SharedDevice<4096>,
@@ -943,27 +1053,10 @@ fn udp_session_completes_sec2_auth_multi_chunk_config_read_and_upload_via_board_
                     cadence: &mut RadioCadence,
                     chunk_buf: &mut [u8],
                     scratch: &mut [u8]|
-     -> (UdpStep, Vec<Vec<u8>>) {
-        let mut replies = Vec::new();
-        let step = futures::executor::block_on(udp.handle_datagram(
-            peer,
-            frame,
-            t_ms,
-            device,
-            sink,
-            control,
-            ota_sink,
-            cfg_writer,
-            cadence,
-            chunk_buf,
-            scratch,
-            || t_ms,
-            async |r| -> Result<(), od_device_net::framing::StreamFrameError<()>> {
-                replies.push(r.to_vec());
-                Ok(())
-            },
-        ));
-        (step, replies)
+     -> (FrameOutcome, Vec<Vec<u8>>) {
+        udp.send(
+            frame, t_ms, device, sink, control, ota_sink, cfg_writer, cadence, chunk_buf, scratch,
+        )
     };
 
     // 1. Unauthenticated CMD_DIRECT_WRITE_START is rejected with 0xFE AuthRequired,
@@ -1093,7 +1186,7 @@ fn udp_session_completes_sec2_auth_multi_chunk_config_read_and_upload_via_board_
                 &mut chunk_buf,
                 &mut scratch,
             );
-            assert_eq!(st, UdpStep::Active);
+            assert_eq!(st, FrameOutcome::Continue);
             hello_replies.extend(r);
             Ok::<(), ()>(())
         },
@@ -1130,7 +1223,7 @@ fn udp_session_completes_sec2_auth_multi_chunk_config_read_and_upload_via_board_
                 &mut chunk_buf,
                 &mut scratch,
             );
-            assert_eq!(st, UdpStep::Active);
+            assert_eq!(st, FrameOutcome::Continue);
             finish_replies.extend(r);
             Ok::<(), ()>(())
         },
@@ -1213,7 +1306,7 @@ fn udp_session_completes_sec2_auth_multi_chunk_config_read_and_upload_via_board_
         &mut chunk_buf,
         &mut scratch,
     );
-    assert_eq!(st, UdpStep::Active);
+    assert_eq!(st, FrameOutcome::Continue);
     assert!(
         cfg_replies.len() >= 3,
         "expected >= 3 sealed config chunks, got {}",
@@ -1250,7 +1343,7 @@ fn udp_session_completes_sec2_auth_multi_chunk_config_read_and_upload_via_board_
         &mut chunk_buf,
         &mut scratch,
     );
-    assert_eq!(st, UdpStep::Active);
+    assert_eq!(st, FrameOutcome::Continue);
     assert!(device.is_upload_active());
     assert_eq!(start_replies.len(), 1);
     let mut plain_ack = [0u8; 32];
@@ -1281,7 +1374,7 @@ fn udp_session_completes_sec2_auth_multi_chunk_config_read_and_upload_via_board_
         &mut chunk_buf,
         &mut scratch,
     );
-    assert_eq!(st, UdpStep::Active);
+    assert_eq!(st, FrameOutcome::Continue);
     let n = od_proto::crypto::open_sec2_record(
         &mut cli_backend,
         od_crypto_rust::handshake::D2H_KEY_SLOT,
@@ -1299,15 +1392,15 @@ fn udp_session_completes_sec2_auth_multi_chunk_config_read_and_upload_via_board_
         ]
     );
 
-    // 6. Expiry tears down SEC2 session keys and re-locks the device.
-    futures::executor::block_on(udp.expire_now(
+    // 6. Disconnect tears down SEC2 session keys and re-locks the device.
+    udp.disconnect(
         20_000,
         &mut device,
         &mut sink,
         &mut control,
         &mut ota_sink,
         &mut cfg_writer,
-    ));
+    );
     assert!(!device.is_upload_active());
     let (_st, post_expire) = send_udp(
         &mut udp,
@@ -1339,7 +1432,7 @@ fn a14_a15_claim_window_lifecycle_and_non_zero_uid_agreement() {
     use od_device::storage::ConfigWriteReassembler;
     use od_device::{DisplaySink, PartialRect, RefreshMode, SharedDevice, PIPE_BLE_LIMITS};
     use od_device_net::cadence::{RadioCadence, RadioCadenceConfig};
-    use od_device_net::session::{UdpSession, UdpStep, UDP_PEER_TIMEOUT_MS};
+    use od_device_net::session::FrameOutcome;
     use od_proto::config::FlexBuilder;
     use od_proto::identity::DeviceIdentity;
 
@@ -1461,9 +1554,9 @@ fn a14_a15_claim_window_lifecycle_and_non_zero_uid_agreement() {
     let mut cadence = RadioCadence::new(RadioCadenceConfig::default());
     let mut chunk_buf = [0u8; 512];
     let mut scratch = [0u8; 512];
-    let mut udp: UdpSession<u32> = UdpSession::new(UDP_PEER_TIMEOUT_MS, PIPE_BLE_LIMITS);
+    let mut udp = DispatchTestSession::new(PIPE_BLE_LIMITS);
 
-    let send_udp = |udp: &mut UdpSession<u32>,
+    let send_udp = |udp: &mut DispatchTestSession,
                     frame: &[u8],
                     t_ms: u64,
                     device: &mut SharedDevice<4096>,
@@ -1474,27 +1567,10 @@ fn a14_a15_claim_window_lifecycle_and_non_zero_uid_agreement() {
                     cadence: &mut RadioCadence,
                     chunk_buf: &mut [u8],
                     scratch: &mut [u8]|
-     -> (UdpStep, Vec<Vec<u8>>) {
-        let mut replies = Vec::new();
-        let step = futures::executor::block_on(udp.handle_datagram(
-            1,
-            frame,
-            t_ms,
-            device,
-            sink,
-            control,
-            ota_sink,
-            cfg_writer,
-            cadence,
-            chunk_buf,
-            scratch,
-            || t_ms,
-            async |r| -> Result<(), od_device_net::framing::StreamFrameError<()>> {
-                replies.push(r.to_vec());
-                Ok(())
-            },
-        ));
-        (step, replies)
+     -> (FrameOutcome, Vec<Vec<u8>>) {
+        udp.send(
+            frame, t_ms, device, sink, control, ota_sink, cfg_writer, cadence, chunk_buf, scratch,
+        )
     };
 
     // 1. Default closed: READ_IDENT and CMD_SEC_STATUS both report CLAIM_MODE=0, window_s=0;
@@ -1946,9 +2022,9 @@ fn a14_a15_claim_window_lifecycle_and_non_zero_uid_agreement() {
         "durable claim must consume physical claim window"
     );
 
-    // 5. Simulate reboot (fresh UdpSession): CMD_SEC_STATUS reports CLAIMED + live UID,
+    // 5. Simulate reboot (fresh session): CMD_SEC_STATUS reports CLAIMED + live UID,
     //    and 0x0056 mutual auth succeeds with the newly claimed key!
-    let mut post_boot_udp: UdpSession<u32> = UdpSession::new(UDP_PEER_TIMEOUT_MS, PIPE_BLE_LIMITS);
+    let mut post_boot_udp = DispatchTestSession::new(PIPE_BLE_LIMITS);
     let (_, st_post) = send_udp(
         &mut post_boot_udp,
         &[0x00, wire::CMD_SEC_STATUS as u8],

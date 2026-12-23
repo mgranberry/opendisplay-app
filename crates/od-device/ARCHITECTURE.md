@@ -32,7 +32,7 @@ Follows the [repository architecture rule](../../AGENTS.md#architecture-and-owne
 
 ### Shared Policy vs. Platform Mechanics
 
-- **Single monomorphization helper**: `SharedDevice::on_request_with_display_sink` (`src/transfer_mux.rs`) and `SharedDevice::dispatch_upload_start_with_sink` unify upload dispatch across BLE, Thread TCP, and Thread UDP so transports share one codegen copy and identical start/inline-data/error semantics.
+- **Single monomorphization helper**: `SharedDevice::on_request_with_display_sink` (`src/transfer_mux.rs`) and `SharedDevice::dispatch_upload_start_with_sink` unify upload dispatch across BLE and IP TCP (Thread/Wi-Fi) so transports share one codegen copy and identical start/inline-data/error semantics.
 - **Portable atomics**: `PortableExclusiveOwner` (`src/lease.rs`) selects `AtomicU8` CAS where `target_has_atomic = "8"` and `Cell<u8>` on single-core `riscv32imc` (ESP32-C3); `BoardTelemetry` (`src/power.rs`) uses only atomic `load`/`store` for the same reason.
 - **Sync vs. Async flash**: `PersistentConfigStore` (`src/storage.rs`) shares one boot-slot selection and rollback state machine across synchronous `NorFlashRegion` (ESP32 offline-erase adapter) and `AsyncNorFlashRegion` (nRF52 `nrf-mpsl::Flash` radio timeslots).
 

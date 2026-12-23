@@ -1,0 +1,68 @@
+# Rodie Private Wire Extensions Schema (Single Source of Truth)
+#
+# IMPORTANT: Do NOT add or modify entries here without explicit user approval.
+# Upstream OpenDisplay protocol definitions live in `upstream/` and generate
+# `crates/od-proto/src/generated/{wire_constants.rs,tlv_schema.rs}`.
+# This file generates `crates/od-proto/src/generated/rodie_extensions.rs` via
+# `cargo xtask sync-spec` and is verified by `cargo xtask sync-spec --check`
+# and `tools/deicide` (`OD-EXT-WIRE`).
+#
+# Reserved private ranges (enforced by `od-specgen`):
+# - Command opcodes: 0x00A0..=0x00AF (disjoint from upstream 0x0001..=0x008F and 0x00FE..=0x00FF)
+# - FlexTLV packet IDs: 0xF0..=0xFE (private/vendor range, disjoint from upstream TLVs)
+
+opcodes:
+  - name: CMD_OTA_START
+    value: 0x00A0
+    rust_type: u16
+    owner: crates/od-ota/src/wire.rs
+    doc: "Start a Unified Compressed OTA session ([0x00, 0xA0][total_len: u32 LE][sha256: 32B][flags: u8][target: u8])."
+  - name: CMD_OTA_DATA
+    value: 0x00A1
+    rust_type: u16
+    owner: crates/od-ota/src/wire.rs
+    doc: "Stream a sequenced OTA data chunk ([0x00, 0xA1][seq: u8][payload...])."
+  - name: CMD_OTA_FINISH
+    value: 0x00A2
+    rust_type: u16
+    owner: crates/od-ota/src/wire.rs
+    doc: "Verify SHA-256, mark staging slot boot-pending, and reboot ([0x00, 0xA2])."
+  - name: CMD_OTA_ABORT
+    value: 0x00A3
+    rust_type: u16
+    owner: crates/od-ota/src/wire.rs
+    doc: "Abort an in-progress OTA session and release the OtaSlotLease ([0x00, 0xA3])."
+  - name: CMD_SLEEP_TRACE
+    value: 0x00A4
+    rust_type: u8
+    owner: crates/od-device-ble/src/lib.rs
+    doc: "Private OD-139 BLE sleep-trace diagnostics read (feature = sleep-trace, bonded + encrypted only)."
+
+flex_tlvs:
+  - name: THREAD_DATASET_TLV_ID
+    value: 0xF0
+    owner: crates/od-device-net/src/thread_config.rs
+    doc: "Private-use variable-length FlexTLV (0xF0) for Thread Active Operational Dataset and SED poll cadence."
+
+constants:
+  - name: OTA_WIRE_VERSION
+    value: 1
+    rust_type: u8
+    owner: crates/od-ota/src/wire.rs
+    doc: "Unified Compressed OTA wire format version."
+  - name: OTA_FLAG_ZLIB
+    value: 0x01
+    rust_type: u8
+    owner: crates/od-ota/src/wire.rs
+    doc: "OTA start flag bit 0: payload is compressed with 512 B-window RFC 1950 zlib (CINFO <= 1)."
+  - name: PIPE_MAX_FRAME_IP
+    value: 600
+    rust_type: u16
+    owner: crates/od-proto/src/pipe.rs
+    doc: "Extended negotiated Pipe frame ceiling for IP TCP transports (BLE remains capped at wire::PIPE_MAX_FRAME = 244)."
+
+txt_keys:
+  - name: DNS_SD_TXT_NET_KEY
+    value: "net"
+    owner: crates/od-device-net/src/discovery.rs
+    doc: "Optional RFC 6763 DNS-SD / Thread SRP TXT key advertising IP link class (wifi or thread)."

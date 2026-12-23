@@ -1,6 +1,6 @@
 //! Allocation-free DNS-SD / Thread 1.3 SRP / Wi-Fi mDNS TXT record SSOT (`OD-137`).
 //!
-//! Produces the canonical SECTION 9 `_opendisplay._tcp.local.` / `_opendisplay._udp.local.`
+//! Produces the canonical SECTION 9 `_opendisplay._tcp.local.`
 //! TXT entries (`mac`, `tls`, `fw`, `pv`, `cm`, `msd`, `id`, `w`, `h`, `cs`, `pipe`, `batt`)
 //! both as structured `(&str, &[u8])` pairs (for `openthread::SrpService`) and as RFC 1035
 //! length-prefixed character-string wire bytes (for mDNS responders).
@@ -9,7 +9,7 @@ use od_device::control::FW_VERSION_STR;
 use od_device::DisplayConfiguration;
 use od_proto::generated::wire_constants as wire;
 
-/// Standard OpenDisplay-over-IP TCP & UDP port (`_opendisplay._tcp` / `_opendisplay._udp`).
+/// Standard OpenDisplay-over-IP TCP port (`_opendisplay._tcp`).
 pub const OPENDISPLAY_TCP_PORT: u16 = 2446;
 
 /// Periodic SRP / mDNS TXT refresh cadence (4 min) so Home Assistant's 10-minute

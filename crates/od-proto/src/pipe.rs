@@ -7,10 +7,10 @@ use crate::sack::{FrameIndex, RetransmitPlan, SackError, SackUpdate, SackWindow}
 use crate::wire::{WireReader, WireWriter};
 
 pub(crate) const PIPE_MIN_WINDOW: u8 = 1;
-/// Extended negotiated `PIPE` frame ceiling for non-BLE transports (Thread UDPv6/TCPv6),
-/// covering up to six 802.15.4 / 6LoWPAN fragments (~552–560 B) while keeping BLE
-/// strictly bounded by [`wire::PIPE_MAX_FRAME`] (`244`) via transport `PipeLimits`.
-pub const PIPE_MAX_FRAME_IP: u16 = 600;
+/// Extended negotiated `PIPE` frame ceiling for IP TCP transports, generated
+/// from `specs/rodie_extensions.yaml`, while BLE remains bounded by
+/// [`wire::PIPE_MAX_FRAME`] (`244`) via transport `PipeLimits`.
+pub use crate::generated::rodie_extensions::PIPE_MAX_FRAME_IP;
 /// Default Pipe window used for `CMD_DRIVE_WRITE_START` (`0x0085`) `DRIVE_WRITE_FLAG_PIPELINED`
 /// (`0x02`), which has no window/ACK-cadence negotiation fields in the wire spec.
 pub const DRIVE_PIPELINED_DEFAULT_WINDOW: u8 = 16;

@@ -20,6 +20,7 @@ const EXCEPTIONS_FILE: &str = "tools/deicide/exceptions.txt";
 const RULE: &str = "OD159-GATT";
 const CRYPTO_RULE: &str = "OD193-CRYPTO";
 const DORMANT_RULE: &str = "OD192-DORMANT";
+const EXT_WIRE_RULE: &str = "OD-EXT-WIRE";
 
 const FORBIDDEN_FLAG_MANIFESTS: [&str; 7] = [
     "crates/od-ota/Cargo.toml",
@@ -536,6 +537,88 @@ fn scan_board_dormant_dir(
     Ok(())
 }
 
+#[derive(Default)]
+struct HandwrittenWireExtensionConsts(Vec<(usize, usize, String)>);
+
+impl<'ast> Visit<'ast> for HandwrittenWireExtensionConsts {
+    fn visit_item_mod(&mut self, item: &'ast ItemMod) {
+        if !test_only(&item.attrs) {
+            visit::visit_item_mod(self, item);
+        }
+    }
+
+    fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
+        if !test_only(&item.attrs) {
+            visit::visit_item_fn(self, item);
+        }
+    }
+
+    fn visit_item_impl(&mut self, item: &'ast syn::ItemImpl) {
+        if !test_only(&item.attrs) {
+            visit::visit_item_impl(self, item);
+        }
+    }
+
+    fn visit_item_const(&mut self, item: &'ast syn::ItemConst) {
+        if test_only(&item.attrs) {
+            return;
+        }
+        let name = item.ident.to_string();
+        if name.starts_with("CMD_") || name.ends_with("_TLV_ID") {
+            let start = item.ident.span().start();
+            self.0.push((start.line, start.column + 1, name));
+        }
+    }
+}
+
+fn scan_handwritten_wire_extensions(
+    root: &Path,
+    dir: &Path,
+    findings: &mut Vec<Finding>,
+) -> Result<(), String> {
+    let mut entries = fs::read_dir(dir)
+        .map_err(|err| format!("{}: {err}", dir.display()))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| err.to_string())?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let path = entry.path();
+        let ty = entry.file_type().map_err(|err| err.to_string())?;
+        if ty.is_dir() {
+            if !matches!(
+                entry.file_name().to_str(),
+                Some("generated" | "vendor" | "target" | "build" | "tests" | "examples")
+            ) {
+                scan_handwritten_wire_extensions(root, &path, findings)?;
+            }
+        } else if ty.is_file() && path.extension().is_some_and(|ext| ext == "rs") {
+            let source =
+                fs::read_to_string(&path).map_err(|err| format!("{}: {err}", path.display()))?;
+            let ast =
+                syn::parse_file(&source).map_err(|err| format!("{}: {err}", path.display()))?;
+            let mut visitor = HandwrittenWireExtensionConsts::default();
+            visitor.visit_file(&ast);
+            let rel_path = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            for (line, column, name) in visitor.0 {
+                findings.push(Finding {
+                    rule: EXT_WIRE_RULE,
+                    rel_path: rel_path.clone(),
+                    line,
+                    column,
+                    message: format!(
+                        "handwritten wire opcode/TLV constant `{name}` is forbidden; discuss with the user first, declare approved Rodie extensions in `specs/rodie_extensions.yaml`, and import from `od_proto::generated::{{wire_constants,tlv_schema,rodie_extensions}}`."
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 fn scan(root: &Path, dir: &Path, owner: &Path, findings: &mut Vec<Finding>) -> Result<(), String> {
     let mut entries = fs::read_dir(dir)
         .map_err(|err| format!("{}: {err}", dir.display()))?
@@ -609,6 +692,20 @@ fn check(root: &Path) -> Result<Vec<String>, String> {
 
     let mut raw_findings = Vec::new();
     scan(root, &source, &owner, &mut raw_findings)?;
+    let crates_dir = root.join("crates");
+    if crates_dir.is_dir() {
+        let mut crate_dirs = fs::read_dir(&crates_dir)
+            .map_err(|err| format!("{}: {err}", crates_dir.display()))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|err| err.to_string())?;
+        crate_dirs.sort_by_key(|e| e.file_name());
+        for entry in crate_dirs {
+            let src_dir = entry.path().join("src");
+            if src_dir.is_dir() {
+                scan_handwritten_wire_extensions(root, &src_dir, &mut raw_findings)?;
+            }
+        }
+    }
     let devices_dir = root.join("devices");
     if devices_dir.is_dir() {
         let mut crate_dirs = fs::read_dir(&devices_dir)
@@ -620,6 +717,7 @@ fn check(root: &Path) -> Result<Vec<String>, String> {
             let src_dir = entry.path().join("src");
             if src_dir.is_dir() {
                 scan_embedded_crypto_dir(root, &src_dir, &mut raw_findings)?;
+                scan_handwritten_wire_extensions(root, &src_dir, &mut raw_findings)?;
                 let crate_name = entry.file_name();
                 let is_platform_or_bootloader = crate_name
                     .to_str()
@@ -960,5 +1058,39 @@ mod tests {
         let findings = check(&root.0).unwrap();
         assert_eq!(findings.len(), 2);
         assert!(findings.iter().all(|f| f.contains("OD192-DORMANT")));
+    }
+
+    #[test]
+    fn ext_wire_rule_forbids_handwritten_opcodes_and_tlv_ids_outside_generated() {
+        let root = temp_repo("ext-wire");
+        fs::write(root.0.join(SOURCE).join(OWNER), OWNER_FIXTURE).unwrap();
+
+        let generated_dir = root.0.join("crates/od-proto/src/generated");
+        let hand_dir = root.0.join("crates/od-device/src");
+        fs::create_dir_all(&generated_dir).unwrap();
+        fs::create_dir_all(&hand_dir).unwrap();
+
+        // Generated code and re-exports pass.
+        fs::write(
+            generated_dir.join("rodie_extensions.rs"),
+            "pub const CMD_OTA_START: u16 = 0x00A0;\npub const THREAD_DATASET_TLV_ID: u8 = 0xF0;\n",
+        )
+        .unwrap();
+        fs::write(
+            hand_dir.join("lib.rs"),
+            "pub use od_proto::generated::rodie_extensions::CMD_OTA_START;\n#[cfg(test)] mod tests { const CMD_FAKE: u8 = 0xA9; }\n",
+        )
+        .unwrap();
+        assert!(check(&root.0).unwrap().is_empty());
+
+        // Handwritten CMD_* or *_TLV_ID in production code fails immediately.
+        fs::write(
+            hand_dir.join("lib.rs"),
+            "pub const CMD_INVENTED: u16 = 0x00A6;\npub const FOO_TLV_ID: u8 = 0xF2;\n",
+        )
+        .unwrap();
+        let findings = check(&root.0).unwrap();
+        assert_eq!(findings.len(), 2);
+        assert!(findings.iter().all(|f| f.contains("OD-EXT-WIRE")));
     }
 }

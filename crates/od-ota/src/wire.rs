@@ -68,23 +68,12 @@ mod rodie {
     use crate::sha256::SHA256_LEN;
     use od_proto::wire::{WireReader, WireWriter};
 
-    /// Unified OTA protocol version.
-    pub const OTA_WIRE_VERSION: u8 = 1;
-
-    /// Start a Unified OTA session (`[0x00, 0xA0][total_len: u32 LE][sha256: 32B][flags: u8][target: u8]`).
-    pub const CMD_OTA_START: u16 = 0x00A0;
-    /// Stream a sequenced OTA data chunk (`[0x00, 0xA1][seq: u8][payload...]`).
-    pub const CMD_OTA_DATA: u16 = 0x00A1;
-    /// Verify SHA-256, mark staging slot boot-pending, and reboot (`[0x00, 0xA2]`).
-    pub const CMD_OTA_FINISH: u16 = 0x00A2;
-    /// Abort an in-progress OTA session (`[0x00, 0xA3]`).
-    pub const CMD_OTA_ABORT: u16 = 0x00A3;
+    pub use od_proto::generated::rodie_extensions::{
+        CMD_OTA_ABORT, CMD_OTA_DATA, CMD_OTA_FINISH, CMD_OTA_START, OTA_FLAG_ZLIB, OTA_WIRE_VERSION,
+    };
 
     /// Error response prefix byte (`[0xFF, op_lo, reason]`).
     pub const RESP_OTA_ERR_PREFIX: u8 = 0xFF;
-
-    /// Flag bit 0: payload is compressed with 512 B-window RFC 1950 zlib (`CINFO <= 1`).
-    pub const OTA_FLAG_ZLIB: u8 = 0x01;
 
     /// Parameters sent in `CMD_OTA_START` (`0x00A0`).
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]

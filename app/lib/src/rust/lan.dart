@@ -17,7 +17,6 @@ class LanDiscoveredTag {
   final bool hasMsd;
   final int? batteryMv;
   final int? temperatureC;
-  final bool supportsUdp;
 
   /// Optional `net=` DNS-SD/SRP TXT link class (`"wifi"` or `"thread"`, `OD-183`).
   final String? linkClass;
@@ -32,7 +31,6 @@ class LanDiscoveredTag {
     required this.hasMsd,
     this.batteryMv,
     this.temperatureC,
-    required this.supportsUdp,
     this.linkClass,
   });
 
@@ -47,7 +45,6 @@ class LanDiscoveredTag {
       hasMsd.hashCode ^
       batteryMv.hashCode ^
       temperatureC.hashCode ^
-      supportsUdp.hashCode ^
       linkClass.hashCode;
 
   @override
@@ -64,7 +61,6 @@ class LanDiscoveredTag {
           hasMsd == other.hasMsd &&
           batteryMv == other.batteryMv &&
           temperatureC == other.temperatureC &&
-          supportsUdp == other.supportsUdp &&
           linkClass == other.linkClass;
 }
 
@@ -93,7 +89,6 @@ class LanUploadRequest {
   final int? mattePx;
   final String algorithm;
   final String refreshMode;
-  final bool useUdp;
 
   const LanUploadRequest({
     required this.jobId,
@@ -120,7 +115,6 @@ class LanUploadRequest {
     this.mattePx,
     required this.algorithm,
     required this.refreshMode,
-    required this.useUdp,
   });
 
   @override
@@ -148,8 +142,7 @@ class LanUploadRequest {
       sharpen.hashCode ^
       mattePx.hashCode ^
       algorithm.hashCode ^
-      refreshMode.hashCode ^
-      useUdp.hashCode;
+      refreshMode.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -179,6 +172,5 @@ class LanUploadRequest {
           sharpen == other.sharpen &&
           mattePx == other.mattePx &&
           algorithm == other.algorithm &&
-          refreshMode == other.refreshMode &&
-          useUdp == other.useUdp;
+          refreshMode == other.refreshMode;
 }

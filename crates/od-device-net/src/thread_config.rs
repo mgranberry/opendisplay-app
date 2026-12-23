@@ -15,10 +15,9 @@ use od_proto::config::{
 };
 use od_proto::wire::{WireReader, WireWriter};
 
-/// Private-use variable-length Flex TLV packet ID (`0xF0`, in the `0xF0..=0xFE`
-/// vendor/private range so it cannot collide with upstream OpenDisplay TLV
-/// allocations) for Thread dataset & radio mode configuration (`OD-137`).
-pub const THREAD_DATASET_TLV_ID: u8 = 0xF0;
+/// Private-use variable-length Flex TLV packet ID (`0xF0`), generated from
+/// `specs/rodie_extensions.yaml`.
+pub use od_proto::generated::rodie_extensions::THREAD_DATASET_TLV_ID;
 
 /// Maximum Thread Active Operational Dataset TLV length per Thread 1.3 spec.
 pub const MAX_THREAD_DATASET_LEN: usize = 254;
@@ -38,20 +37,15 @@ pub enum OtSettingsSaveResult {
 /// Enforcement contract (`T8`):
 /// - `ENABLE_THREAD`: required to start the OpenThread stack (both concurrent
 ///   and Thread-only modes).
-/// - `ENABLE_UDP_TELEMETRY`: gates binding the UDPv6 socket and registering
-///   `_opendisplay._udp` in SRP.
 /// - `ENABLE_BLE_WHILE_JOINED`: advisory in concurrent firmware builds where
 ///   BLE remains enabled for local recovery/OTA safety; Thread-only builds
 ///   never run BLE.
-/// - `PREFER_UDP_BULK`: host-side transport preference hint.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ThreadTransportFlags(pub u8);
 
 impl ThreadTransportFlags {
     pub const ENABLE_THREAD: u8 = 1 << 0;
     pub const ENABLE_BLE_WHILE_JOINED: u8 = 1 << 1;
-    pub const ENABLE_UDP_TELEMETRY: u8 = 1 << 2;
-    pub const PREFER_UDP_BULK: u8 = 1 << 3;
 
     pub const fn thread_enabled(self) -> bool {
         (self.0 & Self::ENABLE_THREAD) != 0
@@ -59,14 +53,6 @@ impl ThreadTransportFlags {
 
     pub const fn ble_while_joined(self) -> bool {
         (self.0 & Self::ENABLE_BLE_WHILE_JOINED) != 0
-    }
-
-    pub const fn udp_telemetry(self) -> bool {
-        (self.0 & Self::ENABLE_UDP_TELEMETRY) != 0
-    }
-
-    pub const fn prefer_udp_bulk(self) -> bool {
-        (self.0 & Self::PREFER_UDP_BULK) != 0
     }
 }
 

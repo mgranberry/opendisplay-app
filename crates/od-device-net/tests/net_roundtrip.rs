@@ -6,9 +6,12 @@ use od_device::{DisplayConfiguration, DisplaySink, PartialRect, RefreshMode, Sha
 use od_device_net::cadence::{RadioCadence, RadioCadenceConfig, RadioCadenceState};
 use od_device_net::discovery::{encode_dns_sd_txt, SrpTxtMetadata};
 use od_device_net::framing::{encode_framed, LAN_HEADER_LEN};
-use od_device_net::session::{serve_tcp_connection, PeerDecision, PeerOwnership};
-use od_device_net::thread_config::{ThreadDatasetTlv, ThreadTransportFlags, THREAD_DATASET_TLV_ID};
-use od_proto::config::{decode_config, FlexBuilder, FlexFraming, TlvView};
+use od_device_net::session::serve_tcp_connection;
+use od_device_net::thread_config::{
+    parse_thread_dataset_hex, upsert_thread_dataset_in_flex_config, ThreadDatasetTlv,
+    ThreadTransportFlags, THREAD_DATASET_TLV_ID,
+};
+use od_proto::config::{decode_config, ConfigError, FlexBuilder, FlexFraming, TlvView};
 use od_proto::generated::wire_constants as wire;
 use od_proto::identity::FirmwareTarget;
 
@@ -121,9 +124,7 @@ fn thread_dataset_tlv_roundtrips_inside_flex_envelope_with_private_id() {
     assert_eq!(THREAD_DATASET_TLV_ID, 0xF0);
     let raw_dataset = [0x0E, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00];
     let tlv = ThreadDatasetTlv {
-        flags: ThreadTransportFlags(
-            ThreadTransportFlags::ENABLE_THREAD | ThreadTransportFlags::ENABLE_UDP_TELEMETRY,
-        ),
+        flags: ThreadTransportFlags(ThreadTransportFlags::ENABLE_THREAD),
         idle_poll_ms: 3_000,
         active_poll_ms: 15,
         dataset: &raw_dataset,
@@ -142,7 +143,67 @@ fn thread_dataset_tlv_roundtrips_inside_flex_envelope_with_private_id() {
     assert_eq!(decoded, tlv);
     assert!(decoded.flags.thread_enabled());
     assert!(!decoded.flags.ble_while_joined());
-    assert!(decoded.flags.udp_telemetry());
+}
+
+#[test]
+fn thread_dataset_hex_and_flex_upsert_roundtrip() {
+    let mut ds = [0u8; 32];
+    assert_eq!(
+        parse_thread_dataset_hex(b"  0e080000000000010000\r\n", &mut ds),
+        Ok(10)
+    );
+    assert_eq!(
+        &ds[..10],
+        &[0x0e, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00]
+    );
+    assert_eq!(
+        parse_thread_dataset_hex(b"", &mut ds),
+        Err(ConfigError::InvalidBody)
+    );
+    assert_eq!(
+        parse_thread_dataset_hex(b"0e0", &mut ds),
+        Err(ConfigError::InvalidBody)
+    );
+    assert_eq!(
+        parse_thread_dataset_hex(b"0eZZ", &mut ds),
+        Err(ConfigError::InvalidBody)
+    );
+    let mut tiny = [0u8; 4];
+    assert_eq!(
+        parse_thread_dataset_hex(b"0e08000000", &mut tiny),
+        Err(ConfigError::BufferTooShort)
+    );
+
+    let mut base = [0u8; 256];
+    let mut b = FlexBuilder::new(&mut base).unwrap();
+    let initial_tlv = ThreadDatasetTlv {
+        flags: ThreadTransportFlags(ThreadTransportFlags::ENABLE_THREAD),
+        idle_poll_ms: 4_000,
+        active_poll_ms: 20,
+        dataset: &[0xAA, 0xBB],
+    };
+    b.push(&initial_tlv).unwrap();
+    let base_blob = b.finish().unwrap();
+
+    let updated_tlv = ThreadDatasetTlv {
+        flags: ThreadTransportFlags(
+            ThreadTransportFlags::ENABLE_THREAD | ThreadTransportFlags::ENABLE_BLE_WHILE_JOINED,
+        ),
+        idle_poll_ms: 3_000,
+        active_poll_ms: 15,
+        dataset: &ds[..10],
+    };
+    let mut scratch = [0u8; 512];
+    let mut out = [0u8; 512];
+    let out_len =
+        upsert_thread_dataset_in_flex_config(base_blob, &updated_tlv, &mut scratch, &mut out)
+            .unwrap();
+    let packets = decode_config(&out[..out_len]).unwrap();
+    let decoded = TlvView::<FlexFraming>::new(packets)
+        .get::<ThreadDatasetTlv<'_>>()
+        .unwrap()
+        .expect("0xF0 TLV present");
+    assert_eq!(decoded, updated_tlv);
 }
 
 #[test]
@@ -242,17 +303,6 @@ fn tcp_session_handles_framed_read_ident_and_relaxes_cadence_on_eof() {
 }
 
 #[test]
-fn udp_peer_ownership_enforces_mutual_exclusion_and_timeout() {
-    let mut own = PeerOwnership::new(5_000);
-    assert_eq!(own.admit(1u8, 1_000), PeerDecision::Admitted);
-    assert_eq!(own.admit(2u8, 5_999), PeerDecision::Busy);
-    assert_eq!(own.admit(2u8, 6_000), PeerDecision::Admitted);
-    assert!(!own.release(1u8));
-    assert!(own.release(2u8));
-    assert_eq!(own.active_peer(), None);
-}
-
-#[test]
 fn t11_cross_route_etag_sync_rejects_stale_partial_and_preserves_on_failed_refresh() {
     use od_device::SharedCommittedEtag;
     use od_proto::direct::{DirectRefreshMode, DirectTransfer};
@@ -325,7 +375,7 @@ fn t11_cross_route_etag_sync_rejects_stale_partial_and_preserves_on_failed_refre
 }
 
 #[test]
-fn t12_low_battery_rejects_all_display_starts_over_tcp_and_udp_while_allowing_reads() {
+fn t12_low_battery_rejects_all_display_starts_over_tcp_while_allowing_reads() {
     use od_device::control::TransferTransport;
     use od_device::ota::OtaReceiver;
     use od_device::storage::ConfigWriteReassembler;
@@ -466,7 +516,7 @@ fn t12_low_battery_rejects_all_display_starts_over_tcp_and_udp_while_allowing_re
         assert_eq!((sink.begins, sink.preheats, sink.writes), (0, 0, 0));
     }
 
-    // 2. Over UDP (dispatch_frame): all starts NACK, READ_IDENT still ACKs.
+    // 2. Direct `dispatch_frame` path: all starts NACK, READ_IDENT still ACKs.
     let mut d = SharedDevice::<64>::new(display).unwrap();
     let gen = d.connect().unwrap();
     let mut sink = CountingSink {
@@ -480,7 +530,7 @@ fn t12_low_battery_rejects_all_display_starts_over_tcp_and_udp_while_allowing_re
     let mut ota_rx = OtaReceiver::default();
     let mut auth = od_device::security::ConnectionSecurity::new(Default::default());
     let mut cadence = RadioCadence::new(RadioCadenceConfig::default());
-    let mut tracker = NetTransferTracker::new(TransferTransport::Udp);
+    let mut tracker = NetTransferTracker::new(TransferTransport::Tcp);
 
     for frame in start_frames {
         let mut reply = Vec::new();
@@ -649,7 +699,7 @@ fn t6_ip_config_commit_enforces_real_sink_validate_config_commit() {
     let mut ota_rx = OtaReceiver::default();
     let mut auth = od_device::security::ConnectionSecurity::new(Default::default());
     let mut cadence = RadioCadence::new(RadioCadenceConfig::default());
-    let mut tracker = NetTransferTracker::new(TransferTransport::Udp);
+    let mut tracker = NetTransferTracker::new(TransferTransport::Tcp);
 
     let mut reply = Vec::new();
     let outcome = futures::executor::block_on(dispatch_frame::<64, _, _, _, Infallible, _>(
@@ -828,7 +878,7 @@ fn t14_failed_final_ota_reply_still_returns_reboot_after_successful_finish() {
     let mut config_writer = ConfigWriteReassembler::new();
     let mut ota_rx = OtaReceiver::default();
     let mut cadence = RadioCadence::new(RadioCadenceConfig::default());
-    let mut tracker = NetTransferTracker::new(TransferTransport::Udp);
+    let mut tracker = NetTransferTracker::new(TransferTransport::Tcp);
     let mut auth = od_device::security::ConnectionSecurity::new(Default::default());
     let mut chunk_buf = [0u8; 64];
     let mut scratch = [0u8; 256];
@@ -900,145 +950,6 @@ fn t14_failed_final_ota_reply_still_returns_reboot_after_successful_finish() {
     assert!(ota_sink.finished);
     assert!(!ota_sink.aborted);
     assert_eq!(out, FrameOutcome::Reboot);
-}
-
-#[test]
-fn udp_session_busy_nack_formats_ota_vs_standard_and_ignores_garbage() {
-    use od_device_net::session::{
-        UdpSession, UdpStep, DEFAULT_TCP_PIPE_LIMITS, UDP_PEER_TIMEOUT_MS,
-    };
-    use od_ota::wire::{
-        decode_reply, encode_start, OtaErrorCode, OtaReply, OtaStartRequest, OtaTarget,
-    };
-
-    let display = DisplayConfiguration {
-        width: 16,
-        height: 8,
-        color_scheme: 0,
-        supports_partial: true,
-    };
-    let mut d = SharedDevice::<64>::new(display).unwrap();
-    let mut sink = NoopDisplaySink;
-    let mut ctl = TestControl { display };
-    let mut ota_sink = od_device::ota::NoopOtaSink;
-    let mut cfg_writer = od_device::storage::ConfigWriteReassembler::new();
-    let mut cadence = RadioCadence::new(RadioCadenceConfig::default());
-    let mut chunk_buf = [0u8; 64];
-    let mut scratch = [0u8; 256];
-    let mut session: UdpSession<u16> =
-        UdpSession::new(UDP_PEER_TIMEOUT_MS, DEFAULT_TCP_PIPE_LIMITS);
-
-    // Peer 1 starts a Direct upload so Peer 1 holds `UdpSession` ownership (`UdpStep::Active`).
-    let start_frame = [0x00u8, wire::CMD_DIRECT_WRITE_START as u8];
-    let step = futures::executor::block_on(session.handle_datagram::<64, _, _, _, (), _>(
-        1,
-        &start_frame,
-        1_000,
-        &mut d,
-        &mut sink,
-        &mut ctl,
-        &mut ota_sink,
-        &mut cfg_writer,
-        &mut cadence,
-        &mut chunk_buf,
-        &mut scratch,
-        || 1_000,
-        async |_| Ok(()),
-    ));
-    assert_eq!(step, UdpStep::Active);
-    assert!(session.is_busy());
-
-    // Competing Peer 2 sending `CMD_OTA_START` gets a well-formed 3-byte `OtaErrorCode::Busy`.
-    let mut ota_start = [0u8; 64];
-    let ota_len = encode_start(
-        &OtaStartRequest {
-            total_len: 16,
-            sha256: [0; 32],
-            target: OtaTarget::Esp32C3,
-            flags: 0,
-        },
-        &mut ota_start,
-    )
-    .unwrap();
-    let mut replies = Vec::new();
-    let step = futures::executor::block_on(session.handle_datagram::<64, _, _, _, (), _>(
-        2,
-        &ota_start[..ota_len],
-        1_010,
-        &mut d,
-        &mut sink,
-        &mut ctl,
-        &mut ota_sink,
-        &mut cfg_writer,
-        &mut cadence,
-        &mut chunk_buf,
-        &mut scratch,
-        || 1_010,
-        async |r| {
-            replies.push(r.to_vec());
-            Ok(())
-        },
-    ));
-    assert_eq!(step, UdpStep::Busy);
-    assert_eq!(replies.len(), 1);
-    assert_eq!(
-        decode_reply(&replies[0]).unwrap(),
-        OtaReply::Error {
-            op_lo: 0xA0,
-            code: OtaErrorCode::Busy,
-        }
-    );
-
-    // Competing Peer 2 sending standard `CMD_READ_IDENT` (`0x0046`) gets 2-byte `[0xFF, 0x46]`.
-    replies.clear();
-    let step = futures::executor::block_on(session.handle_datagram::<64, _, _, _, (), _>(
-        2,
-        &[0x00, wire::CMD_READ_IDENT as u8],
-        1_020,
-        &mut d,
-        &mut sink,
-        &mut ctl,
-        &mut ota_sink,
-        &mut cfg_writer,
-        &mut cadence,
-        &mut chunk_buf,
-        &mut scratch,
-        || 1_020,
-        async |r| {
-            replies.push(r.to_vec());
-            Ok(())
-        },
-    ));
-    assert_eq!(step, UdpStep::Busy);
-    assert_eq!(
-        replies,
-        vec![vec![wire::RESP_NACK as u8, wire::CMD_READ_IDENT as u8]]
-    );
-
-    // Short (<2B) or non-0x00 garbage datagrams while busy elicit NO amplification reply.
-    replies.clear();
-    for bad in [&[][..], &[0x00][..], &[0xDE, 0xAD][..]] {
-        let step = futures::executor::block_on(session.handle_datagram::<64, _, _, _, (), _>(
-            2,
-            bad,
-            1_030,
-            &mut d,
-            &mut sink,
-            &mut ctl,
-            &mut ota_sink,
-            &mut cfg_writer,
-            &mut cadence,
-            &mut chunk_buf,
-            &mut scratch,
-            || 1_030,
-            async |r| {
-                replies.push(r.to_vec());
-                Ok(())
-            },
-        ));
-        assert_eq!(step, UdpStep::Busy);
-    }
-    assert!(replies.is_empty());
 }
 
 #[test]

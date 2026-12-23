@@ -1,4 +1,4 @@
-//! Multicast DNS (`_opendisplay._tcp` / `_udp`) responder and scheduler backed
+//! Multicast DNS (`_opendisplay._tcp`) responder and scheduler backed
 //! by [`DiscoveryPublisherState`].
 
 use core::net::Ipv4Addr;
@@ -16,21 +16,15 @@ use od_device_net::mdns::{
 pub(super) struct MdnsDriver<'a> {
     identity: &'a NetDeviceIdentity,
     display: DisplayConfiguration,
-    udp_bound: bool,
     mdns_dest: IpEndpoint,
     sched: DiscoveryPublisherState,
 }
 
 impl<'a> MdnsDriver<'a> {
-    pub(super) fn new(
-        identity: &'a NetDeviceIdentity,
-        display: DisplayConfiguration,
-        udp_bound: bool,
-    ) -> Self {
+    pub(super) fn new(identity: &'a NetDeviceIdentity, display: DisplayConfiguration) -> Self {
         Self {
             identity,
             display,
-            udp_bound,
             mdns_dest: IpEndpoint::new(Ipv4Addr::from(MDNS_MULTICAST_V4).into(), MDNS_PORT),
             sched: DiscoveryPublisherState::new(DiscoveryPolicy::mdns_default()),
         }
@@ -59,43 +53,32 @@ impl<'a> MdnsDriver<'a> {
             crate::app::current_msd_bytes(),
             NetLinkKind::Wifi,
         );
-        let protos: &[&str] = if self.udp_bound {
-            &["_tcp", "_udp"]
-        } else {
-            &["_tcp"]
-        };
-        let mut all_ok = true;
-        for &proto in protos {
-            match encode_mdns_service_announcement(
-                self.identity.host(),
-                self.identity.instance(),
-                proto,
-                ip.octets(),
-                OPENDISPLAY_TCP_PORT,
-                300,
-                &meta,
-                pkt,
-            ) {
-                Ok(n) => {
-                    // Bound multicast sends so a full mDNS TX queue cannot starve TCP accept,
-                    // UDP session expiry, or idle power transitions (R4).
-                    let sent = embassy_time::with_timeout(
-                        Duration::from_millis(50),
-                        sock.send_to(&pkt[..n], self.mdns_dest),
-                    )
-                    .await;
-                    if !matches!(sent, Ok(Ok(()))) {
-                        all_ok = false;
-                    }
-                }
-                Err(_) => {
-                    // Treat encoding failure as incomplete publication so dirty state
-                    // is retained for retry rather than silently dropped (R8).
-                    all_ok = false;
-                }
+        match encode_mdns_service_announcement(
+            self.identity.host(),
+            self.identity.instance(),
+            "_tcp",
+            ip.octets(),
+            OPENDISPLAY_TCP_PORT,
+            300,
+            &meta,
+            pkt,
+        ) {
+            Ok(n) => {
+                // Bound multicast sends so a full mDNS TX queue cannot starve TCP accept
+                // or idle power transitions (R4).
+                let sent = embassy_time::with_timeout(
+                    Duration::from_millis(50),
+                    sock.send_to(&pkt[..n], self.mdns_dest),
+                )
+                .await;
+                matches!(sent, Ok(Ok(())))
+            }
+            Err(_) => {
+                // Treat encoding failure as incomplete publication so dirty state
+                // is retained for retry rather than silently dropped (R8).
+                false
             }
         }
-        all_ok
     }
 
     pub(super) async fn publish_now(

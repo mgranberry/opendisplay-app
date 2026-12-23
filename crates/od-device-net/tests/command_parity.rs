@@ -1,14 +1,13 @@
-//! Cross-transport BLE / TCP / UDP command parity traces (`OD-169`).
+//! Cross-transport BLE / TCP command parity traces (`OD-169`).
 //!
 //! Drives identical independent wire fixtures through:
 //! - BLE-style GATT delivery (shared `ConnectionSecurity`, `dispatch_control_frame`,
 //!   `dispatch_ota_frame`/`finalize_ota_action`, and `guard_busy_upload_frame` with
-//!   ATT MTU ceiling and subscription gating),
-//! - Real TCP (`serve_tcp_connection`), and
-//! - Real UDP (`UdpSession::handle_datagram`).
+//!   ATT MTU ceiling and subscription gating), and
+//! - Real TCP (`serve_tcp_connection`).
 //!
 //! Asserts byte-for-byte identical replies, durable effects, scratch ownership,
-//! and terminal actions across all three transports.
+//! and terminal actions across both transports.
 
 use std::collections::VecDeque;
 
@@ -29,10 +28,8 @@ use od_device::security::{
 use od_device::storage::ConfigWriteReassembler;
 use od_device::{DisplayConfiguration, DisplaySink, RefreshMode, SharedDevice};
 use od_device_net::cadence::{RadioCadence, RadioCadenceConfig};
-use od_device_net::framing::StreamFrameError;
 use od_device_net::session::{
-    dispatch_frame, serve_tcp_connection, FrameOutcome, NetTransferTracker, UdpSession, UdpStep,
-    DEFAULT_TCP_PIPE_LIMITS,
+    dispatch_frame, serve_tcp_connection, FrameOutcome, NetTransferTracker,
 };
 use od_ota::wire::{OtaErrorCode, OtaTarget, CMD_OTA_DATA, CMD_OTA_FINISH, CMD_OTA_START};
 use od_proto::generated::wire_constants as wire;
@@ -514,7 +511,7 @@ fn run_ble_decision_step(
 }
 
 #[test]
-fn ordinary_replies_and_three_chunk_config_read_match_across_ble_tcp_and_udp() {
+fn ordinary_replies_and_three_chunk_config_read_match_across_ble_and_tcp() {
     let ident_req = [0x00u8, wire::CMD_READ_IDENT as u8];
     let fw_req = [0x00u8, wire::CMD_FIRMWARE_VERSION as u8];
     let msd_req = [0x00u8, wire::CMD_READ_MSD as u8];
@@ -583,45 +580,9 @@ fn ordinary_replies_and_three_chunk_config_read_match_across_ble_tcp_and_udp() {
         "TCP must clear reboot_flag after 3 chunks"
     );
 
-    // 3. Real UDP (`UdpSession::handle_datagram`)
-    let mut udp = UdpSession::<u8>::new(15_000, DEFAULT_TCP_PIPE_LIMITS);
-    let mut udp_dev = SharedDevice::<64>::new(TEST_DISPLAY).unwrap();
-    let mut udp_sink = RecordingSink::new();
-    let mut udp_ctrl = ParityControl::new(three_chunk_config_blob());
-    let mut udp_ota_sink = RecordingOtaSink::new(65536);
-    let mut udp_cfg_w = ConfigWriteReassembler::new();
-    let mut udp_cadence = RadioCadence::new(RadioCadenceConfig::default());
-    let mut udp_replies = Vec::new();
-    for f in frames {
-        let step = block_on(udp.handle_datagram::<64, _, _, _, (), _>(
-            1,
-            f,
-            100,
-            &mut udp_dev,
-            &mut udp_sink,
-            &mut udp_ctrl,
-            &mut udp_ota_sink,
-            &mut udp_cfg_w,
-            &mut udp_cadence,
-            &mut chunk_buf,
-            &mut cfg_scratch,
-            || 100,
-            async |r| {
-                udp_replies.push(r.to_vec());
-                Ok(())
-            },
-        ));
-        assert_eq!(step, UdpStep::Idle);
-    }
-    assert!(
-        !udp_ctrl.reboot_flag,
-        "UDP must clear reboot_flag after 3 chunks"
-    );
-
-    // Exact byte-for-byte parity across BLE, TCP, and UDP (3 single replies + 3 config chunks = 6).
+    // Exact byte-for-byte parity across BLE and TCP (3 single replies + 3 config chunks = 6).
     assert_eq!(ble_replies.len(), 6);
     assert_eq!(tcp_replies, ble_replies);
-    assert_eq!(udp_replies, ble_replies);
     assert_eq!(ble_replies[3][0], wire::RESP_ACK as u8);
     assert_eq!(ble_replies[3][1], wire::CMD_CONFIG_READ as u8);
 }
@@ -694,54 +655,9 @@ fn failed_second_config_chunk_stops_before_chunk_three_and_preserves_reboot_flag
     assert_eq!(ble_replies.len(), 1);
     assert!(ble_ctrl.reboot_flag);
 
-    // 2. Real UDP: fail on chunk 2 (index 1)
-    let mut udp = UdpSession::<u8>::new(15_000, DEFAULT_TCP_PIPE_LIMITS);
-    let mut udp_dev = SharedDevice::<64>::new(TEST_DISPLAY).unwrap();
-    let mut udp_sink = RecordingSink::new();
-    let mut udp_ctrl = ParityControl::new(three_chunk_config_blob());
-    let mut udp_ota_sink = RecordingOtaSink::new(65536);
-    let mut udp_cfg_w = ConfigWriteReassembler::new();
-    let mut udp_cadence = RadioCadence::new(RadioCadenceConfig::default());
+    // 2. Real TCP (`serve_tcp_connection`): fail on chunk 2 (frame index 1)
     let mut chunk_buf = [0u8; 256];
     let mut cfg_scratch = [0u8; 4096];
-    let mut udp_replies = Vec::new();
-    let mut udp_calls = 0usize;
-    let step = block_on(udp.handle_datagram::<64, _, _, _, (), _>(
-        1,
-        &cfg_req,
-        100,
-        &mut udp_dev,
-        &mut udp_sink,
-        &mut udp_ctrl,
-        &mut udp_ota_sink,
-        &mut udp_cfg_w,
-        &mut udp_cadence,
-        &mut chunk_buf,
-        &mut cfg_scratch,
-        || 100,
-        async |r| {
-            let idx = udp_calls;
-            udp_calls += 1;
-            if idx == 1 {
-                return Err(StreamFrameError::Io(()));
-            }
-            udp_replies.push(r.to_vec());
-            Ok(())
-        },
-    ));
-    assert_eq!(step, UdpStep::Idle);
-    assert_eq!(udp_replies.len(), 1);
-    assert_eq!(
-        udp_calls, 2,
-        "chunk 3 must never be attempted after chunk 2 fails"
-    );
-    assert!(
-        udp_ctrl.reboot_flag,
-        "UDP must NOT clear reboot_flag on failed chunk 2"
-    );
-    assert_eq!(udp_replies, ble_replies);
-
-    // 3. Real TCP (`serve_tcp_connection`): fail on chunk 2 (frame index 1)
     let mut tcp_pipe = MockTcpPipe::from_frames(&[&cfg_req]).with_fail_on_frame_write(1);
     let mut tcp_dev = SharedDevice::<64>::new(TEST_DISPLAY).unwrap();
     let mut tcp_sink = RecordingSink::new();
@@ -770,7 +686,7 @@ fn failed_second_config_chunk_stops_before_chunk_three_and_preserves_reboot_flag
 }
 
 #[test]
-fn busy_ota_rejects_drive_start_with_exact_nack_and_preserves_scratch_across_ble_and_udp() {
+fn busy_ota_rejects_drive_start_with_exact_nack_and_preserves_scratch_across_ble_and_tcp() {
     let (ota_start, _, _) = build_raw_ota_frames(b"od169-ota-payload-bytes");
     let drive_start = [0x00u8, wire::CMD_DRIVE_WRITE_START as u8, 2, 0];
     let expected_busy = vec![
@@ -824,57 +740,7 @@ fn busy_ota_rejects_drive_start_with_exact_nack_and_preserves_scratch_across_ble
     assert_eq!(ble_busy_replies, vec![expected_busy.clone()]);
     assert_eq!(ble_scratch.as_slice(), snap.as_slice());
 
-    // 2. UDP
-    let mut udp = UdpSession::<u8>::new(15_000, DEFAULT_TCP_PIPE_LIMITS);
-    let mut udp_dev = SharedDevice::<64>::new(TEST_DISPLAY).unwrap();
-    let mut udp_sink = RecordingSink::new();
-    let mut udp_ctrl = ParityControl::new(vec![0xAA; 32]);
-    let mut udp_ota_sink = RecordingOtaSink::new(65536);
-    let mut udp_cfg_w = ConfigWriteReassembler::new();
-    let mut udp_cadence = RadioCadence::new(RadioCadenceConfig::default());
-    let mut chunk_buf = [0u8; 256];
-    let mut cfg_scratch = [0xCDu8; 4096];
-    let st0 = block_on(udp.handle_datagram::<64, _, _, _, (), _>(
-        1,
-        &ota_start,
-        100,
-        &mut udp_dev,
-        &mut udp_sink,
-        &mut udp_ctrl,
-        &mut udp_ota_sink,
-        &mut udp_cfg_w,
-        &mut udp_cadence,
-        &mut chunk_buf,
-        &mut cfg_scratch,
-        || 100,
-        async |_| Ok(()),
-    ));
-    assert_eq!(st0, UdpStep::Active);
-    let udp_snap = cfg_scratch;
-    let mut udp_busy_replies = Vec::new();
-    let st1 = block_on(udp.handle_datagram::<64, _, _, _, (), _>(
-        1,
-        &drive_start,
-        110,
-        &mut udp_dev,
-        &mut udp_sink,
-        &mut udp_ctrl,
-        &mut udp_ota_sink,
-        &mut udp_cfg_w,
-        &mut udp_cadence,
-        &mut chunk_buf,
-        &mut cfg_scratch,
-        || 110,
-        async |r| {
-            udp_busy_replies.push(r.to_vec());
-            Ok(())
-        },
-    ));
-    assert_eq!(st1, UdpStep::Active);
-    assert_eq!(udp_busy_replies, vec![expected_busy]);
-    assert_eq!(cfg_scratch, udp_snap);
-
-    // 3. Real TCP (`serve_tcp_connection`): busy OTA rejects drive start identically & preserves scratch.
+    // 2. Real TCP (`serve_tcp_connection`): busy OTA rejects drive start identically & preserves scratch.
     let mut tcp_pipe = MockTcpPipe::from_frames(&[&ota_start, &drive_start]);
     let mut tcp_dev = SharedDevice::<64>::new(TEST_DISPLAY).unwrap();
     let mut tcp_sink = RecordingSink::new();
@@ -882,6 +748,7 @@ fn busy_ota_rejects_drive_start_with_exact_nack_and_preserves_scratch_across_ble
     let mut tcp_ota_sink = RecordingOtaSink::new(65536);
     let mut tcp_cadence = RadioCadence::new(RadioCadenceConfig::default());
     let mut rx_buf = [0u8; 4096];
+    let mut chunk_buf = [0u8; 256];
     let mut tcp_scratch = [0xCDu8; 4096];
     block_on(serve_tcp_connection(
         &mut tcp_pipe,
@@ -898,24 +765,12 @@ fn busy_ota_rejects_drive_start_with_exact_nack_and_preserves_scratch_across_ble
     .unwrap();
     let tcp_tx = tcp_pipe.decode_tx_frames();
     assert_eq!(tcp_tx.len(), 2);
-    assert_eq!(tcp_tx[1], udp_busy_replies[0]);
+    assert_eq!(tcp_tx[1], expected_busy);
     assert_eq!(tcp_ota_sink.aborted, 1, "TCP EOF must abort unfinished OTA");
-
-    // 4. Expiry tears down active UDP OTA cleanly.
-    let expired = block_on(udp.poll_expire(
-        16_000,
-        &mut udp_dev,
-        &mut udp_sink,
-        &mut udp_ctrl,
-        &mut udp_ota_sink,
-        &mut udp_cfg_w,
-    ));
-    assert!(expired);
-    assert_eq!(udp_ota_sink.aborted, 1);
 }
 
 #[test]
-fn committed_ota_with_lost_final_reply_retains_reboot_obligation_on_ble_and_udp() {
+fn committed_ota_with_lost_final_reply_retains_reboot_obligation_on_ble_and_tcp() {
     let (start_frame, data_frame, finish_frame) =
         build_raw_ota_frames(b"od169-durable-ota-image-bytes");
 
@@ -976,58 +831,10 @@ fn committed_ota_with_lost_final_reply_retains_reboot_obligation_on_ble_and_udp(
     assert!(ble_ota_sink.finished);
     assert!(matches!(r3, Ok(CommandOutcome::CommittedReboot(_))));
 
-    // 2. UDP: final send fails on finish, UdpStep::Reboot MUST survive.
-    let mut udp = UdpSession::<u8>::new(15_000, DEFAULT_TCP_PIPE_LIMITS);
-    let mut udp_dev = SharedDevice::<64>::new(TEST_DISPLAY).unwrap();
-    let mut udp_sink = RecordingSink::new();
-    let mut udp_ctrl = ParityControl::new(vec![0xAA; 32]);
-    let mut udp_ota_sink = RecordingOtaSink::new(65536);
-    let mut udp_cfg_w = ConfigWriteReassembler::new();
-    let mut udp_cadence = RadioCadence::new(RadioCadenceConfig::default());
+    // 2. Real TCP (`serve_tcp_connection`): drop final OTA ACK (frame write index 1:
+    //    START=write 0, DATA is silent, FINISH ACK=write 1); `control.reboot()` MUST still fire!
     let mut chunk_buf = [0u8; 256];
     let mut cfg_scratch = [0u8; 4096];
-
-    for (t, f) in [
-        (10u64, start_frame.as_slice()),
-        (20u64, data_frame.as_slice()),
-    ] {
-        let st = block_on(udp.handle_datagram::<64, _, _, _, (), _>(
-            1,
-            f,
-            t,
-            &mut udp_dev,
-            &mut udp_sink,
-            &mut udp_ctrl,
-            &mut udp_ota_sink,
-            &mut udp_cfg_w,
-            &mut udp_cadence,
-            &mut chunk_buf,
-            &mut cfg_scratch,
-            || t,
-            async |_| Ok(()),
-        ));
-        assert_eq!(st, UdpStep::Active);
-    }
-    let st_fin = block_on(udp.handle_datagram::<64, _, _, _, (), _>(
-        1,
-        &finish_frame,
-        30,
-        &mut udp_dev,
-        &mut udp_sink,
-        &mut udp_ctrl,
-        &mut udp_ota_sink,
-        &mut udp_cfg_w,
-        &mut udp_cadence,
-        &mut chunk_buf,
-        &mut cfg_scratch,
-        || 30,
-        async |_| Err(StreamFrameError::Io(())),
-    ));
-    assert!(udp_ota_sink.finished);
-    assert_eq!(st_fin, UdpStep::Reboot);
-
-    // 3. Real TCP (`serve_tcp_connection`): drop final OTA ACK (frame write index 1:
-    //    START=write 0, DATA is silent, FINISH ACK=write 1); `control.reboot()` MUST still fire!
     let mut tcp_pipe =
         MockTcpPipe::from_frames(&[start_frame.as_slice(), data_frame.as_slice(), &finish_frame])
             .with_fail_on_frame_write(1);

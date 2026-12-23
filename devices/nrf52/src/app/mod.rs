@@ -46,12 +46,6 @@ static THREAD_MSD_CHANGED: embassy_sync::signal::Signal<
 > = embassy_sync::signal::Signal::new();
 
 #[cfg(feature = "thread")]
-static THREAD_TELEMETRY_EVENT: embassy_sync::signal::Signal<
-    embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex,
-    bool,
-> = embassy_sync::signal::Signal::new();
-
-#[cfg(feature = "thread")]
 static USB_THREAD_DATASET: embassy_sync::blocking_mutex::Mutex<
     embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex,
     core::cell::RefCell<(
@@ -86,23 +80,9 @@ pub fn notify_msd_changed() {
     THREAD_MSD_CHANGED.signal(());
 }
 
-/// Notify Thread unicast UDP telemetry push (`0x00A5`) of a button edge (`true`)
-/// or battery/temperature sample (`false`).
-pub fn notify_telemetry_event(button_edge: bool) {
-    #[cfg(feature = "thread")]
-    THREAD_TELEMETRY_EVENT.signal(button_edge);
-    #[cfg(not(feature = "thread"))]
-    let _ = button_edge;
-}
-
 #[cfg(feature = "thread")]
 pub async fn wait_msd_changed() {
     THREAD_MSD_CHANGED.wait().await;
-}
-
-#[cfg(feature = "thread")]
-pub async fn wait_telemetry_event() -> bool {
-    THREAD_TELEMETRY_EVENT.wait().await
 }
 
 /// Queue a USB-serial bring-up Thread Active Operational Dataset for persistence.
@@ -163,8 +143,7 @@ async fn wait_usb_thread_dataset_commit(
         let tlv = ThreadDatasetTlv {
             flags: ThreadTransportFlags(
                 ThreadTransportFlags::ENABLE_THREAD
-                    | ThreadTransportFlags::ENABLE_BLE_WHILE_JOINED
-                    | ThreadTransportFlags::ENABLE_UDP_TELEMETRY,
+                    | ThreadTransportFlags::ENABLE_BLE_WHILE_JOINED,
             ),
             idle_poll_ms: 3_000,
             active_poll_ms: 15,
@@ -493,8 +472,7 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
             let mut thread_ota_sink = crate::ota::new_sink_for_transport(shared_flash, 2);
 
             crate::usb_println!(
-                "radio: starting concurrent BLE + Thread (udp={} ble_advisory={})",
-                tcfg.flags.udp_telemetry(),
+                "radio: starting concurrent BLE + Thread (ble_advisory={})",
                 tcfg.flags.ble_while_joined()
             );
             embassy_futures::join::join3(
@@ -508,7 +486,6 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
                         idle_poll_ms: tcfg.idle_poll_ms,
                         active_poll_ms: tcfg.active_poll_ms,
                         display: app_cfg.display,
-                        enable_udp: tcfg.flags.udp_telemetry(),
                         ready_flag: None,
                     },
                     thread_device,
@@ -688,7 +665,6 @@ pub async fn run_thread_only<'d, SPI, DC, RST, BUSY, PWR, P>(
                 idle_poll_ms: tcfg.idle_poll_ms,
                 active_poll_ms: tcfg.active_poll_ms,
                 display,
-                enable_udp: tcfg.flags.udp_telemetry(),
                 ready_flag: Some(&ready_flag),
             },
             &mut *device.borrow_mut(),

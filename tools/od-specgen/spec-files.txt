@@ -7,3 +7,5 @@ wire_constants_output=crates/od-proto/src/generated/wire_constants.rs
 tlv_schema_output=crates/od-proto/src/generated/tlv_schema.rs
 quint_constants_output=specs/generated_constants.qnt
 drive_presets_output=crates/od-device/src/generated/drive_presets.rs
+rodie_extensions_input=specs/rodie_extensions.yaml
+rodie_extensions_output=crates/od-proto/src/generated/rodie_extensions.rs

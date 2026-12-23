@@ -1,4 +1,4 @@
-//! DNS-SD / mDNS (`_opendisplay._tcp.local.`) record parsing and UDP discovery.
+//! DNS-SD / mDNS (`_opendisplay._tcp.local.`) record parsing and discovery.
 
 #[cfg(not(target_arch = "wasm32"))]
 use od_proto::generated::wire_constants::OD_LAN_MDNS_SERVICE;
@@ -11,8 +11,6 @@ use crate::coordinator::types::{RouteCapabilities, RouteKind};
 use super::framing::LAN_MAX_PAYLOAD;
 
 pub const MDNS_SERVICE_FQDN: &str = "_opendisplay._tcp.local.";
-pub const OD_LAN_UDP_SERVICE: &str = "_opendisplay._udp";
-pub const MDNS_UDP_SERVICE_FQDN: &str = "_opendisplay._udp.local.";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LanDiscoveryError {
@@ -69,7 +67,6 @@ pub struct LanServiceRecord {
     pub tls: bool,
     pub msd_hex: Option<String>,
     pub msd: Option<ManufacturerData>,
-    pub supports_udp: bool,
     pub link_class: Option<LanLinkClass>,
 }
 
@@ -173,7 +170,6 @@ pub fn parse_lan_service_record(
         tls,
         msd_hex,
         msd,
-        supports_udp: false,
         link_class,
     })
 }
@@ -210,12 +206,7 @@ fn parse_mac(s: &str) -> Result<[u8; 6], LanDiscoveryError> {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn discover_mdns_once(timeout_ms: u64) -> Result<Vec<LanServiceRecord>, String> {
-    discover_mdns_service_once(MDNS_SERVICE_FQDN, OD_LAN_MDNS_SERVICE, timeout_ms, false)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub fn discover_mdns_udp_once(timeout_ms: u64) -> Result<Vec<LanServiceRecord>, String> {
-    discover_mdns_service_once(MDNS_UDP_SERVICE_FQDN, OD_LAN_UDP_SERVICE, timeout_ms, true)
+    discover_mdns_service_once(MDNS_SERVICE_FQDN, OD_LAN_MDNS_SERVICE, timeout_ms)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -223,7 +214,6 @@ fn discover_mdns_service_once(
     service_fqdn: &str,
     service_label: &str,
     timeout_ms: u64,
-    supports_udp: bool,
 ) -> Result<Vec<LanServiceRecord>, String> {
     use std::collections::HashMap;
     use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
@@ -275,8 +265,7 @@ fn discover_mdns_service_once(
             .unwrap_or(target_host);
         let txts = txt_map.get(&instance).cloned().unwrap_or_default();
         let pairs: Vec<(&str, &str)> = txts.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-        if let Ok(mut rec) = parse_lan_service_record(instance, host_ip, Some(port), &pairs) {
-            rec.supports_udp = supports_udp;
+        if let Ok(rec) = parse_lan_service_record(instance, host_ip, Some(port), &pairs) {
             out.push(rec);
         }
     }
