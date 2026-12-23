@@ -174,10 +174,10 @@ impl V1AuthClient {
 
     /// Processes the Step 1 challenge reply and encodes the 34-byte Step 2 request
     /// using the supplied [`BlockCipher128`] (e.g. hardware AES-128).
-    pub fn handle_challenge_with_engine<B: CryptoBackend, A: BlockCipher128 + ?Sized>(
+    pub fn handle_challenge_with_engine<B: CryptoBackend>(
         &mut self,
         backend: &mut B,
-        engine: &A,
+        engine: &dyn BlockCipher128,
         reply: &[u8],
         out: &mut [u8],
     ) -> Result<usize, HandshakeError<B::Error>> {
@@ -201,9 +201,9 @@ impl V1AuthClient {
 
     /// Deterministic variant of [`Self::handle_challenge_with_engine`] using the supplied
     /// [`BlockCipher128`].
-    pub fn handle_challenge_with_nonce_and_engine<A: BlockCipher128 + ?Sized, E>(
+    pub fn handle_challenge_with_nonce_and_engine<E>(
         &mut self,
-        engine: &A,
+        engine: &dyn BlockCipher128,
         client_nonce: [u8; 16],
         reply: &[u8],
         out: &mut [u8],
@@ -254,9 +254,9 @@ impl V1AuthClient {
 
     /// Processes the Step 2 reply using the supplied [`BlockCipher128`], verifies mutual-auth
     /// proof when present, and returns the derived [`V1SessionState`].
-    pub fn verify_proof_with_engine<A: BlockCipher128 + ?Sized, E>(
+    pub fn verify_proof_with_engine<E>(
         &mut self,
-        engine: &A,
+        engine: &dyn BlockCipher128,
         reply: &[u8],
     ) -> Result<V1SessionState, HandshakeError<E>> {
         let pending = self.pending.take().ok_or(HandshakeError::InvalidState)?;
@@ -514,9 +514,9 @@ impl Sec2ClaimDevice {
 
     /// Handles `CLAIM_BEGIN` (`sub_op = 0x01`) using the supplied [`BlockCipher128`].
     #[allow(clippy::too_many_arguments)]
-    pub fn handle_begin_with_engine<A: BlockCipher128 + ?Sized, E>(
+    pub fn handle_begin_with_engine<E>(
         &mut self,
-        engine: &A,
+        engine: &dyn BlockCipher128,
         body: &[u8],
         qd: [u8; POINT_LEN],
         nd: [u8; 16],
@@ -567,9 +567,9 @@ impl Sec2ClaimDevice {
     }
 
     /// Handles `CLAIM_NONCE` (`sub_op = 0x02`) using the supplied [`BlockCipher128`].
-    pub fn handle_nonce_with_engine<A: BlockCipher128 + ?Sized, E>(
+    pub fn handle_nonce_with_engine<E>(
         &mut self,
-        engine: &A,
+        engine: &dyn BlockCipher128,
         body: &[u8],
         out: &mut [u8],
     ) -> Result<(usize, u32), HandshakeError<E>> {
@@ -744,9 +744,9 @@ impl Sec2ClaimClient {
     }
 
     /// Processes `CLAIM_NONCE` D->H body (44 B) using the supplied [`BlockCipher128`].
-    pub fn handle_nonce_reply_with_engine<A: BlockCipher128 + ?Sized, E>(
+    pub fn handle_nonce_reply_with_engine<E>(
         &mut self,
-        engine: &A,
+        engine: &dyn BlockCipher128,
         reply_body: &[u8],
         out_confirm_body: &mut [u8],
     ) -> Result<(usize, u32), HandshakeError<E>> {
@@ -842,8 +842,8 @@ pub struct Sec2AuthDevice {
 }
 
 impl Sec2AuthDevice {
-    pub fn new_with_engine<A: BlockCipher128 + ?Sized>(
-        engine: &A,
+    pub fn new_with_engine(
+        engine: &dyn BlockCipher128,
         uid: [u8; UID_LEN],
         dflags: u8,
         k_dev: &[u8; CRYPTO_KEY_LEN],
@@ -871,9 +871,9 @@ impl Sec2AuthDevice {
 
     /// Handles `AUTH_HELLO` (`sub_op = 0x01`) using the supplied [`BlockCipher128`].
     #[allow(clippy::too_many_arguments)]
-    pub fn handle_hello_with_engine<A: BlockCipher128 + ?Sized, E>(
+    pub fn handle_hello_with_engine<E>(
         &mut self,
-        engine: &A,
+        engine: &dyn BlockCipher128,
         body: &[u8],
         qd: [u8; POINT_LEN],
         nd: [u8; 16],
@@ -962,8 +962,8 @@ pub struct Sec2AuthClient {
 }
 
 impl Sec2AuthClient {
-    pub fn new_with_engine<A: BlockCipher128 + ?Sized>(
-        engine: &A,
+    pub fn new_with_engine(
+        engine: &dyn BlockCipher128,
         uid: [u8; UID_LEN],
         k_dev: &[u8; CRYPTO_KEY_LEN],
         qc: [u8; POINT_LEN],
@@ -1006,9 +1006,9 @@ impl Sec2AuthClient {
     }
 
     /// Processes `AUTH_HELLO` D->H body (81 B) using the supplied [`BlockCipher128`].
-    pub fn handle_hello_reply_with_engine<A: BlockCipher128 + ?Sized, E>(
+    pub fn handle_hello_reply_with_engine<E>(
         &mut self,
-        engine: &A,
+        engine: &dyn BlockCipher128,
         reply_body: &[u8],
         ecdh_z: impl FnOnce(&[u8; POINT_LEN]) -> Result<[u8; 32], E>,
         out_finish_body: &mut [u8],
@@ -1328,11 +1328,7 @@ mod kani_proofs {
 
         // ClaimDevice rejects handle_nonce and handle_confirm while Idle.
         assert!(matches!(
-            claim_dev.handle_nonce_with_engine::<_, ()>(
-                &UnreachableAes,
-                &[0u8; 16],
-                &mut reply_out
-            ),
+            claim_dev.handle_nonce_with_engine::<()>(&UnreachableAes, &[0u8; 16], &mut reply_out),
             Err(HandshakeError::InvalidState)
         ));
         assert!(matches!(
@@ -1344,7 +1340,7 @@ mod kani_proofs {
         let mut v1_client = V1AuthClient::new([0xAA; 16]);
         let proof_reply = [0x00u8, 0x50, 0x00];
         assert!(matches!(
-            v1_client.verify_proof_with_engine::<_, ()>(&UnreachableAes, &proof_reply),
+            v1_client.verify_proof_with_engine::<()>(&UnreachableAes, &proof_reply),
             Err(HandshakeError::InvalidState)
         ));
         kani::cover!(true, "sec2_slot_and_gates");

@@ -1,7 +1,11 @@
 [workspace]
 resolver = "2"
 members = ["crates/od-proto", "crates/od-crypto-rust", "crates/od-ota", "crates/od-imaging", "crates/od-photo", "crates/od-host", "crates/od-bridge", "crates/od-device", "crates/od-device-ble", "crates/od-device-net", "tools/od-specgen"]
+exclude = ["vendor/esp-bootloader-esp-idf", "vendor/trouble-host"]
 
 [workspace.package]
 edition = "2021"
 version = "0.1.0"
+
+[patch.crates-io]
+trouble-host = { path = "vendor/trouble-host" }

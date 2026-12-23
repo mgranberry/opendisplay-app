@@ -719,7 +719,7 @@ fn od184_handshakes_execute_injected_block_cipher128() {
     challenge_reply[19..23].copy_from_slice(&v1::V1_DEFAULT_DEVICE_ID);
     let mut step2 = [0u8; 34];
     let n = v1_cli
-        .handle_challenge_with_nonce_and_engine::<_, ()>(&engine, nc, &challenge_reply, &mut step2)
+        .handle_challenge_with_nonce_and_engine::<()>(&engine, nc, &challenge_reply, &mut step2)
         .unwrap();
     assert_eq!(n, 34);
     let expected_sk = v1::derive_session_key(&key, &nc, &nd, &v1::V1_DEFAULT_DEVICE_ID);
@@ -730,7 +730,7 @@ fn od184_handshakes_execute_injected_block_cipher128() {
     proof_reply[2] = 0x00;
     proof_reply[3..19].copy_from_slice(&expected_proof);
     let sess = v1_cli
-        .verify_proof_with_engine::<_, ()>(&engine, &proof_reply)
+        .verify_proof_with_engine::<()>(&engine, &proof_reply)
         .unwrap();
     assert_eq!(sess.session_key, expected_sk);
     let after_v1 = engine.blocks.get();
@@ -760,11 +760,11 @@ fn od184_handshakes_execute_injected_block_cipher128() {
         .unwrap();
     let mut nonce_reply = [0u8; 44];
     let (nrl, dev_code) = claim_dev
-        .handle_nonce_with_engine::<_, ()>(&engine, &nonce_body[..nl], &mut nonce_reply)
+        .handle_nonce_with_engine::<()>(&engine, &nonce_body[..nl], &mut nonce_reply)
         .unwrap();
     let mut confirm_body = [0u8; 16];
     let (cl, cli_code) = claim_cli
-        .handle_nonce_reply_with_engine::<_, ()>(&engine, &nonce_reply[..nrl], &mut confirm_body)
+        .handle_nonce_reply_with_engine::<()>(&engine, &nonce_reply[..nrl], &mut confirm_body)
         .unwrap();
     assert_eq!(dev_code, cli_code);
     let mut confirm_reply = [0u8; 18];

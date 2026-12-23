@@ -370,29 +370,29 @@ impl DeviceAuthSession {
             return None;
         }
         let payload = &frame[2..];
-        // Pass `crypto.aes_engine()` in both steps so Step 1 never forces a separate
-        // `SoftwareAes128` monomorphization of `handle_authenticate_with_rng_and_engine`.
         let outcome = if payload.is_empty() {
             let mut rng_buf = [0u8; 16];
             let has_rng = crypto.fill_auth_random(&mut rng_buf);
+            let mut fill = |dest: &mut [u8]| {
+                if has_rng && dest.len() == 16 {
+                    dest.copy_from_slice(&rng_buf);
+                    true
+                } else {
+                    false
+                }
+            };
             self.handle_authenticate_with_rng_and_engine(
                 crypto.aes_engine(),
-                |dest| {
-                    if has_rng && dest.len() == 16 {
-                        dest.copy_from_slice(&rng_buf);
-                        true
-                    } else {
-                        false
-                    }
-                },
+                &mut fill,
                 payload,
                 now_ms,
                 out,
             )
         } else {
+            let mut fill = |_: &mut [u8]| false;
             self.handle_authenticate_with_rng_and_engine(
                 crypto.aes_engine(),
-                |_| false,
+                &mut fill,
                 payload,
                 now_ms,
                 out,
@@ -406,38 +406,34 @@ impl DeviceAuthSession {
     }
 
     /// Handles a `CMD_AUTHENTICATE` (`0x0050`) payload using the supplied [`BlockCipher128`].
-    pub fn handle_authenticate_with_engine<B: CryptoBackend, A: BlockCipher128 + ?Sized>(
+    pub fn handle_authenticate_with_engine<B: CryptoBackend>(
         &mut self,
         backend: &mut B,
-        engine: &A,
+        engine: &dyn BlockCipher128,
         payload: &[u8],
         now_ms: u64,
         out: &mut [u8],
     ) -> Result<AuthStepOutcome, B::Error> {
         let mut rng_err = None;
-        let outcome = self.handle_authenticate_with_rng_and_engine(
-            engine,
-            |dest| match backend.fill_random(dest) {
-                Ok(()) => true,
-                Err(e) => {
-                    rng_err = Some(e);
-                    false
-                }
-            },
-            payload,
-            now_ms,
-            out,
-        );
+        let mut fill = |dest: &mut [u8]| match backend.fill_random(dest) {
+            Ok(()) => true,
+            Err(e) => {
+                rng_err = Some(e);
+                false
+            }
+        };
+        let outcome =
+            self.handle_authenticate_with_rng_and_engine(engine, &mut fill, payload, now_ms, out);
         if let Some(e) = rng_err {
             return Err(e);
         }
         Ok(outcome)
     }
 
-    fn handle_authenticate_with_rng_and_engine<A: BlockCipher128 + ?Sized>(
+    fn handle_authenticate_with_rng_and_engine(
         &mut self,
-        engine: &A,
-        fill_random: impl FnOnce(&mut [u8]) -> bool,
+        engine: &dyn BlockCipher128,
+        fill_random: &mut dyn FnMut(&mut [u8]) -> bool,
         payload: &[u8],
         now_ms: u64,
         out: &mut [u8],

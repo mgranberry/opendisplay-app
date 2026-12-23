@@ -39,6 +39,14 @@ use zeroize::Zeroize;
 pub trait BlockCipher128 {
     /// Encrypts a single 16-byte block in place under `key`.
     fn encrypt_block(&self, key: &[u8; CRYPTO_KEY_LEN], block: &mut [u8; 16]);
+
+    /// Coerces this engine to `&dyn BlockCipher128` without double-indirection.
+    fn as_dyn(&self) -> &dyn BlockCipher128
+    where
+        Self: Sized,
+    {
+        self
+    }
 }
 
 /// Default pure-Rust constant-time AES-128 block encryptor (`aes::Aes128`).
@@ -58,6 +66,10 @@ impl BlockCipher128 for &dyn BlockCipher128 {
     fn encrypt_block(&self, key: &[u8; CRYPTO_KEY_LEN], block: &mut [u8; 16]) {
         (**self).encrypt_block(key, block);
     }
+
+    fn as_dyn(&self) -> &dyn BlockCipher128 {
+        *self
+    }
 }
 
 /// Error returned by [`ccm_seal_in_place`] / [`ccm_open_in_place`].
@@ -71,8 +83,8 @@ pub enum CcmError {
 
 /// Encrypts and authenticates `buf` in place using AES-128-CCM-12 over any [`BlockCipher128`]
 /// without allocating a [`RustCryptoBackend`] key-slot table.
-pub fn ccm_seal_in_place<A: BlockCipher128 + ?Sized>(
-    engine: &A,
+pub fn ccm_seal_in_place(
+    engine: &dyn BlockCipher128,
     key: &[u8; CRYPTO_KEY_LEN],
     nonce: &[u8; CRYPTO_NONCE_LEN],
     aad: &[u8],
@@ -83,7 +95,7 @@ pub fn ccm_seal_in_place<A: BlockCipher128 + ?Sized>(
         return Err(CcmError::InvalidInputLength);
     }
     let cipher =
-        Ccm::<KeyedBlockCipher<'_, A>, U12, U13>::from(KeyedBlockCipher { engine, key: *key });
+        Ccm::<KeyedBlockCipher<'_>, U12, U13>::from(KeyedBlockCipher { engine, key: *key });
     let tag = cipher
         .encrypt_in_place_detached(nonce.into(), aad, buf)
         .map_err(|_| CcmError::Aead)?;
@@ -93,8 +105,8 @@ pub fn ccm_seal_in_place<A: BlockCipher128 + ?Sized>(
 
 /// Decrypts and authenticates `buf` in place using AES-128-CCM-12 over any [`BlockCipher128`].
 /// Wipes `buf` before returning `AuthenticationFailed` if tag verification fails.
-pub fn ccm_open_in_place<A: BlockCipher128 + ?Sized>(
-    engine: &A,
+pub fn ccm_open_in_place(
+    engine: &dyn BlockCipher128,
     key: &[u8; CRYPTO_KEY_LEN],
     nonce: &[u8; CRYPTO_NONCE_LEN],
     aad: &[u8],
@@ -105,7 +117,7 @@ pub fn ccm_open_in_place<A: BlockCipher128 + ?Sized>(
         return Err(CryptoOpenError::Backend(CcmError::InvalidInputLength));
     }
     let cipher =
-        Ccm::<KeyedBlockCipher<'_, A>, U12, U13>::from(KeyedBlockCipher { engine, key: *key });
+        Ccm::<KeyedBlockCipher<'_>, U12, U13>::from(KeyedBlockCipher { engine, key: *key });
     match cipher.decrypt_in_place_detached(nonce.into(), aad, buf, tag.into()) {
         Ok(()) => Ok(()),
         Err(_) => {
@@ -117,8 +129,8 @@ pub fn ccm_open_in_place<A: BlockCipher128 + ?Sized>(
 }
 
 /// Computes a 16-byte AES-128-CMAC transcript MAC over any [`BlockCipher128`].
-pub fn cmac_transcript<A: BlockCipher128 + ?Sized>(
-    engine: &A,
+pub fn cmac_transcript(
+    engine: &dyn BlockCipher128,
     key: &[u8; CRYPTO_KEY_LEN],
     transcript: &[u8],
     out_tag: &mut [u8; TRANSCRIPT_MAC_LEN],
@@ -127,8 +139,8 @@ pub fn cmac_transcript<A: BlockCipher128 + ?Sized>(
 }
 
 /// Computes AES-128-CMAC (RFC 4493) over a sequence of disjoint slices using any [`BlockCipher128`].
-pub(crate) fn cmac_parts<A: BlockCipher128 + ?Sized>(
-    engine: &A,
+pub(crate) fn cmac_parts(
+    engine: &dyn BlockCipher128,
     key: &[u8; CRYPTO_KEY_LEN],
     parts: &[&[u8]],
 ) -> [u8; TRANSCRIPT_MAC_LEN] {
@@ -144,12 +156,12 @@ pub(crate) fn cmac_parts<A: BlockCipher128 + ?Sized>(
 }
 
 /// Adapter exposing any [`BlockCipher128`] + key as a RustCrypto `BlockEncrypt` for `ccm`/`cmac`.
-struct KeyedBlockCipher<'a, A: BlockCipher128 + ?Sized> {
-    engine: &'a A,
+struct KeyedBlockCipher<'a> {
+    engine: &'a dyn BlockCipher128,
     key: [u8; CRYPTO_KEY_LEN],
 }
 
-impl<A: BlockCipher128 + ?Sized> Clone for KeyedBlockCipher<'_, A> {
+impl Clone for KeyedBlockCipher<'_> {
     fn clone(&self) -> Self {
         Self {
             engine: self.engine,
@@ -158,23 +170,23 @@ impl<A: BlockCipher128 + ?Sized> Clone for KeyedBlockCipher<'_, A> {
     }
 }
 
-impl<A: BlockCipher128 + ?Sized> Drop for KeyedBlockCipher<'_, A> {
+impl Drop for KeyedBlockCipher<'_> {
     fn drop(&mut self) {
         self.key.zeroize();
     }
 }
 
-impl<A: BlockCipher128 + ?Sized> BlockSizeUser for KeyedBlockCipher<'_, A> {
+impl BlockSizeUser for KeyedBlockCipher<'_> {
     type BlockSize = U16;
 }
 
-impl<A: BlockCipher128 + ?Sized> BlockCipher for KeyedBlockCipher<'_, A> {}
+impl BlockCipher for KeyedBlockCipher<'_> {}
 
-impl<A: BlockCipher128 + ?Sized> ParBlocksSizeUser for KeyedBlockCipher<'_, A> {
+impl ParBlocksSizeUser for KeyedBlockCipher<'_> {
     type ParBlocksSize = U1;
 }
 
-impl<A: BlockCipher128 + ?Sized> BlockBackend for KeyedBlockCipher<'_, A> {
+impl BlockBackend for KeyedBlockCipher<'_> {
     fn proc_block(&mut self, mut block: InOut<'_, '_, Block<Self>>) {
         let mut raw = [0u8; 16];
         raw.copy_from_slice(block.get_in());
@@ -183,7 +195,7 @@ impl<A: BlockCipher128 + ?Sized> BlockBackend for KeyedBlockCipher<'_, A> {
     }
 }
 
-impl<A: BlockCipher128 + ?Sized> BlockEncrypt for KeyedBlockCipher<'_, A> {
+impl BlockEncrypt for KeyedBlockCipher<'_> {
     fn encrypt_with_backend(&self, f: impl BlockClosure<BlockSize = Self::BlockSize>) {
         let mut backend = Self {
             engine: self.engine,
@@ -242,7 +254,7 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 /// produces bit-for-bit identical AES-128-CCM-12 seal/open and AES-128-CMAC output
 /// compared to pure-Rust [`SoftwareAes128`] on the pinned v1 vector (`OD-184`).
 #[cfg(feature = "sw-aes")]
-pub fn verify_block_cipher128_matches_software<A: BlockCipher128 + ?Sized>(hw: &A) -> bool {
+pub fn verify_block_cipher128_matches_software(hw: &dyn BlockCipher128) -> bool {
     const KEY: [u8; CRYPTO_KEY_LEN] = [
         0x39, 0xf1, 0x68, 0x31, 0xc2, 0x60, 0x7a, 0xb5, 0x9e, 0xc8, 0x69, 0xde, 0xa5, 0x41, 0x87,
         0xd0,
@@ -418,7 +430,7 @@ impl<R: RandomSource, const SLOTS: usize, A: BlockCipher128> CryptoBackend
         out_tag: &mut [u8; TRANSCRIPT_MAC_LEN],
     ) -> Result<(), Self::Error> {
         let key = *self.key_for(slot)?;
-        cmac_transcript(&self.aes, &key, transcript, out_tag);
+        cmac_transcript(self.aes.as_dyn(), &key, transcript, out_tag);
         Ok(())
     }
 
@@ -434,10 +446,12 @@ impl<R: RandomSource, const SLOTS: usize, A: BlockCipher128> CryptoBackend
             return Err(RustCryptoError::InvalidInputLength);
         }
         let key = *self.key_for(slot)?;
-        ccm_seal_in_place(&self.aes, &key, nonce, aad, buf, out_tag).map_err(|err| match err {
-            CcmError::InvalidInputLength => RustCryptoError::InvalidInputLength,
-            CcmError::Aead => RustCryptoError::Aead,
-        })
+        ccm_seal_in_place(self.aes.as_dyn(), &key, nonce, aad, buf, out_tag).map_err(
+            |err| match err {
+                CcmError::InvalidInputLength => RustCryptoError::InvalidInputLength,
+                CcmError::Aead => RustCryptoError::Aead,
+            },
+        )
     }
 
     fn open_in_place(
@@ -454,7 +468,7 @@ impl<R: RandomSource, const SLOTS: usize, A: BlockCipher128> CryptoBackend
             ));
         }
         let key = *self.key_for(slot).map_err(CryptoOpenError::Backend)?;
-        ccm_open_in_place(&self.aes, &key, nonce, aad, buf, tag).map_err(|err| match err {
+        ccm_open_in_place(self.aes.as_dyn(), &key, nonce, aad, buf, tag).map_err(|err| match err {
             CryptoOpenError::AuthenticationFailed => CryptoOpenError::AuthenticationFailed,
             CryptoOpenError::Backend(CcmError::InvalidInputLength) => {
                 CryptoOpenError::Backend(RustCryptoError::InvalidInputLength)

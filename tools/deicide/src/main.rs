@@ -743,5 +743,44 @@ mod tests {
         let findings = check(&root.0).unwrap();
         assert_eq!(findings.len(), 1);
         assert!(findings[0].contains("`sw-aes`"));
+        fs::write(
+            root.0.join("crates/od-device/Cargo.toml"),
+            "[dependencies]\nod-crypto-rust = { path = \"../od-crypto-rust\", default-features = false }\n",
+        )
+        .unwrap();
+
+        // 4. xteink-x4 esp-bootloader-esp-idf missing `default-features = false` is rejected.
+        fs::create_dir_all(root.0.join("devices/xteink-x4")).unwrap();
+        fs::write(
+            root.0.join("devices/xteink-x4/Cargo.toml"),
+            "[dependencies]\nesp-bootloader-esp-idf = { version = \"0.4\", features = [\"esp32c3\"] }\n",
+        )
+        .unwrap();
+        let findings = check(&root.0).unwrap();
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].contains("esp-bootloader-esp-idf"));
+        fs::write(
+            root.0.join("devices/xteink-x4/Cargo.toml"),
+            "[dependencies]\nesp-bootloader-esp-idf = { version = \"0.4\", default-features = false, features = [\"esp32c3\"] }\n",
+        )
+        .unwrap();
+        assert!(check(&root.0).unwrap().is_empty());
+
+        // 5. Platform manifests enabling software crypto where silicon hardware exists are rejected.
+        fs::create_dir_all(root.0.join("devices/od-nrf")).unwrap();
+        fs::write(
+            root.0.join("devices/od-nrf/Cargo.toml"),
+            "[features]\nnrf52840 = [\"od-crypto-rust/sw-aes\", \"od-crypto-rust/sw-p256\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            root.0.join("devices/od-esp32/Cargo.toml"),
+            "[features]\nesp32c3 = [\"od-crypto-rust/sw-sha256\", \"od-crypto-rust/sw-p256\"]\n",
+        )
+        .unwrap();
+        let findings = check(&root.0).unwrap();
+        assert_eq!(findings.len(), 2);
+        assert!(findings.iter().any(|f| f.contains("devices/od-nrf/Cargo.toml") && f.contains("`sw-aes`")));
+        assert!(findings.iter().any(|f| f.contains("devices/od-esp32/Cargo.toml") && f.contains("`sw-sha256`")));
     }
 }

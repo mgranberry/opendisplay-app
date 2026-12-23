@@ -22,8 +22,8 @@ const V1_SESSION_LABEL: &[u8] = b"OpenDisplay session";
 
 /// Encrypts a single 16-byte block with AES-128-ECB (v1 KDF finalization step only)
 /// over any [`BlockCipher128`].
-pub fn aes128_ecb_block_with_engine<A: BlockCipher128 + ?Sized>(
-    engine: &A,
+pub fn aes128_ecb_block_with_engine(
+    engine: &dyn BlockCipher128,
     key: &[u8; CRYPTO_KEY_LEN],
     block: &[u8; 16],
 ) -> [u8; 16] {
@@ -42,8 +42,8 @@ pub fn aes128_ecb_block(key: &[u8; CRYPTO_KEY_LEN], block: &[u8; 16]) -> [u8; 16
 /// Derives the per-session AES-128 key for v1 `0x0050` auth over any [`BlockCipher128`]:
 /// 1. `intermediate = CMAC(master_key, "OpenDisplay session" || 0x00 || device_id || client_nonce || server_nonce || 0x00 0x80)`
 /// 2. `session_key = AES-ECB(master_key, 1u64.to_be_bytes() || intermediate[0..8])`
-pub fn derive_session_key_with_engine<A: BlockCipher128 + ?Sized>(
-    engine: &A,
+pub fn derive_session_key_with_engine(
+    engine: &dyn BlockCipher128,
     master_key: &[u8; CRYPTO_KEY_LEN],
     client_nonce: &[u8; 16],
     server_nonce: &[u8; 16],
@@ -96,8 +96,8 @@ pub fn derive_session_key(
 
 /// Derives the 8-byte v1 session ID over any [`BlockCipher128`]:
 /// `CMAC(session_key, client_nonce || server_nonce)[0..8]`.
-pub fn derive_session_id_with_engine<A: BlockCipher128 + ?Sized>(
-    engine: &A,
+pub fn derive_session_id_with_engine(
+    engine: &dyn BlockCipher128,
     session_key: &[u8; CRYPTO_KEY_LEN],
     client_nonce: &[u8; 16],
     server_nonce: &[u8; 16],
@@ -123,8 +123,8 @@ pub fn derive_session_id(
 
 /// Computes the client challenge response for v1 `0x0050` step 2 over any [`BlockCipher128`]:
 /// `CMAC(master_key, server_nonce || client_nonce || device_id)`.
-pub fn challenge_response_with_engine<A: BlockCipher128 + ?Sized>(
-    engine: &A,
+pub fn challenge_response_with_engine(
+    engine: &dyn BlockCipher128,
     master_key: &[u8; CRYPTO_KEY_LEN],
     server_nonce: &[u8; 16],
     client_nonce: &[u8; 16],
@@ -156,8 +156,8 @@ pub fn challenge_response(
 
 /// Computes the device mutual-auth proof for v1 `0x0050` step 2 over any [`BlockCipher128`]:
 /// `CMAC(session_key, server_nonce || client_nonce || device_id)`.
-pub fn server_proof_with_engine<A: BlockCipher128 + ?Sized>(
-    engine: &A,
+pub fn server_proof_with_engine(
+    engine: &dyn BlockCipher128,
     session_key: &[u8; CRYPTO_KEY_LEN],
     server_nonce: &[u8; 16],
     client_nonce: &[u8; 16],

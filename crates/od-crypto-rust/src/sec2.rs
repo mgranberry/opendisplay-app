@@ -59,8 +59,8 @@ fn validate_label_and_ctx(label: &str, ctx_len: usize) -> Result<(), KdfError> {
 }
 
 /// Computes AES-128-CMAC (RFC 4493) over `msg` using any [`BlockCipher128`].
-pub fn aes128_cmac_with_engine<A: BlockCipher128 + ?Sized>(
-    engine: &A,
+pub fn aes128_cmac_with_engine(
+    engine: &dyn BlockCipher128,
     key: &[u8; CRYPTO_KEY_LEN],
     msg: &[u8],
 ) -> [u8; 16] {
@@ -75,8 +75,8 @@ pub fn aes128_cmac(key: &[u8; CRYPTO_KEY_LEN], msg: &[u8]) -> [u8; 16] {
 
 /// SP 800-56C two-step extraction over any [`BlockCipher128`]: `PRK = CMAC(salt, Z)`.
 /// Passing `None` uses the 16-byte all-zero salt (claim flow).
-pub fn extract_with_engine<A: BlockCipher128 + ?Sized>(
-    engine: &A,
+pub fn extract_with_engine(
+    engine: &dyn BlockCipher128,
     salt: Option<&[u8; CRYPTO_KEY_LEN]>,
     z: &[u8; 32],
 ) -> [u8; 16] {
@@ -112,8 +112,8 @@ pub fn kdf_input(label: &str, ctx: &[u8], out: &mut [u8; KDF_IN_MAX]) -> Result<
 
 /// `KDF(K_in, Label, Context) = CMAC(K_in, 0x01 || Label || 0x00 || Context || 0x00 0x80)`
 /// over any [`BlockCipher128`].
-pub fn kdf_with_engine<A: BlockCipher128 + ?Sized>(
-    engine: &A,
+pub fn kdf_with_engine(
+    engine: &dyn BlockCipher128,
     k_in: &[u8; CRYPTO_KEY_LEN],
     label: &str,
     ctx: &[u8],
@@ -161,8 +161,8 @@ impl Drop for KeyHierarchy {
 
 /// Derives `K_ext`, `K_conf`, `K_lan`, and `K_v1_derived` from `K_dev` and `uid`
 /// over any [`BlockCipher128`].
-pub fn key_hierarchy_with_engine<A: BlockCipher128 + ?Sized>(
-    engine: &A,
+pub fn key_hierarchy_with_engine(
+    engine: &dyn BlockCipher128,
     k_dev: &[u8; CRYPTO_KEY_LEN],
     uid: &[u8; UID_LEN],
 ) -> KeyHierarchy {
@@ -183,8 +183,8 @@ pub fn key_hierarchy(k_dev: &[u8; CRYPTO_KEY_LEN], uid: &[u8; UID_LEN]) -> KeyHi
 }
 
 /// `0x27` key at rest (`SECURITY_V2.md` §10.2) over any [`BlockCipher128`].
-pub fn k_v1_at_rest_with_engine<A: BlockCipher128 + ?Sized>(
-    engine: &A,
+pub fn k_v1_at_rest_with_engine(
+    engine: &dyn BlockCipher128,
     k_dev: &[u8; CRYPTO_KEY_LEN],
     uid: &[u8; UID_LEN],
     legacy_unrotated: bool,
@@ -229,8 +229,8 @@ impl Drop for SessionKeys {
 
 /// Derives `k_h2d`, `k_d2h`, and `sid` from `prk` and a valid 178- or 179-byte transcript
 /// over any [`BlockCipher128`].
-pub fn session_keys_with_engine<A: BlockCipher128 + ?Sized>(
-    engine: &A,
+pub fn session_keys_with_engine(
+    engine: &dyn BlockCipher128,
     prk: &[u8; CRYPTO_KEY_LEN],
     transcript: &[u8],
 ) -> Result<SessionKeys, KdfError> {
@@ -253,8 +253,8 @@ pub fn session_keys(
 
 /// `Cd = CMAC(Nd, "OD2/commit" || uid || Qd || Qc)` (`SECURITY_V2.md` §8.3)
 /// over any [`BlockCipher128`].
-pub fn commitment_with_engine<A: BlockCipher128 + ?Sized>(
-    engine: &A,
+pub fn commitment_with_engine(
+    engine: &dyn BlockCipher128,
     nd: &[u8; 16],
     uid: &[u8; UID_LEN],
     qd: &[u8; POINT_LEN],
@@ -277,8 +277,8 @@ pub fn commitment(
 
 /// `CMAC(Nc, "OD2/code" || uid || Qc || Qd || Nd)` (`SECURITY_V2.md` §8.4)
 /// over any [`BlockCipher128`].
-pub fn code_raw_with_engine<A: BlockCipher128 + ?Sized>(
-    engine: &A,
+pub fn code_raw_with_engine(
+    engine: &dyn BlockCipher128,
     nc: &[u8; 16],
     uid: &[u8; UID_LEN],
     qc: &[u8; POINT_LEN],
@@ -358,8 +358,8 @@ pub fn wrap_aad(uid: &[u8; UID_LEN]) -> [u8; 16] {
 
 /// Wraps a 16-byte `K_new` with `k_wrap` over any [`BlockCipher128`], returning
 /// `ciphertext(16) || tag(12)` (`W`).
-pub fn wrap_claim_key_with_engine<A: BlockCipher128 + ?Sized>(
-    engine: &A,
+pub fn wrap_claim_key_with_engine(
+    engine: &dyn BlockCipher128,
     k_wrap: &[u8; CRYPTO_KEY_LEN],
     uid: &[u8; UID_LEN],
     k_new: &[u8; CRYPTO_KEY_LEN],
@@ -389,8 +389,8 @@ pub fn wrap_claim_key(
 
 /// Unwraps `W` (`ciphertext(16) || tag(12)`) with `k_wrap` over any [`BlockCipher128`],
 /// returning `K_new` or `None` on bad tag.
-pub fn unwrap_claim_key_with_engine<A: BlockCipher128 + ?Sized>(
-    engine: &A,
+pub fn unwrap_claim_key_with_engine(
+    engine: &dyn BlockCipher128,
     k_wrap: &[u8; CRYPTO_KEY_LEN],
     uid: &[u8; UID_LEN],
     wrapped: &[u8; CRYPTO_KEY_LEN + CRYPTO_TAG_LEN],
@@ -440,6 +440,81 @@ pub mod ecdh {
 
     /// Maximum RNG scalar rejection retries before failing closed (`P(retry) < 2^-32` on P-256).
     const MAX_SCALAR_GEN_ATTEMPTS: usize = 32;
+
+    /// NIST P-256 prime field modulus `p` (big-endian).
+    pub const P256_FIELD_P_BE: [u8; 32] = [
+        0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        0xFF, 0xFF,
+    ];
+
+    /// NIST P-256 subgroup order `n` (big-endian).
+    pub const P256_ORDER_N_BE: [u8; 32] = [
+        0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        0xFF, 0xBC, 0xE6, 0xFA, 0xAD, 0xA7, 0x17, 0x9E, 0x84, 0xF3, 0xB9, 0xCA, 0xC2, 0xFC, 0x63,
+        0x25, 0x51,
+    ];
+
+    /// NIST P-256 base point `G = (Gx || Gy)` (uncompressed big-endian, no `0x04` prefix).
+    pub const P256_GENERATOR_XY_BE: [u8; POINT_LEN] = [
+        0x6B, 0x17, 0xD1, 0xF2, 0xE1, 0x2C, 0x42, 0x47, 0xF8, 0xBC, 0xE6, 0xE5, 0x63, 0xA4, 0x40,
+        0xF2, 0x77, 0x03, 0x7D, 0x81, 0x2D, 0xEB, 0x33, 0xA0, 0xF4, 0xA1, 0x39, 0x45, 0xD8, 0x98,
+        0xC2, 0x96, 0x4F, 0xE3, 0x42, 0xE2, 0xFE, 0x1A, 0x7F, 0x9B, 0x8E, 0xE7, 0xEB, 0x4A, 0x7C,
+        0x0F, 0x9E, 0x16, 0x2B, 0xCE, 0x33, 0x57, 0x6B, 0x31, 0x5E, 0xCE, 0xCB, 0xB6, 0x40, 0x68,
+        0x37, 0xBF, 0x51, 0xF5,
+    ];
+
+    /// Reverses a 32-byte coordinate or scalar between big-endian wire order and
+    /// little-endian hardware-register order (used by hardware ECC accelerators).
+    pub fn reverse_32(src: &[u8; 32]) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        let mut i = 0usize;
+        while i < 32 {
+            out[i] = src[31 - i];
+            i += 1;
+        }
+        out
+    }
+
+    /// Lexicographic big-endian comparison over 32-byte unsigned integers.
+    pub fn cmp_be_32(a: &[u8; 32], b: &[u8; 32]) -> core::cmp::Ordering {
+        let mut i = 0usize;
+        while i < 32 {
+            if a[i] < b[i] {
+                return core::cmp::Ordering::Less;
+            }
+            if a[i] > b[i] {
+                return core::cmp::Ordering::Greater;
+            }
+            i += 1;
+        }
+        core::cmp::Ordering::Equal
+    }
+
+    /// Returns `true` iff `1 <= scalar_be < n` on NIST P-256.
+    pub fn is_valid_scalar_be(scalar_be: &[u8; 32]) -> bool {
+        cmp_be_32(scalar_be, &[0u8; 32]) == core::cmp::Ordering::Greater
+            && cmp_be_32(scalar_be, &P256_ORDER_N_BE) == core::cmp::Ordering::Less
+    }
+
+    /// Splits a 64-byte uncompressed big-endian point `X || Y` into `(X, Y)` iff
+    /// both coordinates are strictly reduced modulo the P-256 prime `p` (`X < p && Y < p`).
+    pub fn split_reduced_point_be(point_xy_be: &[u8; POINT_LEN]) -> Option<([u8; 32], [u8; 32])> {
+        let mut px_be = [0u8; 32];
+        let mut py_be = [0u8; 32];
+        let mut i = 0usize;
+        while i < 32 {
+            px_be[i] = point_xy_be[i];
+            py_be[i] = point_xy_be[32 + i];
+            i += 1;
+        }
+        if cmp_be_32(&px_be, &P256_FIELD_P_BE) != core::cmp::Ordering::Less
+            || cmp_be_32(&py_be, &P256_FIELD_P_BE) != core::cmp::Ordering::Less
+        {
+            return None;
+        }
+        Some((px_be, py_be))
+    }
 
     /// Error returned by P-256 ECDH operations.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -681,6 +756,152 @@ pub mod ecdh {
             let mut out = [0u8; 32];
             out.copy_from_slice(shared.raw_secret_bytes());
             Ok(out)
+        }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::ecdh::{
+        cmp_be_32, is_valid_scalar_be, reverse_32, split_reduced_point_be, EcdhError, P256Provider,
+        ProviderEphemeralKeyPair,
+    };
+    use super::POINT_LEN;
+
+    struct BoundsOnlyP256;
+
+    impl P256Provider for BoundsOnlyP256 {
+        fn is_valid_point(&self, pub_xy: &[u8; POINT_LEN]) -> bool {
+            split_reduced_point_be(pub_xy).is_some()
+        }
+
+        fn public_from_scalar(&self, scalar: &[u8; 32]) -> Result<[u8; POINT_LEN], EcdhError> {
+            if !is_valid_scalar_be(scalar) {
+                return Err(EcdhError::InvalidScalar);
+            }
+            let mut out = [0u8; POINT_LEN];
+            out[..32].copy_from_slice(scalar);
+            out[32..].copy_from_slice(&reverse_32(scalar));
+            Ok(out)
+        }
+
+        fn agree_with_scalar(
+            &self,
+            scalar: &[u8; 32],
+            peer_xy: &[u8; POINT_LEN],
+        ) -> Result<[u8; 32], EcdhError> {
+            if !is_valid_scalar_be(scalar) {
+                return Err(EcdhError::InvalidScalar);
+            }
+            let Some((px, _)) = split_reduced_point_be(peer_xy) else {
+                return Err(EcdhError::BadPoint);
+            };
+            Ok(px)
+        }
+    }
+
+    /// Proves NIST P-256 scalar/coordinate bounds against independent FIPS 186-5 literals,
+    /// BE<->LE 32-byte limb reversal involution, and unconditional caller-buffer scrubbing
+    /// in `ProviderEphemeralKeyPair::from_scalar_candidate` across both `Ok` and `Err` arms.
+    #[kani::proof]
+    #[kani::unwind(34)]
+    fn proof_p256_limb_bounds_reversal_and_candidate_scrub() {
+        // Independent FIPS 186-5 / SEC 2 §2.4.2 secp256r1 literals (not referencing production consts).
+        const INDEPENDENT_P: [u8; 32] = [
+            0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+            0xFF, 0xFF, 0xFF, 0xFF,
+        ];
+        const INDEPENDENT_P_MINUS_1: [u8; 32] = [
+            0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+            0xFF, 0xFF, 0xFF, 0xFE,
+        ];
+        const INDEPENDENT_N: [u8; 32] = [
+            0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+            0xFF, 0xFF, 0xBC, 0xE6, 0xFA, 0xAD, 0xA7, 0x17, 0x9E, 0x84, 0xF3, 0xB9, 0xCA, 0xC2,
+            0xFC, 0x63, 0x25, 0x51,
+        ];
+        const INDEPENDENT_N_MINUS_1: [u8; 32] = [
+            0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+            0xFF, 0xFF, 0xBC, 0xE6, 0xFA, 0xAD, 0xA7, 0x17, 0x9E, 0x84, 0xF3, 0xB9, 0xCA, 0xC2,
+            0xFC, 0x63, 0x25, 0x50,
+        ];
+        const INDEPENDENT_G: [u8; 64] = [
+            0x6B, 0x17, 0xD1, 0xF2, 0xE1, 0x2C, 0x42, 0x47, 0xF8, 0xBC, 0xE6, 0xE5, 0x63, 0xA4,
+            0x40, 0xF2, 0x77, 0x03, 0x7D, 0x81, 0x2D, 0xEB, 0x33, 0xA0, 0xF4, 0xA1, 0x39, 0x45,
+            0xD8, 0x98, 0xC2, 0x96, 0x4F, 0xE3, 0x42, 0xE2, 0xFE, 0x1A, 0x7F, 0x9B, 0x8E, 0xE7,
+            0xEB, 0x4A, 0x7C, 0x0F, 0x9E, 0x16, 0x2B, 0xCE, 0x33, 0x57, 0x6B, 0x31, 0x5E, 0xCE,
+            0xCB, 0xB6, 0x40, 0x68, 0x37, 0xBF, 0x51, 0xF5,
+        ];
+
+        // 1. Pinned scalar boundary checks.
+        assert!(!is_valid_scalar_be(&[0u8; 32]));
+        let mut one = [0u8; 32];
+        one[31] = 1;
+        assert!(is_valid_scalar_be(&one));
+        assert!(is_valid_scalar_be(&INDEPENDENT_N_MINUS_1));
+        assert!(!is_valid_scalar_be(&INDEPENDENT_N));
+
+        // 2. Pinned field-element & base-point boundary checks.
+        assert!(split_reduced_point_be(&INDEPENDENT_G).is_some());
+        let mut p_minus_1_xy = [0u8; 64];
+        p_minus_1_xy[..32].copy_from_slice(&INDEPENDENT_P_MINUS_1);
+        p_minus_1_xy[32..].copy_from_slice(&INDEPENDENT_P_MINUS_1);
+        assert!(split_reduced_point_be(&p_minus_1_xy).is_some());
+
+        let mut bad_x = p_minus_1_xy;
+        bad_x[..32].copy_from_slice(&INDEPENDENT_P);
+        assert!(split_reduced_point_be(&bad_x).is_none());
+
+        let mut bad_y = p_minus_1_xy;
+        bad_y[32..].copy_from_slice(&INDEPENDENT_P);
+        assert!(split_reduced_point_be(&bad_y).is_none());
+
+        // 3. Universal symbolic point-reduction check.
+        let sym_pt: [u8; 64] = kani::any();
+        let mut sx = [0u8; 32];
+        let mut sy = [0u8; 32];
+        let mut idx = 0usize;
+        while idx < 32 {
+            sx[idx] = sym_pt[idx];
+            sy[idx] = sym_pt[32 + idx];
+            idx += 1;
+        }
+        let x_ok = cmp_be_32(&sx, &INDEPENDENT_P) == core::cmp::Ordering::Less;
+        let y_ok = cmp_be_32(&sy, &INDEPENDENT_P) == core::cmp::Ordering::Less;
+        let split = split_reduced_point_be(&sym_pt);
+        assert!(split.is_some() == (x_ok && y_ok));
+        kani::cover!(!x_ok, "point_x_ge_p_rejected");
+        kani::cover!(x_ok && !y_ok, "point_y_ge_p_rejected");
+        kani::cover!(x_ok && y_ok, "point_xy_reduced_accepted");
+
+        // 4. Symbolic BE <-> LE reversal involution + exact index reflection, and
+        //    ProviderEphemeralKeyPair::from_scalar_candidate unconditional scrubbing.
+        let orig_cand: [u8; 32] = kani::any();
+        let witness: usize = kani::any();
+        kani::assume(witness < 32);
+
+        let rev = reverse_32(&orig_cand);
+        assert!(rev[witness] == orig_cand[31 - witness]);
+        let roundtrip = reverse_32(&rev);
+        assert!(roundtrip[witness] == orig_cand[witness]);
+
+        let expected_valid = cmp_be_32(&orig_cand, &[0u8; 32]) == core::cmp::Ordering::Greater
+            && cmp_be_32(&orig_cand, &INDEPENDENT_N) == core::cmp::Ordering::Less;
+        let is_zero = cmp_be_32(&orig_cand, &[0u8; 32]) == core::cmp::Ordering::Equal;
+        let ge_n = cmp_be_32(&orig_cand, &INDEPENDENT_N) != core::cmp::Ordering::Less;
+        kani::cover!(is_zero, "scalar_zero_rejected");
+        kani::cover!(ge_n, "scalar_ge_n_rejected");
+        kani::cover!(expected_valid, "scalar_in_range_accepted");
+
+        let mut cand = orig_cand;
+        let res = ProviderEphemeralKeyPair::from_scalar_candidate(&mut cand, &BoundsOnlyP256);
+        // Caller stack buffer MUST be zeroed regardless of acceptance or rejection.
+        assert!(cand[witness] == 0);
+        assert!(res.is_ok() == expected_valid);
+        if let Ok(kp) = res {
+            assert!(kp.public_xy()[witness] == orig_cand[witness]);
         }
     }
 }

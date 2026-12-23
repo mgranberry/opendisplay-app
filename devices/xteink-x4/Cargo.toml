@@ -79,3 +79,6 @@ opt-level = "s"
 opt-level = 2
 
 [workspace]
+
+[patch.crates-io]
+trouble-host = { path = "../../vendor/trouble-host" }

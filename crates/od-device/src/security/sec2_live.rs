@@ -10,7 +10,7 @@ use od_crypto_rust::handshake::{
 };
 use od_crypto_rust::sec2::ecdh::ProviderEphemeralKeyPair;
 use od_crypto_rust::sec2::{POINT_LEN, UID_LEN};
-use od_crypto_rust::{ccm_open_in_place, ccm_seal_in_place, RandomSource, RustCryptoBackend};
+use od_crypto_rust::{ccm_open_in_place, ccm_seal_in_place, RandomSource};
 use od_proto::crypto::{open_sec2_h2d_with, seal_sec2_d2h_with, Sec2RecordError, CRYPTO_KEY_LEN};
 use od_proto::generated::wire_constants as wire;
 
@@ -361,7 +361,7 @@ impl LiveSec2Session {
         plain_out: &mut [u8],
     ) -> Sec2UnwrapOutcome {
         self.open_record_with(frame, plain_out, |k_h2d, n, aad, buf, tag| {
-            ccm_open_in_place(&aes, k_h2d, n, aad, buf, tag)
+            ccm_open_in_place(aes, k_h2d, n, aad, buf, tag)
         })
     }
 
@@ -434,7 +434,7 @@ impl LiveSec2Session {
             plain_reply,
             out,
             &mut self.tx_counter,
-            |n, aad, buf, tag| ccm_seal_in_place(&aes, &k_d2h, n, aad, buf, tag),
+            |n, aad, buf, tag| ccm_seal_in_place(aes, &k_d2h, n, aad, buf, tag),
         )
         .ok()
     }
@@ -492,69 +492,81 @@ impl LiveSec2Session {
                 _ => {}
             }
         }
-        let mut keypair_opt = None;
-        for _ in 0..16 {
-            let mut candidate = [0u8; 32];
-            if !control.board_crypto_mut().fill_auth_random(&mut candidate) {
-                return (LiveSec2Outcome::RngUnavailable, None);
-            }
-            if let Ok(kp) = ProviderEphemeralKeyPair::from_scalar_candidate(
-                &mut candidate,
-                control.board_crypto().p256_engine(),
-            ) {
-                keypair_opt = Some(kp);
-                break;
-            }
-        }
-        let Some(keypair) = keypair_opt else {
-            return (LiveSec2Outcome::RngUnavailable, None);
-        };
-        let qd: [u8; POINT_LEN] = keypair.public_xy();
+        // Only sample TRNG nonces and run P-256 ephemeral scalar multiplication (`Qd = d * G`)
+        // on the final fragment of `CLAIM_BEGIN` or `AUTH_HELLO` — intermediate fragments and
+        // `CLAIM_NONCE` / `CLAIM_CONFIRM` / `AUTH_FINISH` never consume `qd`, `nd`, or `k_new`.
+        let needs_ephemeral = frame.len() >= SEC2_FRAG_HDR_LEN
+            && (frame[3] & (wire::OD_SEC2_FRAG_LAST as u8)) != 0
+            && matches!(
+                (u32::from(frame[1]), u32::from(frame[2])),
+                (wire::CMD_SEC_CLAIM, wire::OD_SEC2_CLAIM_BEGIN)
+                    | (wire::CMD_SEC_AUTH, wire::OD_SEC2_AUTH_HELLO)
+            );
+        let mut keypair_slot = None;
+        let mut qd = [0u8; POINT_LEN];
         let mut nd = [0u8; 16];
         let mut k_new = [0u8; CRYPTO_KEY_LEN];
-        if !control.board_crypto_mut().fill_auth_random(&mut nd)
-            || !control.board_crypto_mut().fill_auth_random(&mut k_new)
-        {
-            return (LiveSec2Outcome::RngUnavailable, None);
+        if needs_ephemeral {
+            for _ in 0..16 {
+                let mut candidate = [0u8; 32];
+                if !control.board_crypto_mut().fill_auth_random(&mut candidate) {
+                    return (LiveSec2Outcome::RngUnavailable, None);
+                }
+                if let Ok(kp) = ProviderEphemeralKeyPair::from_scalar_candidate(
+                    &mut candidate,
+                    control.board_crypto().p256_engine(),
+                ) {
+                    qd = kp.public_xy();
+                    keypair_slot = Some(kp);
+                    break;
+                }
+            }
+            if keypair_slot.is_none() {
+                return (LiveSec2Outcome::RngUnavailable, None);
+            }
+            if !control.board_crypto_mut().fill_auth_random(&mut nd)
+                || (is_claim && !control.board_crypto_mut().fill_auth_random(&mut k_new))
+            {
+                return (LiveSec2Outcome::RngUnavailable, None);
+            }
         }
+        let aes_engine = control.board_crypto().aes_engine();
         let p256_engine = control.board_crypto().p256_engine();
-        let mut key_capture = RustCryptoBackend::<_, 4, &dyn BlockCipher128>::with_aes_engine(
-            FnRandomSource(|dest: &mut [u8]| {
-                dest.fill(0);
-                false
-            }),
-            control.board_crypto().aes_engine(),
-        );
         // Stage one unfragmented logical reply (`SINGLE_REPLY_CAP`), then stream at the
         // live negotiated `frag_max` so MTU 23 (20 B -> 6 fragments) works cleanly (`A12`).
         self.dispatcher.set_frag_max(SINGLE_REPLY_CAP);
         let mut staged: Option<Sec2LogicalReply> = None;
-        let outcome = self.dispatcher.handle_fragment(
-            &mut key_capture,
+        let mut ecdh_cb = |peer_xy: &[u8; POINT_LEN]| {
+            keypair_slot
+                .take()
+                .ok_or(())
+                .and_then(|kp| kp.agree(p256_engine, peer_xy).map_err(|_| ()))
+        };
+        let mut emit_cb = |frag: &[u8]| {
+            if frag.len() < SEC2_FRAG_HDR_LEN || frag.len() - SEC2_FRAG_HDR_LEN > SEC2_MAX_BODY_LEN
+            {
+                return Err(());
+            }
+            let mut body = [0u8; SEC2_MAX_BODY_LEN];
+            let body_len = frag.len() - SEC2_FRAG_HDR_LEN;
+            body[..body_len].copy_from_slice(&frag[SEC2_FRAG_HDR_LEN..]);
+            staged = Some(Sec2LogicalReply {
+                cmd_lo: frag[1],
+                sub_op: frag[2],
+                body,
+                body_len,
+            });
+            Ok(())
+        };
+        let outcome = self.dispatcher.handle_fragment_with_engine(
+            aes_engine,
             frame,
             qd,
             nd,
             k_new,
-            |peer_xy| keypair.agree(p256_engine, peer_xy).map_err(|_| ()),
-            |frag| {
-                if frag.len() < SEC2_FRAG_HDR_LEN
-                    || frag.len() - SEC2_FRAG_HDR_LEN > SEC2_MAX_BODY_LEN
-                {
-                    return Err(());
-                }
-                let mut body = [0u8; SEC2_MAX_BODY_LEN];
-                let body_len = frag.len() - SEC2_FRAG_HDR_LEN;
-                body[..body_len].copy_from_slice(&frag[SEC2_FRAG_HDR_LEN..]);
-                staged = Some(Sec2LogicalReply {
-                    cmd_lo: frag[1],
-                    sub_op: frag[2],
-                    body,
-                    body_len,
-                });
-                Ok(())
-            },
+            &mut ecdh_cb,
+            &mut emit_cb,
         );
-        drop(key_capture);
         match outcome {
             Sec2DispatchOutcome::Unhandled => (LiveSec2Outcome::Unhandled, None),
             Sec2DispatchOutcome::NeedMoreFragments => (LiveSec2Outcome::NeedMoreFragments, None),

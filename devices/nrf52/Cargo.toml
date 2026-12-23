@@ -70,3 +70,4 @@ opt-level = 3
 
 [patch.crates-io]
 nrf-802154 = { path = "../vendor/nrf-802154" }
+trouble-host = { path = "../../vendor/trouble-host" }
