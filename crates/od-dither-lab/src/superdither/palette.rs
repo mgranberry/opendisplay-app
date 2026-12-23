@@ -46,6 +46,8 @@ pub(crate) const DOT_GAIN_ALPHA: f32 = 0.25;
 #[derive(Clone, Debug)]
 pub(crate) struct SuperditherPalette {
     pub(crate) canonical: Vec<u8>,
+    pub(crate) xyz_norm: Vec<[f32; 3]>,
+    pub(crate) paper_white: [f32; 3],
     pub(crate) opp: Vec<[f32; 3]>,
     pub(crate) lab: Vec<[f32; 3]>,
     pub(crate) luma_order: Vec<usize>,
@@ -130,6 +132,8 @@ impl SuperditherPalette {
 
         Self {
             canonical,
+            xyz_norm,
+            paper_white: paper_w,
             opp,
             lab,
             luma_order,
@@ -355,7 +359,7 @@ pub(crate) fn mat3_mul_vec(m: [[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
     ]
 }
 
-fn mat3_mul_mat3(a: [[f32; 3]; 3], b: [[f32; 3]; 3]) -> [[f32; 3]; 3] {
+pub(crate) fn mat3_mul_mat3(a: [[f32; 3]; 3], b: [[f32; 3]; 3]) -> [[f32; 3]; 3] {
     let mut out = [[0.0f32; 3]; 3];
     for r in 0..3 {
         for c in 0..3 {

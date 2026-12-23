@@ -263,7 +263,7 @@ void main() {
     await ensureTestRustLib();
   });
 
-  testWidgets('main.dart reaches DitherLabScreen and lists all 6 Rust methods', (
+  testWidgets('main.dart reaches DitherLabScreen and lists all 7 Rust methods', (
     tester,
   ) async {
     await tester.binding.setSurfaceSize(const Size(1000, 1400));
@@ -305,8 +305,9 @@ void main() {
     expect(find.byKey(const ValueKey('dither_lab_screen')), findsOneWidget);
 
     final rustMethods = frb.ditherLabListMethods();
-    expect(rustMethods.length, 6);
+    expect(rustMethods.length, 7);
     expect(rustMethods.any((m) => m.id == 'superdither_v1'), isTrue);
+    expect(rustMethods.any((m) => m.id == 'superdither_final'), isTrue);
     await _waitForCondition(
       tester,
       () => find
@@ -364,7 +365,7 @@ void main() {
           ),
         ),
       );
-      await _waitForCondition(tester, () => controller.methods.length == 6);
+      await _waitForCondition(tester, () => controller.methods.length == 7);
 
       // Load photo -> first render sends encoded bytes and caches Rust sourceHandle.
       await tester.runAsync(() => controller.setEncodedPhoto(_kValidTinyPng));
@@ -470,7 +471,7 @@ void main() {
           ),
         ),
       );
-      await _waitForCondition(tester, () => controller.methods.length == 6);
+      await _waitForCondition(tester, () => controller.methods.length == 7);
 
       await tester.runAsync(() => controller.setEncodedPhoto(_kValidTinyPng));
       await tester.runAsync(() => controller.selectMethod('fast_edge_dbs'));
@@ -546,7 +547,7 @@ void main() {
         ),
       ),
     );
-    await _waitForCondition(tester, () => controller.methods.length == 6);
+    await _waitForCondition(tester, () => controller.methods.length == 7);
     await tester.runAsync(() => controller.setEncodedPhoto(_kValidTinyPng));
     await tester.pump();
 

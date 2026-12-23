@@ -41,6 +41,8 @@ pub enum LabMethod {
     FastEdgeDbs,
     /// Superdither v1: Sobolev + Weber-Fechner + Yule-Nielsen 5-site DBS with metameric tunneling.
     SuperditherV1,
+    /// Complete Superdither (A1–A6): CAM16-UCS 3×3 tensor + screened-Poisson + full Sobolev DBS.
+    SuperditherFinal,
 }
 
 impl LabMethod {
@@ -53,6 +55,7 @@ impl LabMethod {
             Self::FisherRaoManifold => "fisher_rao_manifold",
             Self::FastEdgeDbs => "fast_edge_dbs",
             Self::SuperditherV1 => "superdither_v1",
+            Self::SuperditherFinal => "superdither_final",
         }
     }
 
@@ -65,6 +68,7 @@ impl LabMethod {
             "fisher_rao_manifold" => Ok(Self::FisherRaoManifold),
             "fast_edge_dbs" => Ok(Self::FastEdgeDbs),
             "superdither_v1" => Ok(Self::SuperditherV1),
+            "superdither_final" => Ok(Self::SuperditherFinal),
             other => Err(LabError::UnknownMethod(other.to_owned())),
         }
     }
@@ -122,6 +126,11 @@ const ALL_METHODS: &[LabMethodInfo] = &[
         id: LabMethod::SuperditherV1.id(),
         name: "Superdither v1",
         summary: "Sobolev + Weber-Fechner + Yule-Nielsen DBS",
+    },
+    LabMethodInfo {
+        id: LabMethod::SuperditherFinal.id(),
+        name: "Superdither Final (A1–A6)",
+        summary: "CAM16-UCS 3x3 + Screened-Poisson + Sobolev DBS",
     },
 ];
 
@@ -345,6 +354,23 @@ pub fn run_experiment(
             let notes = format!(
                 "Superdither v1 Sobolev+WF+YN DBS (passes={}, w={:.2})",
                 params.dbs_passes, params.edge_weight
+            );
+            (res, notes)
+        }
+        LabMethod::SuperditherFinal => {
+            let canonical = superdither::dither_superdither_final(
+                w,
+                h,
+                &pre,
+                palette,
+                params.edge_weight,
+                params.dbs_passes,
+            );
+            let res = build_render_result(width, height, palette, method, params, canonical)?;
+            let notes = format!(
+                "Superdither Final A1-A6 CAM16-UCS+Poisson+Sobolev DBS (passes={}, w={:.2})",
+                params.dbs_passes.max(6),
+                params.edge_weight
             );
             (res, notes)
         }

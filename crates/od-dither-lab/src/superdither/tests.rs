@@ -7,7 +7,7 @@ use crate::superdither::palette::{
 };
 use crate::{run_experiment, LabMethod, LabTuneParams};
 
-fn make_rich_test_image(width: u16, height: u16) -> Vec<u8> {
+pub(super) fn make_rich_test_image(width: u16, height: u16) -> Vec<u8> {
     let w = usize::from(width);
     let h = usize::from(height);
     let mut rgba = Vec::with_capacity(w * h * 4);
@@ -231,7 +231,7 @@ fn superdither_strip_parallel_is_deterministic_across_palettes() {
 
 /// Filtered perceptual RMS residual in S-CIELAB opponent space (Näsänen-Sullivan
 /// + Mullen CSFs) for apples-to-apples quality benchmarking.
-fn filtered_perceptual_rms(
+pub(super) fn filtered_perceptual_rms(
     w: usize,
     h: usize,
     rgba: &[u8],
