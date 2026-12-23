@@ -63,19 +63,11 @@ const ENET_MTU: usize = 1280;
 const ENET_RX_BUFS: usize = 4;
 const ENET_TX_BUFS: usize = 4;
 
-/// Minimum Thread SED idle poll period when running on battery (`6 s`) when
-/// falling back from CSL, halving idle 802.15.4 parent polls while staying
-/// safely inside Thread's `7.68 s` indirect packet buffer (`kIndirectTxTimeout`)
-/// and `10 s` TCP connect timeouts. On USB VBUS, keeps configured `idle_poll_ms` (`3 s`).
+/// Minimum Thread SED idle poll period when running on battery (`6 s`),
+/// halving idle 802.15.4 parent polls while staying safely inside Thread's
+/// `7.68 s` indirect packet buffer (`kIndirectTxTimeout`) and `10 s` TCP
+/// connect timeouts. On USB VBUS, keeps the configured `idle_poll_ms` (`3 s`).
 const BATTERY_IDLE_POLL_MIN_MS: u16 = 6_000;
-
-/// Thread 1.3 CSL (Synchronized Sleepy End Device) RX-only sample period (`2 s`,
-/// exact multiple of 160 µs = 10 symbols) and parent sync keep-alive timeout (`60 s`).
-const CSL_IDLE_PERIOD_US: u32 = 2_000_000;
-const CSL_TIMEOUT_SECS: u32 = 60;
-/// External 32.768 kHz XTAL accuracy (ppm) and scheduling uncertainty (×10 µs) for CSL.
-const CSL_XTAL_ACCURACY_PPM: u8 = 20;
-const CSL_UNCERTAINTY_10US: u8 = 20;
 
 pub(super) fn effective_idle_poll_ms(configured_idle_ms: u16, usb_powered: bool) -> u16 {
     let base = configured_idle_ms.max(100);
@@ -83,29 +75,6 @@ pub(super) fn effective_idle_poll_ms(configured_idle_ms: u16, usb_powered: bool)
         base
     } else {
         base.max(BATTERY_IDLE_POLL_MIN_MS)
-    }
-}
-
-/// Puts OpenThread into low-power idle mode: prefers Thread 1.3 CSL (`2 s`
-/// RX-only sample window, `60 s` keep-alive TX) and falls back cleanly to SED
-/// data polling (`6 s` on battery / `3 s` on USB) if the radio or stack cannot
-/// run CSL. Returns `true` when CSL was armed.
-pub(super) fn apply_sleepy_mode(ot: &OpenThread<'_>, configured_idle_ms: u16) -> bool {
-    let _ = ot.set_link_mode(false, false, false);
-    if ot.set_csl_timeout(CSL_TIMEOUT_SECS).is_ok()
-        && ot.set_csl_period(CSL_IDLE_PERIOD_US).is_ok()
-    {
-        // Leave explicit poll_period at automatic default (0) so OpenThread only
-        // sends keep-alives at CSL timeout instead of overriding CSL with a
-        // shorter manual poll. Against a Thread 1.1 parent without CSL,
-        // OpenThread falls back to polling automatically.
-        let _ = ot.set_poll_period(0);
-        true
-    } else {
-        let _ = ot.set_csl_period(0);
-        let eff_ms = effective_idle_poll_ms(configured_idle_ms, od_nrf::power::usb_vbus_present());
-        let _ = ot.set_poll_period(u32::from(eff_ms));
-        false
     }
 }
 
@@ -171,8 +140,7 @@ pub async fn run_thread_server<
 ) -> ! {
     let trial_mode = cfg.ready_flag.is_some();
 
-    let mut ot_radio =
-        NrfRadio::new(radio).with_csl_timing(CSL_XTAL_ACCURACY_PPM, CSL_UNCERTAINTY_10US);
+    let mut ot_radio = NrfRadio::new(radio);
     let radio_caps = match ot_radio.init().await {
         Ok(caps) => caps,
         Err(err) => {
@@ -217,8 +185,10 @@ pub async fn run_thread_server<
     }
 
     let idle_ms = cfg.idle_poll_ms.max(100);
+    let initial_idle_ms = effective_idle_poll_ms(idle_ms, od_nrf::power::usb_vbus_present());
     let active_ms = cfg.active_poll_ms.clamp(10, idle_ms);
-    let csl_active = apply_sleepy_mode(&ot, idle_ms);
+    let _ = ot.set_link_mode(false, false, false);
+    let _ = ot.set_poll_period(u32::from(initial_idle_ms));
     if let Err(err) = ot.enable_ipv6(true) {
         crate::usb_println!("thread: enable_ipv6 failed: {:?}", err);
         fail_startup(trial_mode).await;
@@ -254,13 +224,12 @@ pub async fn run_thread_server<
         embassy_net::new(enet_driver, NetConfig::default(), net_resources, net_seed);
 
     crate::usb_println!(
-        "thread: started {} host={} inst={} port={} csl={} idle={}ms active={}ms",
-        if csl_active { "SSED(CSL 2s)" } else { "SED" },
+        "thread: started SED host={} inst={} port={} idle={}ms (eff={}ms) active={}ms",
         identity.host(),
         identity.instance(),
         OPENDISPLAY_TCP_PORT,
-        csl_active,
         idle_ms,
+        initial_idle_ms,
         active_ms
     );
 

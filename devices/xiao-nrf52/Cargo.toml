@@ -41,7 +41,7 @@ embassy-boot = "0.7.0"
 embassy-embedded-hal = "0.6"
 embassy-executor = { version = "0.10", features = ["platform-cortex-m", "executor-thread"] }
 embassy-futures = "0.1"
-embassy-net = { version = "0.9", default-features = false, features = ["proto-ipv6", "tcp", "medium-ip", "defmt"], optional = true }
+embassy-net = { version = "0.9", default-features = false, features = ["proto-ipv6", "tcp", "udp", "medium-ip", "defmt"], optional = true }
 embassy-nrf = { version = "0.11", features = ["nrf52840", "time-driver-rtc1", "gpiote"] }
 embassy-sync = "0.8"
 embassy-time = "0.5"
@@ -53,7 +53,7 @@ heapless = { version = "0.9", optional = true }
 nrf-802154 = { version = "0.2", features = ["nrf52840", "defmt"], optional = true }
 nrf-mpsl = { version = "=0.4.0", features = ["nrf52840", "critical-section-impl"] }
 nrf-sdc = { version = "=0.4.0", features = ["nrf52840", "peripheral"] }
-openthread = { version = "0.5", default-features = false, features = ["srp-client", "slaac", "udp", "csl-receiver", "embassy-net-driver-channel", "defmt"], optional = true }
+openthread = { version = "0.5", default-features = false, features = ["srp-client", "slaac", "udp", "embassy-net-driver-channel", "defmt"], optional = true }
 openthread-driver-nrf = { version = "0.1", features = ["nrf52840", "defmt"], optional = true }
 rand_chacha = { version = "0.10", default-features = false, optional = true }
 static_cell = "2"
