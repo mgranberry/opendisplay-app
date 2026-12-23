@@ -4,7 +4,7 @@
 
 Shared, allocation-free `#![no_std]` device application core for OpenDisplay embedded targets (`nRF52`, `ESP32-C3`, `ESP32-C6`, host tests). Owns single-writer display upload arbitration (`SharedDevice`/`DeviceCore`), RAII cross-transport resource leases, unified BLE/IP control and security (v1 + SEC2) state machines, atomic 3-sector NOR config persistence with boot-loop recovery, Unified OTA reception, Flex-bytecode & SSD1677 async EPD drivers, boot-screen rendering, and power/telemetry/wake scheduling.
 
-Follows the [repository architecture rule](../../AGENTS.md#architecture-and-ownership-registry). Depends on [`od-proto`](../od-proto/ARCHITECTURE.md), [`od-imaging`](../od-imaging/ARCHITECTURE.md), `od-crypto-rust`, and `od-ota`. Consumed by [`od-device-ble`](../od-device-ble/ARCHITECTURE.md), [`od-device-net`](../od-device-net/ARCHITECTURE.md), and board firmware crates.
+Follows the [repository architecture rule](../../AGENTS.md#architecture-and-ownership-registry). Depends on [`od-proto`](../od-proto/ARCHITECTURE.md), [`od-imaging`](../od-imaging/ARCHITECTURE.md), `od-crypto-rust`, and `od-ota`. Consumed by [`od-device-ble`](../od-device-ble/ARCHITECTURE.md), [`od-device-net`](../od-device-net/ARCHITECTURE.md), and board firmware crates (see [NEW_DEVICE_CHECKLIST.md](NEW_DEVICE_CHECKLIST.md) when adding a new board or silicon family).
 
 ## Ownership & Responsibility Registry
 

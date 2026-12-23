@@ -1,0 +1,30 @@
+# New Device / Silicon Bring-Up Checklist
+
+Authoritative contract checklist for adding a new board crate or silicon family (`od-nrf54`, SoluM `EFR32BG22`, `ESP32-C6`/`S3`, `Telink`, etc.) on top of `od-device`.
+
+Keep policy in `od-device` (`od-device-ble`, `od-device-net`) and keep the platform/board crate limited to HAL adaptation, linker layout, and composition.
+
+## 1. Crate Structure & Documentation
+- [ ] Create crate-root `AGENTS.md` (linking the root [AGENTS.md](../../AGENTS.md) and [od-device/AGENTS.md](AGENTS.md)) and `ARCHITECTURE.md` with an Ownership Registry, Mermaid diagram, stateful lifecycles, and verified idle hardware states for every peripheral.
+- [ ] Align linker/partition layout (`memory.x` / partition table) with the stage-2 bootloader or vendor AppLoader so active app, DFU staging, config store (`3 × 4 KiB`), bond journal, and any radio settings sectors are strictly disjoint.
+
+## 2. Core `od-device` Contracts
+- [ ] **Config & pin resolution (`src/config.rs`)**: Resolve SPI/EPD bus (`ResolvedDisplayBus`), power rail, charger, power latch, battery ADC, and digital inputs dynamically from FlexTLV (`0x01`/`0x04`/`0x20`/`0x24`/`0x25`/`0x26`) — reserve only silicon-fixed non-GPIO or bootloader-fixed flash pins.
+- [ ] **Persistent config & boot-loop recovery (`src/storage.rs`)**: Back `PersistentConfigStore` with a `NorFlashRegion` / `AsyncNorFlashRegion`. Call `mark_boot_healthy*` only after the primary transport survives its stable advertising/ready window; never reclaim the rollback slot before then.
+- [ ] **Display & power gate (`src/flex_epd.rs`)**: Wire `FlexDisplaySink` with a board `PanelPowerGate` whose `power_off()` disables the SPI peripheral, disconnects its pin mux (`PSEL` / GPIO matrix / route), parks `CS`/`CS2`/`DC`/`RST`/`SCK`/`MOSI` safely, disconnects `BUSY` input buffer, and then cuts the switched rail.
+- [ ] **Crypto & SEC2 claim (`src/control.rs`, `src/security/`)**: Implement `BoardCrypto` with hardware TRNG seeding, hardware AES-128 verified at boot via `verify_block_cipher128_matches_software` (with SW fallback), unique device UID, and `BoardClaimWindow` bound to a physical button/gesture (never log pairing keys).
+- [ ] **OTA (`src/ota.rs`)**: Implement `OtaSink` gated by `OtaSlotGuard`/`OtaSlotLease`, with 4 KiB staging + readback verification, build-unique `running_image_hash`, and a guard rejecting new OTA starts while an unconfirmed trial image still needs its rollback slot.
+- [ ] **Multi-transport arbitration (`src/lease.rs`, `src/transfer_mux.rs`)**: When running concurrent transports (e.g., BLE + Thread/Wi-Fi), share one `SharedDisplayPool` and one serialized config/bond persistence owner; keep large async dispatchers monomorphized once.
+
+## 3. Power, Sleep & Peripheral Dormancy
+- [ ] **Static peripheral dormancy (`src/power.rs`)**: Every long-lived / `'static` HAL peripheral whose `Drop` performs low-power teardown (`Qspi`, `Spim`, `Saadc`, `Iadc`, `Usart`, `Tsens`, `Twim`, `Uarte`) must either be constructed-and-dropped per use, gated by `PanelPowerGate`, or wrapped in `od_device::power::DormantPeripheral<P, H>`. Inspect the HAL's `new()` vs. `Drop` source and record the verified idle register state (`ENABLE=0`, `PSEL=0xFFFFFFFF`, `DPMEN=1`, silicon errata) in `ARCHITECTURE.md`.
+- [ ] **Clocks & regulators**: Enable DC/DC buck regulator(s) where hardware supports them. Give high-frequency crystal/PLL clocks (`HFXO` / PLL) a single refcounted owner (e.g., `SharedHfclk` over MPSL or RTOS `WakeLock`) — never leave `HFXO` started behind the radio stack's back.
+- [ ] **Wake sources**: Use low-power edge/level wakes (`PORT`/`SENSE`, `LPCOMP`, `EM4WU`, RTC/ULP) instead of high-accuracy clocked GPIO channels or busy-polling loops; gate USB/debug consoles on VBUS detection.
+- [ ] **Battery & telemetry (`src/power.rs`)**: Take an initial battery + temperature reading before starting radios so `BoardTelemetry::allow_write()` guards flash/EPD writes from the first connection. Use `BatterySamplerPolicy` (idle-OCV holdoff + median/EMA) and keep routine sensor updates from waking heavy network registrations (e.g., Thread SRP).
+- [ ] **Watchdog & crash diagnostics**: Arm a low-power hardware WDT (paused under debugger) only after core radio/transport init succeeds; retain crash/panic/OTA-progress diagnostics in uninitialized/backup RAM (`reset_log` / `BURAM` / `RTC_RAM`) without blocking battery reboots.
+- [ ] **Stack & RAM hygiene**: Place large buffers (DMA staging, config blobs, socket/radio pools, zlib inflater) in `StaticCell` initialized in place rather than on task stacks or inside `join(...)` futures.
+
+## 4. Verification Before Sign-Off
+- [ ] Build all Cargo feature combinations (`--no-default-features`, default, optional transport/diagnostic features) with zero warnings, and run `cargo fmt`, `cargo clippy`, `cargo xtask sync-spec --check`, and `tools/deicide`.
+- [ ] Check task stack headroom (`cargo xtask check-stacks` where supported).
+- [ ] Hardware-verify on battery (not just USB): boot screen + `power_off_idle()`, `od info`, full + partial/fast image upload, FlexTLV config commit + reboot, OTA + rollback survival, and a multi-hour battery-only idle voltage slope check against the expected quiescent floor.

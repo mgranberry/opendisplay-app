@@ -2,6 +2,8 @@
 
 Follow the [repository architecture rule](../../AGENTS.md#architecture-and-ownership-registry). Read [ARCHITECTURE.md](ARCHITECTURE.md) before editing this crate. Maintain its ownership, responsibility and state registry, Mermaid diagram, lifecycle and invariant evidence in the same change as the code they describe. Name the single source of truth for each decision and trace derived copies back to it. Check both sides of cross-crate boundaries during review.
 
+When bringing up a new board crate or silicon family, follow and keep current the [New Device Bring-Up Checklist](NEW_DEVICE_CHECKLIST.md).
+
 ## Peripheral dormancy (`DormantPeripheral`)
 
 Long-lived / `'static` HAL peripherals whose `Drop` performs low-power teardown must use [`od_device::power::DormantPeripheral<P, H>`](src/power.rs) (unless constructed-and-dropped per use or gated by [`PanelPowerGate`](src/flex_epd.rs)):
