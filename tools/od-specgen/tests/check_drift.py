@@ -18,6 +18,11 @@ for line_number, line in enumerate(
     FILES[key] = path
 INPUTS = tuple(path for key, path in FILES.items() if key.endswith("_input") or key == "protocol_header")
 OUTPUTS = tuple(path for key, path in FILES.items() if key.endswith("_output"))
+PINNED_INPUTS = tuple(
+    line.split(None, 1)[1].strip()
+    for line in (ROOT / FILES["checksums"]).read_text().splitlines()
+    if line.strip()
+)
 
 with tempfile.TemporaryDirectory(prefix="od-spec-drift-") as temporary:
     root = Path(temporary)
@@ -59,13 +64,22 @@ with tempfile.TemporaryDirectory(prefix="od-spec-drift-") as temporary:
         assert not path.exists(), name
         path.write_bytes(original)
 
-    for name in INPUTS:
+    for name in PINNED_INPUTS:
         path = root / name
         original = path.read_bytes()
         path.write_bytes(original + b"\n")
         check(False, name, "SHA-256 mismatch")
         assert path.read_bytes() == original + b"\n", name
         path.write_bytes(original)
+
+    rodie_input = root / FILES["rodie_extensions_input"]
+    original_rodie = rodie_input.read_text()
+    mutated_rodie = original_rodie.replace('value: "net"', 'value: "net-drift"', 1)
+    assert mutated_rodie != original_rodie, "expected DNS_SD_TXT_NET_KEY entry in rodie_extensions.yaml"
+    rodie_input.write_text(mutated_rodie)
+    check(False, FILES["rodie_extensions_output"], "differs", "run cargo xtask sync-spec")
+    assert rodie_input.read_text() == mutated_rodie
+    rodie_input.write_text(original_rodie)
 
     check(True)
     print("Clean, modified, missing and input-drift cases passed.")
