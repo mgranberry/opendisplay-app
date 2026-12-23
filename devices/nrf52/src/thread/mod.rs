@@ -63,6 +63,21 @@ const ENET_MTU: usize = 1280;
 const ENET_RX_BUFS: usize = 4;
 const ENET_TX_BUFS: usize = 4;
 
+/// Minimum Thread SED idle poll period when running on battery (`6 s`),
+/// halving idle 802.15.4 parent polls while staying safely inside Thread's
+/// `7.68 s` indirect packet buffer (`kIndirectTxTimeout`) and `10 s` TCP
+/// connect timeouts. On USB VBUS, keeps the configured `idle_poll_ms` (`3 s`).
+const BATTERY_IDLE_POLL_MIN_MS: u16 = 6_000;
+
+pub(super) fn effective_idle_poll_ms(configured_idle_ms: u16, usb_powered: bool) -> u16 {
+    let base = configured_idle_ms.max(100);
+    if usb_powered {
+        base
+    } else {
+        base.max(BATTERY_IDLE_POLL_MIN_MS)
+    }
+}
+
 /// Pipe negotiation ceilings tuned for Thread TCPv6 (`TCP_RX_BUF_LEN = 4096`).
 pub(super) const THREAD_TCP_PIPE_LIMITS: PipeLimits = DEFAULT_TCP_PIPE_LIMITS;
 
@@ -170,9 +185,10 @@ pub async fn run_thread_server<
     }
 
     let idle_ms = cfg.idle_poll_ms.max(100);
+    let initial_idle_ms = effective_idle_poll_ms(idle_ms, od_nrf::power::usb_vbus_present());
     let active_ms = cfg.active_poll_ms.clamp(10, idle_ms);
     let _ = ot.set_link_mode(false, false, false);
-    let _ = ot.set_poll_period(u32::from(idle_ms));
+    let _ = ot.set_poll_period(u32::from(initial_idle_ms));
     if let Err(err) = ot.enable_ipv6(true) {
         crate::usb_println!("thread: enable_ipv6 failed: {:?}", err);
         fail_startup(trial_mode).await;
@@ -208,11 +224,12 @@ pub async fn run_thread_server<
         embassy_net::new(enet_driver, NetConfig::default(), net_resources, net_seed);
 
     crate::usb_println!(
-        "thread: started SED host={} inst={} port={} idle={}ms active={}ms",
+        "thread: started SED host={} inst={} port={} idle={}ms (eff={}ms) active={}ms",
         identity.host(),
         identity.instance(),
         OPENDISPLAY_TCP_PORT,
         idle_ms,
+        initial_idle_ms,
         active_ms
     );
 
