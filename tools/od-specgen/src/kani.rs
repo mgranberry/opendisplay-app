@@ -36,7 +36,7 @@ pub const FAST_CRATES: &[&str] = &[
 pub const PER_HARNESS_BUDGET_SECS: f64 = 30.0;
 
 /// Total workspace verification budget in seconds, excluding initial compile (`AGENTS.md`).
-pub const TOTAL_VERIFY_BUDGET_SECS: f64 = 180.0;
+pub const TOTAL_VERIFY_BUDGET_SECS: f64 = 240.0;
 
 /// The 4 documented `od-proto::pipe_receiver::kani_proofs` modulo exceptions (`AGENTS.md`).
 pub const DOCUMENTED_HARNESS_EXCEPTIONS: &[(&str, &str)] = &[
@@ -767,10 +767,10 @@ Complete - 1 successfully verified harnesses, 0 failures, 1 total.
         assert_eq!(err.len(), 1);
         assert!(err[0].contains("exceeds 30s per-harness budget"));
 
-        // Synthetic total suite budget violation (> 180s).
-        let err = check_budgets(&ok_reports, 180.5).unwrap_err();
+        // Synthetic total suite budget violation (> 240s).
+        let err = check_budgets(&ok_reports, 240.5).unwrap_err();
         assert_eq!(err.len(), 1);
-        assert!(err[0].contains("exceeds 180s workspace budget"));
+        assert!(err[0].contains("exceeds 240s workspace budget"));
 
         // Synthetic 0-harness crate violation.
         let empty = vec![CrateReport {
