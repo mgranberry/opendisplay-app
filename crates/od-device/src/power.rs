@@ -2094,3 +2094,119 @@ mod tests {
         assert_eq!(DROPPED_AWAKE.load(Ordering::SeqCst), 1);
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+    use core::cell::Cell;
+
+    #[kani::proof]
+    fn proof_dormant_peripheral_raii_sleep_mux_and_wake_on_drop() {
+        struct SymbolicHw<'a> {
+            awake: bool,
+            mux_connected: bool,
+            dropped_state: &'a Cell<Option<(bool, bool)>>,
+        }
+
+        impl Drop for SymbolicHw<'_> {
+            fn drop(&mut self) {
+                self.dropped_state
+                    .set(Some((self.awake, self.mux_connected)));
+            }
+        }
+
+        struct StayDormantOnDrop;
+        impl PeripheralDormancy<SymbolicHw<'_>> for StayDormantOnDrop {
+            const WAKE_ON_DROP: bool = false;
+
+            fn enter_dormant(hw: &mut SymbolicHw<'_>) {
+                hw.mux_connected = false;
+                hw.awake = false;
+            }
+
+            fn wake(hw: &mut SymbolicHw<'_>) {
+                hw.mux_connected = true;
+                hw.awake = true;
+            }
+        }
+
+        struct WakeBeforeDrop;
+        impl PeripheralDormancy<SymbolicHw<'_>> for WakeBeforeDrop {
+            const WAKE_ON_DROP: bool = true;
+
+            fn enter_dormant(hw: &mut SymbolicHw<'_>) {
+                hw.mux_connected = false;
+                hw.awake = false;
+            }
+
+            fn wake(hw: &mut SymbolicHw<'_>) {
+                hw.mux_connected = true;
+                hw.awake = true;
+            }
+        }
+
+        let init_awake: bool = kani::any();
+        let init_mux: bool = kani::any();
+        let acquire_first: bool = kani::any();
+        let acquire_second: bool = kani::any();
+        let wake_on_drop: bool = kani::any();
+
+        let dropped_state: Cell<Option<(bool, bool)>> = Cell::new(None);
+        let init_hw = SymbolicHw {
+            awake: init_awake,
+            mux_connected: init_mux,
+            dropped_state: &dropped_state,
+        };
+
+        if !wake_on_drop {
+            let mut p = DormantPeripheral::<SymbolicHw<'_>, StayDormantOnDrop>::new(init_hw);
+            // Base case: always dormant and mux-isolated immediately after construction.
+            assert!(p.is_dormant());
+            assert!(!p.inner_ref().awake && !p.inner_ref().mux_connected);
+
+            if acquire_first {
+                let active = p.acquire();
+                assert!(active.awake && active.mux_connected);
+                drop(active);
+                assert!(p.is_dormant());
+                assert!(!p.inner_ref().awake && !p.inner_ref().mux_connected);
+            }
+            if acquire_second {
+                let active = p.acquire();
+                assert!(active.awake && active.mux_connected);
+                drop(active);
+                assert!(p.is_dormant());
+                assert!(!p.inner_ref().awake && !p.inner_ref().mux_connected);
+            }
+            drop(p);
+            assert!(dropped_state.get() == Some((false, false)));
+        } else {
+            let mut p = DormantPeripheral::<SymbolicHw<'_>, WakeBeforeDrop>::new(init_hw);
+            assert!(p.is_dormant());
+            assert!(!p.inner_ref().awake && !p.inner_ref().mux_connected);
+
+            if acquire_first {
+                let active = p.acquire();
+                assert!(active.awake && active.mux_connected);
+                drop(active);
+                assert!(p.is_dormant());
+                assert!(!p.inner_ref().awake && !p.inner_ref().mux_connected);
+            }
+            if acquire_second {
+                let active = p.acquire();
+                assert!(active.awake && active.mux_connected);
+                drop(active);
+                assert!(p.is_dormant());
+                assert!(!p.inner_ref().awake && !p.inner_ref().mux_connected);
+            }
+            drop(p);
+            // Inner HAL Drop (e.g. Qspi::drop polling STATUS.DPM) sees an awake peripheral.
+            assert!(dropped_state.get() == Some((true, true)));
+        }
+
+        kani::cover!(init_awake && init_mux);
+        kani::cover!(!wake_on_drop && !acquire_first && !acquire_second);
+        kani::cover!(!wake_on_drop && acquire_first && acquire_second);
+        kani::cover!(wake_on_drop && acquire_first);
+    }
+}

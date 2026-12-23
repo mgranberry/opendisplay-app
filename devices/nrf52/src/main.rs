@@ -681,7 +681,9 @@ async fn main(spawner: Spawner) {
     // Reserve configured power rail, charger, and power latch pins before resolving battery/inputs,
     // and drive switched `pwr_pin` rails immediately to their inactive level so the rail never
     // floats before `FlexDisplaySink::power_off_idle()` runs.
-    let rail_cfg = power_cfg.power_rail(NRF52840_MAX_PIN);
+    let rail_cfg = power_cfg
+        .power_rail(NRF52840_MAX_PIN)
+        .filter(|r| !reserved_pins[..reserved_len].contains(&r.pin));
     if let Some(rail) = rail_cfg {
         od_nrf::power::drive_pin_level(rail.pin, rail.active_low);
         push_reserved(&mut reserved_pins, &mut reserved_len, rail.pin);
@@ -701,9 +703,11 @@ async fn main(spawner: Spawner) {
             enable_pin,
             button_pin,
         } => {
-            od_nrf::power::drive_pin_level(enable_pin, true);
-            push_reserved(&mut reserved_pins, &mut reserved_len, enable_pin);
-            if let Some(btn) = button_pin {
+            if !reserved_pins[..reserved_len].contains(&enable_pin) {
+                od_nrf::power::drive_pin_level(enable_pin, true);
+                push_reserved(&mut reserved_pins, &mut reserved_len, enable_pin);
+            }
+            if let Some(btn) = button_pin.filter(|p| !reserved_pins[..reserved_len].contains(p)) {
                 push_reserved(&mut reserved_pins, &mut reserved_len, btn);
             }
         }
@@ -711,10 +715,14 @@ async fn main(spawner: Spawner) {
             data_pin,
             clock_pin,
         } => {
-            od_nrf::power::drive_pin_level(data_pin, true);
-            od_nrf::power::drive_pin_level(clock_pin, false);
-            push_reserved(&mut reserved_pins, &mut reserved_len, data_pin);
-            push_reserved(&mut reserved_pins, &mut reserved_len, clock_pin);
+            if !reserved_pins[..reserved_len].contains(&data_pin)
+                && !reserved_pins[..reserved_len].contains(&clock_pin)
+            {
+                od_nrf::power::drive_pin_level(data_pin, true);
+                od_nrf::power::drive_pin_level(clock_pin, false);
+                push_reserved(&mut reserved_pins, &mut reserved_len, data_pin);
+                push_reserved(&mut reserved_pins, &mut reserved_len, clock_pin);
+            }
         }
     }
 
@@ -754,6 +762,9 @@ async fn main(spawner: Spawner) {
                 _ => None,
             };
             if let Some(input) = ext {
+                // Ensure the analog pin is high-Z `Input/Disconnect` (clearing any
+                // early-boot USB status LED output drive on `P0.30` / `AIN6`).
+                od_nrf::power::disconnect_pin_input(pin);
                 push_reserved(&mut reserved_pins, &mut reserved_len, pin);
                 if let Some(en) = enable_pin {
                     push_reserved(&mut reserved_pins, &mut reserved_len, en);
@@ -817,11 +828,22 @@ async fn main(spawner: Spawner) {
     pin_pool[46] = Some(p.P1_14.into());
     pin_pool[47] = Some(p.P1_15.into());
 
+    // Compute `SleepPinPlan` from non-input `reserved_pins` before claiming digital inputs,
+    // then mark each spawned button pin reserved so post-boot USB LED cleanup cannot touch it.
+    let sleep_plan = SleepPinPlan::from_config(
+        &power_cfg,
+        &reserved_pins[..reserved_len],
+        NRF52840_MAX_PIN,
+        false,
+    );
+    boot_cfg.set_has_wake_source(sleep_plan.can_enter_deep_sleep());
+
     // Resolve all 8 logical digital inputs with conflict/duplicate avoidance.
     let (resolved_inputs, input_count) =
         power_cfg.resolve_digital_inputs(&reserved_pins[..reserved_len], NRF52840_MAX_PIN);
     for input in resolved_inputs[..input_count].iter().flatten() {
         if let Some(pin) = pin_pool[input.pin as usize].take() {
+            push_reserved(&mut reserved_pins, &mut reserved_len, input.pin);
             spawner.spawn(
                 button_task(
                     Input::new(pin, to_embassy_pull(input.pull)),
@@ -832,16 +854,6 @@ async fn main(spawner: Spawner) {
             );
         }
     }
-
-    // Idle System OFF deep sleep is disabled on nRF52840 (no RTC timer wake in System OFF),
-    // while explicit CMD_POWER_OFF remains armed when a wake source is present.
-    let sleep_plan = SleepPinPlan::from_config(
-        &power_cfg,
-        &reserved_pins[..reserved_len],
-        NRF52840_MAX_PIN,
-        false,
-    );
-    boot_cfg.set_has_wake_source(sleep_plan.can_enter_deep_sleep());
 
     // Config-driven switched display power rail (starts OFF when configured; FlexDisplaySink
     // powers it ON for each refresh and parks CS/CS2/DC/RST/SCK/MOSI LOW + disconnects BUSY

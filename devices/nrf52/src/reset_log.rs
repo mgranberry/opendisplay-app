@@ -61,7 +61,8 @@ pub enum Phase {
 }
 
 pub fn progress(phase: Phase, offset: u32) {
-    LAST.progress.store(((phase as u32) << 24) | offset, SeqCst);
+    LAST.progress
+        .store(((phase as u32) << 24) | (offset & 0x00FF_FFFF), SeqCst);
 }
 
 pub fn erase(offset: Option<u32>) {

@@ -151,7 +151,9 @@ pub mod power {
         }
     }
 
-    /// Drive an ESP32-C3 GPIO (`0..=21`) as an output at `high`, releasing any prior pad-hold first.
+    /// Drive an ESP32-C3 GPIO (`0..=21`) as a simple push-pull GPIO output at `high`,
+    /// releasing any prior pad-hold and routing non-GPIO reset pins (such as JTAG
+    /// `GPIO4..=7`) to `AlternateFunction::GPIO` (`FUNC_OUT_SEL = 0x80`).
     pub fn drive_pin_level(pin: u8, high: bool) {
         if pin > ESP32C3_MAX_PIN {
             return;
@@ -164,6 +166,7 @@ pub mod power {
         } else {
             gpio.out_w1tc().write(|w| unsafe { w.bits(mask) });
         }
+        detach_pin_to_gpio_output(pin);
         gpio.enable_w1ts().write(|w| unsafe { w.bits(mask) });
     }
 

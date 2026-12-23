@@ -380,6 +380,8 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
     let mut first_poll = true;
     let mut last_tick = Instant::now();
     let mut next_poll_at = last_tick;
+    let mut usb_crash_flush_at_ms =
+        prev_usb.then_some((last_tick.as_millis() as u32).wrapping_add(1_500));
 
     loop {
         let opportunistic = if first_poll {
@@ -652,8 +654,17 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
         }
         if usb_high != prev_usb {
             prev_usb = usb_high;
+            usb_crash_flush_at_ms = usb_high.then_some(now_ms.wrapping_add(1_500));
             #[cfg(feature = "wifi")]
             app::notify_wifi_power_changed();
+        }
+        if usb_high {
+            if let Some(due_ms) = usb_crash_flush_at_ms {
+                if now_ms.wrapping_sub(due_ms) < 0x8000_0000 {
+                    usb_crash_flush_at_ms = None;
+                    reset_log::flush_latched_panic_to_usb();
+                }
+            }
         }
         let final_msd = od_device::control::build_msd_payload_from(app::current_msd_telemetry());
         if after_buttons_msd != prev_msd {
@@ -859,7 +870,9 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
 
     // Reserve configured power rail, charger, and power latch pins before resolving ADC/inputs,
     // and drive switched `pwr_pin` rails immediately to their inactive level.
-    let rail_cfg = power_cfg.power_rail(ESP32C3_MAX_PIN);
+    let rail_cfg = power_cfg
+        .power_rail(ESP32C3_MAX_PIN)
+        .filter(|r| !reserved_pins[..reserved_len].contains(&r.pin));
     if let Some(rail) = rail_cfg {
         od_esp32::power::drive_pin_level(rail.pin, rail.active_low);
         push_reserved(&mut reserved_pins, &mut reserved_len, rail.pin);

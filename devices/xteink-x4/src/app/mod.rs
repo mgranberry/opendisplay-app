@@ -525,6 +525,8 @@ pub async fn run(
             od_esp32::power::reboot();
         }
     }
+    static OTA_SLOT: StaticCell<od_device::ota::OtaSlotGuard> = StaticCell::new();
+    let ota_slot = OTA_SLOT.init(od_device::ota::OtaSlotGuard::new());
     #[cfg(feature = "wifi")]
     {
         static SINK_POOL: StaticCell<SharedDisplayPool<X4DisplaySink>> = StaticCell::new();
@@ -571,7 +573,11 @@ pub async fn run(
                             board: app_cfg.board,
                         },
                     },
-                    ota_sink: crate::ota::EspOtaSink::probe_for_transport(2, Some(hw_sha)),
+                    ota_sink: crate::ota::EspOtaSink::probe_for_transport(
+                        ota_slot,
+                        2,
+                        Some(hw_sha),
+                    ),
                 };
                 match wifi_server_task(wifi_inputs) {
                     Ok(token) => spawner.spawn(token),
@@ -585,7 +591,7 @@ pub async fn run(
             device,
             sink: ble_sink,
             persistence: ble_persistence,
-            ota_sink: crate::ota::EspOtaSink::probe_for_transport(1, Some(hw_sha)),
+            ota_sink: crate::ota::EspOtaSink::probe_for_transport(ota_slot, 1, Some(hw_sha)),
         }) {
             Ok(token) => spawner.spawn(token),
             Err(err) => {
@@ -601,7 +607,7 @@ pub async fn run(
         device,
         sink,
         persistence: &mut boot.persistence,
-        ota_sink: crate::ota::EspOtaSink::probe_for_transport(1, Some(hw_sha)),
+        ota_sink: crate::ota::EspOtaSink::probe_for_transport(ota_slot, 1, Some(hw_sha)),
     }) {
         Ok(token) => spawner.spawn(token),
         Err(err) => {

@@ -719,6 +719,14 @@ impl OtaSlotGuard {
         }
     }
 
+    #[cfg(any(all(test, not(loom)), kani))]
+    const fn with_generation(generation: u32) -> Self {
+        Self {
+            owner: OtaAtomicU8::new(0),
+            generation: OtaAtomicU32::new(generation),
+        }
+    }
+
     /// Reserve the DFU slot for `tag` (`1..=255`). Returns `Some(generation)` on
     /// success, or `None` (`OtaErrorCode::Busy`) if any transport currently owns it.
     pub fn try_acquire(&self, tag: u8) -> Option<u32> {
@@ -769,14 +777,19 @@ impl OtaSlotGuard {
     }
 }
 
-#[cfg(not(target_has_atomic = "32"))]
-pub struct OtaSlotGuard {
+/// Single-core cooperative DFU slot reservation guard backed by [`core::cell::Cell`].
+///
+/// Unconditionally available on all targets so host tests and Kani proofs verify
+/// the exact state machine used on targets without 32-bit atomic CAS (such as
+/// `riscv32imc` / ESP32-C3). Intentionally `!Sync` so `&'static LocalOtaSlotGuard`
+/// is `!Send`, statically confining access to a single cooperative executor
+/// without `unsafe impl Sync`.
+pub struct LocalOtaSlotGuard {
     owner: core::cell::Cell<u8>,
     generation: core::cell::Cell<u32>,
 }
 
-#[cfg(not(target_has_atomic = "32"))]
-impl OtaSlotGuard {
+impl LocalOtaSlotGuard {
     pub const fn new() -> Self {
         Self {
             owner: core::cell::Cell::new(0),
@@ -784,8 +797,16 @@ impl OtaSlotGuard {
         }
     }
 
-    /// Reserve the DFU slot for `tag` (`1..=255`) on single-core cooperative
-    /// targets without 32-bit atomic CAS (e.g. `riscv32imc`).
+    #[cfg(any(test, kani))]
+    const fn with_generation(generation: u32) -> Self {
+        Self {
+            owner: core::cell::Cell::new(0),
+            generation: core::cell::Cell::new(generation),
+        }
+    }
+
+    /// Reserve the DFU slot for `tag` (`1..=255`). Returns `Some(generation)` on
+    /// success, or `None` if `tag == 0` or another transport currently owns it.
     pub fn try_acquire(&self, tag: u8) -> Option<u32> {
         if tag == 0 || self.owner.get() != 0 {
             return None;
@@ -797,10 +818,10 @@ impl OtaSlotGuard {
     }
 
     /// Reserve the DFU slot for `tag` (`1..=255`) and return an RAII
-    /// [`OtaSlotLease`] that automatically releases the slot on [`Drop`].
-    pub fn try_acquire_lease(&self, tag: u8) -> Option<OtaSlotLease<'_>> {
+    /// [`LocalOtaSlotLease`] that automatically releases the slot on [`Drop`].
+    pub fn try_acquire_lease(&self, tag: u8) -> Option<LocalOtaSlotLease<'_>> {
         let generation = self.try_acquire(tag)?;
-        Some(OtaSlotLease {
+        Some(LocalOtaSlotLease {
             guard: self,
             tag,
             generation,
@@ -819,6 +840,124 @@ impl OtaSlotGuard {
     /// Returns `true` iff `(tag, gen)` currently owns the slot.
     pub fn is_owned_by(&self, tag: u8, gen: u32) -> bool {
         tag != 0 && self.owner.get() == tag && self.generation.get() == gen
+    }
+}
+
+impl Default for LocalOtaSlotGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// RAII lease proving exclusive ownership of a [`LocalOtaSlotGuard`] generation (`T5`).
+///
+/// # Compile-time boundary
+///
+/// Callers outside `od_device::ota` cannot forge a [`LocalOtaSlotLease`] directly:
+///
+/// ```compile_fail
+/// use od_device::ota::{LocalOtaSlotGuard, LocalOtaSlotLease};
+///
+/// let guard = LocalOtaSlotGuard::new();
+/// let _forged = LocalOtaSlotLease {
+///     guard: &guard,
+///     tag: 1,
+///     generation: 1,
+/// };
+/// ```
+///
+/// Compiling twin (acquiring a real [`LocalOtaSlotLease`] through [`LocalOtaSlotGuard::try_acquire_lease`]):
+///
+/// ```
+/// use od_device::ota::LocalOtaSlotGuard;
+///
+/// let guard = LocalOtaSlotGuard::new();
+/// let lease = guard.try_acquire_lease(1).expect("first acquire succeeds");
+/// assert_eq!(lease.generation(), 1);
+/// assert!(guard.try_acquire_lease(2).is_none());
+/// lease.release();
+/// let next = guard.try_acquire_lease(2).expect("rival acquires after release");
+/// assert_eq!(next.generation(), 2);
+/// ```
+#[must_use = "dropping a LocalOtaSlotLease immediately releases DFU slot ownership"]
+pub struct LocalOtaSlotLease<'a> {
+    guard: &'a LocalOtaSlotGuard,
+    tag: u8,
+    generation: u32,
+}
+
+impl LocalOtaSlotLease<'_> {
+    /// Monotonic generation token associated with this DFU reservation.
+    pub const fn generation(&self) -> u32 {
+        self.generation
+    }
+
+    /// Build a generation-fenced erase request for `offset` using this lease.
+    pub const fn erase_request(&self, offset: u32) -> OtaEraseRequest {
+        OtaEraseRequest {
+            generation: self.generation,
+            offset,
+        }
+    }
+
+    /// Match an erase worker response against this lease's generation and
+    /// `expected_offset`, returning `None` for stale completions.
+    pub fn match_erase_response(
+        &self,
+        resp: OtaEraseResponse,
+        expected_offset: u32,
+    ) -> Option<Result<(), OtaErrorCode>> {
+        resp.matches(self.generation, expected_offset)
+    }
+
+    /// Explicitly release DFU slot ownership (equivalent to `drop(self)`).
+    pub fn release(self) {}
+}
+
+impl Drop for LocalOtaSlotLease<'_> {
+    fn drop(&mut self) {
+        let _ = self.guard.release(self.tag, self.generation);
+    }
+}
+
+#[cfg(not(target_has_atomic = "32"))]
+pub struct OtaSlotGuard {
+    inner: LocalOtaSlotGuard,
+}
+
+#[cfg(not(target_has_atomic = "32"))]
+impl OtaSlotGuard {
+    pub const fn new() -> Self {
+        Self {
+            inner: LocalOtaSlotGuard::new(),
+        }
+    }
+
+    /// Reserve the DFU slot for `tag` (`1..=255`) on single-core cooperative
+    /// targets without 32-bit atomic CAS (e.g. `riscv32imc`).
+    pub fn try_acquire(&self, tag: u8) -> Option<u32> {
+        self.inner.try_acquire(tag)
+    }
+
+    /// Reserve the DFU slot for `tag` (`1..=255`) and return an RAII
+    /// [`OtaSlotLease`] that automatically releases the slot on [`Drop`].
+    pub fn try_acquire_lease(&self, tag: u8) -> Option<OtaSlotLease<'_>> {
+        let generation = self.try_acquire(tag)?;
+        Some(OtaSlotLease {
+            guard: self,
+            tag,
+            generation,
+        })
+    }
+
+    /// Release the DFU slot iff `(tag, gen)` is still the active owner.
+    pub fn release(&self, tag: u8, gen: u32) -> bool {
+        self.inner.release(tag, gen)
+    }
+
+    /// Returns `true` iff `(tag, gen)` currently owns the slot.
+    pub fn is_owned_by(&self, tag: u8, gen: u32) -> bool {
+        self.inner.is_owned_by(tag, gen)
     }
 }
 
@@ -2308,23 +2447,29 @@ mod kani_proofs {
     #[cfg(target_has_atomic = "32")]
     #[kani::proof]
     fn proof_ota_slot_lease_exclusivity_fencing_and_drop() {
+        let init_gen: u32 = kani::any();
         let tag_a: u8 = kani::any();
         let tag_b: u8 = kani::any();
         let offset: u32 = kani::any();
         let early_error: bool = kani::any();
         kani::assume(tag_a != 0 && tag_b != 0 && tag_a != tag_b);
 
-        let guard = OtaSlotGuard::new();
+        let guard = OtaSlotGuard::with_generation(init_gen);
         assert!(guard.try_acquire_lease(0).is_none());
 
         let gen_a;
         {
-            let lease_a = guard
-                .try_acquire_lease(tag_a)
-                .expect("first OTA lease succeeds");
+            let Some(lease_a) = guard.try_acquire_lease(tag_a) else {
+                panic!("first OTA lease must succeed");
+            };
             gen_a = lease_a.generation();
+            assert!(gen_a == init_gen.wrapping_add(1));
             assert!(guard.is_owned_by(tag_a, gen_a));
             assert!(guard.try_acquire_lease(tag_b).is_none());
+            // Stale or wrong-tag manual release must fail without evicting `tag_a`.
+            assert!(!guard.release(tag_b, gen_a));
+            assert!(!guard.release(tag_a, init_gen));
+            assert!(guard.is_owned_by(tag_a, gen_a));
             let req = lease_a.erase_request(offset);
             assert!(req.generation == gen_a && req.offset == offset);
             let ok_resp = OtaEraseResponse {
@@ -2342,10 +2487,12 @@ mod kani_proofs {
         }
 
         assert!(!guard.is_owned_by(tag_a, gen_a));
-        let lease_b = guard
-            .try_acquire_lease(tag_b)
-            .expect("second OTA lease succeeds after drop");
-        assert!(lease_b.generation() != gen_a);
+        let Some(lease_b) = guard.try_acquire_lease(tag_b) else {
+            panic!("second OTA lease must succeed after drop");
+        };
+        let gen_b = lease_b.generation();
+        assert!(gen_b == gen_a.wrapping_add(1));
+        assert!(gen_b != gen_a);
         // Stale response from `gen_a` is rejected by `lease_b`.
         let stale_resp = OtaEraseResponse {
             generation: gen_a,
@@ -2354,7 +2501,70 @@ mod kani_proofs {
         };
         assert!(lease_b.match_erase_response(stale_resp, offset).is_none());
         drop(lease_b);
-        assert!(!guard.is_owned_by(tag_b, gen_a.wrapping_add(1)));
+        assert!(!guard.is_owned_by(tag_b, gen_b));
+        kani::cover!(init_gen == u32::MAX && gen_a == 0);
+        kani::cover!(early_error);
+        kani::cover!(!early_error);
+    }
+
+    #[kani::proof]
+    fn proof_local_ota_slot_lease_exclusivity_rollover_and_drop() {
+        let init_gen: u32 = kani::any();
+        let tag_a: u8 = kani::any();
+        let tag_b: u8 = kani::any();
+        let offset: u32 = kani::any();
+        let early_error: bool = kani::any();
+        kani::assume(tag_a != 0 && tag_b != 0 && tag_a != tag_b);
+
+        let guard = LocalOtaSlotGuard::with_generation(init_gen);
+        assert!(guard.try_acquire_lease(0).is_none());
+
+        let gen_a;
+        {
+            let Some(lease_a) = guard.try_acquire_lease(tag_a) else {
+                panic!("first local OTA lease must succeed");
+            };
+            gen_a = lease_a.generation();
+            assert!(gen_a == init_gen.wrapping_add(1));
+            assert!(guard.is_owned_by(tag_a, gen_a));
+            assert!(guard.try_acquire_lease(tag_b).is_none());
+            assert!(guard.try_acquire_lease(tag_a).is_none());
+            assert!(!guard.release(tag_b, gen_a));
+            assert!(!guard.release(tag_a, init_gen));
+            assert!(guard.is_owned_by(tag_a, gen_a));
+
+            let req = lease_a.erase_request(offset);
+            assert!(req.generation == gen_a && req.offset == offset);
+            let ok_resp = OtaEraseResponse {
+                generation: gen_a,
+                offset,
+                result: Ok(()),
+            };
+            assert!(lease_a.match_erase_response(ok_resp, offset) == Some(Ok(())));
+            if early_error {
+                drop(lease_a);
+            } else {
+                lease_a.release();
+            }
+        }
+
+        assert!(!guard.is_owned_by(tag_a, gen_a));
+        assert!(!guard.release(tag_a, gen_a));
+        let Some(lease_b) = guard.try_acquire_lease(tag_b) else {
+            panic!("second local OTA lease must succeed after drop");
+        };
+        let gen_b = lease_b.generation();
+        assert!(gen_b == gen_a.wrapping_add(1));
+        assert!(gen_b != gen_a);
+        let stale_resp = OtaEraseResponse {
+            generation: gen_a,
+            offset,
+            result: Ok(()),
+        };
+        assert!(lease_b.match_erase_response(stale_resp, offset).is_none());
+        drop(lease_b);
+        assert!(!guard.is_owned_by(tag_b, gen_b));
+        kani::cover!(init_gen == u32::MAX && gen_a == 0);
         kani::cover!(early_error);
         kani::cover!(!early_error);
     }
@@ -2808,5 +3018,53 @@ mod build_identity_hash_tests {
         assert_ne!(h1, h3);
         assert_ne!(h1, h4);
         assert_ne!(h5, h6);
+    }
+
+    #[test]
+    fn local_ota_slot_guard_enforces_exclusivity_rollover_and_stale_release_rejection() {
+        let guard = LocalOtaSlotGuard::with_generation(u32::MAX);
+        assert!(guard.try_acquire_lease(0).is_none());
+
+        let lease1 = guard
+            .try_acquire_lease(1)
+            .expect("initial acquire wraps generation cleanly to 0");
+        assert_eq!(lease1.generation(), 0);
+        assert!(guard.is_owned_by(1, 0));
+        assert!(guard.try_acquire_lease(2).is_none());
+        assert!(!guard.release(2, 0));
+        assert!(!guard.release(1, u32::MAX));
+        drop(lease1);
+
+        assert!(!guard.is_owned_by(1, 0));
+        assert!(!guard.release(1, 0));
+        let lease2 = guard
+            .try_acquire_lease(2)
+            .expect("rival acquires after drop");
+        assert_eq!(lease2.generation(), 1);
+        assert_eq!(
+            lease2.match_erase_response(
+                OtaEraseResponse {
+                    generation: 0,
+                    offset: 4096,
+                    result: Ok(()),
+                },
+                4096
+            ),
+            None
+        );
+        lease2.release();
+        assert!(!guard.is_owned_by(2, 1));
+
+        #[cfg(all(target_has_atomic = "32", not(loom)))]
+        {
+            let atomic_guard = OtaSlotGuard::with_generation(u32::MAX);
+            let a1 = atomic_guard
+                .try_acquire_lease(1)
+                .expect("atomic guard wraps generation cleanly to 0");
+            assert_eq!(a1.generation(), 0);
+            assert!(atomic_guard.is_owned_by(1, 0));
+            drop(a1);
+            assert!(!atomic_guard.is_owned_by(1, 0));
+        }
     }
 }

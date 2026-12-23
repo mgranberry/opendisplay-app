@@ -17,15 +17,6 @@ use od_device::ota::{
 use od_ota::sha256::SHA256_LEN;
 use od_ota::wire::{OtaErrorCode, OtaTarget};
 
-/// Single-core static wrapper for [`OtaSlotGuard`] on ESP32-C3 (`riscv32imc`,
-/// single cooperative Embassy executor).
-struct SingleCoreOtaSlot(OtaSlotGuard);
-// SAFETY: `od-device-xteink-x4` runs a single-core cooperative Embassy executor;
-// OTA tasks execute strictly sequentially on that core without ISR access.
-unsafe impl Sync for SingleCoreOtaSlot {}
-
-static OTA_SLOT: SingleCoreOtaSlot = SingleCoreOtaSlot(OtaSlotGuard::new());
-
 const SECTOR_SIZE: u32 = 4096;
 /// Write-staging buffer (256 B = 64 words, always 4-byte aligned for ROM flash writes).
 const STAGE_LEN: usize = 256;
@@ -90,6 +81,7 @@ pub fn mark_ota_valid() -> OtaConfirmOutcome {
 /// Write staging uses the caller-provided shared session scratch buffer
 /// (mutually exclusive with image inflate and config writes).
 pub struct EspOtaSink {
+    slot_guard: &'static OtaSlotGuard,
     slot_size: u32,
     running_hash: [u8; SHA256_LEN],
     transport_tag: u8,
@@ -104,12 +96,8 @@ pub struct EspOtaSink {
 impl EspOtaSink {
     /// Probe the partition table to discover the inactive OTA slot size.
     /// If no OTA partition table is present, `slot_size` is `0` (`Unsupported`).
-    #[allow(dead_code)]
-    pub fn probe() -> Self {
-        Self::probe_for_transport(1, None)
-    }
-
     pub fn probe_for_transport(
+        slot_guard: &'static OtaSlotGuard,
         transport_tag: u8,
         hw_sha: Option<&'static od_esp32::crypto::EspHwSha256<'static>>,
     ) -> Self {
@@ -138,6 +126,7 @@ impl EspOtaSink {
             &header_buf[..header_len],
         );
         Self {
+            slot_guard,
             slot_size,
             running_hash,
             transport_tag,
@@ -213,8 +202,8 @@ impl OtaSink for EspOtaSink {
         if total_len > self.slot_size {
             return Err(OtaErrorCode::ImageTooLarge);
         }
-        let lease = OTA_SLOT
-            .0
+        let lease = self
+            .slot_guard
             .try_acquire_lease(self.transport_tag)
             .ok_or(OtaErrorCode::Busy)?;
         // Refuse to erase the inactive rollback slot while the currently booted
@@ -344,8 +333,7 @@ impl OtaSink for EspOtaSink {
         }
         let _temp_lease = if self.active_lease.is_none() {
             Some(
-                OTA_SLOT
-                    .0
+                self.slot_guard
                     .try_acquire_lease(self.transport_tag)
                     .ok_or(OtaErrorCode::Busy)?,
             )
