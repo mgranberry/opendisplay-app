@@ -226,20 +226,64 @@ pub mod power {
         Some(if st.active_low { !high } else { high })
     }
 
+    /// Saved `IO_MUX` and `GPIO.FUNC_OUT_SEL_CFG` words for SPI2 pins across
+    /// switched EPD rail power-off/on transitions.
+    #[derive(Clone, Copy)]
+    struct SavedSpiPinMux {
+        sck_out_sel: u32,
+        sck_iomux: u32,
+        mosi_out_sel: u32,
+        mosi_iomux: u32,
+        miso_iomux: Option<u32>,
+    }
+
+    fn set_pin_input_enable(pin: u8, enable: bool) {
+        if pin > ESP32C3_MAX_PIN {
+            return;
+        }
+        esp_hal::peripherals::IO_MUX::regs()
+            .gpio(pin as usize)
+            .modify(|_, w| w.fun_ie().bit(enable));
+    }
+
+    fn detach_pin_to_gpio_output(pin: u8) {
+        // ESP32-C3 `OutputSignal::GPIO = 128 (0x80)`, `AlternateFunction::GPIO = 1`.
+        const GPIO_SIMPLE_OUT_SEL: u8 = 0x80;
+        const IOMUX_MCU_SEL_GPIO: u8 = 1;
+        if pin > ESP32C3_MAX_PIN {
+            return;
+        }
+        GPIO::regs()
+            .func_out_sel_cfg(pin as usize)
+            .write(|w| unsafe { w.out_sel().bits(GPIO_SIMPLE_OUT_SEL) });
+        esp_hal::peripherals::IO_MUX::regs()
+            .gpio(pin as usize)
+            .modify(|_, w| unsafe {
+                w.mcu_sel().bits(IOMUX_MCU_SEL_GPIO);
+                w.fun_ie().clear_bit();
+                w
+            });
+    }
+
     /// Config-driven [`PanelPowerGate`] for ESP32-C3 boards (`SystemConfig.pwr_pin`).
     ///
     /// When `rail` is `None`, all operations are no-ops. When `Some(rail)`,
-    /// [`power_off`] parks `CS`/`SCK`/`MOSI` LOW before cutting the rail so the
-    /// panel cannot be phantom-powered through ESD clamp diodes, and [`power_on`]
-    /// re-enables the rail, waits [`PANEL_RAIL_WAKE_SETTLE_MS`], and restores `CS` HIGH.
+    /// [`power_off`] detaches `SPI2` GPIO-matrix / `IO_MUX` routing on `SCK`/`MOSI`,
+    /// disconnects `BUSY` (and optional `MISO`) input buffers, and parks `CS`/`SCK`/`MOSI`
+    /// LOW before cutting the rail so the panel cannot be phantom-powered or leak
+    /// mid-rail CMOS shoot-through current. [`power_on`] re-enables the rail, waits
+    /// [`PANEL_RAIL_WAKE_SETTLE_MS`], restores `CS` HIGH, reconnects `BUSY`, and
+    /// restores `SPI2` pin mux routing.
     pub struct EspPanelPowerGate {
         rail: Option<PowerRailConfig>,
         cs_pin: u8,
         cs2_pin: Option<u8>,
         sck_pin: u8,
         mosi_pin: u8,
+        miso_pin: Option<u8>,
         busy_pin: u8,
         powered: bool,
+        saved_mux: Option<SavedSpiPinMux>,
     }
 
     impl EspPanelPowerGate {
@@ -257,8 +301,10 @@ pub mod power {
                 cs2_pin: None,
                 sck_pin,
                 mosi_pin,
+                miso_pin: None,
                 busy_pin,
                 powered: initially_powered,
+                saved_mux: None,
             }
         }
 
@@ -267,6 +313,58 @@ pub mod power {
         pub const fn with_cs2(mut self, cs2_pin: Option<u8>) -> Self {
             self.cs2_pin = cs2_pin;
             self
+        }
+
+        /// Track an optional `DataBus` MISO pin so its input buffer is disconnected
+        /// and restored across switched-rail `power_off()` / `power_on()`.
+        pub const fn with_miso(mut self, miso_pin: Option<u8>) -> Self {
+            self.miso_pin = miso_pin;
+            self
+        }
+
+        fn snapshot_spi_mux(&mut self) {
+            if self.saved_mux.is_some()
+                || self.sck_pin > ESP32C3_MAX_PIN
+                || self.mosi_pin > ESP32C3_MAX_PIN
+            {
+                return;
+            }
+            let gpio = GPIO::regs();
+            let iomux = esp_hal::peripherals::IO_MUX::regs();
+            let miso_iomux = self
+                .miso_pin
+                .filter(|&p| p <= ESP32C3_MAX_PIN)
+                .map(|p| iomux.gpio(p as usize).read().bits());
+            self.saved_mux = Some(SavedSpiPinMux {
+                sck_out_sel: gpio.func_out_sel_cfg(self.sck_pin as usize).read().bits(),
+                sck_iomux: iomux.gpio(self.sck_pin as usize).read().bits(),
+                mosi_out_sel: gpio.func_out_sel_cfg(self.mosi_pin as usize).read().bits(),
+                mosi_iomux: iomux.gpio(self.mosi_pin as usize).read().bits(),
+                miso_iomux,
+            });
+        }
+
+        fn restore_spi_mux(&self) {
+            let Some(saved) = self.saved_mux else {
+                return;
+            };
+            let gpio = GPIO::regs();
+            let iomux = esp_hal::peripherals::IO_MUX::regs();
+            iomux
+                .gpio(self.sck_pin as usize)
+                .write(|w| unsafe { w.bits(saved.sck_iomux) });
+            gpio.func_out_sel_cfg(self.sck_pin as usize)
+                .write(|w| unsafe { w.bits(saved.sck_out_sel) });
+            iomux
+                .gpio(self.mosi_pin as usize)
+                .write(|w| unsafe { w.bits(saved.mosi_iomux) });
+            gpio.func_out_sel_cfg(self.mosi_pin as usize)
+                .write(|w| unsafe { w.bits(saved.mosi_out_sel) });
+            if let (Some(miso), Some(bits)) = (self.miso_pin, saved.miso_iomux) {
+                iomux
+                    .gpio(miso as usize)
+                    .write(|w| unsafe { w.bits(bits) });
+            }
         }
     }
 
@@ -282,15 +380,16 @@ pub mod power {
             if self.powered {
                 return;
             }
-            let _ = self.busy_pin;
             drive_pin_level(rail.pin, !rail.active_low);
             EmbassyTimer::after_millis(PANEL_RAIL_WAKE_SETTLE_MS).await;
+            set_pin_input_enable(self.busy_pin, true);
             drive_pin_level(self.cs_pin, true);
             if let Some(cs2) = self.cs2_pin {
                 drive_pin_level(cs2, true);
             }
             drive_pin_level(self.sck_pin, false);
             drive_pin_level(self.mosi_pin, false);
+            self.restore_spi_mux();
             self.powered = true;
         }
 
@@ -298,6 +397,13 @@ pub mod power {
             let Some(rail) = self.rail else {
                 return;
             };
+            self.snapshot_spi_mux();
+            set_pin_input_enable(self.busy_pin, false);
+            if let Some(miso) = self.miso_pin {
+                set_pin_input_enable(miso, false);
+            }
+            detach_pin_to_gpio_output(self.sck_pin);
+            detach_pin_to_gpio_output(self.mosi_pin);
             drive_pin_level(self.cs_pin, false);
             if let Some(cs2) = self.cs2_pin {
                 drive_pin_level(cs2, false);

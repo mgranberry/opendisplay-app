@@ -11,6 +11,7 @@ path = "../nrf52/src/main.rs"
 [features]
 default = ["ble", "thread", "ota-rodie"]
 ble = []
+rtt = ["dep:defmt-rtt"]
 ota-rodie = ["od-ota/ota-rodie", "od-device/ota-rodie", "od-device-ble/ota-rodie"]
 ota-smp = ["od-ota/ota-smp", "od-device/ota-smp", "od-device-ble/ota-smp"]
 pipe-sr = ["od-device/pipe-sr"]
@@ -35,7 +36,7 @@ cortex-m = "0.7"
 # Install the linked vector table at reset, before Embassy enables interrupts.
 cortex-m-rt = { version = "0.7", features = ["set-vtor"] }
 defmt = "1"
-defmt-rtt = "1"
+defmt-rtt = { version = "1", optional = true }
 embassy-boot = "0.7.0"
 embassy-embedded-hal = "0.6"
 embassy-executor = { version = "0.10", features = ["platform-cortex-m", "executor-thread"] }

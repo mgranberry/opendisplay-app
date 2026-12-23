@@ -1,7 +1,21 @@
 #![no_std]
 #![no_main]
 
+#[cfg(feature = "rtt")]
 use defmt_rtt as _;
+
+#[cfg(not(feature = "rtt"))]
+mod noop_defmt {
+    #[defmt::global_logger]
+    struct NoopLogger;
+
+    unsafe impl defmt::Logger for NoopLogger {
+        fn acquire() {}
+        unsafe fn flush() {}
+        unsafe fn release() {}
+        unsafe fn write(_bytes: &[u8]) {}
+    }
+}
 use embassy_embedded_hal::shared_bus::asynch::spi::SpiDevice;
 use embassy_executor::Spawner;
 use embassy_nrf::gpio::{AnyPin, Input, Level, Output, OutputDrive, Pull};
@@ -664,9 +678,12 @@ async fn main(spawner: Spawner) {
     #[cfg(od_board_qspi_dfu)]
     let preserve_xiao_qspi_csn = qspi_present;
 
-    // Reserve configured power rail, charger, and power latch pins before resolving battery/inputs.
+    // Reserve configured power rail, charger, and power latch pins before resolving battery/inputs,
+    // and drive switched `pwr_pin` rails immediately to their inactive level so the rail never
+    // floats before `FlexDisplaySink::power_off_idle()` runs.
     let rail_cfg = power_cfg.power_rail(NRF52840_MAX_PIN);
     if let Some(rail) = rail_cfg {
+        od_nrf::power::drive_pin_level(rail.pin, rail.active_low);
         push_reserved(&mut reserved_pins, &mut reserved_len, rail.pin);
     }
     let charger_cfg = power_cfg.charger_config(&reserved_pins[..reserved_len], NRF52840_MAX_PIN);
@@ -888,7 +905,7 @@ async fn main(spawner: Spawner) {
     let mut ch_cfg = ChannelConfig::single_ended(saadc_input);
     ch_cfg.gain = Gain::Gain1_6;
     ch_cfg.reference = Reference::Internal;
-    let mut saadc = od_nrf::adc::DormantSaadc::new(Saadc::new(p.SAADC, Irqs, saadc_cfg, [ch_cfg]));
+    let mut saadc = od_nrf::adc::new_dormant_saadc(Saadc::new(p.SAADC, Irqs, saadc_cfg, [ch_cfg]));
     let mut batt_en = batt_en_pin_num
         .and_then(|pin| pin_pool[pin as usize].take())
         .map(|pin| {
@@ -988,14 +1005,19 @@ async fn main(spawner: Spawner) {
         spawner.spawn(watchdog_task(wdt_handle).unwrap());
     }
 
-    if boot_usb && power_cfg.has_xiao_init() {
-        if !reserved_pins[..reserved_len].contains(&6) {
-            od_nrf::power::drive_pin_level(6, true); // Blue off
-        }
-        if !reserved_pins[..reserved_len].contains(&30) {
+    if boot_usb {
+        if power_cfg.has_xiao_init() && !reserved_pins[..reserved_len].contains(&30) {
             od_nrf::power::drive_pin_level(30, false); // Brief Green blink: BLE started
             Timer::after_millis(100).await;
-            od_nrf::power::drive_pin_level(30, true); // All LEDs off for minimal idle draw
+        }
+        // Unconditionally turn off and return all unreserved early-boot XIAO RGB LED pins
+        // (`P0.06` Blue, `P0.26` Red, `P0.30` Green) to high-Z `Input/Disconnect` regardless
+        // of `OD_DEVICE_FLAG_XIAO_INIT` so `P0.06` cannot stay lit if USB is unplugged.
+        for led_pin in [6u8, 26, 30] {
+            if !reserved_pins[..reserved_len].contains(&led_pin) {
+                od_nrf::power::drive_pin_level(led_pin, true);
+                od_nrf::power::disconnect_pin_input(led_pin);
+            }
         }
     }
 

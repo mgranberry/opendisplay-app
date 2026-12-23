@@ -14,7 +14,7 @@ To prevent policy drift, duplicate bugs, and power regressions across boards, ev
 | **Config & pin resolution** | FlexTLV parsing (`DevicePowerConfig`, `ResolvedDisplayBus`, `SleepPinPlan`), conflict/range validation, `PersistentConfigStore` boot-loop rollback | Provide `HW_RESERVED_PINS`, `MAX_PIN`, board fallback defaults, and `NorFlashRegion`/`AsyncNorFlashRegion` |
 | **Peripheral dormancy & power** | `DormantPeripheral<P, H>`, `PeripheralDormancy<P>`, `ActivePeripheral`, `PanelPowerGate` trait, `BatterySamplerPolicy`, `BoardTelemetry`, `WakeScheduler` | Silicon-specific `enter_dormant`/`wake` register sequences, `PSEL`/GPIO-mux detach, silicon errata (e.g., nRF52840 Anomaly 122), DC/DC & clock ownership (`SharedHfclk`, `UsbWakeLock`) |
 | **Boot screen & telemetry policy** | `render_timed_boot_screen`, `is_battery_safe_for_write_for`, `TEMPERATURE_INTERVAL_SECS`, `telemetry_sample_interval_ms` | Read raw ADC/temp/VBUS/charger hardware and feed `BoardTelemetry`; keep routine sensor updates off heavy IP re-registrations |
-| **Crypto** | `BoardCrypto` trait, static FIPS KAT self-tests (`verify_*_kat`), compile-time `sw-aes` / `sw-sha256` / `sw-p256` feature gates (host & chips lacking HW only) | Compile-time-bound hardware TRNG/AES/SHA/ECC drivers — **never link software crypto crates into flash where silicon acceleration exists**; fail closed if a boot KAT self-test fails |
+| **Crypto** | `BoardCrypto` trait, compile-time `sw-aes` / `sw-sha256` / `sw-p256` feature gates (host & chips lacking HW only) | Compile-time-bound hardware TRNG/AES/SHA/ECC drivers — **never link software crypto crates into flash where silicon acceleration exists** (hardware dictates support; no runtime boot crypto self-tests) |
 | **Crash diagnostics, bootloader & memory map** | `OtaPartitionSummary`, `OtaConfirmOutcome` | Linker scripts (`memory.x`), stage-2 bootloader peripheral teardown before `bl.load()`, WDT arming, retained RAM crash/reset log (`reset_log` / `RTC_RAM` / `BURAM`) matching linker bounds |
 
 ```mermaid
@@ -30,7 +30,7 @@ flowchart LR
         Hal["HAL Drivers + Dormancy Hooks (QSPI/SAADC/SPIM/SPI2/TSENS)"]
         Mux["Pin Muxing, Power Rail, Errata, DC/DC & Single-Owner Clocks"]
         Flash["Linker Map (memory.x), NorFlashRegion, WDT & Retained Crash Log"]
-        Crypto["Compile-Time HW TRNG / AES / SHA / ECC + Static KAT Check"]
+        Crypto["Compile-Time HW TRNG / AES / SHA / ECC (Zero SW Crypto in Flash)"]
     end
 
     Proto --> Crypto
@@ -49,7 +49,7 @@ flowchart LR
 - [ ] **Config & pin resolution (`src/config.rs`)**: Resolve SPI/EPD bus (`ResolvedDisplayBus`), power rail, charger, power latch, battery ADC, and digital inputs dynamically from FlexTLV (`0x01`/`0x04`/`0x20`/`0x24`/`0x25`/`0x26`) — reserve only silicon-fixed non-GPIO or bootloader-fixed flash pins.
 - [ ] **Persistent config & boot-loop recovery (`src/storage.rs`)**: Back `PersistentConfigStore` with a `NorFlashRegion` / `AsyncNorFlashRegion`. Call `mark_boot_healthy*` only after the primary transport survives its stable advertising/ready window; never reclaim the rollback slot before then.
 - [ ] **Display & power gate (`src/flex_epd.rs`)**: Wire `FlexDisplaySink` with a board `PanelPowerGate` whose `power_off()` disables the SPI peripheral, disconnects its pin mux (`PSEL` / GPIO matrix / route), parks `CS`/`CS2`/`DC`/`RST`/`SCK`/`MOSI` safely, disconnects `BUSY` input buffer, and then cuts the switched rail.
-- [ ] **Crypto & SEC2 claim (`src/control.rs`, `src/security/`)**: Implement `BoardCrypto` with hardware TRNG seeding and **compile-time-selected** hardware crypto (`AES`, `SHA-256`, `ECC P-256`) wherever the chip has silicon support — disable software crypto features (`sw-aes`, `sw-sha256`, `sw-p256`) so software cipher crates are excluded from firmware flash. Run boot self-tests against static FIPS KAT constants (fail closed on failure), provide a unique device UID, and bind `BoardClaimWindow` to a physical button/gesture (never log pairing keys).
+- [ ] **Crypto & SEC2 claim (`src/control.rs`, `src/security/`)**: Implement `BoardCrypto` with hardware TRNG seeding and **compile-time-selected** hardware crypto (`AES`, `SHA-256`, `ECC P-256`) wherever the chip has silicon support — disable software crypto features (`sw-aes`, `sw-sha256`, `sw-p256`) so software cipher crates are excluded from firmware flash (hardware dictates support; no on-chip boot crypto self-tests). Provide a unique device UID and bind `BoardClaimWindow` to a physical button/gesture (never log pairing keys).
 - [ ] **OTA (`src/ota.rs`)**: Implement `OtaSink` gated by `OtaSlotGuard`/`OtaSlotLease`, with 4 KiB staging + readback verification, build-unique `running_image_hash`, and a guard rejecting new OTA starts while an unconfirmed trial image still needs its rollback slot.
 - [ ] **Multi-transport arbitration (`src/lease.rs`, `src/transfer_mux.rs`)**: When running concurrent transports (e.g., BLE + Thread/Wi-Fi), share one `SharedDisplayPool` and one serialized config/bond persistence owner; keep large async dispatchers monomorphized once.
 

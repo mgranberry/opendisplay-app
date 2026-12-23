@@ -9,6 +9,7 @@ use embassy_time::{Duration, Instant, Timer};
 use esp_alloc as _;
 mod app;
 mod ota;
+mod reset_log;
 #[cfg(feature = "sleep-diagnostics")]
 mod sleep_diagnostics;
 #[cfg(feature = "wifi")]
@@ -46,9 +47,14 @@ const WDT_FEED_INTERVAL_SECS: u64 = 30;
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
+    let bt = esp_backtrace::Backtrace::capture();
+    let mut pcs = [0usize; reset_log::BT_SLOTS];
+    for (dst, frame) in pcs.iter_mut().zip(bt.frames().iter()) {
+        *dst = frame.program_counter();
+    }
+    reset_log::panic(&pcs);
     esp_println::println!("\n====================== PANIC ======================");
     esp_println::println!("{}", info);
-    let bt = esp_backtrace::Backtrace::capture();
     for frame in bt.frames() {
         esp_println::println!("  0x{:08x}", frame.program_counter());
     }
@@ -577,6 +583,9 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
             )
         };
 
+        let after_buttons_msd =
+            od_device::control::build_msd_payload_from(app::current_msd_telemetry());
+
         for &hook_id in plan.post_wake.as_slice() {
             // Re-check BLE guard headroom before each non-exempt hook so an
             // overrunning earlier hook cannot push a later one into the guard.
@@ -646,8 +655,11 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
             #[cfg(feature = "wifi")]
             app::notify_wifi_power_changed();
         }
-        if od_device::control::build_msd_payload_from(app::current_msd_telemetry()) != prev_msd {
+        let final_msd = od_device::control::build_msd_payload_from(app::current_msd_telemetry());
+        if after_buttons_msd != prev_msd {
             app::notify_msd_changed();
+        } else if final_msd != prev_msd {
+            app::notify_ble_msd_changed();
         }
         if opportunistic {
             continue;
@@ -709,6 +721,7 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
     od_esp32::power::drive_pin_level(13, true);
     od_esp32::power::set_pin_pad_hold(12, false);
     od_esp32::power::drive_pin_level(12, true);
+    reset_log::report_and_arm();
 
     let mut timer = TimerGroup::new(peripherals.TIMG0);
     timer
@@ -844,9 +857,11 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
         push_reserved(&mut reserved_pins, &mut reserved_len, pin);
     }
 
-    // Reserve configured power rail, charger, and power latch pins before resolving ADC/inputs.
+    // Reserve configured power rail, charger, and power latch pins before resolving ADC/inputs,
+    // and drive switched `pwr_pin` rails immediately to their inactive level.
     let rail_cfg = power_cfg.power_rail(ESP32C3_MAX_PIN);
     if let Some(rail) = rail_cfg {
+        od_esp32::power::drive_pin_level(rail.pin, rail.active_low);
         push_reserved(&mut reserved_pins, &mut reserved_len, rail.pin);
     }
     let charger_cfg = power_cfg.charger_config(&reserved_pins[..reserved_len], ESP32C3_MAX_PIN);
@@ -1118,7 +1133,8 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
         display_bus.busy,
         false,
     )
-    .with_cs2(display_bus.cs2);
+    .with_cs2(display_bus.cs2)
+    .with_miso(display_bus.miso);
 
     // Resolve any additional FlexTLV `BinaryInputs` digital buttons from remaining free pins.
     let (resolved_inputs, resolved_input_count) =

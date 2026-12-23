@@ -6,7 +6,10 @@ use core::sync::atomic::{AtomicU32, Ordering::SeqCst};
 const MAGIC: u32 = 0x4f445202;
 const IDLE: u32 = u32::MAX;
 const APP_FLASH_START: u32 = 0x0000_3000;
+#[cfg(not(od_board_qspi_dfu))]
 const APP_FLASH_END: u32 = 0x0007_2000;
+#[cfg(od_board_qspi_dfu)]
+const APP_FLASH_END: u32 = 0x000E_2000;
 const RAM_START: u32 = 0x2000_0000;
 const RAM_END: u32 = 0x2004_0000;
 const STACK_SCAN_WORDS: usize = 80;

@@ -752,6 +752,7 @@ pub mod storage {
 pub mod adc {
     use embassy_nrf::gpio::{Level, Output};
     use embassy_nrf::pac;
+    use embassy_nrf::pac::saadc::vals::Psel;
     use embassy_nrf::saadc::Saadc;
     use embassy_time::{Duration, Timer};
     use od_device::power::{DormantPeripheral, PeripheralDormancy};
@@ -759,21 +760,51 @@ pub mod adc {
     /// Number of SAADC samples averaged per battery reading.
     pub const SAADC_AVG_SAMPLES: usize = 8;
 
-    /// nRF52840 SAADC dormancy hooks for [`DormantPeripheral`].
-    pub struct SaadcDormancy;
+    /// Single-channel `Saadc` paired with its configured `CH[0].PSELP` input so
+    /// [`SaadcDormancy`] can disconnect `PSELP = Nc` alongside `ENABLE = 0`
+    /// while dormant and restore it on wake.
+    pub struct ConfiguredSaadc<'d> {
+        inner: Saadc<'d, 1>,
+        pselp: Psel,
+    }
 
-    impl<'d> PeripheralDormancy<Saadc<'d, 1>> for SaadcDormancy {
-        fn enter_dormant(_inner: &mut Saadc<'d, 1>) {
-            pac::SAADC.enable().write(|w| w.set_enable(false));
-        }
-
-        fn wake(_inner: &mut Saadc<'d, 1>) {
-            pac::SAADC.enable().write(|w| w.set_enable(true));
+    impl<'d> ConfiguredSaadc<'d> {
+        pub fn new(inner: Saadc<'d, 1>) -> Self {
+            let pselp = pac::SAADC.ch(0).pselp().read().pselp();
+            Self { inner, pselp }
         }
     }
 
-    /// Single-channel `Saadc` kept disabled (`SAADC.ENABLE = 0`) between readings.
-    pub type DormantSaadc<'d> = DormantPeripheral<Saadc<'d, 1>, SaadcDormancy>;
+    /// nRF52840 SAADC dormancy hooks for [`DormantPeripheral`].
+    pub struct SaadcDormancy;
+
+    impl<'d> PeripheralDormancy<ConfiguredSaadc<'d>> for SaadcDormancy {
+        fn enter_dormant(saadc: &mut ConfiguredSaadc<'d>) {
+            let r = pac::SAADC;
+            let cur = r.ch(0).pselp().read().pselp();
+            if cur != Psel::Nc {
+                saadc.pselp = cur;
+            }
+            r.ch(0).pselp().write(|w| w.set_pselp(Psel::Nc));
+            r.enable().write(|w| w.set_enable(false));
+        }
+
+        fn wake(saadc: &mut ConfiguredSaadc<'d>) {
+            let r = pac::SAADC;
+            r.ch(0).pselp().write(|w| w.set_pselp(saadc.pselp));
+            r.enable().write(|w| w.set_enable(true));
+        }
+    }
+
+    /// Single-channel `Saadc` kept disabled (`SAADC.ENABLE = 0`, `CH[0].PSELP = Nc`)
+    /// between readings.
+    pub type DormantSaadc<'d> = DormantPeripheral<ConfiguredSaadc<'d>, SaadcDormancy>;
+
+    /// Wrap an initialized 1-channel [`Saadc`] in a [`DormantSaadc`] that
+    /// immediately disables `SAADC` and disconnects `CH[0].PSELP`.
+    pub fn new_dormant_saadc(saadc: Saadc<'_, 1>) -> DormantSaadc<'_> {
+        DormantSaadc::new(ConfiguredSaadc::new(saadc))
+    }
 
     /// Map an nRF52840 GPIO pin number (`0..=47`) to its SAADC/LPCOMP analog
     /// channel index (`AIN0..=AIN7`), or `None` if the pin is not an analog input.
@@ -807,7 +838,7 @@ pub mod adc {
         let mut sum: i32 = 0;
         let mut buf = [0i16; 1];
         for _ in 0..SAADC_AVG_SAMPLES {
-            active.sample(&mut buf).await;
+            active.inner.sample(&mut buf).await;
             sum = sum.saturating_add(i32::from(buf[0].max(0)));
         }
         raw_12bit_gain1_6_to_mv((sum / SAADC_AVG_SAMPLES as i32) as i16)

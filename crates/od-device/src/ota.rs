@@ -769,7 +769,59 @@ impl OtaSlotGuard {
     }
 }
 
-#[cfg(target_has_atomic = "32")]
+#[cfg(not(target_has_atomic = "32"))]
+pub struct OtaSlotGuard {
+    owner: core::cell::Cell<u8>,
+    generation: core::cell::Cell<u32>,
+}
+
+#[cfg(not(target_has_atomic = "32"))]
+impl OtaSlotGuard {
+    pub const fn new() -> Self {
+        Self {
+            owner: core::cell::Cell::new(0),
+            generation: core::cell::Cell::new(0),
+        }
+    }
+
+    /// Reserve the DFU slot for `tag` (`1..=255`) on single-core cooperative
+    /// targets without 32-bit atomic CAS (e.g. `riscv32imc`).
+    pub fn try_acquire(&self, tag: u8) -> Option<u32> {
+        if tag == 0 || self.owner.get() != 0 {
+            return None;
+        }
+        self.owner.set(tag);
+        let gen = self.generation.get().wrapping_add(1);
+        self.generation.set(gen);
+        Some(gen)
+    }
+
+    /// Reserve the DFU slot for `tag` (`1..=255`) and return an RAII
+    /// [`OtaSlotLease`] that automatically releases the slot on [`Drop`].
+    pub fn try_acquire_lease(&self, tag: u8) -> Option<OtaSlotLease<'_>> {
+        let generation = self.try_acquire(tag)?;
+        Some(OtaSlotLease {
+            guard: self,
+            tag,
+            generation,
+        })
+    }
+
+    /// Release the DFU slot iff `(tag, gen)` is still the active owner.
+    pub fn release(&self, tag: u8, gen: u32) -> bool {
+        if tag == 0 || self.owner.get() != tag || self.generation.get() != gen {
+            return false;
+        }
+        self.owner.set(0);
+        true
+    }
+
+    /// Returns `true` iff `(tag, gen)` currently owns the slot.
+    pub fn is_owned_by(&self, tag: u8, gen: u32) -> bool {
+        tag != 0 && self.owner.get() == tag && self.generation.get() == gen
+    }
+}
+
 impl Default for OtaSlotGuard {
     fn default() -> Self {
         Self::new()
@@ -812,7 +864,6 @@ impl Default for OtaSlotGuard {
 /// let next = guard.try_acquire_lease(2).expect("rival acquires after release");
 /// assert_eq!(next.generation(), 2);
 /// ```
-#[cfg(target_has_atomic = "32")]
 #[must_use = "dropping an OtaSlotLease immediately releases DFU slot ownership"]
 pub struct OtaSlotLease<'a> {
     guard: &'a OtaSlotGuard,
@@ -820,7 +871,6 @@ pub struct OtaSlotLease<'a> {
     generation: u32,
 }
 
-#[cfg(target_has_atomic = "32")]
 impl OtaSlotLease<'_> {
     /// Monotonic generation token associated with this DFU reservation.
     pub const fn generation(&self) -> u32 {
@@ -849,7 +899,6 @@ impl OtaSlotLease<'_> {
     pub fn release(self) {}
 }
 
-#[cfg(target_has_atomic = "32")]
 impl Drop for OtaSlotLease<'_> {
     fn drop(&mut self) {
         let _ = self.guard.release(self.tag, self.generation);

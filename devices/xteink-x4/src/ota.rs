@@ -1,5 +1,6 @@
 //! ESP32-C3 dual-slot OTA sink (`ota_0` / `ota_1`) backed by `esp-bootloader-esp-idf`.
 
+use crate::reset_log::{self, Phase};
 use esp_bootloader_esp_idf::ota::OtaImageState;
 use esp_bootloader_esp_idf::ota_updater::OtaUpdater;
 use esp_bootloader_esp_idf::partitions::{
@@ -8,22 +9,22 @@ use esp_bootloader_esp_idf::partitions::{
 };
 use esp_hal::flash::{Config as FlashConfig, Flash};
 use esp_hal::peripherals::FLASH;
-use od_device::lease::{LocalExclusiveOwner, LocalOwnerLease};
 use od_device::ota::{
     build_identity_hash_with_header, confirm_partitioned_ota_with_retries, OtaBootState,
-    OtaConfirmOutcome, OtaPartitionLayout, OtaPartitionSummary, OtaSink, OTA_CONFIRM_MAX_ATTEMPTS,
+    OtaConfirmOutcome, OtaPartitionLayout, OtaPartitionSummary, OtaSink, OtaSlotGuard,
+    OtaSlotLease, OTA_CONFIRM_MAX_ATTEMPTS,
 };
 use od_ota::sha256::SHA256_LEN;
 use od_ota::wire::{OtaErrorCode, OtaTarget};
 
-/// Single-core static wrapper for [`LocalExclusiveOwner`] on ESP32-C3 (`riscv32imc`,
+/// Single-core static wrapper for [`OtaSlotGuard`] on ESP32-C3 (`riscv32imc`,
 /// single cooperative Embassy executor).
-struct SingleCoreOwner(LocalExclusiveOwner);
+struct SingleCoreOtaSlot(OtaSlotGuard);
 // SAFETY: `od-device-xteink-x4` runs a single-core cooperative Embassy executor;
 // OTA tasks execute strictly sequentially on that core without ISR access.
-unsafe impl Sync for SingleCoreOwner {}
+unsafe impl Sync for SingleCoreOtaSlot {}
 
-static OTA_SLOT: SingleCoreOwner = SingleCoreOwner(LocalExclusiveOwner::new());
+static OTA_SLOT: SingleCoreOtaSlot = SingleCoreOtaSlot(OtaSlotGuard::new());
 
 const SECTOR_SIZE: u32 = 4096;
 /// Write-staging buffer (256 B = 64 words, always 4-byte aligned for ROM flash writes).
@@ -92,7 +93,7 @@ pub struct EspOtaSink {
     slot_size: u32,
     running_hash: [u8; SHA256_LEN],
     transport_tag: u8,
-    active_lease: Option<LocalOwnerLease<'static>>,
+    active_lease: Option<OtaSlotLease<'static>>,
     next_erase_offset: u32,
     stage_len: usize,
     stage_base: u32,
@@ -170,17 +171,21 @@ impl EspOtaSink {
 
         let end = self.stage_base + aligned_len as u32;
         while self.next_erase_offset < end {
+            reset_log::erase(Some(self.next_erase_offset));
             region
                 .erase(self.next_erase_offset, self.next_erase_offset + SECTOR_SIZE)
                 .map_err(|_| OtaErrorCode::FlashError)?;
             self.next_erase_offset += SECTOR_SIZE;
         }
+        reset_log::erase(None);
+        reset_log::progress(Phase::Writing, self.stage_base);
         region
             .write(self.stage_base, &stage[..aligned_len])
             .map_err(|_| OtaErrorCode::FlashError)?;
 
         self.stage_base += self.stage_len as u32;
         self.stage_len = 0;
+        reset_log::progress(Phase::Receiving, self.stage_base);
         Ok(())
     }
 }
@@ -210,7 +215,7 @@ impl OtaSink for EspOtaSink {
         }
         let lease = OTA_SLOT
             .0
-            .try_acquire(self.transport_tag)
+            .try_acquire_lease(self.transport_tag)
             .ok_or(OtaErrorCode::Busy)?;
         // Refuse to erase the inactive rollback slot while the currently booted
         // image is still an unconfirmed trial (`PendingVerify` / `New`). Any
@@ -231,6 +236,8 @@ impl OtaSink for EspOtaSink {
         self.stage_len = 0;
         self.stage_base = 0;
         self.staged_ready = false;
+        reset_log::erase(None);
+        reset_log::progress(Phase::Receiving, 0);
         Ok(())
     }
 
@@ -280,6 +287,7 @@ impl OtaSink for EspOtaSink {
         if !self.staged_ready {
             return Err(OtaErrorCode::BadState);
         }
+        reset_log::progress(Phase::MarkingUpdated, self.stage_base);
         let mut pt_buf = [0u8; PARTITION_TABLE_MAX_LEN];
         let mut flash = Flash::new(unsafe { FLASH::steal() }, FlashConfig::default())
             .map_err(|_| OtaErrorCode::FlashError)?;
@@ -288,6 +296,7 @@ impl OtaSink for EspOtaSink {
         updater
             .activate_next_partition_with_state(OtaImageState::New)
             .map_err(|_| OtaErrorCode::FlashError)?;
+        reset_log::progress(Phase::UpdateReady, self.stage_base);
         Ok(())
     }
 
@@ -337,7 +346,7 @@ impl OtaSink for EspOtaSink {
             Some(
                 OTA_SLOT
                     .0
-                    .try_acquire(self.transport_tag)
+                    .try_acquire_lease(self.transport_tag)
                     .ok_or(OtaErrorCode::Busy)?,
             )
         } else {
@@ -412,6 +421,8 @@ impl OtaSink for EspOtaSink {
         self.next_erase_offset = 0;
         self.staged_ready = false;
         self.active_lease = None;
+        reset_log::erase(None);
+        reset_log::progress(Phase::Idle, 0);
     }
 
     fn ota_hasher(&mut self) -> Option<&mut dyn od_ota::sha256::OtaHasher> {

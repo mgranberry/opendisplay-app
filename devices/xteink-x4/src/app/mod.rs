@@ -114,10 +114,19 @@ static WIFI_POWER_CHANGED: embassy_sync::signal::Signal<
     (),
 > = embassy_sync::signal::Signal::new();
 
+/// Notify all active discovery transports (BLE advertising + Wi-Fi mDNS TXT)
+/// of an immediate state edge (button press/release or reboot-flag clear).
 pub fn notify_msd_changed() {
     od_device_ble::notify_msd_telemetry_changed();
     #[cfg(feature = "wifi")]
     WIFI_MSD_CHANGED.signal(());
+}
+
+/// Notify BLE advertising only (used for routine battery/temperature samples so
+/// 30 s / 60 s sensor jitter does not trigger unsolicited Wi-Fi mDNS multicasts;
+/// Wi-Fi mDNS carries updated `msd=` on its periodic refresh cadence).
+pub fn notify_ble_msd_changed() {
+    od_device_ble::notify_msd_telemetry_changed();
 }
 
 #[cfg(feature = "wifi")]
