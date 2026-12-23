@@ -16,7 +16,7 @@ use od_proto::generated::wire_constants as wire;
 use openthread::OpenThread;
 use static_cell::StaticCell;
 
-use super::{effective_idle_poll_ms, THREAD_TCP_PIPE_LIMITS};
+use super::{apply_sleepy_mode, THREAD_TCP_PIPE_LIMITS};
 
 const TCP_RX_BUF_LEN: usize = 4096;
 const TCP_TX_BUF_LEN: usize = 1024;
@@ -53,13 +53,12 @@ pub(super) struct SessionLoopConfig<'a> {
 
 fn set_radio_sleepy(ot: &OpenThread<'_>, idle_ms: u16) {
     crate::app::TELEMETRY.set_ip_transfer_active(false);
-    let _ = ot.set_link_mode(false, false, false);
-    let eff_ms = effective_idle_poll_ms(idle_ms, od_nrf::power::usb_vbus_present());
-    let _ = ot.set_poll_period(u32::from(eff_ms));
+    let _ = apply_sleepy_mode(ot, idle_ms);
 }
 
 fn set_radio_active(ot: &OpenThread<'_>, active_ms: u16) {
     crate::app::TELEMETRY.set_ip_transfer_active(true);
+    let _ = ot.set_csl_period(0);
     let _ = ot.set_link_mode(true, false, false);
     let _ = ot.set_poll_period(u32::from(active_ms));
 }
