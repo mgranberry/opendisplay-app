@@ -69,11 +69,19 @@ static USB_THREAD_DATASET_SIG: embassy_sync::signal::Signal<
     (),
 > = embassy_sync::signal::Signal::new();
 
-/// Notify all active discovery transports (BLE advertising + Thread SRP TXT)
-/// that MSD telemetry (battery, temperature, button state) changed.
-pub fn notify_msd_changed() {
+/// Notify BLE advertising that MSD telemetry (battery, temperature, button state)
+/// changed without waking Thread SRP (avoids ECDSA-P256 SRP re-registrations on
+/// routine 60 s sensor jitter; Thread SRP picks up fresh battery/temp on its
+/// periodic 8-minute refresh).
+pub fn notify_ble_msd_changed() {
     #[cfg(feature = "ble")]
     od_device_ble::notify_msd_telemetry_changed();
+}
+
+/// Notify all active discovery transports (BLE advertising + Thread SRP TXT)
+/// immediately (used for button edges and reboot-flag clears).
+pub fn notify_msd_changed() {
+    notify_ble_msd_changed();
     #[cfg(feature = "thread")]
     THREAD_MSD_CHANGED.signal(());
 }

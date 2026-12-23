@@ -392,7 +392,7 @@ async fn board_monitor_task(
             last_temperature = Instant::now();
         }
         if od_device::control::build_msd_payload_from(app::current_msd_telemetry()) != prev_msd {
-            app::notify_msd_changed();
+            app::notify_ble_msd_changed();
             app::notify_telemetry_event(false);
         }
 
