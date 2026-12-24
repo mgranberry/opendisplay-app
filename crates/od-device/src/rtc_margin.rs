@@ -208,7 +208,7 @@ impl Estimator {
             fast_ppm: (samples >= 4 && self.fast.ppm < STOCK).then_some(self.fast.ppm),
             samples,
             signed_sum_ppm: i64::from(self.current.sum) + i64::from(self.previous.sum),
-            sum_squares_ppm2: self.current.squares + self.previous.squares,
+            sum_squares_ppm2: self.current.squares.saturating_add(self.previous.squares),
             margin_ppm: (self.margin < STOCK).then_some(self.margin),
         }
     }
@@ -353,6 +353,12 @@ fn read_epoch(src: &[u32; RTC_MARGIN_PAYLOAD_WORDS], base: usize) -> Option<Epoc
     }
     let sum = src[base + 3] as i32;
     let squares = u64::from(src[base + 4]) | (u64::from(src[base + 5]) << 32);
+    let max_mag = (LAST as u64) * u64::from(WIDTH);
+    let max_sum = u64::from(count) * max_mag;
+    let max_squares = u64::from(count) * (max_mag * max_mag);
+    if u64::from(sum.unsigned_abs()) > max_sum || squares > max_squares {
+        return None;
+    }
     Some(Epoch {
         bins,
         count,

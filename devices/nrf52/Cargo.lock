@@ -1180,6 +1180,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "hypnos"
+version = "0.1.0"
+source = "git+https://github.com/mgranberry/miser.git?rev=8be4ac62a6ba3c6467e984ffd1e755559cbe950a#8be4ac62a6ba3c6467e984ffd1e755559cbe950a"
+dependencies = [
+ "embassy-futures",
+ "embassy-sync",
+ "embassy-time",
+ "embedded-hal-async",
+ "embedded-storage",
+ "embedded-storage-async",
+ "miser",
+]
+
+[[package]]
+name = "hypnos-nrf"
+version = "0.1.0"
+source = "git+https://github.com/mgranberry/miser.git?rev=8be4ac62a6ba3c6467e984ffd1e755559cbe950a#8be4ac62a6ba3c6467e984ffd1e755559cbe950a"
+dependencies = [
+ "cortex-m",
+ "embassy-nrf",
+ "embassy-sync",
+ "embassy-time",
+ "embedded-storage",
+ "embedded-storage-async",
+ "hypnos",
+ "miser",
+ "nrf-mpsl",
+]
+
+[[package]]
 name = "ident_case"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1337,6 +1367,11 @@ name = "minimal-lexical"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
+
+[[package]]
+name = "miser"
+version = "0.1.0"
+source = "git+https://github.com/mgranberry/miser.git?rev=8be4ac62a6ba3c6467e984ffd1e755559cbe950a#8be4ac62a6ba3c6467e984ffd1e755559cbe950a"
 
 [[package]]
 name = "nb"
@@ -1498,6 +1533,7 @@ dependencies = [
  "embassy-time",
  "embedded-hal 1.0.0",
  "embedded-hal-async",
+ "miser",
  "od-crypto-rust",
  "od-imaging",
  "od-ota",
@@ -1586,6 +1622,7 @@ dependencies = [
  "embassy-time",
  "embedded-storage",
  "embedded-storage-async",
+ "hypnos-nrf",
  "nrf-mpsl",
  "nrf-sdc",
  "od-crypto-rust",

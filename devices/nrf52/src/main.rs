@@ -49,7 +49,7 @@ use od_device::config::{
     PowerLatchMode, ResolvedDisplayBus,
 };
 use od_device::epd::WRITE_STAGE_LEN;
-use od_device::power::{telemetry_sample_interval_ms, SleepPinPlan};
+use od_device::power::{telemetry_sample_interval_ms, SleepPinPlan, SleepPinPlanConfigExt};
 #[cfg(feature = "ble")]
 use od_nrf::ble::SDC_MEM_SIZE;
 use od_nrf::hfclk::SharedHfclk;

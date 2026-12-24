@@ -33,7 +33,7 @@ use od_device::epd::WRITE_STAGE_LEN;
 use od_device::power::{
     encode_msd_button_byte, AdaptivePollCadence, AdcLadderBand, AdcLadderDebouncer,
     BatterySamplerPolicy, BoardInputPoller, IdleSleepTracker, PowerButtonAction, PowerLatchButton,
-    SleepPinPlan, MSD_BUTTON_PRESS_COUNT_MASK,
+    SleepPinPlan, SleepPinPlanConfigExt, MSD_BUTTON_PRESS_COUNT_MASK,
 };
 use od_device::wake_hooks::{HookOutcome, HookSpec, WakePhase, WakeQueue, WakeScheduler};
 use od_esp32::power::{to_esp_pull, ESP32C3_MAX_PIN};
@@ -910,11 +910,7 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
             enable_pin,
             enable_inverted,
         } => (Some(pin), enable_pin, enable_inverted),
-        BatterySenseSource::InternalVdd => (
-            (!reserved_pins.contains(0)).then_some(0),
-            None,
-            false,
-        ),
+        BatterySenseSource::InternalVdd => ((!reserved_pins.contains(0)).then_some(0), None, false),
     };
 
     let mut batt_pin: Option<Esp32c3BattAdcPin> = match batt_pin_num {
@@ -1154,12 +1150,8 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
         epd_sleep_hold_len += 1;
     }
 
-    let sleep_plan = SleepPinPlan::from_config(
-        &power_cfg,
-        reserved_pins.as_slice(),
-        ESP32C3_MAX_PIN,
-        false,
-    );
+    let sleep_plan =
+        SleepPinPlan::from_config(&power_cfg, reserved_pins.as_slice(), ESP32C3_MAX_PIN, false);
     od_esp32::power::release_sleep_hold_pins(
         &sleep_plan.sleep_holds[..sleep_plan.sleep_hold_count],
     );

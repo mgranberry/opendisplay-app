@@ -14,48 +14,8 @@
 //! order (round-robin within equal priority) until either the per-wake budget
 //! or the remaining BLE guard headroom (minus safety margin) is reached.
 
-/// Compact 32-slot bitmask queue for deferring hook IDs (`id < 32`) to the
-/// next quiet wake without allocating. Wrap in a critical-section mutex when
-/// sharing across tasks or ISRs on targets without atomic RMW (such as
-/// `riscv32imc`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct WakeQueue {
-    pending: u32,
-}
-
-impl WakeQueue {
-    pub const fn new() -> Self {
-        Self { pending: 0 }
-    }
-
-    /// Queue `id` (must be `< 32`) for the next eligible wake. Returns `false`
-    /// if `id >= 32`.
-    pub fn enqueue(&mut self, id: u8) -> bool {
-        if id >= 32 {
-            return false;
-        }
-        self.pending |= 1u32 << id;
-        true
-    }
-
-    /// Take all pending hook IDs as a bitmask and clear the queue.
-    pub fn take_mask(&mut self) -> u32 {
-        core::mem::replace(&mut self.pending, 0)
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.pending == 0
-    }
-}
-
-/// Phase within a single quiet wake cycle.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WakePhase {
-    /// Started before the mandatory wake work and completed after it.
-    Overlap,
-    /// Run sequentially after the mandatory wake work while still awake.
-    PostWake,
-}
+use miser::wake_hooks::{required_headroom_for_budget, MAX_AGED_PRIORITY};
+pub use miser::wake_hooks::{WakePhase, WakeQueue};
 
 /// Static configuration for a registered wake hook.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,6 +66,7 @@ pub struct HookStats {
     pub errors: u16,
     pub deferred: u16,
     pub skipped_headroom: u16,
+    pub skipped_budget: u16,
     pub overruns: u16,
     pub consecutive_overruns: u8,
     pub last_us: u32,
@@ -169,10 +130,6 @@ pub struct WakePlan<const N: usize> {
     pub post_wake: HookList<N>,
     pub planned_post_wake_us: u32,
 }
-
-/// Maximum effective priority reachable via aging (`254`), reserving `255`
-/// exclusively for un-preemptible critical hooks (such as watchdog feeds).
-const MAX_AGED_PRIORITY: u8 = u8::MAX - 1;
 
 #[derive(Clone, Copy, Debug)]
 struct Slot {
@@ -303,14 +260,7 @@ impl<const N: usize> WakeScheduler<N> {
         let Some(slot) = self.find_index(id).and_then(|idx| self.slots[idx]) else {
             return 0;
         };
-        if slot.spec.min_ble_headroom_us == 0 {
-            return 0;
-        }
-        slot.spec.min_ble_headroom_us.max(
-            slot.spec
-                .budget_us
-                .saturating_add(self.ble_safety_margin_us),
-        )
+        spec_required_headroom_us(slot.spec, self.ble_safety_margin_us)
     }
 
     /// Record a mid-wake headroom skip (for example, when a live BLE headroom
@@ -420,23 +370,9 @@ impl<const N: usize> WakeScheduler<N> {
             return plan;
         }
 
-        let avail_us = match ble_headroom_us {
-            Some(headroom) => {
-                let ble_safe = headroom.saturating_sub(self.ble_safety_margin_us);
-                if self.wake_budget_us > 0 {
-                    ble_safe.min(self.wake_budget_us)
-                } else {
-                    ble_safe
-                }
-            }
-            None => {
-                if self.wake_budget_us > 0 {
-                    self.wake_budget_us
-                } else {
-                    u32::MAX
-                }
-            }
-        };
+        let ble_safe_us = ble_headroom_us.map(|h| h.saturating_sub(self.ble_safety_margin_us));
+        let safety_margin_us = self.ble_safety_margin_us;
+        let wake_budget_us = self.wake_budget_us;
 
         // Single O(N) pass over slots (sorted by descending effective priority).
         // When a due hook is skipped for headroom/budget, its `age` increments
@@ -452,7 +388,7 @@ impl<const N: usize> WakeScheduler<N> {
             let strictly_due = is_due(slot, now_ms, 0);
             match slot.spec.phase {
                 WakePhase::Overlap => {
-                    if !has_headroom(slot.spec, ble_headroom_us) {
+                    if !has_headroom(slot.spec, safety_margin_us, ble_headroom_us) {
                         if strictly_due {
                             slot.stats.skipped_headroom =
                                 slot.stats.skipped_headroom.saturating_add(1);
@@ -465,25 +401,29 @@ impl<const N: usize> WakeScheduler<N> {
                 }
                 WakePhase::PostWake => {
                     let exempt = slot.spec.min_ble_headroom_us == 0;
-                    let fits = exempt
-                        || (has_headroom(slot.spec, ble_headroom_us)
-                            && plan
-                                .planned_post_wake_us
-                                .saturating_add(slot.spec.budget_us)
-                                <= avail_us);
-                    if !fits {
+                    let next_post_us = plan
+                        .planned_post_wake_us
+                        .saturating_add(slot.spec.budget_us);
+                    let ble_ok = exempt
+                        || (has_headroom(slot.spec, safety_margin_us, ble_headroom_us)
+                            && ble_safe_us.is_none_or(|safe_us| next_post_us <= safe_us));
+                    let budget_ok = wake_budget_us == 0 || next_post_us <= wake_budget_us;
+                    if !(ble_ok && budget_ok) {
                         if strictly_due {
-                            slot.stats.skipped_headroom =
-                                slot.stats.skipped_headroom.saturating_add(1);
+                            if !ble_ok {
+                                slot.stats.skipped_headroom =
+                                    slot.stats.skipped_headroom.saturating_add(1);
+                            } else {
+                                slot.stats.skipped_budget =
+                                    slot.stats.skipped_budget.saturating_add(1);
+                            }
                             slot.age = slot.age.saturating_add(1);
                             self.bubble_up(idx);
                         }
                         continue;
                     }
                     plan.post_wake.push(slot.spec.id);
-                    plan.planned_post_wake_us = plan
-                        .planned_post_wake_us
-                        .saturating_add(slot.spec.budget_us);
+                    plan.planned_post_wake_us = next_post_us;
                 }
             }
         }
@@ -615,12 +555,17 @@ fn is_due(slot: &Slot, now_ms: u32, early_window_ms: u32) -> bool {
     now_ms.wrapping_sub(slot.last_run_ms) >= threshold
 }
 
-fn has_headroom(spec: HookSpec, ble_headroom_us: Option<u32>) -> bool {
-    if spec.min_ble_headroom_us == 0 {
+const fn spec_required_headroom_us(spec: HookSpec, safety_margin_us: u32) -> u32 {
+    required_headroom_for_budget(spec.min_ble_headroom_us, spec.budget_us, safety_margin_us)
+}
+
+fn has_headroom(spec: HookSpec, safety_margin_us: u32, ble_headroom_us: Option<u32>) -> bool {
+    let req = spec_required_headroom_us(spec, safety_margin_us);
+    if req == 0 {
         return true;
     }
     match ble_headroom_us {
-        Some(avail) => avail >= spec.min_ble_headroom_us,
+        Some(avail) => avail >= req,
         None => true,
     }
 }
@@ -1016,24 +961,35 @@ mod tests {
 mod kani_proofs {
     use super::*;
 
-    /// Prove that non-exempt PostWake hooks never exceed BLE headroom minus safety margin.
+    /// Prove that:
+    /// 1. Non-exempt `Overlap` and `PostWake` hooks match `required_headroom_us` (`min_ble_headroom_us.max(budget_us + ble_safety_margin_us)`).
+    /// 2. BLE-exempt (`min_ble_headroom_us == 0`) `PostWake` hooks still obey `wake_budget_us > 0`
+    ///    and attribute budget skips to `skipped_budget` rather than `skipped_headroom`.
     #[kani::proof]
-    #[kani::unwind(4)]
+    #[kani::unwind(5)]
     fn proof_wake_scheduler_ble_headroom_safety_margin() {
         let safety_margin: u32 = kani::any();
         kani::assume(safety_margin <= 10_000);
+        let wake_budget: u32 = kani::any();
+        kani::assume(wake_budget <= 10_000);
         let budget_us: u32 = kani::any();
         kani::assume(budget_us > 0 && budget_us <= 10_000);
         let min_headroom: u32 = kani::any();
-        kani::assume(min_headroom > 0 && min_headroom <= 10_000);
+        kani::assume(min_headroom <= 10_000);
         let headroom: u32 = kani::any();
         kani::assume(headroom <= 30_000);
+        let is_overlap: bool = kani::any();
+        let phase = if is_overlap {
+            WakePhase::Overlap
+        } else {
+            WakePhase::PostWake
+        };
 
-        let mut sched = WakeScheduler::<1>::new(0, safety_margin);
+        let mut sched = WakeScheduler::<1>::new(wake_budget, safety_margin);
         assert!(sched.register(HookSpec {
             id: 2,
             priority: 100,
-            phase: WakePhase::PostWake,
+            phase,
             interval_ms: 0,
             budget_us,
             min_ble_headroom_us: min_headroom,
@@ -1041,24 +997,56 @@ mod kani_proofs {
         }));
         assert!(sched.enqueue(2));
 
+        let req = sched.required_headroom_us(2);
         let plan = sched.plan_wake(1_000, Some(headroom));
-        let req = min_headroom.max(budget_us.saturating_add(safety_margin));
-        if headroom < req {
+        let ble_ok = min_headroom == 0 || headroom >= req;
+        let budget_ok = is_overlap || wake_budget == 0 || budget_us <= wake_budget;
+        let st = sched.stats(2).expect("registered");
+
+        if is_overlap {
+            assert!(plan.overlap.contains(2) == ble_ok);
+            assert!(st.skipped_headroom == u16::from(!ble_ok));
+            assert!(st.skipped_budget == 0);
+        } else if ble_ok && budget_ok {
+            assert!(plan.post_wake.contains(2));
+            assert!(plan.planned_post_wake_us == budget_us);
+            if min_headroom > 0 {
+                assert!(plan.planned_post_wake_us <= headroom.saturating_sub(safety_margin));
+            }
+            if wake_budget > 0 {
+                assert!(plan.planned_post_wake_us <= wake_budget);
+            }
+            assert!(st.skipped_headroom == 0 && st.skipped_budget == 0);
+        } else {
             assert!(!plan.post_wake.contains(2));
             assert!(plan.planned_post_wake_us == 0);
-        } else {
-            assert!(plan.post_wake.contains(2));
-            assert!(plan.planned_post_wake_us <= headroom.saturating_sub(safety_margin));
+            if !ble_ok {
+                assert!(st.skipped_headroom == 1 && st.skipped_budget == 0);
+            } else {
+                assert!(st.skipped_headroom == 0 && st.skipped_budget == 1);
+            }
         }
 
-        kani::cover!(headroom < req, "deferred by BLE safety margin");
-        kani::cover!(headroom >= req, "admitted within BLE headroom");
+        kani::cover!(
+            !is_overlap && !ble_ok,
+            "PostWake deferred by BLE safety margin"
+        );
+        kani::cover!(
+            !is_overlap && min_headroom == 0 && !budget_ok,
+            "BLE-exempt PostWake deferred by wake_budget_us"
+        );
+        kani::cover!(
+            is_overlap && !ble_ok,
+            "Overlap deferred by BLE safety margin"
+        );
+        kani::cover!(!is_overlap && ble_ok && budget_ok, "PostWake admitted");
     }
 
-    /// Prove that priority aging of non-255 hooks never reaches `u8::MAX` (`255`), so an
-    /// un-preemptible critical hook (`priority == 255`) always ranks strictly higher.
+    /// Prove that priority aging of non-255 hooks never reaches `u8::MAX` (`255`), and that
+    /// end-to-end `plan_wake` + `bubble_up` across skipped wakes keeps slots sorted in
+    /// descending `effective_priority()` and never lets a `< 255` hook preempt `priority == 255`.
     #[kani::proof]
-    #[kani::unwind(4)]
+    #[kani::unwind(5)]
     fn proof_wake_scheduler_aging_ceiling_below_255() {
         let base_prio: u8 = kani::any();
         kani::assume(base_prio < u8::MAX);
@@ -1085,15 +1073,38 @@ mod kani_proofs {
         assert!(eff <= MAX_AGED_PRIORITY);
         assert!(eff < u8::MAX);
 
-        let critical = Slot {
-            spec: HookSpec {
-                priority: u8::MAX,
-                ..slot.spec
-            },
-            ..slot
-        };
-        assert!(critical.effective_priority() == u8::MAX);
-        assert!(critical.effective_priority() > eff);
+        // End-to-end 2-slot scheduler aging & sort-order preservation across two tight-budget wakes.
+        let mut sched = WakeScheduler::<2>::new(100, 0);
+        assert!(sched.register(HookSpec {
+            id: 1,
+            priority: u8::MAX,
+            phase: WakePhase::PostWake,
+            interval_ms: 100,
+            budget_us: 100,
+            min_ble_headroom_us: 0,
+            max_overruns: 0,
+        }));
+        assert!(sched.register(HookSpec {
+            id: 2,
+            priority: base_prio,
+            phase: WakePhase::PostWake,
+            interval_ms: 100,
+            budget_us: 100,
+            min_ble_headroom_us: 0,
+            max_overruns: 0,
+        }));
+
+        // Wake 1 & Wake 2: hook 2 is due and skipped by wake_budget_us, aging via bubble_up,
+        // yet priority-255 hook 1 must still remain at slot 0 and execute first!
+        let p1 = sched.plan_wake(100, None);
+        assert!(p1.post_wake.as_slice() == [1]);
+        let _ = sched.record_completion(1, 100, 50, HookOutcome::Completed);
+
+        let p2 = sched.plan_wake(200, None);
+        assert!(p2.post_wake.as_slice() == [1]);
+        let s0 = sched.slots[0].expect("slot 0").effective_priority();
+        let s1 = sched.slots[1].expect("slot 1").effective_priority();
+        assert!(s0 >= s1 && s0 == u8::MAX && s1 <= MAX_AGED_PRIORITY);
 
         kani::cover!(eff == MAX_AGED_PRIORITY, "aged priority hits 254 ceiling");
         kani::cover!(base_prio == 254 && age == 255, "saturating aging at max");

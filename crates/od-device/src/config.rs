@@ -107,11 +107,7 @@ impl<const N: usize> PinReservationSet<N> {
     }
 }
 
-/// Maximum number of logical digital inputs in `BinaryInputs` (`0x25`).
-pub const MAX_DIGITAL_INPUTS: usize = 8;
-
-/// Maximum number of deep-sleep hold pins in `SystemConfig` (`0x01`).
-pub const MAX_SLEEP_HOLD_PINS: usize = 8;
+pub use miser::sleep_plan::{MAX_DIGITAL_INPUTS, MAX_SLEEP_HOLD_PINS};
 
 // Post-2.11 `SystemConfig` (0x01) additive fields stored inside bytes 5..14
 // (`Firmware_Unified` `od_sleep_hold.h`: 0 or 0xFF means unused entry).
@@ -401,89 +397,10 @@ impl ResolvedDisplayBus {
     }
 }
 
-/// Internal pull resistor mode resolved from `BinaryInputs` bitmasks.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum InputPull {
-    None,
-    Up,
-    Down,
-}
-
-/// Validated, conflict-free logical digital input resolved from `BinaryInputs`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ResolvedDigitalInput {
-    /// Logical input index (`0..8`) encoded into the OpenDisplay MSD button byte.
-    pub id: u8,
-    /// Platform GPIO number (`0..=max_pin`).
-    pub pin: u8,
-    /// Configured internal pull resistor (`pullups` takes precedence over `pulldowns`).
-    pub pull: InputPull,
-    /// When `true`, the input is active-LOW.
-    pub inverted: bool,
-    /// When `true`, this input may wake the device from deep sleep / System OFF.
-    pub wake_enabled: bool,
-}
-
-/// Validated deep-sleep hold pin resolved from `SystemConfig.sleep_hold_pins`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SleepHoldPin {
-    /// Platform GPIO number (`0..=max_pin`).
-    pub pin: u8,
-    /// Drive level to hold during deep sleep (`true` = HIGH, `false` = LOW).
-    pub high: bool,
-}
-
-/// Hardware-agnostic battery voltage measurement source resolved from `PowerOption`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BatterySenseSource {
-    /// Sample an external ADC pin, optionally gated by a switched divider enable pin.
-    ExternalPin {
-        pin: u8,
-        enable_pin: Option<u8>,
-        enable_inverted: bool,
-    },
-    /// Fall back to internal `VDD` measurement when no external sense pin is configured.
-    InternalVdd,
-}
-
-/// Hardware-agnostic power-latch circuit topology resolved from `SystemConfig`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PowerLatchMode {
-    /// No external power-latch circuit.
-    None,
-    /// Direct GPIO hold latch (`OD_DEVICE_FLAG_PWR_LATCH`): `pwr_pin_2` holds power ON
-    /// and optional `pwr_pin_3` senses the power button.
-    HoldPin {
-        enable_pin: u8,
-        button_pin: Option<u8>,
-    },
-    /// D-flip-flop latch (`OD_DEVICE_FLAG_PWR_LATCH_DFF`, e.g. 74AHC1G79):
-    /// `pwr_pin_2` = D, `pwr_pin_3` = CP.
-    Dff { data_pin: u8, clock_pin: u8 },
-}
-
-/// Hardware-agnostic peripheral/display power rail resolved from `SystemConfig`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PowerRailConfig {
-    pub pin: u8,
-    pub active_low: bool,
-}
-
-/// Hardware-agnostic charger GPIO pin and polarity resolved from `PowerOption`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ChargerPinConfig {
-    pub pin: u8,
-    pub active_low: bool,
-}
-
-/// Hardware-agnostic charger control/status pins resolved from `PowerOption`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ChargerConfig {
-    /// Optional charger enable / high-current (`HICHG`) control output.
-    pub enable: Option<ChargerPinConfig>,
-    /// Optional charger status (`/CHG`) input.
-    pub state: Option<ChargerPinConfig>,
-}
+pub use miser::sleep_plan::{
+    BatterySenseSource, ChargerConfig, ChargerPinConfig, InputPull, PowerLatchMode,
+    PowerRailConfig, ResolvedDigitalInput, SleepHoldPin,
+};
 
 /// Hardware-agnostic power, battery, USB-sense, and binary-input settings
 /// extracted from the active OpenDisplay Flex config blob.

@@ -15,60 +15,27 @@
 //! If power drops or a watchdog fires at any intermediate step (`1..=(N + 1)`),
 //! `words[0]` remains `0` and boot validation deterministically rejects the torn block.
 
+pub use miser::retention::{checksum_slot, RetentionError, RtcBlockTag, RtcWordStorage};
+
 /// Shared 16-bit magic prefix (`"OD"` = `0x4F44`) placed in bits `16..=31` of every
 /// RTC retention slot header word.
 pub const RTC_RETENTION_MAGIC: u16 = 0x4F44;
 
-/// Registered RTC retention block tags.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum RtcBlockTag {
-    /// Sleep-clock plan and optional calibrated Q19 RC period ([`crate::power::clocks`]).
-    ClockPlan = 1,
-    /// Two-epoch RC-margin histogram and fast envelope ([`crate::rtc_margin`]).
-    MarginHistogram = 2,
-}
-
-/// Validation failure returned by [`RtcRetentionSlot::validate`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RetentionError {
-    /// Header magic is missing or cleared (`0` from cold boot or mid-write torn reset).
-    EmptyOrTorn,
-    /// Shared magic matched, but the block's `(tag, version)` did not match the caller.
-    TagOrVersionMismatch,
-    /// Header matched, but the independent per-block checksum failed (corruption/bit-flip).
-    ChecksumMismatch,
-}
-
 /// Header word layout: `[magic: u16 (bits 16..=31) | tag: u8 (bits 8..=15) | version: u8 (bits 0..=7)]`.
 #[inline]
 pub const fn encode_header(tag: RtcBlockTag, version: u8) -> u32 {
-    ((RTC_RETENTION_MAGIC as u32) << 16) | ((tag as u32) << 8) | (version as u32)
+    miser::retention::encode_header_with_magic(RTC_RETENTION_MAGIC, tag, version)
 }
 
-/// Independent 32-bit rotate-XOR checksum over `header` and `payload`.
-///
-/// Uses a non-zero salt (rejecting all-zero RAM) and a constant 5-bit rotation per word,
-/// which is linearly injective over GF(2) on every single-bit flip in the header or payload
-/// and executes in 1 cycle/word on RV32/Cortex-M.
-#[inline]
-pub const fn checksum_slot<const N: usize>(header: u32, payload: &[u32; N]) -> u32 {
-    let mut acc: u32 = 0xA55A_3C96 ^ header;
-    let mut i = 0usize;
-    while i < N {
-        acc = acc.rotate_left(5) ^ payload[i];
-        i += 1;
-    }
-    acc
-}
-
-/// Fixed-size RTC retention slot holding `header (1 word) + payload (N words) + checksum (1 word)`.
+/// Fixed-size RTC retention slot holding `header (1 word) + payload (N words) + checksum (1 word)`,
+/// delegating torn-write-safe commit and validation to [`miser::retention::RtcRetentionSlot`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RtcRetentionSlot<const N: usize>;
 
 impl<const N: usize> RtcRetentionSlot<N> {
     /// Total number of `u32` words stored in RTC RAM for a payload of `N` words.
-    pub const TOTAL_WORDS: usize = N + 2;
+    pub const TOTAL_WORDS: usize =
+        miser::retention::RtcRetentionSlot::<N, RTC_RETENTION_MAGIC>::TOTAL_WORDS;
 
     /// Encodes `payload` into a complete `header + payload + checksum` word array.
     pub const fn encode_to_slice(
@@ -77,19 +44,9 @@ impl<const N: usize> RtcRetentionSlot<N> {
         payload: &[u32; N],
         out: &mut [u32],
     ) -> bool {
-        if out.len() != N + 2 {
-            return false;
-        }
-        let header = encode_header(tag, version);
-        let csum = checksum_slot(header, payload);
-        out[0] = header;
-        let mut i = 0usize;
-        while i < N {
-            out[1 + i] = payload[i];
-            i += 1;
-        }
-        out[N + 1] = csum;
-        true
+        miser::retention::RtcRetentionSlot::<N, RTC_RETENTION_MAGIC>::encode_to_slice(
+            tag, version, payload, out,
+        )
     }
 
     /// Validates a raw RTC word slice (`len == N + 2`) against the shared magic,
@@ -99,117 +56,35 @@ impl<const N: usize> RtcRetentionSlot<N> {
         tag: RtcBlockTag,
         version: u8,
     ) -> Result<[u32; N], RetentionError> {
-        if words.len() != N + 2 {
-            return Err(RetentionError::EmptyOrTorn);
-        }
-        let header = words[0];
-        let magic = (header >> 16) as u16;
-        if magic != RTC_RETENTION_MAGIC {
-            return Err(RetentionError::EmptyOrTorn);
-        }
-        let expected_header = encode_header(tag, version);
-        if header != expected_header {
-            return Err(RetentionError::TagOrVersionMismatch);
-        }
-        let mut payload = [0u32; N];
-        let mut i = 0usize;
-        while i < N {
-            payload[i] = words[1 + i];
-            i += 1;
-        }
-        let expected_csum = checksum_slot(header, &payload);
-        if words[N + 1] != expected_csum {
-            return Err(RetentionError::ChecksumMismatch);
-        }
-        Ok(payload)
+        miser::retention::RtcRetentionSlot::<N, RTC_RETENTION_MAGIC>::validate(words, tag, version)
     }
 
     /// Executes the torn-write-safe commit protocol (`invalidate -> payload -> checksum -> commit`)
     /// through caller-provided `write_word(index, value)` and `fence()` hooks.
-    ///
-    /// Platform adapters (e.g. `od-esp32`) pass volatile RTC-RAM writes and a `SeqCst`
-    /// compiler fence so the commit header (`words[0]`) is never reordered ahead of payload
-    /// or checksum writes.
     pub fn write_committed<W, F>(
         tag: RtcBlockTag,
         version: u8,
         payload: &[u32; N],
-        mut write_word: W,
-        mut fence: F,
+        write_word: W,
+        fence: F,
     ) where
         W: FnMut(usize, u32),
         F: FnMut(),
     {
-        let header = encode_header(tag, version);
-        let csum = checksum_slot(header, payload);
-
-        // Phase 1: invalidate header before touching payload/checksum.
-        write_word(0, 0);
-        fence();
-
-        // Phase 2: write payload words.
-        let mut i = 0usize;
-        while i < N {
-            write_word(1 + i, payload[i]);
-            i += 1;
-        }
-
-        // Phase 3: write independent checksum word.
-        write_word(N + 1, csum);
-        fence();
-
-        // Phase 4: commit shared magic + tag + version last.
-        write_word(0, header);
-        fence();
-    }
-}
-
-/// Boot-time validation summary across independent RTC retention blocks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BootRetentionStatus {
-    pub clock_valid: bool,
-    pub margin_valid: bool,
-}
-
-/// Hardware-agnostic raw word bank in retained SRAM across sleep cycles
-/// (e.g. ESP32 `RTC_FAST`, EFR32 `BURAM`, nRF `.uninit`, or `[u32; TOTAL]` in
-/// host tests and Kani harnesses).
-pub trait RtcWordStorage<const TOTAL: usize> {
-    /// Reads all `TOTAL` 32-bit words from retained memory.
-    fn read_words(&self) -> [u32; TOTAL];
-
-    /// Writes a single 32-bit word at `index` (`index < TOTAL`) to retained memory.
-    fn write_word(&mut self, index: usize, value: u32);
-
-    /// Compiler/memory fence separating header invalidation, payload/checksum writes,
-    /// and final header commit so the compiler never reorders the commit word early.
-    #[inline]
-    fn commit_fence(&mut self) {
-        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-    }
-}
-
-impl<const TOTAL: usize> RtcWordStorage<TOTAL> for [u32; TOTAL] {
-    #[inline]
-    fn read_words(&self) -> [u32; TOTAL] {
-        *self
+        miser::retention::RtcRetentionSlot::<N, RTC_RETENTION_MAGIC>::write_committed(
+            tag, version, payload, write_word, fence,
+        );
     }
 
-    #[inline]
-    fn write_word(&mut self, index: usize, value: u32) {
-        self[index] = value;
-    }
-}
-
-impl<const N: usize> RtcRetentionSlot<N> {
     /// Validates a `TOTAL`-word [`RtcWordStorage`] slot (`TOTAL == N + 2`).
     pub fn load_from<const TOTAL: usize, S: RtcWordStorage<TOTAL>>(
         storage: &S,
         tag: RtcBlockTag,
         version: u8,
     ) -> Result<[u32; N], RetentionError> {
-        let words = storage.read_words();
-        Self::validate(&words, tag, version)
+        miser::retention::RtcRetentionSlot::<N, RTC_RETENTION_MAGIC>::load_from(
+            storage, tag, version,
+        )
     }
 
     /// Commits `payload` into a `TOTAL`-word [`RtcWordStorage`] slot (`TOTAL == N + 2`)
@@ -221,23 +96,17 @@ impl<const N: usize> RtcRetentionSlot<N> {
         payload: &[u32; N],
     ) {
         debug_assert_eq!(TOTAL, N + 2);
-        let header = encode_header(tag, version);
-        let csum = checksum_slot(header, payload);
-
-        storage.write_word(0, 0);
-        storage.commit_fence();
-
-        let mut i = 0usize;
-        while i < N {
-            storage.write_word(1 + i, payload[i]);
-            i += 1;
-        }
-        storage.write_word(N + 1, csum);
-        storage.commit_fence();
-
-        storage.write_word(0, header);
-        storage.commit_fence();
+        let _ = miser::retention::RtcRetentionSlot::<N, RTC_RETENTION_MAGIC>::save_to(
+            storage, tag, version, payload,
+        );
     }
+}
+
+/// Boot-time validation summary across independent RTC retention blocks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BootRetentionStatus {
+    pub clock_valid: bool,
+    pub margin_valid: bool,
 }
 
 #[cfg(kani)]

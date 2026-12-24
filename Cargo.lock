@@ -1348,6 +1348,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "miser"
+version = "0.1.0"
+source = "git+https://github.com/mgranberry/miser.git?rev=8be4ac62a6ba3c6467e984ffd1e755559cbe950a#8be4ac62a6ba3c6467e984ffd1e755559cbe950a"
+
+[[package]]
 name = "moxcms"
 version = "0.8.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1502,6 +1507,7 @@ dependencies = [
  "embedded-hal 1.0.0",
  "embedded-hal-async",
  "loom",
+ "miser",
  "od-crypto-rust",
  "od-imaging",
  "od-ota",

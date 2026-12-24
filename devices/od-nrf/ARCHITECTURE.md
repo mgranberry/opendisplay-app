@@ -2,7 +2,7 @@
 
 **Single source of truth** — [SharedHfclk](src/hfclk.rs) owns the application clock request. Consumers hold leases. [TimeslotFlash](src/timeslot_flash.rs) owns the in-flight NVMC operation.
 
-Shared `no_std` Nordic nRF52840 hardware platform library ([Cargo.toml](Cargo.toml)). It adapts nRF52840 peripherals (`NVMC`, `CLOCK`/`MPSL`, `GPIO`/`POWER`, `SAADC`, `LPCOMP`, `TEMP`, `RNG`, `SoftdeviceController`) to the hardware-agnostic traits in `od-device`, `od-device-ble`, and `od-crypto-rust`.
+Shared `no_std` Nordic nRF52840 hardware platform library ([Cargo.toml](Cargo.toml)). Delegates non-e-paper silicon power-hygiene, clock probing, GPIO/System OFF, dormant QSPI/SAADC, `LPCOMP`, `SharedHfclk`, and `TimeslotFlash` primitives to [`hypnos-nrf`](https://github.com/mgranberry/miser/blob/main/crates/hypnos-nrf/ARCHITECTURE.md), while retaining OpenDisplay adapters (`NrfFlashRegion`, `NrfPanelPowerGate`, `temp`, `ble`, `crypto`, and `ota`).
 
 Follow the [repository architecture rule](../../AGENTS.md#architecture-and-ownership-registry). Related crates and docs:
 - Board firmware consumers: [nrf52/ARCHITECTURE.md](../nrf52/ARCHITECTURE.md), [xiao-nrf52/ARCHITECTURE.md](../xiao-nrf52/ARCHITECTURE.md)

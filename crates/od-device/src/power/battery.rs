@@ -1,5 +1,6 @@
 //! Battery write-safety thresholds, telemetry cadence, and idle-OCV sampler policy (`OD-185`, `OD-194`).
 
+use miser::battery::median3_u16;
 use od_proto::battery::min_safe_write_mv;
 use od_proto::generated::wire_constants::{CapacityEstimator, PowerMode};
 
@@ -55,25 +56,6 @@ pub const fn is_battery_safe_for_write(battery_mv: u16, usb_powered: bool) -> bo
         CapacityEstimator::LiIon,
         PowerMode::Battery,
     )
-}
-
-/// Median of 3 `u16` values without sorting allocations.
-const fn median3_u16(a: u16, b: u16, c: u16) -> u16 {
-    if a <= b {
-        if b <= c {
-            b
-        } else if a <= c {
-            c
-        } else {
-            a
-        }
-    } else if a <= c {
-        a
-    } else if b <= c {
-        c
-    } else {
-        b
-    }
 }
 
 /// Shared idle-OCV battery sampling policy (`no_std`, integer-only).

@@ -1504,6 +1504,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "hypnos"
+version = "0.1.0"
+source = "git+https://github.com/mgranberry/miser.git?rev=8be4ac62a6ba3c6467e984ffd1e755559cbe950a#8be4ac62a6ba3c6467e984ffd1e755559cbe950a"
+dependencies = [
+ "embassy-futures",
+ "embassy-sync 0.8.0",
+ "embassy-time",
+ "embedded-hal-async",
+ "embedded-storage",
+ "embedded-storage-async",
+ "miser",
+]
+
+[[package]]
+name = "hypnos-esp"
+version = "0.1.0"
+source = "git+https://github.com/mgranberry/miser.git?rev=8be4ac62a6ba3c6467e984ffd1e755559cbe950a#8be4ac62a6ba3c6467e984ffd1e755559cbe950a"
+dependencies = [
+ "embassy-time",
+ "esp-hal",
+ "esp-rom-sys",
+ "esp-rtos",
+ "hypnos",
+ "miser",
+ "nb 1.1.0",
+]
+
+[[package]]
 name = "ident_case"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1676,6 +1704,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
+name = "miser"
+version = "0.1.0"
+source = "git+https://github.com/mgranberry/miser.git?rev=8be4ac62a6ba3c6467e984ffd1e755559cbe950a#8be4ac62a6ba3c6467e984ffd1e755559cbe950a"
+
+[[package]]
 name = "mutex-traits"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1746,6 +1779,7 @@ dependencies = [
  "embassy-time",
  "embedded-hal 1.0.0",
  "embedded-hal-async",
+ "miser",
  "od-crypto-rust",
  "od-imaging",
  "od-ota",
@@ -1818,6 +1852,7 @@ dependencies = [
  "esp-radio",
  "esp-rom-sys",
  "esp-rtos",
+ "hypnos-esp",
  "nb 1.1.0",
  "od-crypto-rust",
  "od-device",

@@ -37,7 +37,9 @@ pub use retention::{
     RtcRetentionSlot, RtcWordStorage, RTC_RETENTION_MAGIC,
 };
 pub use sleep_lock::{LeakageArm, LeakageSchedule, SleepGuard, SleepLevel, SleepLock};
-pub use sleep_plan::{AdaptivePollCadence, AnalogWakeTrigger, IdleSleepTracker, SleepPinPlan};
+pub use sleep_plan::{
+    AdaptivePollCadence, AnalogWakeTrigger, IdleSleepTracker, SleepPinPlan, SleepPinPlanConfigExt,
+};
 pub use telemetry::{BoardTelemetry, BoardTelemetrySnapshot};
 
 #[cfg(test)]
