@@ -142,8 +142,7 @@ async fn wait_usb_thread_dataset_commit(
         }
         let tlv = ThreadDatasetTlv {
             flags: ThreadTransportFlags(
-                ThreadTransportFlags::ENABLE_THREAD
-                    | ThreadTransportFlags::ENABLE_BLE_WHILE_JOINED,
+                ThreadTransportFlags::ENABLE_THREAD | ThreadTransportFlags::ENABLE_BLE_WHILE_JOINED,
             ),
             idle_poll_ms: 3_000,
             active_poll_ms: 15,

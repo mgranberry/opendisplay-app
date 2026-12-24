@@ -7,7 +7,7 @@ embassy-sync = "0.8"
 //! Host regression test. Run with cargo +nightly -Zscript devices/od-nrf/test_hfclk.rs
 //! The fake MPSL allows one live hardware request, just like nrf-mpsl 0.4.
 extern crate self as nrf_mpsl;
-#[path = "src/hfclk.rs"]
+#[path = "../../../miser/crates/hypnos-nrf/src/hfclk.rs"]
 mod hfclk;
 
 use std::future::Future;

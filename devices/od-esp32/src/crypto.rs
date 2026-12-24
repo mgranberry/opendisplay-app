@@ -354,10 +354,7 @@ pub fn __od_trouble_aes128_encrypt_block(key: &[u8; 16], block: &mut [u8; 16]) {
 
 /// Initializes ESP32-C3 hardware crypto peripherals once at boot.
 #[cfg(feature = "esp32c3")]
-pub fn init(
-    aes: AES<'static>,
-    sha: esp_hal::peripherals::SHA<'static>,
-) -> &'static EspCrypto {
+pub fn init(aes: AES<'static>, sha: esp_hal::peripherals::SHA<'static>) -> &'static EspCrypto {
     static CRYPTO: StaticCell<EspCrypto> = StaticCell::new();
     let crypto = CRYPTO.init(EspCrypto {
         aes: EspHwAes::new(aes),

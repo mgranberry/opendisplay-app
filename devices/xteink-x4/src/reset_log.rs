@@ -54,7 +54,12 @@ pub enum Phase {
 fn read_slot(idx: usize) -> u32 {
     // SAFETY: `idx < RECORD_WORDS`; single-core RISC-V volatile word read
     // without creating a shared or mutable Rust reference to `static mut LAST`.
-    unsafe { core::ptr::addr_of!(LAST).cast::<u32>().add(idx).read_volatile() }
+    unsafe {
+        core::ptr::addr_of!(LAST)
+            .cast::<u32>()
+            .add(idx)
+            .read_volatile()
+    }
 }
 
 #[inline]
@@ -72,7 +77,12 @@ fn write_slot(idx: usize, val: u32) {
 #[inline]
 fn read_pending(idx: usize) -> u32 {
     // SAFETY: `idx < PEND_WORDS`; single-core cooperative access without creating references.
-    unsafe { core::ptr::addr_of!(PENDING).cast::<u32>().add(idx).read_volatile() }
+    unsafe {
+        core::ptr::addr_of!(PENDING)
+            .cast::<u32>()
+            .add(idx)
+            .read_volatile()
+    }
 }
 
 #[inline]
@@ -87,7 +97,10 @@ fn write_pending(idx: usize, val: u32) {
 }
 
 pub fn progress(phase: Phase, offset: u32) {
-    write_slot(IDX_PROGRESS, ((phase as u32) << 24) | (offset & 0x00FF_FFFF));
+    write_slot(
+        IDX_PROGRESS,
+        ((phase as u32) << 24) | (offset & 0x00FF_FFFF),
+    );
 }
 
 pub fn erase(offset: Option<u32>) {

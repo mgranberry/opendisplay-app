@@ -24,11 +24,11 @@ use embassy_sync::blocking_mutex::Mutex;
 use nrf_mpsl::MultiprotocolServiceLayer;
 use od_crypto_rust::sec2::ecdh::{P256Provider, SoftwareP256};
 use od_crypto_rust::{BlockCipher128, RandomSource, RustCryptoBackend};
-pub use od_device::security::ot_plat_crypto::{OtCryptoContext, OtCryptoKey};
 use od_device::security::ot_plat_crypto::{
     ot_aes_encrypt_with, ot_aes_free, ot_aes_init, ot_aes_set_key, ot_random_get_with,
     OT_ERROR_FAILED,
 };
+pub use od_device::security::ot_plat_crypto::{OtCryptoContext, OtCryptoKey};
 use rand_chacha::rand_core::{RngCore as _, SeedableRng as _};
 use rand_chacha::ChaCha12Rng;
 use static_cell::StaticCell;

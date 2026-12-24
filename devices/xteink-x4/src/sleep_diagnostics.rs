@@ -392,7 +392,9 @@ impl Reporter {
         #[cfg(feature = "leak-schedule")]
         {
             // Match `od_trace` (`start_ms`/`end_ms`) which uses `esp_hal::time::Instant` since epoch.
-            let uptime_s = esp_hal::time::Instant::now().duration_since_epoch().as_secs();
+            let uptime_s = esp_hal::time::Instant::now()
+                .duration_since_epoch()
+                .as_secs();
             if let Some((step, arm)) = self.leak_schedule.maybe_advance(uptime_s, !busy) {
                 let (g7, g6) = apply_and_readback_leak_pulls(arm);
                 self.leak_gpio7_bits = g7;
@@ -601,17 +603,11 @@ fn apply_and_readback_leak_pulls(arm: od_device::power::LeakageArm) -> (u8, u8) 
     // Only adjust weak pull-up/pull-down on GPIO7 (MISO) and GPIO6 (BUSY);
     // never change direction or disable input-enable.
     let io_mux = esp_hal::peripherals::IO_MUX::regs();
-    io_mux.gpio(7).modify(|_, w| {
-        w.fun_wpu()
-            .bit(arm.miso_pull_up())
-            .fun_wpd()
-            .clear_bit()
-    });
-    io_mux.gpio(6).modify(|_, w| {
-        w.fun_wpu()
-            .clear_bit()
-            .fun_wpd()
-            .bit(arm.busy_pull_down())
-    });
+    io_mux
+        .gpio(7)
+        .modify(|_, w| w.fun_wpu().bit(arm.miso_pull_up()).fun_wpd().clear_bit());
+    io_mux
+        .gpio(6)
+        .modify(|_, w| w.fun_wpu().clear_bit().fun_wpd().bit(arm.busy_pull_down()));
     (pack_io_mux_pad_bits(7), pack_io_mux_pad_bits(6))
 }
