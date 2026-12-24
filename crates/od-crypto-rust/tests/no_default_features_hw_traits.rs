@@ -51,14 +51,6 @@ impl BlockCipher128 for CountingTestBlockCipher {
     }
 }
 
-struct SharedCipher<'a>(&'a CountingTestBlockCipher);
-
-impl BlockCipher128 for SharedCipher<'_> {
-    fn encrypt_block(&self, key: &[u8; 16], block: &mut [u8; 16]) {
-        self.0.encrypt_block(key, block);
-    }
-}
-
 struct DetRandom(u64);
 
 impl RandomSource for DetRandom {
@@ -149,8 +141,7 @@ impl Sha256Hasher for MockHwSha256 {
 fn hw_engine_aead_and_v1_handshake_compile_and_pass_without_sw_features() {
     let engine = CountingTestBlockCipher::new();
     let master_key = [0x42u8; CRYPTO_KEY_LEN];
-    let mut backend =
-        RustCryptoBackend::<_, 2, _>::with_aes_engine(DetRandom(7), SharedCipher(&engine));
+    let mut backend = RustCryptoBackend::<_, 2, _>::with_aes_engine(DetRandom(7), &engine);
     backend
         .set_key::<core::convert::Infallible>(H2D_KEY_SLOT, master_key)
         .unwrap();

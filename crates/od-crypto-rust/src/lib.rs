@@ -72,6 +72,16 @@ impl BlockCipher128 for &dyn BlockCipher128 {
     }
 }
 
+impl<T: BlockCipher128> BlockCipher128 for &T {
+    fn encrypt_block(&self, key: &[u8; CRYPTO_KEY_LEN], block: &mut [u8; 16]) {
+        (**self).encrypt_block(key, block);
+    }
+
+    fn as_dyn(&self) -> &dyn BlockCipher128 {
+        *self
+    }
+}
+
 /// Error returned by [`ccm_seal_in_place`] / [`ccm_open_in_place`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CcmError {
