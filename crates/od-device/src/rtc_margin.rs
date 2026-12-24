@@ -40,10 +40,32 @@ impl Policy {
 
 #[derive(Default)]
 struct Epoch {
-    bins: [u16; 32],
+    /// 32 × 2-bit saturating bin counts (`0..=3` per bin, 8 bytes total).
+    /// Rank selection only skips `k ∈ {0, 1}` outliers, so saturating at 3 is exact.
+    bins: u64,
     count: u16,
+    // NOTE(matthias): `sum` and `squares` (24 B across both epochs in `RtcMarginRetention`)
+    // are optional diagnostic-only fields for `dump_shadow()` mean/variance stats; neither
+    // `margin_ppm` nor `fast_ppm` depends on them, so they can be omitted from retention
+    // (dropping it from 84 B to 56 B with packed counts) if `RTC_FAST` ever gets tight.
     sum: i32,
     squares: u64,
+}
+
+impl Epoch {
+    #[inline]
+    const fn bin_get(&self, i: usize) -> u8 {
+        ((self.bins >> (i * 2)) & 0b11) as u8
+    }
+
+    #[inline]
+    fn bin_inc(&mut self, i: usize) {
+        let shift = i * 2;
+        let cur = (self.bins >> shift) & 0b11;
+        if cur < 3 {
+            self.bins = (self.bins & !(0b11u64 << shift)) | ((cur + 1) << shift);
+        }
+    }
 }
 
 /// An empirical envelope anchored to the calibrated experiment. This is not
@@ -134,12 +156,12 @@ impl Estimator {
         // 8192 * 60000 fits i32 and 8192 * 60000² fits u64.
         if bin == LAST {
             self.reset();
-            self.current.bins[LAST] = 1;
+            self.current.bin_inc(LAST);
             return self.estimate();
         }
         self.fast.push(magnitude as u16);
         let epoch = &mut self.current;
-        epoch.bins[bin] += 1;
+        epoch.bin_inc(bin);
         epoch.count += 1;
         epoch.sum += if new < old {
             -(magnitude as i32)
@@ -155,7 +177,7 @@ impl Estimator {
             let rank = (0..LAST)
                 .rev()
                 .find(|&i| {
-                    let count = epoch.bins[i] + self.previous.bins[i];
+                    let count = u16::from(epoch.bin_get(i)) + u16::from(self.previous.bin_get(i));
                     if count > skip {
                         return true;
                     }
@@ -276,6 +298,327 @@ impl CalibratedGuardState {
             Some(inst) => now_us.saturating_sub(inst) >= CALIBRATED_GUARD_REFRESH_US,
             None => true,
         }
+    }
+}
+
+use crate::power::retention::{RtcBlockTag, RtcRetentionSlot, RtcWordStorage};
+
+/// Number of payload words inside [`RtcMarginRetention`].
+pub const RTC_MARGIN_PAYLOAD_WORDS: usize = 19;
+
+/// Number of 32-bit words in [`RtcMarginRetention`] (`header + 19 payload + checksum = 21` words / 84 B).
+pub const RTC_MARGIN_RETENTION_WORDS: usize =
+    RtcRetentionSlot::<RTC_MARGIN_PAYLOAD_WORDS>::TOTAL_WORDS;
+
+const MARGIN_RETENTION_VERSION: u8 = 2;
+
+#[inline]
+const fn encode_policy_bits(policy: Policy) -> u8 {
+    let cov = match policy.coverage {
+        Coverage::P99 => 0u8,
+        Coverage::P999 => 1u8,
+    };
+    let conf = match policy.confidence {
+        Confidence::C95 => 0u8,
+        Confidence::C99 => 1u8,
+    };
+    cov | (conf << 1)
+}
+
+fn write_epoch(epoch: &Epoch, dst: &mut [u32; RTC_MARGIN_PAYLOAD_WORDS], base: usize) {
+    dst[base] = epoch.bins as u32;
+    dst[base + 1] = (epoch.bins >> 32) as u32;
+    dst[base + 2] = u32::from(epoch.count);
+    dst[base + 3] = epoch.sum as u32;
+    dst[base + 4] = epoch.squares as u32;
+    dst[base + 5] = (epoch.squares >> 32) as u32;
+}
+
+fn read_epoch(src: &[u32; RTC_MARGIN_PAYLOAD_WORDS], base: usize) -> Option<Epoch> {
+    let bins = u64::from(src[base]) | (u64::from(src[base + 1]) << 32);
+    let count_word = src[base + 2];
+    if count_word > u32::from(EPOCH) {
+        return None;
+    }
+    let count = count_word as u16;
+    // Non-overflow bins (`0..LAST`) are 2-bit saturating counts, so their sum cannot exceed `count`.
+    let mut non_overflow_sum: u32 = 0;
+    let mut i = 0usize;
+    while i < LAST {
+        non_overflow_sum += ((bins >> (i * 2)) & 0b11) as u32;
+        i += 1;
+    }
+    if non_overflow_sum > u32::from(count) {
+        return None;
+    }
+    let sum = src[base + 3] as i32;
+    let squares = u64::from(src[base + 4]) | (u64::from(src[base + 5]) << 32);
+    Some(Epoch {
+        bins,
+        count,
+        sum,
+        squares,
+    })
+}
+
+/// 84-byte (`[u32; 21]`) RTC_FAST retention snapshot for [`Estimator`] (`OD-195`).
+///
+/// Preserves both 2-bit-packed histogram epochs, [`FastEnvelope`], and margin state across
+/// deep sleep so the RC calibration estimator wakes in a warm state, while clearing
+/// `previous_period` and `previous_ms` on restore so the sleep gap is never treated as a
+/// drift sample.
+///
+/// NOTE(matthias): Retaining `sum` + `squares` costs 24 B (28 B with unpacked `count`s)
+/// purely for diagnostic `dump_shadow()` telemetry; they are optional and can be dropped
+/// (shrinking retention to 56 B / 14 words) without affecting `margin_ppm` or `fast_ppm`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct RtcMarginRetention {
+    words: [u32; RTC_MARGIN_RETENTION_WORDS],
+}
+
+impl RtcMarginRetention {
+    /// All-zero uninitialized snapshot (`decode()` returns `None`).
+    #[inline]
+    pub const fn empty() -> Self {
+        Self {
+            words: [0; RTC_MARGIN_RETENTION_WORDS],
+        }
+    }
+
+    /// Reconstructs a snapshot from raw RTC-memory words.
+    #[inline]
+    pub const fn from_words(words: [u32; RTC_MARGIN_RETENTION_WORDS]) -> Self {
+        Self { words }
+    }
+
+    /// Returns the raw 32-bit words for volatile RTC-memory storage.
+    #[inline]
+    pub const fn to_words(self) -> [u32; RTC_MARGIN_RETENTION_WORDS] {
+        self.words
+    }
+
+    /// Encodes `estimator` into the 19-word payload.
+    pub fn encode_payload(estimator: &Estimator) -> [u32; RTC_MARGIN_PAYLOAD_WORDS] {
+        let mut payload = [0u32; RTC_MARGIN_PAYLOAD_WORDS];
+        let fast_next = (estimator.fast.next & 0x07) as u8;
+        payload[0] = u32::from(encode_policy_bits(estimator.policy))
+            | (u32::from(estimator.quiet) << 8)
+            | (u32::from(fast_next) << 16);
+        payload[1] = estimator.margin;
+        payload[2] = estimator.fast.ppm;
+
+        let mut i = 0usize;
+        while i < 4 {
+            let lo = u32::from(estimator.fast.recent[i * 2]);
+            let hi = u32::from(estimator.fast.recent[i * 2 + 1]);
+            payload[3 + i] = lo | (hi << 16);
+            i += 1;
+        }
+        write_epoch(&estimator.current, &mut payload, 7);
+        write_epoch(&estimator.previous, &mut payload, 13);
+        payload
+    }
+
+    /// Encodes `estimator` into a checksummed 84-byte retention snapshot using [`RtcRetentionSlot`].
+    pub fn encode(estimator: &Estimator) -> Self {
+        let payload = Self::encode_payload(estimator);
+        let mut words = [0u32; RTC_MARGIN_RETENTION_WORDS];
+        let _ = RtcRetentionSlot::<RTC_MARGIN_PAYLOAD_WORDS>::encode_to_slice(
+            RtcBlockTag::MarginHistogram,
+            MARGIN_RETENTION_VERSION,
+            &payload,
+            &mut words,
+        );
+        Self { words }
+    }
+
+    /// Writes `estimator` using the shared torn-write-safe commit protocol.
+    pub fn write_committed<W, F>(estimator: &Estimator, write_word: W, fence: F)
+    where
+        W: FnMut(usize, u32),
+        F: FnMut(),
+    {
+        let payload = Self::encode_payload(estimator);
+        RtcRetentionSlot::<RTC_MARGIN_PAYLOAD_WORDS>::write_committed(
+            RtcBlockTag::MarginHistogram,
+            MARGIN_RETENTION_VERSION,
+            &payload,
+            write_word,
+            fence,
+        );
+    }
+
+    /// Loads and validates a retained [`Estimator`] from `storage`.
+    pub fn load_from<S: RtcWordStorage<RTC_MARGIN_RETENTION_WORDS>>(
+        storage: &S,
+        expected_policy: Policy,
+    ) -> Option<Estimator> {
+        Self::from_words(storage.read_words()).decode(expected_policy)
+    }
+
+    /// Commits `estimator` into `storage` using the torn-write-safe commit protocol.
+    pub fn save_to<S: RtcWordStorage<RTC_MARGIN_RETENTION_WORDS>>(
+        storage: &mut S,
+        estimator: &Estimator,
+    ) {
+        let payload = Self::encode_payload(estimator);
+        RtcRetentionSlot::<RTC_MARGIN_PAYLOAD_WORDS>::save_to(
+            storage,
+            RtcBlockTag::MarginHistogram,
+            MARGIN_RETENTION_VERSION,
+            &payload,
+        );
+    }
+
+    /// Validates shared magic, tag/version, independent checksum, policy match, and
+    /// histogram counts.
+    ///
+    /// Returns `Some(Estimator)` with `previous_period = 0` and `previous_ms = 0` so the
+    /// first post-wake observation establishes a clean baseline without a sleep-gap spike.
+    pub fn decode(self, expected_policy: Policy) -> Option<Estimator> {
+        let Ok(payload) = RtcRetentionSlot::<RTC_MARGIN_PAYLOAD_WORDS>::validate(
+            &self.words,
+            RtcBlockTag::MarginHistogram,
+            MARGIN_RETENTION_VERSION,
+        ) else {
+            return None;
+        };
+        let meta = payload[0];
+        let policy_bits = (meta & 0xFF) as u8;
+        let quiet = ((meta >> 8) & 0xFF) as u8;
+        let fast_next = ((meta >> 16) & 0xFF) as usize;
+        if (meta >> 24) != 0 || policy_bits != encode_policy_bits(expected_policy) || fast_next >= 8
+        {
+            return None;
+        }
+        let margin = payload[1];
+        let fast_ppm = payload[2];
+        if margin > STOCK || fast_ppm > STOCK {
+            return None;
+        }
+
+        let mut recent = [0u16; 8];
+        let mut r = 0usize;
+        while r < 4 {
+            let w = payload[3 + r];
+            recent[r * 2] = (w & 0xFFFF) as u16;
+            recent[r * 2 + 1] = (w >> 16) as u16;
+            r += 1;
+        }
+        let current = read_epoch(&payload, 7)?;
+        let previous = read_epoch(&payload, 13)?;
+
+        Some(Estimator {
+            policy: expected_policy,
+            fast: FastEnvelope {
+                recent,
+                next: fast_next,
+                ppm: fast_ppm,
+            },
+            current,
+            previous,
+            margin,
+            quiet,
+            // Clear prior sample timestamp/period so waking after deep sleep does not
+            // interpret the sleep gap as a drift delta.
+            previous_period: 0,
+            previous_ms: 0,
+        })
+    }
+}
+
+impl Estimator {
+    /// Captures a checksummed [`RtcMarginRetention`] snapshot for RTC_FAST storage.
+    pub fn to_retention(&self) -> RtcMarginRetention {
+        RtcMarginRetention::encode(self)
+    }
+
+    /// Restores an [`Estimator`] from a validated [`RtcMarginRetention`] snapshot.
+    pub fn from_retention(retention: RtcMarginRetention, policy: Policy) -> Option<Self> {
+        retention.decode(policy)
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn proof_rtc_margin_retention_roundtrip_and_corruption_rejection() {
+        let policy = Policy {
+            coverage: if kani::any() {
+                Coverage::P99
+            } else {
+                Coverage::P999
+            },
+            confidence: if kani::any() {
+                Confidence::C95
+            } else {
+                Confidence::C99
+            },
+        };
+        assert!(RtcMarginRetention::empty().decode(policy).is_none());
+
+        let mut est = Estimator::new(policy);
+        let bin_idx: usize = kani::any::<usize>() % LAST;
+        let bin_cnt: u8 = kani::any::<u8>() % 4;
+        let mut inc = 0u8;
+        while inc < bin_cnt {
+            est.current.bin_inc(bin_idx);
+            inc += 1;
+        }
+        est.current.count = u16::from(bin_cnt);
+        est.current.sum = kani::any();
+        est.current.squares = kani::any();
+        est.fast.ppm = kani::any::<u32>() % (STOCK + 1);
+        est.fast.next = kani::any::<usize>() % 8;
+        est.margin = kani::any::<u32>() % (STOCK + 1);
+        est.quiet = kani::any();
+        est.previous_period = 123_456;
+        est.previous_ms = 999_999;
+
+        let ret = est.to_retention();
+        let Some(restored) = Estimator::from_retention(ret, policy) else {
+            panic!("valid RtcMarginRetention must decode");
+        };
+        assert!(restored.current.bin_get(bin_idx) == bin_cnt);
+        assert!(restored.current.count == u16::from(bin_cnt));
+        assert!(restored.current.sum == est.current.sum);
+        assert!(restored.current.squares == est.current.squares);
+        assert!(restored.fast.ppm == est.fast.ppm);
+        assert!(restored.fast.next == est.fast.next);
+        assert!(restored.margin == est.margin);
+        assert!(restored.quiet == est.quiet);
+        // Deep-sleep wake must reset previous_period & previous_ms.
+        assert!(restored.previous_period == 0);
+        assert!(restored.previous_ms == 0);
+        kani::cover!(bin_cnt > 0, "roundtrip_nonempty_histogram");
+
+        // Mismatched policy must be rejected.
+        let other_policy = Policy {
+            coverage: match policy.coverage {
+                Coverage::P99 => Coverage::P999,
+                Coverage::P999 => Coverage::P99,
+            },
+            confidence: policy.confidence,
+        };
+        assert!(Estimator::from_retention(ret, other_policy).is_none());
+        kani::cover!(true, "mismatched_policy_rejected");
+
+        // Any single-bit flip in any of the 49 words must be rejected.
+        let mut words = ret.to_words();
+        let word_idx: usize = kani::any::<usize>() % RTC_MARGIN_RETENTION_WORDS;
+        let bit: u32 = kani::any::<u32>() % 32;
+        words[word_idx] ^= 1u32 << bit;
+        assert!(RtcMarginRetention::from_words(words)
+            .decode(policy)
+            .is_none());
+        kani::cover!(word_idx == 0, "flip_header_rejected");
+        kani::cover!(
+            word_idx == RTC_MARGIN_RETENTION_WORDS - 1,
+            "flip_checksum_rejected"
+        );
     }
 }
 
@@ -454,5 +797,60 @@ mod tests {
         // If refreshes stall past 35 s since installed_at (26 + 35 = 61 s), fail safe to None.
         assert_eq!(g.sync(61_000_000, 12, true), None);
         assert!(g.is_measurement_due(61_000_000));
+    }
+
+    #[test]
+    fn rtc_margin_retention_roundtrips_warm_histogram_and_clears_sleep_gap() {
+        let policy = Policy {
+            coverage: Coverage::P99,
+            confidence: Confidence::C95,
+        };
+        assert!(RtcMarginRetention::empty().decode(policy).is_none());
+
+        let mut e = Estimator::new(policy);
+        let mut prev = 1_000_000u32;
+        // 299 (P99/C95 threshold) + 32 (QUIET) + margin = 350 samples to lower margin below STOCK.
+        for i in 0..350u32 {
+            let next = if i % 2 == 0 { 1_001_000 } else { 1_000_000 };
+            let _ = e.observe_at(i * 1_000, prev, next, DEFAULT_OBSERVE_MAX_GAP_MS);
+            prev = next;
+        }
+        let before = e.estimate();
+        assert_eq!(before.samples, 350);
+        assert!(before.margin_ppm.is_some());
+        assert!(before.fast_ppm.is_some());
+
+        let ret = e.to_retention();
+        let mut restored = Estimator::from_retention(ret, policy).expect("valid retention");
+        let after = restored.estimate();
+        assert_eq!(after.samples, before.samples);
+        assert_eq!(after.margin_ppm, before.margin_ppm);
+        assert_eq!(after.fast_ppm, before.fast_ppm);
+        assert_eq!(after.signed_sum_ppm, before.signed_sum_ppm);
+        assert_eq!(after.sum_squares_ppm2, before.sum_squares_ppm2);
+
+        // First observation after deep-sleep wake sees `previous_period == 0` so a large
+        // timestamp jump across deep sleep does NOT reset the retained warm histogram.
+        let post_wake =
+            restored.observe_at(999_999, 1_000_000, 1_001_000, DEFAULT_OBSERVE_MAX_GAP_MS);
+        assert_eq!(post_wake.samples, before.samples + 1);
+        assert_eq!(post_wake.margin_ppm, before.margin_ppm);
+
+        // Policy mismatch rejected.
+        let wrong_policy = Policy {
+            coverage: Coverage::P999,
+            confidence: Confidence::C95,
+        };
+        assert!(Estimator::from_retention(ret, wrong_policy).is_none());
+
+        // Single-bit flip in header, bins, and checksum rejected.
+        let orig = ret.to_words();
+        for w in [0, 1, 8, 14, RTC_MARGIN_RETENTION_WORDS - 1] {
+            let mut mutated = orig;
+            mutated[w] ^= 1 << 7;
+            assert!(RtcMarginRetention::from_words(mutated)
+                .decode(policy)
+                .is_none());
+        }
     }
 }

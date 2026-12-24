@@ -6,10 +6,16 @@ pub mod crypto;
 
 pub mod power {
     use embassy_time::Timer as EmbassyTimer;
-    use esp_hal::clock::{ll::BleLpClkConfig, ClockConfig, CpuClock};
+    use esp_hal::clock::{
+        ll::{rtc_slow_clk_config, BleLpClkConfig, ClockTree, RtcSlowClkConfig},
+        ClockConfig, CpuClock,
+    };
     use esp_hal::gpio::{Event, Input, Level, Output, OutputConfig, OutputPin, Pull, WakeupConfig};
     use esp_hal::peripherals::{GPIO, LPWR};
-    use esp_hal::rtc_cntl::{sleep::LowPower, CpuRetentionStorage};
+    use esp_hal::rtc_cntl::{
+        sleep::{LowPower, RtcSleepConfig},
+        CpuRetentionStorage,
+    };
     use esp_hal::time::{Duration, Instant};
     use esp_hal::timer::timg::Timer;
     use esp_rtos::sleep::DeepSleep;
@@ -17,7 +23,15 @@ pub mod power {
         ChargerConfig, InputPull, PowerLatchMode, PowerRailConfig, SleepHoldPin,
     };
     use od_device::flex_epd::{PanelPowerGate, PANEL_RAIL_WAKE_SETTLE_MS};
-    use od_device::power::SleepPinPlan;
+    use od_device::power::{
+        plan_sleep_clocks, resolve_boot_clocks, validate_boot_retention, BleSleepClockChoice,
+        BoardClocks, BootRetentionStatus, LowFreqClockDiscovery, RestoredClockState,
+        RtcClockRetention, RtcWordStorage, SleepClockPlan, SleepClockState, SleepPinPlan,
+        XtalProbeOutcome, RTC_CLOCK_RETENTION_WORDS,
+    };
+    use od_device::rtc_margin::{
+        Estimator, Policy as RtcMarginPolicy, RtcMarginRetention, RTC_MARGIN_RETENTION_WORDS,
+    };
 
     /// Highest valid ESP32-C3 GPIO number (`GPIO0..=GPIO21`).
     pub const ESP32C3_MAX_PIN: u8 = 21;
@@ -34,12 +48,186 @@ pub mod power {
     #[esp_hal::ram(reclaimed, unstable(zeroed))]
     static CPU_RETENTION: CpuRetentionStorage = CpuRetentionStorage::new();
 
+    /// 16-byte (`[u32; 4]`) RTC fast persistent clock snapshot (`OD-195`) surviving
+    /// deep-sleep cycles and soft resets via `RtcRetentionSlot` (shared magic + independent
+    /// checksum + torn-write commit protocol).
+    #[esp_hal::ram(unstable(rtc_fast, persistent))]
+    static mut RTC_CLOCK_RETENTION: [u32; RTC_CLOCK_RETENTION_WORDS] =
+        [0; RTC_CLOCK_RETENTION_WORDS];
+
+    /// 84-byte (`[u32; 21]`) RTC fast persistent RC-margin histogram snapshot (`OD-195`) so the
+    /// calibration estimator wakes in a warm state across timed deep-sleep cycles.
+    #[esp_hal::ram(unstable(rtc_fast, persistent))]
+    static mut RTC_MARGIN_RETENTION: [u32; RTC_MARGIN_RETENTION_WORDS] =
+        [0; RTC_MARGIN_RETENTION_WORDS];
+
+    /// Thin ESP32 `RTC_FAST` volatile word-array adapter implementing
+    /// [`od_device::power::RtcWordStorage`] (`OD-195`). All framing, magic/checksum
+    /// validation, and torn-write commit sequencing live in `od-device`.
+    struct EspRtcFastWords<const TOTAL: usize>(*mut u32);
+
+    impl<const TOTAL: usize> RtcWordStorage<TOTAL> for EspRtcFastWords<TOTAL> {
+        #[inline]
+        fn read_words(&self) -> [u32; TOTAL] {
+            let mut words = [0u32; TOTAL];
+            let mut i = 0usize;
+            while i < TOTAL {
+                // SAFETY: `i < TOTAL`; single-core RISC-V volatile word read without
+                // forming Rust references to the backing `static mut`.
+                words[i] = unsafe { self.0.add(i).read_volatile() };
+                i += 1;
+            }
+            words
+        }
+
+        #[inline]
+        fn write_word(&mut self, index: usize, value: u32) {
+            debug_assert!(index < TOTAL);
+            // SAFETY: `index < TOTAL`; single-core RISC-V volatile word write.
+            unsafe { self.0.add(index).write_volatile(value) };
+        }
+    }
+
+    #[inline]
+    fn clock_rtc_slot() -> EspRtcFastWords<RTC_CLOCK_RETENTION_WORDS> {
+        EspRtcFastWords(core::ptr::addr_of_mut!(RTC_CLOCK_RETENTION).cast::<u32>())
+    }
+
+    #[inline]
+    fn margin_rtc_slot() -> EspRtcFastWords<RTC_MARGIN_RETENTION_WORDS> {
+        EspRtcFastWords(core::ptr::addr_of_mut!(RTC_MARGIN_RETENTION).cast::<u32>())
+    }
+
+    /// Read and validate the retained sleep-clock snapshot from RTC fast persistent RAM.
+    pub fn load_retained_clock_state() -> Option<RestoredClockState> {
+        RtcClockRetention::load_from(&clock_rtc_slot())
+    }
+
+    /// Persist the active sleep-clock plan and optional calibrated Q19 RC period in RTC
+    /// fast persistent RAM via `od-device`'s torn-write-safe commit state machine.
+    pub fn save_retained_clock_state(plan: SleepClockPlan, last_rc_period_q19: Option<u32>) {
+        RtcClockRetention::save_to(&mut clock_rtc_slot(), plan, last_rc_period_q19);
+    }
+
+    /// Read and validate the retained [`Estimator`] RC-margin histogram from RTC fast RAM.
+    pub fn load_retained_margin_estimator(policy: RtcMarginPolicy) -> Option<Estimator> {
+        RtcMarginRetention::load_from(&margin_rtc_slot(), policy)
+    }
+
+    /// Persist `estimator`'s RC-margin histogram into RTC fast persistent RAM via
+    /// `od-device`'s torn-write-safe commit state machine.
+    pub fn save_retained_margin_estimator(estimator: &Estimator) {
+        RtcMarginRetention::save_to(&mut margin_rtc_slot(), estimator);
+    }
+
+    /// Validate all registered RTC_FAST retention slots on boot through `od-device`.
+    pub fn validate_rtc_retention_on_boot(policy: RtcMarginPolicy) -> BootRetentionStatus {
+        validate_boot_retention(&clock_rtc_slot(), &margin_rtc_slot(), policy)
+    }
+
+    /// Build a low-power ESP32-C3 [`ClockConfig`] for an authoritative [`SleepClockPlan`].
+    pub fn low_power_clock_config_for_plan(plan: SleepClockPlan) -> ClockConfig {
+        let mut cfg = ClockConfig::from(CpuClock::max());
+        #[cfg(feature = "xtal32k")]
+        if plan.is_external_xtal() {
+            cfg.rtc_slow_clk = Some(RtcSlowClkConfig::Xtal32k);
+            cfg.ble_lp_clk = Some(BleLpClkConfig::RtcSlow);
+            return cfg;
+        }
+        cfg.rtc_slow_clk = Some(RtcSlowClkConfig::RcSlow);
+        cfg.ble_lp_clk = Some(match plan.ble_sleep_clock {
+            BleSleepClockChoice::MainXtalDivided => BleLpClkConfig::Xtal,
+            BleSleepClockChoice::ExternalXtal32k { .. }
+            | BleSleepClockChoice::InternalRc { .. } => BleLpClkConfig::RtcSlow,
+        });
+        cfg
+    }
+
     /// Build a low-power ESP32-C3 clock configuration using `CpuClock::max()` when active and
     /// `BleLpClkConfig::Xtal` for accurate BLE modem-sleep timing on boards without a 32.768 kHz crystal.
     pub fn low_power_clock_config() -> ClockConfig {
-        let mut cfg = ClockConfig::from(CpuClock::max());
-        cfg.ble_lp_clk = Some(BleLpClkConfig::Xtal);
-        cfg
+        let plan = plan_sleep_clocks(
+            BoardClocks {
+                lfclk: LowFreqClockDiscovery::InternalRcOnly { accuracy_ppm: 500 },
+                hf_xtal_ble_lp_fallback: true,
+            },
+            XtalProbeOutcome::Skipped,
+        );
+        low_power_clock_config_for_plan(plan)
+    }
+
+    /// Verify via `TIMG0`'s RTC calibration counter whether `XTAL32K` is oscillating
+    /// in-band (~32.768 kHz against the 40 MHz main crystal) within `timeout_ms`.
+    #[cfg(feature = "xtal32k")]
+    fn verify_xtal32k_oscillating(timeout_ms: u16) -> bool {
+        use esp_hal::peripherals::TIMG0;
+        // 8 slow-clock cycles at 32.768 kHz = ~244 us = ~9,765 ticks of 40 MHz XTAL_CLK.
+        // Accept +/- ~20% (7,800..=11,800) to reject dead/floating or 136 kHz RC clocks.
+        const CAL_CYCLES: u16 = 8;
+        const MIN_XTAL_TICKS: u32 = 7_800;
+        const MAX_XTAL_TICKS: u32 = 11_800;
+
+        let timg0 = TIMG0::regs();
+        timg0.rtccalicfg2().reset();
+        timg0.rtccalicfg().modify(|_, w| unsafe {
+            w.rtc_cali_start_cycling().clear_bit();
+            w.rtc_cali_clk_sel().bits(2); // 2 = XTAL32K_CLK
+            w.rtc_cali_max().bits(CAL_CYCLES);
+            w.rtc_cali_start().clear_bit()
+        });
+        timg0
+            .rtccalicfg()
+            .modify(|_, w| w.rtc_cali_start().set_bit());
+
+        let wait_us = u32::from(timeout_ms.max(1)).saturating_mul(1_000);
+        let mut elapsed_us = 0u32;
+        while !timg0.rtccalicfg().read().rtc_cali_rdy().bit_is_set() {
+            if elapsed_us >= wait_us {
+                timg0
+                    .rtccalicfg()
+                    .modify(|_, w| w.rtc_cali_start().clear_bit());
+                return false;
+            }
+            esp_rom_sys::rom::ets_delay_us(50);
+            elapsed_us = elapsed_us.saturating_add(50);
+        }
+        let ticks = timg0.rtccalicfg1().read().rtc_cali_value().bits();
+        (MIN_XTAL_TICKS..=MAX_XTAL_TICKS).contains(&ticks)
+    }
+
+    /// Detect whether `esp-hal`'s active clock tree is running `RTC_SLOW_CLK` from an
+    /// oscillating external 32.768 kHz crystal (`XTAL32K`, `LPWR.CLK_CONF.ANA_CLK_RTC_SEL == 1`).
+    pub fn detect_clock_tree_xtal32k(hw: BoardClocks) -> XtalProbeOutcome {
+        let probe_timeout_ms = match hw.lfclk {
+            LowFreqClockDiscovery::InternalRcOnly { .. } => return XtalProbeOutcome::Skipped,
+            LowFreqClockDiscovery::ProbeExternalXtal32k {
+                probe_timeout_ms, ..
+            } => probe_timeout_ms,
+        };
+        let _ = probe_timeout_ms;
+        let tree_is_rc = ClockTree::with(|clocks| {
+            matches!(
+                rtc_slow_clk_config(clocks),
+                Some(RtcSlowClkConfig::RcSlow | RtcSlowClkConfig::RcFast)
+            )
+        });
+        let hw_xtal32k_selected = LPWR::regs().clk_conf().read().ana_clk_rtc_sel().bits() == 1;
+        if !tree_is_rc && hw_xtal32k_selected {
+            #[cfg(feature = "xtal32k")]
+            if !verify_xtal32k_oscillating(probe_timeout_ms) {
+                // Reconfigure through `ClockTree` so `rtc_slow_clk_frequency()` stays accurate.
+                ClockTree::with(|clocks| {
+                    esp_hal::clock::ll::configure_rtc_slow_clk(clocks, RtcSlowClkConfig::RcSlow);
+                    if hw.hf_xtal_ble_lp_fallback {
+                        esp_hal::clock::ll::configure_ble_lp_clk(clocks, BleLpClkConfig::Xtal);
+                    }
+                });
+                return XtalProbeOutcome::TimedOut;
+            }
+            XtalProbeOutcome::Oscillating
+        } else {
+            XtalProbeOutcome::TimedOut
+        }
     }
 
     /// Switch the CPU divider while keeping the 480 MHz PLL and 80 MHz APB clock.
@@ -63,6 +251,30 @@ pub mod power {
                 esp_rom_sys::rom::ets_update_cpu_frequency_rom(if fast { 160 } else { 80 });
             }
         });
+    }
+
+    /// Initialize `esp-hal` using [`BoardClocks`] and `od-device`'s [`resolve_boot_clocks`]
+    /// state machine (`OD-195`).
+    pub fn init_low_power_with_clocks(
+        hw: BoardClocks,
+    ) -> (
+        esp_hal::peripherals::Peripherals,
+        SleepClockState,
+        Option<u32>,
+    ) {
+        resolve_boot_clocks(
+            hw,
+            &mut clock_rtc_slot(),
+            cfg!(feature = "xtal32k"),
+            |pre_init_plan| {
+                let peripherals = esp_hal::init(
+                    esp_hal::Config::default()
+                        .with_cpu_clock(low_power_clock_config_for_plan(pre_init_plan)),
+                );
+                let probe = detect_clock_tree_xtal32k(hw);
+                (peripherals, probe)
+            },
+        )
     }
 
     /// Initialize `esp-hal` with [`low_power_clock_config`].
@@ -557,7 +769,7 @@ pub mod power {
         mut wake_btn: Option<Input<'d>>,
         plan: &SleepPinPlan,
         extra_hold_pins: &[u8],
-        mut deep_sleep: DeepSleep,
+        deep_sleep: DeepSleep,
         sleep_secs: u16,
     ) -> ! {
         if let Some(rail) = plan.power_rail {
@@ -583,13 +795,19 @@ pub mod power {
                 wake_btn.apply_wakeup_config(&WakeupConfig::default().with_low_power_path(true));
         }
 
+        // SAFETY: `DeepSleep` owns `LPWR<'static>`; consuming it here immediately before
+        // `lpwr.sleep_deep(...)` (`-> !`) does not alias any concurrent `LowPower` user.
+        // Keep `RTC_FAST` powered across timed deep sleep (`OD-195`) so `RTC_CLOCK_RETENTION`,
+        // `RTC_MARGIN_RETENTION` (warm RC histogram), and `reset_log` survive the sleep cycle.
+        let _ = deep_sleep;
+        let mut lpwr = LowPower::new(unsafe { LPWR::steal() });
         if sleep_secs > 0 {
             let deadline = Instant::now() + Duration::from_secs(u64::from(sleep_secs));
-            // SAFETY: `DeepSleep` owns `LPWR<'static>`; arming the wakeup timer immediately before
-            // `deep_sleep.deep_sleep()` does not alias any concurrent `LowPower` user.
-            LowPower::new(unsafe { LPWR::steal() }).set_wakeup_deadline(deadline);
+            lpwr.set_wakeup_deadline(deadline);
         }
-        deep_sleep.deep_sleep();
+        let mut sleep_cfg = RtcSleepConfig::deep();
+        sleep_cfg.set_rtc_fastmem_pd_en(false);
+        lpwr.sleep_deep(sleep_cfg)
     }
 
     /// Trigger an immediate SoC software reset (used after `CMD_CONFIG_WRITE` / `CMD_REBOOT`).

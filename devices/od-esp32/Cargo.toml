@@ -6,6 +6,11 @@ publish = false
 
 [features]
 default = []
+# Enable external 32.768 kHz crystal (`XTAL32K`) support in `od-esp32::power` (`OD-195`).
+# Boards enabling this feature must also set `ESP_HAL_CONFIG_USE_XTAL32K = "true"` in
+# `.cargo/config.toml` `[env]` so `esp-hal` exposes `RtcSlowClkConfig::Xtal32k` and reserves
+# the crystal pads (`GPIO0`/`GPIO1` on ESP32-C3).
+xtal32k = []
 # Chip feature selects exact silicon crypto capabilities automatically (`OD-193`):
 # ESP32-C3 uses HW TRNG + HW AES-128 + HW SHA-256 (zero `aes` or `sha2` crates in flash)
 # plus software P-256 (since ESP32-C3 has no ECC peripheral; ECC-equipped chips such as

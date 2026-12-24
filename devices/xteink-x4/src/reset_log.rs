@@ -4,8 +4,8 @@
 //! Storage tiers:
 //! 1. **`RTC_FAST` (`LAST: [u32; 10]`)**: retains full 6-PC backtrace, OTA phase/offset,
 //!    and erase offset across software resets (`panic! -> software_reset()`), WDT resets,
-//!    and automatic light sleep (`esp-hal`'s `RtcSleepConfig::deep()` powers down
-//!    `RTC_FAST` during `DeepSleep` for lowest sleep current).
+//!    automatic light sleep, and timed `DeepSleep` (`enter_timed_deep_sleep` keeps
+//!    `RTC_FAST` powered; `power_off_latch` powers it down for lowest shelf current).
 //! 2. **Always-on `LPWR.STORE6` / `LPWR.STORE7`**: flip-flops in the `RTC_CNTL` domain
 //!    (unused by ESP-IDF and `esp-hal`, `0.0 uA` extra deep-sleep current) that retain
 //!    an unread battery panic's top PC and OTA phase/offset across unlimited timed

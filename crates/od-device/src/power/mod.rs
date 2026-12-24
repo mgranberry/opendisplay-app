@@ -3,7 +3,9 @@
 
 pub mod battery;
 pub mod buttons;
+pub mod clocks;
 pub mod dormant;
+pub mod retention;
 pub mod sleep_lock;
 pub mod sleep_plan;
 pub mod telemetry;
@@ -19,8 +21,20 @@ pub use buttons::{
     MSD_BUTTON_PRESS_COUNT_MASK, MSD_BUTTON_PRESS_COUNT_SHIFT, MSD_BUTTON_STATE_SHIFT,
     PWR_LATCH_DEBOUNCE_MS, PWR_LATCH_SHUTDOWN_MS,
 };
+pub use clocks::{
+    clamp_ble_sca_ppm, plan_sleep_clocks, reserve_active_clock_pins, resolve_boot_clocks,
+    should_probe_xtal32k, validate_boot_retention, BleSleepClockChoice, BoardClocks,
+    InternalRcClock, LowFreqClockDiscovery, RestoredClockState, RtcClockRetention,
+    RtcSlowClockChoice, SleepClockPlan, SleepClockPolicy, SleepClockState, Xtal32kClock,
+    XtalProbeOutcome, DEFAULT_RC_ACCURACY_PPM, MAX_BLE_SCA_PPM, MIN_BLE_SCA_PPM,
+    RTC_CLOCK_PAYLOAD_WORDS, RTC_CLOCK_RETENTION_WORDS,
+};
 pub use dormant::{
     ActivePeripheral, DormantPeripheral, IdleAuditReport, IdleLeakFlags, PeripheralDormancy,
+};
+pub use retention::{
+    checksum_slot, encode_header, BootRetentionStatus, RetentionError, RtcBlockTag,
+    RtcRetentionSlot, RtcWordStorage, RTC_RETENTION_MAGIC,
 };
 pub use sleep_lock::{LeakageArm, LeakageSchedule, SleepGuard, SleepLevel, SleepLock};
 pub use sleep_plan::{AdaptivePollCadence, AnalogWakeTrigger, IdleSleepTracker, SleepPinPlan};

@@ -103,7 +103,7 @@ pub struct Reporter {
     #[cfg(feature = "sleep-trial")]
     trial: Trial,
     #[cfg(feature = "calibrated-guard")]
-    guard: Guard,
+    clock: od_device::power::SleepClockState,
     #[cfg(feature = "leak-schedule")]
     leak_schedule: od_device::power::LeakageSchedule,
     #[cfg(feature = "leak-schedule")]
@@ -122,14 +122,20 @@ pub struct Reporter {
 }
 
 impl Reporter {
-    pub fn new() -> Self {
+    pub fn new(
+        #[cfg(feature = "calibrated-guard")] clock: od_device::power::SleepClockState,
+    ) -> Self {
         let now = Instant::now();
         Self {
             #[cfg(feature = "margin-shadow")]
-            shadow: od_device::rtc_margin::Estimator::new(od_device::rtc_margin::Policy {
-                coverage: od_device::rtc_margin::Coverage::P999,
-                confidence: od_device::rtc_margin::Confidence::C95,
-            }),
+            shadow: {
+                let policy = od_device::rtc_margin::Policy {
+                    coverage: od_device::rtc_margin::Coverage::P999,
+                    confidence: od_device::rtc_margin::Confidence::C95,
+                };
+                od_esp32::power::load_retained_margin_estimator(policy)
+                    .unwrap_or_else(|| od_device::rtc_margin::Estimator::new(policy))
+            },
             probe_us: [0; 3],
             peak_cpu_mhz: 0,
             probe_frame: [0; 10],
@@ -137,7 +143,7 @@ impl Reporter {
             #[cfg(feature = "sleep-trial")]
             trial: Trial::default(),
             #[cfg(feature = "calibrated-guard")]
-            guard: Guard::default(),
+            clock,
             #[cfg(feature = "leak-schedule")]
             leak_schedule: od_device::power::LeakageSchedule::new(
                 od_device::power::LeakageSchedule::DEFAULT_STEP_SECS,
@@ -311,12 +317,17 @@ struct Trial {
 }
 
 #[cfg(feature = "calibrated-guard")]
-type Guard = od_device::rtc_margin::CalibratedGuardState;
-
-#[cfg(feature = "calibrated-guard")]
 impl Reporter {
+    #[inline]
+    pub const fn clock(&self) -> &od_device::power::SleepClockState {
+        &self.clock
+    }
+
     pub fn measurement_due(&self) -> bool {
-        self.guard.is_measurement_due(Instant::now().as_micros())
+        use od_device::power::SleepClockPolicy;
+        self.clock
+            .calibration_guard()
+            .is_some_and(|guard| guard.is_measurement_due(Instant::now().as_micros()))
             && esp_hal::clock::cpu_clock().as_mhz() == 80
     }
 
@@ -331,19 +342,26 @@ impl Reporter {
     }
 
     pub fn finish_measurement(&mut self, conversion: esp_hal::clock::OdMeasurement) {
+        use od_device::power::SleepClockPolicy;
         let (period, elapsed) = conversion.finish();
-        self.guard.record_staged(
-            Instant::now().as_micros(),
-            esp_hal::rtc_cntl::sleep::od_rtc_generation(),
-        );
+        if let Some(guard) = self.clock.calibration_guard_mut() {
+            guard.record_staged(
+                Instant::now().as_micros(),
+                esp_hal::rtc_cntl::sleep::od_rtc_generation(),
+            );
+            od_esp32::power::save_retained_clock_state(self.clock.plan(), Some(period));
+        }
         let _old = esp_hal::rtc_cntl::sleep::od_refresh_rtc(period, elapsed);
         #[cfg(feature = "margin-shadow")]
-        self.shadow.observe_at(
-            esp_hal::rtc_cntl::sleep::od_trace::millis(),
-            _old,
-            period,
-            od_device::rtc_margin::DEFAULT_OBSERVE_MAX_GAP_MS,
-        );
+        {
+            self.shadow.observe_at(
+                esp_hal::rtc_cntl::sleep::od_trace::millis(),
+                _old,
+                period,
+                od_device::rtc_margin::DEFAULT_OBSERVE_MAX_GAP_MS,
+            );
+            od_esp32::power::save_retained_margin_estimator(&self.shadow);
+        }
     }
 
     #[cfg(feature = "margin-shadow")]
@@ -391,11 +409,16 @@ impl Reporter {
                 );
             }
         }
-        let remaining = self.guard.sync(
-            Instant::now().as_micros(),
-            esp_hal::rtc_cntl::sleep::od_rtc_generation(),
-            idle_guard,
-        );
+        let remaining = {
+            use od_device::power::SleepClockPolicy;
+            self.clock.calibration_guard_mut().and_then(|guard| {
+                guard.sync(
+                    Instant::now().as_micros(),
+                    esp_hal::rtc_cntl::sleep::od_rtc_generation(),
+                    idle_guard,
+                )
+            })
+        };
         #[cfg(feature = "fast-guard")]
         let allowance = self.shadow.estimate().fast_ppm;
         #[cfg(not(feature = "fast-guard"))]

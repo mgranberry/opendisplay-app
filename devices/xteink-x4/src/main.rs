@@ -268,6 +268,8 @@ struct BoardMonitorInputs {
     extra_buttons: [Option<ExtraDigitalButton>; MAX_DIGITAL_INPUTS],
     extra_button_count: usize,
     sleep_plan: SleepPinPlan,
+    #[cfg(feature = "calibrated-guard")]
+    sleep_clock: od_device::power::SleepClockState,
     deep_sleep: DeepSleep,
     tsens: TSENS<'static>,
     wdt: Wdt<TIMG0<'static>>,
@@ -292,6 +294,8 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
         mut extra_buttons,
         extra_button_count,
         sleep_plan,
+        #[cfg(feature = "calibrated-guard")]
+        sleep_clock,
         deep_sleep,
         mut tsens,
         mut wdt,
@@ -338,15 +342,14 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
         max_overruns: 0,
     });
     #[cfg(feature = "calibrated-guard")]
-    let _ = hooks.register(HookSpec {
-        id: HOOK_RC_CAL,
-        priority: 200,
-        phase: WakePhase::Overlap,
-        interval_ms: 0,
-        budget_us: 200,
-        min_ble_headroom_us: RC_CAL_HEADROOM_US,
-        max_overruns: 0,
-    });
+    let _ = od_device::power::SleepClockPolicy::register_rc_cal_hook(
+        &sleep_clock,
+        &mut hooks,
+        HOOK_RC_CAL,
+        200,
+        200,
+        RC_CAL_HEADROOM_US,
+    );
     let _ = hooks.register(HookSpec {
         id: HOOK_BATTERY,
         priority: 128,
@@ -366,7 +369,10 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
         max_overruns: 0,
     });
     #[cfg(feature = "sleep-diagnostics")]
-    let mut sleep_reporter = sleep_diagnostics::Reporter::new();
+    let mut sleep_reporter = sleep_diagnostics::Reporter::new(
+        #[cfg(feature = "calibrated-guard")]
+        sleep_clock,
+    );
     #[cfg(feature = "margin-shadow")]
     let mut previous_usb = usb_sense.as_ref().is_some_and(Input::is_high);
     let mut first_poll = true;
@@ -403,11 +409,15 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
         {
             let cal_busy = usb_sense.as_ref().is_some_and(Input::is_high)
                 || app::TELEMETRY.is_any_transfer_active();
-            if !opportunistic && !cal_busy && sleep_reporter.measurement_due() {
-                let _ = hooks.enqueue(HOOK_RC_CAL);
-            } else {
-                let _ = hooks.cancel(HOOK_RC_CAL);
-            }
+            let _ = od_device::power::SleepClockPolicy::sync_rc_cal_hook(
+                sleep_reporter.clock(),
+                &mut hooks,
+                HOOK_RC_CAL,
+                Instant::now().as_micros(),
+                opportunistic,
+                cal_busy,
+                esp_hal::clock::cpu_clock().as_mhz() == 80,
+            );
         }
         WAKE_QUEUE.lock(|q| hooks.drain_queue(&mut q.borrow_mut()));
         #[cfg(feature = "sleep-diagnostics")]
@@ -466,12 +476,21 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
                 _ => 4095,
             };
             #[cfg(feature = "calibrated-guard")]
-            if let Some((conversion, start)) = rc_cal {
-                sleep_reporter.finish_measurement(conversion);
-                let elapsed_us = u32::try_from(start.elapsed().as_micros()).unwrap_or(u32::MAX);
-                hooks.record_completion(HOOK_RC_CAL, now_ms, elapsed_us, HookOutcome::Completed);
-            } else if plan.overlap.contains(HOOK_RC_CAL) {
-                hooks.record_completion(HOOK_RC_CAL, now_ms, 0, HookOutcome::Deferred);
+            {
+                let completed_us = if let Some((conversion, start)) = rc_cal {
+                    sleep_reporter.finish_measurement(conversion);
+                    Some(u32::try_from(start.elapsed().as_micros()).unwrap_or(u32::MAX))
+                } else {
+                    None
+                };
+                od_device::power::SleepClockPolicy::finish_rc_cal_hook(
+                    sleep_reporter.clock(),
+                    &mut hooks,
+                    &plan.overlap,
+                    HOOK_RC_CAL,
+                    now_ms,
+                    completed_us,
+                );
             }
             let pwr_inverted = app::TELEMETRY.input_inverted(0);
             let usb_high = usb_sense.as_ref().is_some_and(Input::is_high);
@@ -706,9 +725,19 @@ async fn board_monitor_task(inputs: BoardMonitorInputs) {
 
 esp_bootloader_esp_idf::esp_app_desc!();
 
+// Xteink X4 has no external 32.768 kHz crystal (GPIO1 is wired to the L1 button
+// resistor ladder), so skip XTAL32K probing and use 40 MHz main XTAL for BLE LP clock.
+const BOARD_CLOCKS: od_device::power::BoardClocks = od_device::power::BoardClocks {
+    lfclk: od_device::power::LowFreqClockDiscovery::InternalRcOnly {
+        accuracy_ppm: od_device::power::DEFAULT_RC_ACCURACY_PPM,
+    },
+    hf_xtal_ble_lp_fallback: true,
+};
+
 #[esp_rtos::main]
 async fn main(spawner: embassy_executor::Spawner) -> ! {
-    let peripherals = od_esp32::power::init_low_power();
+    let (peripherals, _sleep_clock, _retained_rc_period) =
+        od_esp32::power::init_low_power_with_clocks(BOARD_CLOCKS);
     // Hold X4 battery power latch (GPIO13) and SD CS (GPIO12) HIGH immediately via PAC
     // so battery-powered X4 units stay latched during flash boot without prematurely
     // consuming GPIO12/13 from the dynamic pin pool for non-X4 FlexTLV configs.
@@ -1218,6 +1247,8 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
                 extra_buttons,
                 extra_button_count,
                 sleep_plan,
+                #[cfg(feature = "calibrated-guard")]
+                sleep_clock: _sleep_clock,
                 deep_sleep,
                 tsens,
                 wdt,

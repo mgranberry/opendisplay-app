@@ -438,14 +438,22 @@ fn select_spim_frequency(hz: u32) -> Frequency {
     }
 }
 
+// nRF52840 / Seeed XIAO nRF52840 Plus has an external 32.768 kHz crystal (20 ppm) on P0.00/P0.01;
+// falls back to LFRC (500 ppm) if the crystal is absent or fails to start.
+const BOARD_CLOCKS: od_device::power::BoardClocks = od_device::power::BoardClocks {
+    lfclk: od_device::power::LowFreqClockDiscovery::ProbeExternalXtal32k {
+        xtal_accuracy_ppm: 20,
+        rc_accuracy_ppm: od_device::power::DEFAULT_RC_ACCURACY_PPM,
+        reserved_pins: Some((0, 1)),
+        probe_timeout_ms: 500,
+    },
+    hf_xtal_ble_lp_fallback: false,
+};
+
 #[embassy_executor::main]
 async fn main(spawner: Spawner) {
-    let mut nrf_cfg = od_nrf::power::init_low_power_config();
-    // Seeed XIAO nRF52840 Plus has an external 32.768 kHz LFCLK crystal; keep
-    // HFCLK on Internal so MPSL is the sole owner of HFXO (requested on demand
-    // by radio events and `SharedHfclk` for USB/EPD).
-    nrf_cfg.lfclk_source = embassy_nrf::config::LfclkSource::ExternalXtal;
-    nrf_cfg.hfclk_source = embassy_nrf::config::HfclkSource::Internal;
+    let (nrf_cfg, active_clock_plan) =
+        od_nrf::power::init_low_power_config_with_clocks(BOARD_CLOCKS);
     let boot_usb = od_nrf::power::usb_vbus_present();
     let p = embassy_nrf::init(nrf_cfg);
     reset_log::report_and_arm();
@@ -529,19 +537,11 @@ async fn main(spawner: Spawner) {
 
     // Start MPSL with 1 timeslot session before flash boot so nrf_mpsl::Flash
     // can safely schedule erases and writes without stalling BLE radio events.
-    // XIAO nRF52840 Plus has an external 32.768 kHz crystal (20 ppm), eliminating
-    // periodic HFXO RC calibration and tightening BLE RX windows.
-    // `embassy_nrf::init` already started LFCLK, so skip waiting for a fresh LFCLKSTARTED event.
-    const LFCLK_XTAL_ACCURACY_PPM: u16 = 20;
+    // `init_low_power_config_with_clocks` already probed LFCLK with a bounded timeout and
+    // `embassy_nrf::init` started it, so skip waiting for a fresh LFCLKSTARTED event (`OD-195`).
     let mpsl_p =
         mpsl::Peripherals::new(p.RTC0, p.TIMER0, p.TEMP, p.PPI_CH19, p.PPI_CH30, p.PPI_CH31);
-    let clock = mpsl::raw::mpsl_clock_lfclk_cfg_t {
-        source: mpsl::raw::MPSL_CLOCK_LF_SRC_XTAL as u8,
-        rc_ctiv: 0,
-        rc_temp_ctiv: 0,
-        accuracy_ppm: LFCLK_XTAL_ACCURACY_PPM,
-        skip_wait_lfclk_started: true,
-    };
+    let clock = od_nrf::power::mpsl_lfclk_config(active_clock_plan, true);
     static MPSL_SESSION_MEM: StaticCell<mpsl::SessionMem<1>> = StaticCell::new();
     let session_mem = MPSL_SESSION_MEM.init(mpsl::SessionMem::new());
     static MPSL: StaticCell<mpsl::MultiprotocolServiceLayer> = StaticCell::new();

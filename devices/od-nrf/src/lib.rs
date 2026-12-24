@@ -11,7 +11,7 @@ pub mod qspi;
 pub mod timeslot_flash;
 
 pub mod power {
-    use embassy_nrf::config::{Config, DcdcConfig};
+    use embassy_nrf::config::{Config, DcdcConfig, HfclkSource, LfclkSource};
     use embassy_nrf::gpio::{Level, Output, OutputDrive, Pin};
     use embassy_nrf::interrupt::Priority;
     use embassy_nrf::pac;
@@ -21,7 +21,10 @@ pub mod power {
     use embassy_time::Timer;
     use od_device::config::{ChargerConfig, PowerLatchMode, PowerRailConfig, SleepHoldPin};
     use od_device::flex_epd::{PanelPowerGate, PANEL_RAIL_WAKE_SETTLE_MS};
-    use od_device::power::SleepPinPlan;
+    use od_device::power::{
+        plan_sleep_clocks, BleSleepClockChoice, BoardClocks, LowFreqClockDiscovery,
+        RtcSlowClockChoice, SleepClockPlan, SleepPinPlan, XtalProbeOutcome,
+    };
 
     /// Highest valid nRF52840 GPIO number (`P0.00..=P0.31` = `0..=31`, `P1.00..=P1.15` = `32..=47`).
     pub const NRF52840_MAX_PIN: u8 = 47;
@@ -54,6 +57,125 @@ pub mod power {
     /// when `POWER.MAINREGSTATUS` reports high-voltage `VDDH` mode.
     pub fn init_low_power_config() -> Config {
         init_low_power_config_with_reg0(is_high_voltage_vddh())
+    }
+
+    /// Map an authoritative [`SleepClockPlan`] to `embassy_nrf::config::LfclkSource`.
+    #[inline]
+    pub const fn embassy_lfclk_source(plan: SleepClockPlan) -> LfclkSource {
+        match plan.rtc_slow_clock {
+            RtcSlowClockChoice::ExternalXtal32k => LfclkSource::ExternalXtal,
+            RtcSlowClockChoice::InternalRc => LfclkSource::InternalRC,
+        }
+    }
+
+    /// Probe the external 32.768 kHz LFCLK crystal (`LFXO` on `P0.00`/`P0.01`) with a
+    /// bounded timeout *before* `embassy_nrf::init` runs (`OD-195`).
+    ///
+    /// `embassy_nrf::init` spins forever without a timeout when `LfclkSource::ExternalXtal`
+    /// is requested on a board with an absent or faulty crystal. Probing here guarantees
+    /// crystal-less boards fall back deterministically to `LFRC` (`InternalRC`).
+    pub fn probe_lfclk_xtal(timeout_ms: u16) -> XtalProbeOutcome {
+        let clk = pac::CLOCK;
+        let stat = clk.lfclkstat().read();
+        if stat.state() && stat.src() == pac::clock::vals::Lfclksrc::Xtal {
+            return XtalProbeOutcome::Oscillating;
+        }
+        if stat.state() {
+            clk.tasks_lfclkstop().write_value(1);
+            // LFCLK stop completes within a few 64 MHz cycles.
+            for _ in 0..1_000 {
+                if !clk.lfclkstat().read().state() {
+                    break;
+                }
+                cortex_m::asm::nop();
+            }
+        }
+        clk.lfclksrc()
+            .write(|w| w.set_src(pac::clock::vals::Lfclksrc::Xtal));
+        clk.events_lfclkstarted().write_value(0);
+        clk.tasks_lfclkstart().write_value(1);
+
+        let wait_ms = timeout_ms.max(1);
+        for _ in 0..wait_ms {
+            if clk.events_lfclkstarted().read() != 0 {
+                break;
+            }
+            // nRF52840 boots on 64 MHz HFINT: ~64,000 cycles per millisecond.
+            cortex_m::asm::delay(64_000);
+        }
+
+        if clk.events_lfclkstarted().read() != 0
+            && clk.lfclkstat().read().src() == pac::clock::vals::Lfclksrc::Xtal
+        {
+            XtalProbeOutcome::Oscillating
+        } else {
+            clk.tasks_lfclkstop().write_value(1);
+            clk.events_lfclkstarted().write_value(0);
+            clk.lfclksrc()
+                .write(|w| w.set_src(pac::clock::vals::Lfclksrc::Rc));
+            XtalProbeOutcome::TimedOut
+        }
+    }
+
+    /// Detect the active nRF52840 LFCLK source from `CLOCK.LFCLKSTAT` (`OD-195`).
+    pub fn detect_active_lfclk() -> XtalProbeOutcome {
+        let stat = pac::CLOCK.lfclkstat().read();
+        if stat.state() && stat.src() == pac::clock::vals::Lfclksrc::Xtal {
+            XtalProbeOutcome::Oscillating
+        } else {
+            XtalProbeOutcome::TimedOut
+        }
+    }
+
+    /// Probe [`BoardClocks`] with a bounded timeout and build a low-power
+    /// `embassy_nrf::Config` + authoritative [`SleepClockPlan`], keeping `HFCLK` on
+    /// `Internal` so MPSL remains the sole owner of HFXO (`OD-195`).
+    pub fn init_low_power_config_with_clocks(hw: BoardClocks) -> (Config, SleepClockPlan) {
+        let probe = match hw.lfclk {
+            LowFreqClockDiscovery::InternalRcOnly { .. } => XtalProbeOutcome::Skipped,
+            LowFreqClockDiscovery::ProbeExternalXtal32k {
+                probe_timeout_ms, ..
+            } => probe_lfclk_xtal(probe_timeout_ms),
+        };
+        let plan = plan_sleep_clocks(hw, probe);
+        let mut cfg = init_low_power_config();
+        cfg.lfclk_source = embassy_lfclk_source(plan);
+        cfg.hfclk_source = HfclkSource::Internal;
+        (cfg, plan)
+    }
+
+    /// Translate an authoritative [`SleepClockPlan`] into `nrf_mpsl`'s LFCLK configuration
+    /// (`MPSL_CLOCK_LF_SRC_XTAL` vs `MPSL_CLOCK_LF_SRC_RC` with periodic calibration).
+    pub const fn mpsl_lfclk_config(
+        plan: SleepClockPlan,
+        skip_wait_lfclk_started: bool,
+    ) -> nrf_mpsl::raw::mpsl_clock_lfclk_cfg_t {
+        match plan.ble_sleep_clock {
+            BleSleepClockChoice::ExternalXtal32k { accuracy_ppm } => {
+                nrf_mpsl::raw::mpsl_clock_lfclk_cfg_t {
+                    source: nrf_mpsl::raw::MPSL_CLOCK_LF_SRC_XTAL as u8,
+                    rc_ctiv: 0,
+                    rc_temp_ctiv: 0,
+                    accuracy_ppm,
+                    skip_wait_lfclk_started,
+                }
+            }
+            BleSleepClockChoice::InternalRc { .. } | BleSleepClockChoice::MainXtalDivided => {
+                let accuracy_ppm = match plan.ble_sleep_clock {
+                    BleSleepClockChoice::InternalRc { accuracy_ppm } => accuracy_ppm,
+                    _ => plan.ble_sca_ppm,
+                };
+                // Nordic recommended LFRC calibration cadence: 16 * 0.25 s = 4 s interval,
+                // calibrate every 2 intervals if temperature changed >= 0.5 C.
+                nrf_mpsl::raw::mpsl_clock_lfclk_cfg_t {
+                    source: nrf_mpsl::raw::MPSL_CLOCK_LF_SRC_RC as u8,
+                    rc_ctiv: 16,
+                    rc_temp_ctiv: 2,
+                    accuracy_ppm,
+                    skip_wait_lfclk_started,
+                }
+            }
+        }
     }
 
     fn gpio_port_and_index(pin: u8) -> Option<(pac::gpio::Gpio, usize)> {

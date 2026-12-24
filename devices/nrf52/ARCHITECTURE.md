@@ -90,7 +90,7 @@ flowchart TD
 
 | Stage | Owner | Action / Failure & Stale Handling |
 | --- | --- | --- |
-| 1. Reset & hardware init | `main.rs` | `init_low_power_config`, `reset_log::report_and_arm`, arm 120 s WDT (not petted yet), set NVIC priorities, put QSPI NOR in DPD, start MPSL + `usb_console_task`. MPSL failure reboots (after 10 s USB log if USB-powered). |
+| 1. Reset & hardware init | `main.rs` | `BOARD_CLOCKS` + `init_low_power_config_with_clocks` (bounded `LFXO` probe with `LFRC` fallback, `OD-195`), `reset_log::report_and_arm`, arm 120 s WDT (not petted yet), set NVIC priorities, put QSPI NOR in DPD, start MPSL (`mpsl_lfclk_config`) + `usb_console_task`. MPSL failure reboots (after 10 s USB log if USB-powered). |
 | 2. Config & telemetry boot | `app::boot_config_async`, `main.rs` | Loads `PersistentConfigStore` (with boot-loop rollback) into `ACTIVE_CONFIG_BUF`, initializes pins/SPIM2/SAADC, takes initial battery/temp reading so `allow_write()` is live before radio start. |
 | 3. Radio & WDT start | `main.rs` | Harvests 32 B hardware TRNG seeds for auth/Thread before handing `RNG` to `nrf-sdc`; starts `watchdog_task` only after MPSL + SDC succeed; renders timed boot screen and powers panel off. |
 | 4. OTA staging | `ota::NrfOtaSink`, `erase_worker` | `begin` acquires RAII `OtaSlotLease` and requires `embassy-boot` `State::Boot`; `write_chunk` batches 4 KiB pages, waits for generation/offset-matched erase result (dropping stale responses), writes + 256 B readback-verifies; `abort` drains in-flight erase before releasing `OTA_SLOT`; `finish` calls `mark_updated()`. |
