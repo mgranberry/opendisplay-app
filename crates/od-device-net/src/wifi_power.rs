@@ -238,3 +238,75 @@ mod tests {
         assert_eq!(p.target_state(false, false, 0), WifiPowerState::TwtSleep);
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// Prove `WifiPowerPolicy` state transitions:
+    /// - USB or active session always selects `HighPerformance` with no grace countdown.
+    /// - Battery within `grace_ms` of `last_activity_ms` stays `HighPerformance` and reports
+    ///   exact remaining grace.
+    /// - Post-grace selects `TwtSleep` iff `hw_supports_twt && !ap_rejected_twt`, else
+    ///   `ModemSleepMax`.
+    /// - `on_twt_rejected()` forces `ModemSleepMax` and `on_disconnected()` clears rejection.
+    #[kani::proof]
+    fn proof_wifi_power_policy_states_grace_and_twt_recovery() {
+        let grace_ms: u64 = kani::any();
+        kani::assume(grace_ms > 0 && grace_ms <= 60_000);
+        let hw_twt: bool = kani::any();
+        let cfg = WifiPowerConfig {
+            grace_ms,
+            ..WifiPowerConfig::default()
+        };
+        let mut policy = WifiPowerPolicy::new(cfg, hw_twt);
+
+        // Fresh policy (no activity yet) never wakes spontaneously on battery.
+        let t0: u64 = kani::any();
+        let expected_idle = if hw_twt {
+            WifiPowerState::TwtSleep
+        } else {
+            WifiPowerState::ModemSleepMax
+        };
+        assert!(policy.target_state(false, false, t0) == expected_idle);
+        assert!(policy.grace_remaining_ms(false, false, t0).is_none());
+
+        // USB or active session always forces HighPerformance.
+        let usb: bool = kani::any();
+        let active: bool = kani::any();
+        if usb || active {
+            assert!(policy.target_state(usb, active, t0) == WifiPowerState::HighPerformance);
+            assert!(policy.grace_remaining_ms(usb, active, t0).is_none());
+        }
+
+        // Activity arms grace window.
+        let t_act: u64 = kani::any();
+        kani::assume(t_act <= u64::MAX - grace_ms);
+        policy.on_activity(t_act);
+
+        let dt: u64 = kani::any();
+        kani::assume(dt <= grace_ms.saturating_add(100));
+        let now = t_act.saturating_add(dt);
+        let st = policy.target_state(false, false, now);
+        let rem = policy.grace_remaining_ms(false, false, now);
+        if dt < grace_ms {
+            assert!(st == WifiPowerState::HighPerformance);
+            assert!(rem == Some(grace_ms - dt));
+        } else {
+            assert!(st == expected_idle);
+            assert!(rem.is_none());
+        }
+
+        // TWT rejection falls back to ModemSleepMax; disconnect restores TWT eligibility.
+        policy.on_twt_rejected();
+        assert!(
+            policy.target_state(false, false, t_act + grace_ms) == WifiPowerState::ModemSleepMax
+        );
+        policy.on_disconnected();
+        assert!(policy.target_state(false, false, t_act + grace_ms) == expected_idle);
+
+        kani::cover!(hw_twt && dt >= grace_ms, "TwtSleep after grace");
+        kani::cover!(!hw_twt && dt >= grace_ms, "ModemSleepMax after grace");
+        kani::cover!(dt + 1 == grace_ms, "1ms before grace expiry");
+    }
+}

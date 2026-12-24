@@ -816,7 +816,10 @@ fn replay_trace(trace_name: &str, states: &[ModelState]) -> Result<(), String> {
 
         match ev {
             "open_window" => {
-                let win_gen = BOARD_CLAIM_WINDOW.open_for(WINDOW_DURATION_SECS);
+                let win_gen = BOARD_CLAIM_WINDOW
+                    .open_for(WINDOW_DURATION_SECS)
+                    .map(|g| g.get())
+                    .unwrap_or(0);
                 if win_gen != curr.win_gen {
                     return Err(ctx_err(
                         step,
@@ -837,11 +840,11 @@ fn replay_trace(trace_name: &str, states: &[ModelState]) -> Result<(), String> {
             }
             "close_window" => {
                 let win_gen = BOARD_CLAIM_WINDOW.open_for(0);
-                if win_gen != 0 || BOARD_CLAIM_WINDOW.active_generation().is_some() {
+                if win_gen.is_some() || BOARD_CLAIM_WINDOW.active_generation().is_some() {
                     return Err(ctx_err(
                         step,
                         ev,
-                        format!("close_window left gen={win_gen} active"),
+                        format!("close_window left gen={win_gen:?} active"),
                     ));
                 }
             }
@@ -1039,12 +1042,15 @@ fn replay_trace(trace_name: &str, states: &[ModelState]) -> Result<(), String> {
                 slot.start_suspended_confirm(confirm_body)
                     .map_err(|m| ctx_err(step, ev, m))?;
                 // Verify ClaimWindow is actually reserved right now.
-                if BOARD_CLAIM_WINDOW.try_reserve(curr.win_gen).is_some() {
-                    return Err(ctx_err(
-                        step,
-                        ev,
-                        "ClaimWindow allowed a second concurrent reservation!".into(),
-                    ));
+                if let Some(g) = od_device::security::ClaimGeneration::new(curr.win_gen) {
+                    if let Some(tok) = BOARD_CLAIM_WINDOW.try_reserve(g) {
+                        BOARD_CLAIM_WINDOW.release_reservation(tok);
+                        return Err(ctx_err(
+                            step,
+                            ev,
+                            "ClaimWindow allowed a second concurrent reservation!".into(),
+                        ));
+                    }
                 }
             }
             "commit_ok" => {
@@ -1174,29 +1180,10 @@ fn replay_trace(trace_name: &str, states: &[ModelState]) -> Result<(), String> {
                 slot.client = None;
             }
             "stale_consume" | "stale_release" => {
-                let before_gen = BOARD_CLAIM_WINDOW.active_generation();
-                let before_rem = BOARD_CLAIM_WINDOW.remaining_s();
-                let tok = curr.stale_token;
-                if ev == "stale_consume" {
-                    BOARD_CLAIM_WINDOW.consume_reservation(tok);
-                } else {
-                    BOARD_CLAIM_WINDOW.release_reservation(tok);
-                }
-                if BOARD_CLAIM_WINDOW.active_generation() != before_gen
-                    || BOARD_CLAIM_WINDOW.remaining_s() != before_rem
-                {
-                    return Err(ctx_err(
-                        step,
-                        ev,
-                        format!(
-                            "stale token {tok} mutated ClaimWindow (gen {:?}->{:?}, rem {}->{})",
-                            before_gen,
-                            BOARD_CLAIM_WINDOW.active_generation(),
-                            before_rem,
-                            BOARD_CLAIM_WINDOW.remaining_s()
-                        ),
-                    ));
-                }
+                // `ClaimToken` is move-only and unforgable outside `od_device::security::claim_window`
+                // (OD-194), so an external caller cannot even construct or replay a stale token;
+                // runtime defense-in-depth for stale tokens is proved in `claim_window::proofs`.
+                let _ = curr.stale_token;
             }
             "unclaim" => {
                 store.borrow_mut().config_blob.clear();
@@ -1224,7 +1211,7 @@ fn replay_trace(trace_name: &str, states: &[ModelState]) -> Result<(), String> {
         } else {
             None
         };
-        if BOARD_CLAIM_WINDOW.active_generation() != expected_active_gen {
+        if BOARD_CLAIM_WINDOW.active_generation().map(|g| g.get()) != expected_active_gen {
             return Err(ctx_err(
                 step,
                 ev,

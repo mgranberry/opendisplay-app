@@ -1462,16 +1462,19 @@ fn a14_a15_claim_window_lifecycle_and_non_zero_uid_agreement() {
         fn sec2_claim_window_s(&self) -> u16 {
             self.window.remaining_seconds(self.now_secs.get())
         }
-        fn sec2_claim_generation(&self) -> Option<u32> {
+        fn sec2_claim_generation(&self) -> Option<od_device::security::ClaimGeneration> {
             self.window.active_generation(self.now_secs.get())
         }
-        fn try_reserve_sec2_claim(&mut self, generation: u32) -> Option<u32> {
+        fn try_reserve_sec2_claim(
+            &mut self,
+            generation: od_device::security::ClaimGeneration,
+        ) -> Option<od_device::security::ClaimToken> {
             self.window.try_reserve(self.now_secs.get(), generation)
         }
-        fn release_sec2_claim_reservation(&mut self, token: u32) {
+        fn release_sec2_claim_reservation(&mut self, token: od_device::security::ClaimToken) {
             self.window.release_reservation(token);
         }
-        fn consume_sec2_claim_reservation(&mut self, token: u32) {
+        fn consume_sec2_claim_reservation(&mut self, token: od_device::security::ClaimToken) {
             self.window.consume_reservation(token);
         }
     }

@@ -217,7 +217,7 @@ pub struct LiveSec2Session {
     rx_counter: u32,
     tx_counter: u32,
     bad_tags: u8,
-    pending_claim_gen: Option<u32>,
+    pending_claim_gen: Option<crate::security::ClaimGeneration>,
 }
 
 impl Drop for LiveSec2Session {

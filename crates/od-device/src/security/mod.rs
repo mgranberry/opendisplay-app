@@ -18,7 +18,9 @@ pub mod sec2_live;
 pub mod transport;
 pub mod v1;
 
-pub use claim_window::{BoardClaimWindow, ClaimWindow, DEFAULT_CLAIM_WINDOW_SECS};
+pub use claim_window::{
+    BoardClaimWindow, ClaimGeneration, ClaimToken, ClaimWindow, DEFAULT_CLAIM_WINDOW_SECS,
+};
 pub use connection::{
     ConnectionIngress, ConnectionSecurity, ReplyProtection, SealedReply, SealedReplyStaging,
 };

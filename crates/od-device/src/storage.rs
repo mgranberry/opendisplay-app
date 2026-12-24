@@ -20,7 +20,9 @@
 //!   any in-progress crash streak (`streak.min(BOOT_LOOP_DEFAULTS_THRESHOLD)`) across rollover
 //!   so boot-loop detection and two-stage fallback cannot be bypassed at the sector boundary.
 //! - Config write: 1 inactive-slot erase + 1 sequential payload/header program; generation
-//!   is monotonic `u32` (wrapping skips `0`), far exceeding NOR erase endurance.
+//!   is strictly monotonic `u32` (`1..=u32::MAX`), failing closed with
+//!   [`StorageError::GenerationExhausted`] at `u32::MAX` rather than wrapping (exceeding
+//!   100k NOR erase endurance by > 40,000x).
 //! - Platform flash adapters:
 //!   - **ESP32-C3 (`xteink-x4`)**: `OfflineEraseFlash` keeps all 4 KiB sector erases off
 //!     live BLE links by reclaiming `failed_sectors` / `inactive_sector` and compacting its
@@ -152,6 +154,9 @@ pub enum StorageError<E> {
     /// The inactive slot is a protected rollback copy (active config not yet confirmed
     /// healthy, or another config was already committed in this boot session).
     Busy,
+    /// The 32-bit monotonic generation counter reached `u32::MAX`; fail closed rather than
+    /// wrapping and inverting slot ordering.
+    GenerationExhausted,
     Flash(E),
 }
 
@@ -500,10 +505,10 @@ impl PersistentConfigStore {
 
         let payload_crc = config_crc(blob).map_err(|_| StorageError::InvalidConfig)?;
         let target_slot = self.inactive_sector() as u8;
-        let mut next_gen = self.active_generation.wrapping_add(1);
-        if next_gen == 0 {
-            next_gen = 1;
-        }
+        let next_gen = self
+            .active_generation
+            .checked_add(1)
+            .ok_or(StorageError::GenerationExhausted)?;
         let header = encode_slot_header(next_gen, blob.len() as u16, payload_crc);
         Ok((target_slot, next_gen, header))
     }
@@ -695,6 +700,19 @@ fn choose_boot_slot(
     slot_b: Option<SlotMeta>,
     unconfirmed_boots: u16,
 ) -> BootSlotChoice {
+    if let (Some(a), Some(b)) = (slot_a, slot_b) {
+        if a.generation == b.generation {
+            // Equal non-zero generations cannot occur under strictly monotonic commits and
+            // make primary vs. rollback ambiguous; fail closed to defaults and reclaim both.
+            return BootSlotChoice {
+                chosen_slot: None,
+                chosen_meta: None,
+                recovery: BootRecovery::FellBackToDefaults,
+                failed_sectors: FailedSectors::BOTH,
+            };
+        }
+    }
+
     if unconfirmed_boots >= BOOT_LOOP_DEFAULTS_THRESHOLD {
         let failed_sectors = match (slot_a.is_some(), slot_b.is_some()) {
             (true, true) => FailedSectors::BOTH,
@@ -711,7 +729,7 @@ fn choose_boot_slot(
     } else if unconfirmed_boots >= BOOT_LOOP_THRESHOLD {
         match (slot_a, slot_b) {
             (Some(a), Some(b)) => {
-                if a.generation >= b.generation {
+                if a.generation > b.generation {
                     BootSlotChoice {
                         chosen_slot: Some(SECTOR_SLOT_B as u8),
                         chosen_meta: Some(b),
@@ -749,7 +767,7 @@ fn choose_boot_slot(
     } else {
         match (slot_a, slot_b) {
             (Some(a), Some(b)) => {
-                if a.generation >= b.generation {
+                if a.generation > b.generation {
                     BootSlotChoice {
                         chosen_slot: Some(SECTOR_SLOT_A as u8),
                         chosen_meta: Some(a),
@@ -1893,6 +1911,58 @@ mod tests {
         ss.mark_boot_healthy(&mut sync_flash).unwrap();
         assert_eq!(ss.commit(&mut sync_flash, &cfg_c[..c_len]), Ok(3));
     }
+
+    #[test]
+    fn generation_u32_max_fails_closed_and_equal_generations_fall_back_to_defaults() {
+        let mut flash = MockFlash::new();
+        let (def_cfg, def_len) = make_config(1, 0);
+        let (cfg_next, next_len) = make_config(2, 0);
+
+        // Seed Slot A at u32::MAX directly.
+        let payload_crc = config_crc(&def_cfg[..def_len]).unwrap();
+        let header = encode_slot_header(u32::MAX, def_len as u16, payload_crc);
+        flash
+            .write(SLOT_HEADER_LEN as u32, &def_cfg[..def_len])
+            .unwrap();
+        flash.write(0, &header).unwrap();
+
+        let mut store = PersistentConfigStore::new();
+        let mut buf = [0u8; 256];
+        let outcome = store
+            .boot_and_load(&mut flash, &def_cfg[..def_len], &mut buf)
+            .unwrap();
+        assert_eq!(outcome.generation, u32::MAX);
+        assert_eq!(outcome.recovery, BootRecovery::None);
+        store.mark_boot_healthy(&mut flash).unwrap();
+
+        // Committing past u32::MAX must fail closed with GenerationExhausted without touching flash.
+        let flash_before = flash.data;
+        assert_eq!(
+            store.commit(&mut flash, &cfg_next[..next_len]),
+            Err(StorageError::GenerationExhausted)
+        );
+        assert_eq!(flash.data, flash_before);
+
+        // Equal non-zero generations in Slot A and Slot B must deterministically fall back to
+        // defaults and mark both sectors failed.
+        let equal_choice = choose_boot_slot(
+            Some(SlotMeta {
+                generation: 42,
+                payload_len: def_len,
+                payload_crc,
+            }),
+            Some(SlotMeta {
+                generation: 42,
+                payload_len: def_len,
+                payload_crc,
+            }),
+            0,
+        );
+        assert_eq!(equal_choice.chosen_slot, None);
+        assert_eq!(equal_choice.chosen_meta, None);
+        assert_eq!(equal_choice.recovery, BootRecovery::FellBackToDefaults);
+        assert_eq!(equal_choice.failed_sectors, FailedSectors::BOTH);
+    }
 }
 
 #[cfg(kani)]
@@ -1975,7 +2045,13 @@ mod kani_proofs {
             choice.failed_sectors,
         );
 
-        if unconfirmed_boots >= BOOT_LOOP_DEFAULTS_THRESHOLD {
+        if a_valid && b_valid && gen_a == gen_b {
+            kani::cover!(true, "equal non-zero generations fail closed");
+            assert_eq!(slot, None);
+            assert_eq!(meta, None);
+            assert_eq!(recovery, BootRecovery::FellBackToDefaults);
+            assert_eq!(failed_sectors, FailedSectors::BOTH);
+        } else if unconfirmed_boots >= BOOT_LOOP_DEFAULTS_THRESHOLD {
             assert_eq!(slot, None);
             assert_eq!(meta, None);
             assert_eq!(recovery, BootRecovery::FellBackToDefaults);
@@ -1985,7 +2061,7 @@ mod kani_proofs {
             if a_valid && b_valid {
                 assert_eq!(recovery, BootRecovery::RolledBackToPrevious);
                 let chosen = meta.expect("rollback with two valid slots must yield a slot");
-                if gen_a >= gen_b {
+                if gen_a > gen_b {
                     assert_eq!(slot, Some(SECTOR_SLOT_B as u8));
                     assert_eq!(chosen.generation, gen_b);
                     assert_eq!(failed_sectors, FailedSectors::SLOT_A);
@@ -2007,7 +2083,7 @@ mod kani_proofs {
                 (true, true) => {
                     assert_eq!(recovery, BootRecovery::None);
                     let chosen = meta.unwrap();
-                    if gen_a >= gen_b {
+                    if gen_a > gen_b {
                         assert_eq!(slot, Some(SECTOR_SLOT_A as u8));
                         assert_eq!(chosen.generation, gen_a);
                     } else {

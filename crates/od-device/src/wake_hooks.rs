@@ -1011,3 +1011,137 @@ mod tests {
         assert_eq!(rep.overrun_us, 0);
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// Prove that non-exempt PostWake hooks never exceed BLE headroom minus safety margin.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn proof_wake_scheduler_ble_headroom_safety_margin() {
+        let safety_margin: u32 = kani::any();
+        kani::assume(safety_margin <= 10_000);
+        let budget_us: u32 = kani::any();
+        kani::assume(budget_us > 0 && budget_us <= 10_000);
+        let min_headroom: u32 = kani::any();
+        kani::assume(min_headroom > 0 && min_headroom <= 10_000);
+        let headroom: u32 = kani::any();
+        kani::assume(headroom <= 30_000);
+
+        let mut sched = WakeScheduler::<1>::new(0, safety_margin);
+        assert!(sched.register(HookSpec {
+            id: 2,
+            priority: 100,
+            phase: WakePhase::PostWake,
+            interval_ms: 0,
+            budget_us,
+            min_ble_headroom_us: min_headroom,
+            max_overruns: 0,
+        }));
+        assert!(sched.enqueue(2));
+
+        let plan = sched.plan_wake(1_000, Some(headroom));
+        let req = min_headroom.max(budget_us.saturating_add(safety_margin));
+        if headroom < req {
+            assert!(!plan.post_wake.contains(2));
+            assert!(plan.planned_post_wake_us == 0);
+        } else {
+            assert!(plan.post_wake.contains(2));
+            assert!(plan.planned_post_wake_us <= headroom.saturating_sub(safety_margin));
+        }
+
+        kani::cover!(headroom < req, "deferred by BLE safety margin");
+        kani::cover!(headroom >= req, "admitted within BLE headroom");
+    }
+
+    /// Prove that priority aging of non-255 hooks never reaches `u8::MAX` (`255`), so an
+    /// un-preemptible critical hook (`priority == 255`) always ranks strictly higher.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn proof_wake_scheduler_aging_ceiling_below_255() {
+        let base_prio: u8 = kani::any();
+        kani::assume(base_prio < u8::MAX);
+        let age: u8 = kani::any();
+
+        let slot = Slot {
+            spec: HookSpec {
+                id: 2,
+                priority: base_prio,
+                phase: WakePhase::PostWake,
+                interval_ms: 0,
+                budget_us: 100,
+                min_ble_headroom_us: 100,
+                max_overruns: 0,
+            },
+            callback: None,
+            stats: HookStats::default(),
+            last_run_ms: 0,
+            age,
+            has_run: false,
+            queued: true,
+        };
+        let eff = slot.effective_priority();
+        assert!(eff <= MAX_AGED_PRIORITY);
+        assert!(eff < u8::MAX);
+
+        let critical = Slot {
+            spec: HookSpec {
+                priority: u8::MAX,
+                ..slot.spec
+            },
+            ..slot
+        };
+        assert!(critical.effective_priority() == u8::MAX);
+        assert!(critical.effective_priority() > eff);
+
+        kani::cover!(eff == MAX_AGED_PRIORITY, "aged priority hits 254 ceiling");
+        kani::cover!(base_prio == 254 && age == 255, "saturating aging at max");
+    }
+
+    /// Prove that reaching `consecutive_overruns >= max_overruns` suspends the hook so it is
+    /// never planned again until explicitly resumed.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn proof_wake_scheduler_overrun_suspension() {
+        let budget_us: u32 = kani::any();
+        kani::assume(budget_us > 0 && budget_us <= 10_000);
+        let max_overruns: u8 = kani::any();
+        kani::assume(max_overruns >= 1 && max_overruns <= 3);
+
+        let mut sched = WakeScheduler::<1>::new(0, 0);
+        assert!(sched.register(HookSpec {
+            id: 2,
+            priority: 100,
+            phase: WakePhase::PostWake,
+            interval_ms: 0,
+            budget_us,
+            min_ble_headroom_us: 0,
+            max_overruns,
+        }));
+
+        let mut r = 0u8;
+        while r < max_overruns {
+            let Some(rep) =
+                sched.record_completion(2, 2_000, budget_us + 1, HookOutcome::Completed)
+            else {
+                panic!("registered hook must return CompletionReport");
+            };
+            assert!(rep.over_budget);
+            assert!(rep.suspended == (r + 1 >= max_overruns));
+            r += 1;
+        }
+        assert!(sched.stats(2).unwrap().suspended);
+        assert!(sched.enqueue(2));
+        let suspended_plan = sched.plan_wake(3_000, None);
+        assert!(!suspended_plan.post_wake.contains(2));
+
+        assert!(sched.resume(2));
+        assert!(!sched.stats(2).unwrap().suspended);
+        let resumed_plan = sched.plan_wake(4_000, None);
+        assert!(resumed_plan.post_wake.contains(2));
+
+        kani::cover!(max_overruns == 1, "immediate suspension");
+        kani::cover!(max_overruns == 3, "multi-overrun suspension");
+    }
+}

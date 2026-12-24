@@ -14,6 +14,8 @@ use od_proto::response::{ConfigReadChunk, EncodeError, ResponseEncoder};
 pub use od_crypto_rust::sec2::ecdh::P256Provider;
 pub use od_crypto_rust::BlockCipher128;
 
+use crate::security::{ClaimGeneration, ClaimToken};
+
 /// Narrow board-level cryptography and identity capability trait shared across
 /// BLE (`ConfigPersistence`) and IP (`DeviceControl`) adapters so each board
 /// wires its initialized platform crypto singleton (TRNG, AES-128, P-256 ECC)
@@ -54,30 +56,35 @@ pub trait BoardCrypto {
         self.claim_window().map_or(0, |w| w.remaining_s())
     }
     /// Active physical claim window generation (`None` when closed/expired, `A14`).
-    fn sec2_claim_generation(&self) -> Option<u32> {
+    fn sec2_claim_generation(&self) -> Option<ClaimGeneration> {
         if let Some(w) = self.claim_window() {
             w.active_generation()
         } else {
-            self.sec2_claim_mode().then_some(1)
+            self.sec2_claim_mode()
+                .then(|| ClaimGeneration::new(1).expect("1 is non-zero"))
         }
     }
     /// Reserves `generation` exclusively before starting durable claim persistence,
-    /// returning a unique nonzero attempt token on success.
-    fn try_reserve_sec2_claim(&mut self, generation: u32) -> Option<u32> {
+    /// returning a move-only [`ClaimToken`] on success.
+    fn try_reserve_sec2_claim(&mut self, generation: ClaimGeneration) -> Option<ClaimToken> {
         if let Some(w) = self.claim_window() {
             w.try_reserve(generation)
         } else {
-            (self.sec2_claim_generation() == Some(generation)).then_some(generation)
+            (self.sec2_claim_generation() == Some(generation)).then(|| {
+                ClaimToken::from_non_zero(
+                    core::num::NonZeroU32::new(generation.get()).expect("generation is non-zero"),
+                )
+            })
         }
     }
     /// Releases `token` reservation on failed claim persistence.
-    fn release_sec2_claim_reservation(&mut self, token: u32) {
+    fn release_sec2_claim_reservation(&mut self, token: ClaimToken) {
         if let Some(w) = self.claim_window() {
             w.release_reservation(token);
         }
     }
     /// Consumes `token` reservation after durable claim commit succeeds.
-    fn consume_sec2_claim_reservation(&mut self, token: u32) {
+    fn consume_sec2_claim_reservation(&mut self, token: ClaimToken) {
         if let Some(w) = self.claim_window() {
             w.consume_reservation(token);
         } else {
@@ -167,19 +174,19 @@ impl<B: BoardCrypto + ?Sized> BoardCrypto for &mut B {
         (**self).sec2_claim_window_s()
     }
 
-    fn sec2_claim_generation(&self) -> Option<u32> {
+    fn sec2_claim_generation(&self) -> Option<ClaimGeneration> {
         (**self).sec2_claim_generation()
     }
 
-    fn try_reserve_sec2_claim(&mut self, generation: u32) -> Option<u32> {
+    fn try_reserve_sec2_claim(&mut self, generation: ClaimGeneration) -> Option<ClaimToken> {
         (**self).try_reserve_sec2_claim(generation)
     }
 
-    fn release_sec2_claim_reservation(&mut self, token: u32) {
+    fn release_sec2_claim_reservation(&mut self, token: ClaimToken) {
         (**self).release_sec2_claim_reservation(token);
     }
 
-    fn consume_sec2_claim_reservation(&mut self, token: u32) {
+    fn consume_sec2_claim_reservation(&mut self, token: ClaimToken) {
         (**self).consume_sec2_claim_reservation(token);
     }
 
@@ -793,7 +800,7 @@ mod tests {
         assert_eq!(crypto.sec2_claim_window_s(), 0);
         assert_eq!(crypto.sec2_claim_generation(), None);
 
-        let g = HANDLE.open_for(60);
+        let g = HANDLE.open_for(60).expect("open 60s");
         assert!(crypto.sec2_claim_mode());
         assert_eq!(crypto.sec2_claim_window_s(), 60);
         assert_eq!(crypto.sec2_claim_generation(), Some(g));

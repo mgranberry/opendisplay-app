@@ -1763,18 +1763,21 @@ mod tests {
             fn sec2_claim_window_s(&self) -> u16 {
                 self.claim_window.borrow().remaining_seconds(self.now_s)
             }
-            fn sec2_claim_generation(&self) -> Option<u32> {
+            fn sec2_claim_generation(&self) -> Option<od_device::security::ClaimGeneration> {
                 self.claim_window.borrow().active_generation(self.now_s)
             }
-            fn try_reserve_sec2_claim(&mut self, generation: u32) -> Option<u32> {
+            fn try_reserve_sec2_claim(
+                &mut self,
+                generation: od_device::security::ClaimGeneration,
+            ) -> Option<od_device::security::ClaimToken> {
                 self.claim_window
                     .borrow_mut()
                     .try_reserve(self.now_s, generation)
             }
-            fn release_sec2_claim_reservation(&mut self, token: u32) {
+            fn release_sec2_claim_reservation(&mut self, token: od_device::security::ClaimToken) {
                 self.claim_window.borrow_mut().release_reservation(token);
             }
-            fn consume_sec2_claim_reservation(&mut self, token: u32) {
+            fn consume_sec2_claim_reservation(&mut self, token: od_device::security::ClaimToken) {
                 self.claim_window.borrow_mut().consume_reservation(token);
             }
         }
