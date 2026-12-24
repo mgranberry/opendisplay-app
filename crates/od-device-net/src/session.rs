@@ -25,7 +25,7 @@ pub const DEFAULT_TCP_PIPE_LIMITS: PipeLimits = PipeLimits {
     max_frame: wire::PIPE_MAX_FRAME as u16,
 };
 
-use crate::cadence::RadioCadence;
+use crate::cadence::{RadioCadence, RadioEnergyController};
 use crate::framing::{read_frame, write_frame, StreamFrameError};
 
 #[derive(Debug)]
@@ -149,6 +149,58 @@ pub async fn dispatch_frame<const CAPACITY: usize, D, C, O, IoErr, SendFn>(
     tracker: &mut NetTransferTracker,
     chunk_buf: &mut [u8],
     config_scratch: &mut [u8],
+    now_ms: impl FnMut() -> u64,
+    send_reply: SendFn,
+) -> Result<FrameOutcome, TcpSessionError<IoErr, D::Error>>
+where
+    D: DisplaySink,
+    C: DeviceControl,
+    O: OtaSink,
+    SendFn: core::ops::AsyncFnMut(&[u8]) -> Result<(), StreamFrameError<IoErr>>,
+{
+    let mut noop_energy = ();
+    dispatch_frame_with_energy(
+        generation,
+        frame,
+        t_rx,
+        device,
+        sink,
+        control,
+        ota_sink,
+        config_writer,
+        ota_rx,
+        sec,
+        cadence,
+        &mut noop_energy,
+        tracker,
+        chunk_buf,
+        config_scratch,
+        now_ms,
+        send_reply,
+    )
+    .await
+}
+
+/// Dispatches one decoded frame with an explicit [`RadioEnergyController`]
+/// wakelock so high-energy radio state can be dropped before blocking display
+/// refreshes without coupling radio power policy into [`DisplaySink`].
+#[allow(clippy::too_many_arguments)]
+pub async fn dispatch_frame_with_energy<const CAPACITY: usize, D, C, O, E, IoErr, SendFn>(
+    generation: u32,
+    frame: &[u8],
+    t_rx: u64,
+    device: &mut SharedDevice<CAPACITY>,
+    sink: &mut D,
+    control: &mut C,
+    ota_sink: &mut O,
+    config_writer: &mut ConfigWriteReassembler,
+    ota_rx: &mut OtaReceiver,
+    sec: &mut ConnectionSecurity,
+    cadence: &mut RadioCadence,
+    energy: &mut E,
+    tracker: &mut NetTransferTracker,
+    chunk_buf: &mut [u8],
+    config_scratch: &mut [u8],
     mut now_ms: impl FnMut() -> u64,
     mut send_reply: SendFn,
 ) -> Result<FrameOutcome, TcpSessionError<IoErr, D::Error>>
@@ -156,6 +208,7 @@ where
     D: DisplaySink,
     C: DeviceControl,
     O: OtaSink,
+    E: RadioEnergyController,
     SendFn: core::ops::AsyncFnMut(&[u8]) -> Result<(), StreamFrameError<IoErr>>,
 {
     let busy = device.is_upload_active() || ota_rx.is_active() || config_writer.is_active();
@@ -439,6 +492,8 @@ where
 
     if reply.refresh_pending {
         let t_before_refresh = now_ms();
+        cadence.on_refresh_start();
+        energy.set_high_energy(false);
         let ok = sink.refresh(reply.refresh_mode).await.is_ok();
         let t_after_refresh = now_ms();
         let done_reply = device
@@ -468,7 +523,7 @@ pub async fn serve_tcp_connection<const CAPACITY: usize, S, D, C, O, ClockFn>(
     rx_buf: &mut [u8],
     chunk_buf: &mut [u8],
     config_scratch: &mut [u8],
-    mut now_ms: ClockFn,
+    now_ms: ClockFn,
 ) -> Result<(), TcpSessionError<S::Error, D::Error>>
 where
     S: Read + Write,
@@ -477,12 +532,56 @@ where
     O: OtaSink,
     ClockFn: FnMut() -> u64,
 {
+    let mut noop_energy = ();
+    serve_tcp_connection_with_energy(
+        stream,
+        device,
+        sink,
+        control,
+        ota_sink,
+        cadence,
+        &mut noop_energy,
+        rx_buf,
+        chunk_buf,
+        config_scratch,
+        now_ms,
+    )
+    .await
+}
+
+/// Runs one OpenDisplay-over-TCP connection with an explicit
+/// [`RadioEnergyController`] wakelock owner so the transport can drop out of
+/// high-energy RX mode before blocking display refreshes and on disconnect.
+#[allow(clippy::too_many_arguments)]
+pub async fn serve_tcp_connection_with_energy<const CAPACITY: usize, S, D, C, O, E, ClockFn>(
+    stream: &mut S,
+    device: &mut SharedDevice<CAPACITY>,
+    sink: &mut D,
+    control: &mut C,
+    ota_sink: &mut O,
+    cadence: &mut RadioCadence,
+    energy: &mut E,
+    rx_buf: &mut [u8],
+    chunk_buf: &mut [u8],
+    config_scratch: &mut [u8],
+    mut now_ms: ClockFn,
+) -> Result<(), TcpSessionError<S::Error, D::Error>>
+where
+    S: Read + Write,
+    D: DisplaySink,
+    C: DeviceControl,
+    O: OtaSink,
+    E: RadioEnergyController,
+    ClockFn: FnMut() -> u64,
+{
     let generation = device.connect().map_err(TcpSessionError::Device)?;
     let mut config_writer = ConfigWriteReassembler::new();
     let mut ota_rx = OtaReceiver::default();
     let mut sec = ConnectionSecurity::new_from_control(control, 100);
     let mut tracker = NetTransferTracker::new(TransferTransport::Tcp);
     let mut pending_reboot = false;
+
+    energy.set_high_energy(true);
 
     let outcome: Result<(), TcpSessionError<S::Error, D::Error>> = async {
         loop {
@@ -494,7 +593,8 @@ where
             };
 
             let t_rx = now_ms();
-            let step = dispatch_frame(
+            energy.set_high_energy(true);
+            let step = dispatch_frame_with_energy(
                 generation,
                 &rx_buf[..len],
                 t_rx,
@@ -506,6 +606,7 @@ where
                 &mut ota_rx,
                 &mut sec,
                 cadence,
+                energy,
                 &mut tracker,
                 chunk_buf,
                 config_scratch,
@@ -533,6 +634,7 @@ where
     }
     tracker.on_abort(now_ms(), control);
     cadence.on_disconnect();
+    energy.set_high_energy(false);
     if pending_reboot {
         control.reboot();
     }

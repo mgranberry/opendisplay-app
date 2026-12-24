@@ -9,14 +9,14 @@ use embassy_time::{Duration, Instant, Timer};
 use od_device::control::DeviceControl;
 use od_device::ota::OtaSink;
 use od_device::{DisplaySink, SharedDevice};
-use od_device_net::cadence::{RadioCadence, RadioCadenceConfig};
+use od_device_net::cadence::{RadioCadence, RadioCadenceConfig, RadioEnergyController};
 use od_device_net::discovery::OPENDISPLAY_TCP_PORT;
-use od_device_net::session::serve_tcp_connection;
+use od_device_net::session::serve_tcp_connection_with_energy;
 use od_proto::generated::wire_constants as wire;
 use openthread::OpenThread;
 use static_cell::StaticCell;
 
-use super::{effective_idle_poll_ms, THREAD_TCP_PIPE_LIMITS};
+use super::{apply_sleepy_mode, THREAD_TCP_PIPE_LIMITS};
 
 const TCP_RX_BUF_LEN: usize = 4096;
 const TCP_TX_BUF_LEN: usize = 1024;
@@ -53,15 +53,69 @@ pub(super) struct SessionLoopConfig<'a> {
 
 fn set_radio_sleepy(ot: &OpenThread<'_>, idle_ms: u16) {
     crate::app::TELEMETRY.set_ip_transfer_active(false);
-    let _ = ot.set_link_mode(false, false, false);
-    let eff_ms = effective_idle_poll_ms(idle_ms, od_nrf::power::usb_vbus_present());
-    let _ = ot.set_poll_period(u32::from(eff_ms));
+    let _ = apply_sleepy_mode(ot, idle_ms);
 }
 
 fn set_radio_active(ot: &OpenThread<'_>, active_ms: u16) {
     crate::app::TELEMETRY.set_ip_transfer_active(true);
+    let _ = ot.set_csl_period(0);
     let _ = ot.set_link_mode(true, false, false);
     let _ = ot.set_poll_period(u32::from(active_ms));
+}
+
+/// RAII wakelock that holds the Thread radio in high-energy active RX mode
+/// while alive and unconditionally restores sleepy/CSL mode on drop.
+#[must_use]
+struct ThreadHighEnergyGuard<'a, 'ot> {
+    ot: &'a OpenThread<'ot>,
+    idle_ms: u16,
+}
+
+impl<'a, 'ot> ThreadHighEnergyGuard<'a, 'ot> {
+    fn acquire(ot: &'a OpenThread<'ot>, active_ms: u16, idle_ms: u16) -> Self {
+        set_radio_active(ot, active_ms);
+        Self { ot, idle_ms }
+    }
+}
+
+impl Drop for ThreadHighEnergyGuard<'_, '_> {
+    fn drop(&mut self) {
+        set_radio_sleepy(self.ot, self.idle_ms);
+    }
+}
+
+struct ThreadRadioEnergy<'a, 'ot> {
+    ot: &'a OpenThread<'ot>,
+    active_ms: u16,
+    idle_ms: u16,
+    guard: Option<ThreadHighEnergyGuard<'a, 'ot>>,
+}
+
+impl<'a, 'ot> ThreadRadioEnergy<'a, 'ot> {
+    const fn new(ot: &'a OpenThread<'ot>, active_ms: u16, idle_ms: u16) -> Self {
+        Self {
+            ot,
+            active_ms,
+            idle_ms,
+            guard: None,
+        }
+    }
+}
+
+impl RadioEnergyController for ThreadRadioEnergy<'_, '_> {
+    fn set_high_energy(&mut self, active: bool) {
+        if active {
+            if self.guard.is_none() {
+                self.guard = Some(ThreadHighEnergyGuard::acquire(
+                    self.ot,
+                    self.active_ms,
+                    self.idle_ms,
+                ));
+            }
+        } else {
+            self.guard = None;
+        }
+    }
 }
 
 /// Runs the OpenThread TCPv6 server loop.
@@ -142,14 +196,15 @@ pub(super) async fn run_session_loop<
             Ok(()) => {
                 crate::usb_println!("thread: tcp accept");
                 let _ = device.set_pipe_limits(THREAD_TCP_PIPE_LIMITS);
-                set_radio_active(ot, cfg.active_ms);
-                let res = serve_tcp_connection(
+                let mut radio_energy = ThreadRadioEnergy::new(ot, cfg.active_ms, cfg.idle_ms);
+                let res = serve_tcp_connection_with_energy(
                     &mut tcp_sock,
                     device,
                     sink,
                     control,
                     ota_sink,
                     &mut cadence,
+                    &mut radio_energy,
                     &mut bufs.rx_buf,
                     &mut bufs.chunk_buf,
                     &mut bufs.config_scratch,
@@ -160,7 +215,7 @@ pub(super) async fn run_session_loop<
                     defmt::warn!("thread: tcp session ended with error");
                 }
                 tcp_sock.close();
-                set_radio_sleepy(ot, cfg.idle_ms);
+                drop(radio_energy);
             }
             Err(err) => {
                 defmt::warn!("thread: tcp accept err={:?}", err);

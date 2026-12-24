@@ -1,0 +1,43 @@
+diff --git a/openthread/src/lib.rs b/openthread/src/lib.rs
+index 0000000..0000000 100644
+--- a/openthread/src/lib.rs
++++ b/openthread/src/lib.rs
+@@ -1165,6 +1165,37 @@ impl<'a> OpenThread<'a> {
+         }
+     }
+ 
++    /// Return whether the device is currently attached to a parent router that
++    /// supports CSL (`otLinkIsCslSupported`).
++    ///
++    /// Returns `false` when the `csl-receiver` feature is disabled, when
++    /// detached, or when the current parent does not advertise CSL support.
++    /// SSED applications can use this to fall back to an explicit SED data-poll
++    /// period instead of relying on automatic child-timeout polling when
++    /// attached to a non-CSL parent.
++    pub fn is_csl_supported(&self) -> bool {
++        #[cfg(feature = "csl-receiver")]
++        {
++            let mut ot = self.activate();
++            let state = ot.state();
++
++            unsafe { sys::otLinkIsCslSupported(state.ot.instance) }
++        }
++
++        #[cfg(not(feature = "csl-receiver"))]
++        false
++    }
++
++    /// Return the average RSSI (in dBm) of frames received from the current
++    /// Thread parent router (`otThreadGetParentAverageRssi`).
++    pub fn parent_average_rssi(&self) -> Result<i8, OtError> {
++        let mut ot = self.activate();
++        let state = ot.state();
++        let mut rssi = 0i8;
++
++        ot!(unsafe { sys::otThreadGetParentAverageRssi(state.ot.instance, &mut rssi) })?;
++        Ok(rssi)
++    }
++
+     /// Return the child-supervision interval, in seconds
+     /// (`otChildSupervisionGetInterval`). Zero means supervision is disabled.
+     pub fn child_supervision_interval(&self) -> u16 {

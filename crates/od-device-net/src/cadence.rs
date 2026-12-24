@@ -90,11 +90,31 @@ impl RadioCadence {
         }
     }
 
+    /// Immediately relaxes to slow idle poll before a blocking display refresh
+    /// (the transfer is complete and the peer is only awaiting refresh completion).
+    pub fn on_refresh_start(&mut self) -> u32 {
+        self.state = RadioCadenceState::Idle;
+        self.config.idle_poll_ms
+    }
+
     /// Immediately relaxes to slow idle poll (e.g., after clean TCP FIN teardown).
     pub fn on_disconnect(&mut self) -> u32 {
         self.state = RadioCadenceState::Idle;
         self.config.idle_poll_ms
     }
+}
+
+/// Transport-level high-energy radio state controller (e.g. Thread active
+/// `rx_on_when_idle` wakelock). Kept separate from [`DisplaySink`] so display
+/// drivers never own radio power state.
+pub trait RadioEnergyController {
+    /// Transitions the radio between high-energy active mode (`true`) and
+    /// low-power sleepy/CSL mode (`false`).
+    fn set_high_energy(&mut self, active: bool);
+}
+
+impl RadioEnergyController for () {
+    fn set_high_energy(&mut self, _active: bool) {}
 }
 
 #[cfg(kani)]

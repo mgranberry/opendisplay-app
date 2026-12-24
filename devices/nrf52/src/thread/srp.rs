@@ -65,7 +65,10 @@ impl<'a, 'ot> SrpRegistrar<'a, 'ot> {
             lease_secs: 0,
             key_lease_secs: 0,
         }) {
-            defmt::warn!("thread: srp_add_service _opendisplay._tcp failed: {:?}", err);
+            defmt::warn!(
+                "thread: srp_add_service _opendisplay._tcp failed: {:?}",
+                err
+            );
             return false;
         }
         true
@@ -92,14 +95,29 @@ pub(super) async fn run_addr_and_srp(
     state_runner: EnetStateRunner<'_>,
     registrar: &SrpRegistrar<'_, '_>,
     initial_srp_ok: bool,
+    idle_ms: u16,
 ) -> ! {
     let mut last_addr: Option<Ipv6Addr> = None;
     let mut last_role = None;
+    let mut last_csl_supported: Option<bool> = None;
     let mut srp_sched = DiscoveryPublisherState::new(DiscoveryPolicy::thread_srp_default());
     srp_sched.seed_initial_result(initial_srp_ok, Instant::now().as_millis());
 
     loop {
         let role = ot.device_role();
+        if !crate::app::TELEMETRY.is_ip_transfer_active() {
+            let csl_supported =
+                matches!(role, openthread::DeviceRole::Child) && ot.is_csl_supported();
+            if last_csl_supported != Some(csl_supported) {
+                last_csl_supported = Some(csl_supported);
+                let csl_active = super::apply_sleepy_mode(ot, idle_ms);
+                crate::usb_println!(
+                    "thread: idle mode -> {} (parent_csl={})",
+                    if csl_active { "SSED(CSL 2s)" } else { "SED" },
+                    csl_supported
+                );
+            }
+        }
         let ml_prefix = ot.mesh_local_prefix();
         let mut omr: Option<(Ipv6Addr, u8)> = None;
         let mut mesh_local: Option<(Ipv6Addr, u8)> = None;
