@@ -14,6 +14,8 @@ Encode one-shot permissions, reservations, staged replies, and post-commit oblig
    - Omit `Clone` and `Copy`, keep fields/constructors private to the authoritative module, and consume `self` by value on the terminal transition (`consume(self)`, `publish_if_current(self, ...)`).
 3. **RAII leases for cross-task / cross-transport resources:**
    - Gate shared hardware or slots behind RAII drop guards (`OwnerLease`, `SleepGuard`, `ActivePeripheral`) rather than manual `acquire()` / `release()` pairs so early `?` returns, NACKs, and cancelled `select!` futures cannot strand ownership.
+4. **Close the `serde::Deserialize` invariant backdoor (`#[serde(from = "Raw...")]` / `try_from`):**
+   - Whenever a struct maintains a representation invariant enforced by its constructor (e.g., sorted/deduplicated slices required for `binary_search`, non-zero tokens, or cleared permissions on untrusted roles), keep its fields private **and** route `Deserialize` through a private raw shadow struct (`#[serde(from = "RawFoo")]` or `#[serde(try_from = "RawFoo")]`). Plain `#[derive(Deserialize)]` on a normalized struct lets JSON/wire inputs bypass `Foo::new()` and silently corrupt `binary_search` or permission invariants.
 
 ---
 

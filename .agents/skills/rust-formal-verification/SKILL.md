@@ -19,9 +19,9 @@ Build **fast (`~1 s` target, `< 30 s` hard limit), non-vacuous, mutation-verifie
 
 Never feed a monolithic composition root (`Coordinator`, async socket `select!` loop, `BTreeMap`/`Vec`/`String`, or coupled `Sender + LossyChannel + Receiver + Crypto + Compression`) into CBMC.
 
-1. **Extract the authoritative transition owner (`#![no_std]`-friendly, fixed-size):**
+1. **Extract the authoritative transition owner (`#![no_std]`-friendly, fixed-size, zero heavy deps):**
    - Give every mutable decision or lifecycle transition a single owner with deterministic inputs (injectable clock, capacities, and trait-abstracted crypto/flash/IO outcomes).
-   - Extract scalar or fixed-array `#![no_std]` kernels (`Copy` structs or borrow-free sans-I/O state machines) from heap/async wrappers. In practice, extracting the pure transition drops Kani verification from `> 60 s` to **`0.1 s–1.5 s`**.
+   - Extract scalar or fixed-array `#![no_std]` kernels (`Copy` structs or borrow-free sans-I/O state machines) from heap/async wrappers. When verifying scoring, accounting, or protocol logic inside a heavy host/simulator crate (`arrow`/`parquet`, `ring`/TLS, `rayon`, HTTP, C FFI), extract a dependency-minimal sibling kernel crate (`*-scoring` / `*-kernel`) rather than running `cargo kani` on the heavy host graph or polluting MCU firmware crates (`> 60 s` / FFI link failures → `0.2 s–5 s`).
 2. **Prove the shipped production function, never a shadow model:**
    - Unify sync/async transition bodies (plan pure actions synchronously, execute async I/O in a thin outer shell) and lift pure helpers out of mutually exclusive `#[cfg(feature = ...)]` blocks so Kani verifies the **exact code executed in production**.
 3. **Never weaken a proof or negative test to pass CI:**
@@ -71,7 +71,7 @@ If a harness exceeds `5–10 s` (or hits the `30 s` budget), check these six cul
 | `res.unwrap()` / `res.unwrap_err()` / `assert_eq!(a, b)` | Pulls `core::fmt::Debug` formatting trees into symbolic execution. | `let Ok(v) = res else { panic!("static msg"); };` and `assert!(a == b);` |
 | `.iter().enumerate()`, `.filter_map()`, `.into_iter().flatten()` | Closure/adapter state machines explode loop unwinding (`> 57 s`). | Explicit `let mut i = 0; while i < len { ...; i += 1; }` (`~1.1 s`). |
 | Multi-word byte-wise `wrapping_mul` checksums (e.g. FNV-1a over 48 words) | Hundreds of chained symbolic 32-bit multipliers stall SAT (`> 90 s`). | Word-wise GF(2) rotate-XOR fold (`acc = acc.rotate_left(5) ^ w`, `< 0.5 s`) or bounded table-free invariant check. |
-| `u32 % symbolic_window` inside hot loops | Synthesizes full symbolic divider circuits per step. | Power-of-2 bitmasks, guarded range subtraction, or `#[kani::solver(kissat)]`. |
+| `u32 % symbolic_window` or `u128` `/` (`__udivti3`) | Synthesizes full symbolic 64/128-bit software divider circuits (`> 120 s`). | Power-of-2 masks, algebraic identities (`ceil(0.95*N) = N - N/20`), 16-bit residue equivalence + `u64::MAX - W` overflow window, and `#[kani::solver(kissat)]`. |
 | Missing `#[kani::unwind(K)]` on bounded loops | Unbounded CBMC unrolling spin. | Add tight `#[kani::unwind(MAX_ITER + 1)]` while keeping unwinding assertions **enabled**. |
 | Verbose CBMC logs flooding terminal / agent context | Default output dumps thousands of property lines. | Always run `cargo kani ... --output-format terse -j10` (measure single-harness budgets at `-j4`). |
 

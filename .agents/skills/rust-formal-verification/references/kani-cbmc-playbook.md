@@ -183,3 +183,10 @@ Write **separate concrete-variant harnesses** (`proof_mux_when_direct_rejects_pi
    - Always keep Kani's unwinding assertions **enabled** (never pass `--no-unwinding-checks`). Set `#[kani::unwind(MAX_ITER + 1)]` (or `MAX_SLOTS + 3` when sorting/scanning fixed slot arrays).
    - Try `#[kani::solver(kissat)]` on bit-heavy harnesses when default `cadical` exceeds `10 s`.
    - Run `cargo kani -p <crate> --harness <filter> --output-format terse -j10` during local iteration; measure per-harness `< 30 s` budgets at `-j4` so 10-way SAT contention doesn't distort timings.
+7. **Eliminating `u128` Division (`__udivti3`) & 64-Bit Multiplier-Divider SAT Stalls (`> 120 s → < 10 s`):**
+   - Widening `u64` ratio/percentile math to `u128` (`((n as u128) * 95).div_ceil(100)`) lowers 128-bit division to a software `__udivti3` loop in LLVM/CBMC (`> 120 s`), and proving unconstrained 64-bit `N - N / 20 == ceil(95 * N / 100)` stalls SAT on 64-bit multiplier-divider equivalence (`> 30 s` even with `kissat`).
+   - **Two-part fix:**
+     1. Use overflow-free 64-bit algebraic identities in production where possible (e.g., `ceil(0.95 * N) = ceil(N - N / 20) = N - N / 20` holds for every `N: u64` with zero intermediate overflow).
+     2. Split the Kani proof into **(a) exhaustive 16-bit residue/censoring equivalence** (`0..=65_535`, covering every mod-20/100 boundary against `95 * N <= 100 * r` under `#[kani::solver(kissat)]` in `< 10 s`) + **(b) top-of-range `u64::MAX - 4096 ..= u64::MAX` overflow/monotonicity check**.
+8. **Host / Simulator `f64` Ratio & Right-Censored Metric Proofs:**
+   - While `#![no_std]` MCU compliance/scheduling paths stay integer-only, host/simulator scoring kernels (extracted into a dependency-minimal `*-scoring` crate free of `arrow`/`parquet`/`ring`/HTTP deps) can prove IEEE-754 `f64` summary math directly in Kani (`< 5 s`): assert `None` on zero denominators (or right-censored tails where unresolved count exceeds the percentile tail), and assert `!val.is_nan() && val.is_finite() && (0.0..=100.0).contains(&val)` whenever `Some(val)` is returned.
