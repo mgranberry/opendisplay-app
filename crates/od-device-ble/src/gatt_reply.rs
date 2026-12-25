@@ -114,6 +114,29 @@ pub(crate) async fn send_smp_response_chunked(
     true
 }
 
+/// Releases active upload / display-rail ownership, clears transfer activity,
+/// and flushes any accumulated [`TransferTimings`] without touching the raw
+/// BLE HCI connection handle.
+pub(crate) async fn teardown_client_resources<
+    const FRAME: usize,
+    S: DisplaySink,
+    P: ConfigPersistence,
+>(
+    client: &mut Client<'_, FRAME>,
+    sink: &mut S,
+    persistence: &mut P,
+    timings: &mut TransferTimings,
+) {
+    if client.disconnect() {
+        sink.abort().await;
+    }
+    persistence.on_ble_transfer_active(false);
+    if timings.has_activity() {
+        persistence.on_transfer_timings(timings);
+        timings.reset();
+    }
+}
+
 /// Central teardown helper guaranteeing no timeout, notify failure, or control
 /// command (`CMD_POWER_OFF`) can leave a switched panel rail energized or drop
 /// transfer telemetry.
@@ -125,14 +148,7 @@ pub(crate) async fn teardown_session<const FRAME: usize, S: DisplaySink, P: Conf
     connection: &GattConnection<'_, '_, DefaultPacketPool>,
     initiate_disconnect: bool,
 ) {
-    if client.disconnect() {
-        sink.abort().await;
-    }
-    persistence.on_ble_transfer_active(false);
-    if timings.has_activity() {
-        persistence.on_transfer_timings(timings);
-        timings.reset();
-    }
+    teardown_client_resources(client, sink, persistence, timings).await;
     if initiate_disconnect {
         connection.raw().disconnect();
     }

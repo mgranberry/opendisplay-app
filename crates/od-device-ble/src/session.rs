@@ -35,7 +35,7 @@ use crate::gatt_reply::seal_and_notify_best_effort;
 use crate::gatt_reply::send_smp_response_chunked;
 use crate::gatt_reply::{
     flush_staged_replies, handle_security_ingress, seal_and_notify, seal_and_notify_or_teardown,
-    stream_config_read, teardown_session,
+    stream_config_read, teardown_client_resources,
 };
 use crate::link_tuning::{set_transfer_activity, LinkMonitor};
 use crate::persistence::{ConfigCommitError, ConfigPersistence};
@@ -191,9 +191,10 @@ fn record_dispatch_timings(
 
 /// Consolidated per-session exit cleanup shared by every `serve_client` exit path.
 ///
-/// Guarantees `sec.on_disconnect()`, `ota_rx.abort_if_active`, and upload/panel
-/// rail + timing teardown always run regardless of which branch exited.
-#[cfg(all(test, feature = "ota-rodie"))]
+/// Guarantees `sec.on_disconnect()`, `ota_rx.abort_if_active`, `smp_rx.abort_if_active`
+/// and `smp_reassembler.reset()` (`ota-smp`), and upload/panel rail + timing teardown
+/// always run regardless of which branch exited.
+#[allow(clippy::too_many_arguments)]
 async fn run_session_cleanup_core<
     const FRAME: usize,
     S: DisplaySink,
@@ -201,23 +202,28 @@ async fn run_session_cleanup_core<
     O: OtaSink,
 >(
     sec: &mut ConnectionSecurity,
-    ota_rx: &mut OtaReceiver,
+    #[cfg_attr(
+        not(any(feature = "ota-rodie", feature = "ota-smp")),
+        allow(unused_variables)
+    )]
     ota_sink: &mut O,
+    #[cfg(feature = "ota-rodie")] ota_rx: &mut OtaReceiver,
+    #[cfg(feature = "ota-smp")] smp_rx: &mut SmpOtaReceiver,
+    #[cfg(feature = "ota-smp")] smp_reassembler: &mut SmpReassembler<SMP_MAX_PACKET_LEN>,
     client: &mut Client<'_, FRAME>,
     sink: &mut S,
     persistence: &mut P,
     timings: &mut TransferTimings,
 ) {
     sec.on_disconnect();
+    #[cfg(feature = "ota-rodie")]
     ota_rx.abort_if_active(ota_sink).await;
-    if client.disconnect() {
-        sink.abort().await;
+    #[cfg(feature = "ota-smp")]
+    {
+        smp_rx.abort_if_active(ota_sink).await;
+        smp_reassembler.reset();
     }
-    persistence.on_ble_transfer_active(false);
-    if timings.has_activity() {
-        persistence.on_transfer_timings(timings);
-        timings.reset();
-    }
+    teardown_client_resources(client, sink, persistence, timings).await;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1288,23 +1294,24 @@ where
             persistence.note_bond_used(&identity).await;
         }
     }
-    sec.on_disconnect();
-    #[cfg(feature = "ota-rodie")]
-    ota_rx.abort_if_active(ota_sink).await;
-    #[cfg(feature = "ota-smp")]
-    {
-        smp_rx.abort_if_active(ota_sink).await;
-        smp_reassembler.reset();
-    }
-    teardown_session(
+    run_session_cleanup_core(
+        &mut sec,
+        ota_sink,
+        #[cfg(feature = "ota-rodie")]
+        ota_rx,
+        #[cfg(feature = "ota-smp")]
+        smp_rx,
+        #[cfg(feature = "ota-smp")]
+        smp_reassembler,
         &mut client,
         sink,
         persistence,
         &mut timings,
-        connection,
-        exit.initiate_disconnect,
     )
     .await;
+    if exit.initiate_disconnect {
+        connection.raw().disconnect();
+    }
     exit.disconnect_state
 }
 
@@ -2181,10 +2188,19 @@ mod tests {
             ..Default::default()
         };
 
+        #[cfg(feature = "ota-smp")]
+        let mut smp_rx = SmpOtaReceiver::new("0.1.0");
+        #[cfg(feature = "ota-smp")]
+        let mut smp_reassembler = SmpReassembler::<SMP_MAX_PACKET_LEN>::new();
+
         block_on(run_session_cleanup_core(
             &mut sec,
-            &mut ota_rx,
             &mut ota_sink,
+            &mut ota_rx,
+            #[cfg(feature = "ota-smp")]
+            &mut smp_rx,
+            #[cfg(feature = "ota-smp")]
+            &mut smp_reassembler,
             &mut client,
             &mut sink,
             &mut persistence,
