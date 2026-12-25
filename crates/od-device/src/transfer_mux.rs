@@ -1621,13 +1621,11 @@ mod kani_proofs {
 
         let inf_active: bool = kani::any();
         let inf_expected: u32 = kani::any();
-        #[cfg(not(any(feature = "bounded-inflate", feature = "zlib-rs")))]
         device.core.mux.inflater.kani_seed(inf_active, inf_expected);
 
         let before_active = device.core.mux.active;
         let before_phase = device.core.mux.receiver.phase();
         let before_received = device.core.mux.receiver.received_bytes();
-        #[cfg(not(any(feature = "bounded-inflate", feature = "zlib-rs")))]
         let before_inflater = device.core.mux.inflater.kani_snapshot();
         let before_owner = device.owner;
         let before_committed = device.core.mux.committed_etag();
@@ -1647,7 +1645,6 @@ mod kani_proofs {
         assert!(device.core.mux.active == before_active);
         assert!(device.core.mux.receiver.phase() == before_phase);
         assert!(device.core.mux.receiver.received_bytes() == before_received);
-        #[cfg(not(any(feature = "bounded-inflate", feature = "zlib-rs")))]
         assert!(device.core.mux.inflater.kani_snapshot() == before_inflater);
         assert!(device.owner == before_owner);
         assert!(ETAG_CELL.load() == initial_etag);
@@ -1670,13 +1667,11 @@ mod kani_proofs {
 
         let inf_active: bool = kani::any();
         let inf_expected: u32 = kani::any();
-        #[cfg(not(any(feature = "bounded-inflate", feature = "zlib-rs")))]
         device.core.mux.inflater.kani_seed(inf_active, inf_expected);
 
         let before_active = device.core.mux.active;
         let before_phase = device.core.mux.receiver.phase();
         let before_received = device.core.mux.receiver.received_bytes();
-        #[cfg(not(any(feature = "bounded-inflate", feature = "zlib-rs")))]
         let before_inflater = device.core.mux.inflater.kani_snapshot();
         let before_owner = device.owner;
         let before_committed = device.core.mux.committed_etag();
@@ -1695,7 +1690,6 @@ mod kani_proofs {
         assert!(device.core.mux.active == before_active);
         assert!(device.core.mux.receiver.phase() == before_phase);
         assert!(device.core.mux.receiver.received_bytes() == before_received);
-        #[cfg(not(any(feature = "bounded-inflate", feature = "zlib-rs")))]
         assert!(device.core.mux.inflater.kani_snapshot() == before_inflater);
         assert!(device.owner == before_owner);
         assert!(ETAG_CELL.load() == initial_etag);
@@ -1718,13 +1712,11 @@ mod kani_proofs {
 
         let inf_active: bool = kani::any();
         let inf_expected: u32 = kani::any();
-        #[cfg(not(any(feature = "bounded-inflate", feature = "zlib-rs")))]
         device.core.mux.inflater.kani_seed(inf_active, inf_expected);
 
         let before_active = device.core.mux.active;
         let before_phase = device.core.mux.receiver.phase();
         let before_received = device.core.mux.receiver.received_bytes();
-        #[cfg(not(any(feature = "bounded-inflate", feature = "zlib-rs")))]
         let before_inflater = device.core.mux.inflater.kani_snapshot();
         let before_owner = device.owner;
         let before_committed = device.core.mux.committed_etag();
@@ -1742,7 +1734,6 @@ mod kani_proofs {
         assert!(device.core.mux.active == before_active);
         assert!(device.core.mux.receiver.phase() == before_phase);
         assert!(device.core.mux.receiver.received_bytes() == before_received);
-        #[cfg(not(any(feature = "bounded-inflate", feature = "zlib-rs")))]
         assert!(device.core.mux.inflater.kani_snapshot() == before_inflater);
         assert!(device.owner == before_owner);
         assert!(ETAG_CELL.load() == initial_etag);
@@ -1765,13 +1756,11 @@ mod kani_proofs {
 
         let inf_active: bool = kani::any();
         let inf_expected: u32 = kani::any();
-        #[cfg(not(any(feature = "bounded-inflate", feature = "zlib-rs")))]
         device.core.mux.inflater.kani_seed(inf_active, inf_expected);
 
         let before_active = device.core.mux.active;
         let before_phase = device.core.mux.receiver.phase();
         let before_received = device.core.mux.receiver.received_bytes();
-        #[cfg(not(any(feature = "bounded-inflate", feature = "zlib-rs")))]
         let before_inflater = device.core.mux.inflater.kani_snapshot();
         let before_owner = device.owner;
         let before_committed = device.core.mux.committed_etag();
@@ -1789,7 +1778,6 @@ mod kani_proofs {
         assert!(device.core.mux.active == before_active);
         assert!(device.core.mux.receiver.phase() == before_phase);
         assert!(device.core.mux.receiver.received_bytes() == before_received);
-        #[cfg(not(any(feature = "bounded-inflate", feature = "zlib-rs")))]
         assert!(device.core.mux.inflater.kani_snapshot() == before_inflater);
         assert!(device.owner == before_owner);
         assert!(ETAG_CELL.load() == initial_etag);
@@ -1812,13 +1800,11 @@ mod kani_proofs {
 
         let inf_active: bool = kani::any();
         let inf_expected: u32 = kani::any();
-        #[cfg(not(any(feature = "bounded-inflate", feature = "zlib-rs")))]
         device.core.mux.inflater.kani_seed(inf_active, inf_expected);
 
         let before_active = device.core.mux.active;
         let before_phase = device.core.mux.receiver.phase();
         let before_received = device.core.mux.receiver.received_bytes();
-        #[cfg(not(any(feature = "bounded-inflate", feature = "zlib-rs")))]
         let before_inflater = device.core.mux.inflater.kani_snapshot();
         let before_owner = device.owner;
         let before_committed = device.core.mux.committed_etag();
@@ -1839,7 +1825,6 @@ mod kani_proofs {
         assert!(device.core.mux.active == before_active);
         assert!(device.core.mux.receiver.phase() == before_phase);
         assert!(device.core.mux.receiver.received_bytes() == before_received);
-        #[cfg(not(any(feature = "bounded-inflate", feature = "zlib-rs")))]
         assert!(device.core.mux.inflater.kani_snapshot() == before_inflater);
         assert!(device.owner == before_owner);
         assert!(ETAG_CELL.load() == initial_etag);
@@ -1862,14 +1847,12 @@ mod kani_proofs {
 
         let inf_active: bool = kani::any();
         let inf_expected: u32 = kani::any();
-        #[cfg(not(any(feature = "bounded-inflate", feature = "zlib-rs")))]
         device.core.mux.inflater.kani_seed(inf_active, inf_expected);
 
         let before_active = device.core.mux.active;
         let before_phase = device.core.mux.pipe_receiver.phase();
         let before_written = device.core.mux.pipe_receiver.written_bytes();
         let before_expected_seq = device.core.mux.pipe_receiver.expected_seq();
-        #[cfg(not(any(feature = "bounded-inflate", feature = "zlib-rs")))]
         let before_inflater = device.core.mux.inflater.kani_snapshot();
         let before_owner = device.owner;
         let before_committed = device.core.mux.committed_etag();
@@ -1890,7 +1873,6 @@ mod kani_proofs {
         assert!(device.core.mux.pipe_receiver.phase() == before_phase);
         assert!(device.core.mux.pipe_receiver.written_bytes() == before_written);
         assert!(device.core.mux.pipe_receiver.expected_seq() == before_expected_seq);
-        #[cfg(not(any(feature = "bounded-inflate", feature = "zlib-rs")))]
         assert!(device.core.mux.inflater.kani_snapshot() == before_inflater);
         assert!(device.owner == before_owner);
         assert!(ETAG_CELL.load() == initial_etag);
@@ -1913,14 +1895,12 @@ mod kani_proofs {
 
         let inf_active: bool = kani::any();
         let inf_expected: u32 = kani::any();
-        #[cfg(not(any(feature = "bounded-inflate", feature = "zlib-rs")))]
         device.core.mux.inflater.kani_seed(inf_active, inf_expected);
 
         let before_active = device.core.mux.active;
         let before_phase = device.core.mux.pipe_receiver.phase();
         let before_written = device.core.mux.pipe_receiver.written_bytes();
         let before_expected_seq = device.core.mux.pipe_receiver.expected_seq();
-        #[cfg(not(any(feature = "bounded-inflate", feature = "zlib-rs")))]
         let before_inflater = device.core.mux.inflater.kani_snapshot();
         let before_owner = device.owner;
         let before_committed = device.core.mux.committed_etag();
@@ -1940,7 +1920,6 @@ mod kani_proofs {
         assert!(device.core.mux.pipe_receiver.phase() == before_phase);
         assert!(device.core.mux.pipe_receiver.written_bytes() == before_written);
         assert!(device.core.mux.pipe_receiver.expected_seq() == before_expected_seq);
-        #[cfg(not(any(feature = "bounded-inflate", feature = "zlib-rs")))]
         assert!(device.core.mux.inflater.kani_snapshot() == before_inflater);
         assert!(device.owner == before_owner);
         assert!(ETAG_CELL.load() == initial_etag);
@@ -1963,14 +1942,12 @@ mod kani_proofs {
 
         let inf_active: bool = kani::any();
         let inf_expected: u32 = kani::any();
-        #[cfg(not(any(feature = "bounded-inflate", feature = "zlib-rs")))]
         device.core.mux.inflater.kani_seed(inf_active, inf_expected);
 
         let before_active = device.core.mux.active;
         let before_phase = device.core.mux.pipe_receiver.phase();
         let before_written = device.core.mux.pipe_receiver.written_bytes();
         let before_expected_seq = device.core.mux.pipe_receiver.expected_seq();
-        #[cfg(not(any(feature = "bounded-inflate", feature = "zlib-rs")))]
         let before_inflater = device.core.mux.inflater.kani_snapshot();
         let before_owner = device.owner;
         let before_committed = device.core.mux.committed_etag();
@@ -1989,7 +1966,6 @@ mod kani_proofs {
         assert!(device.core.mux.pipe_receiver.phase() == before_phase);
         assert!(device.core.mux.pipe_receiver.written_bytes() == before_written);
         assert!(device.core.mux.pipe_receiver.expected_seq() == before_expected_seq);
-        #[cfg(not(any(feature = "bounded-inflate", feature = "zlib-rs")))]
         assert!(device.core.mux.inflater.kani_snapshot() == before_inflater);
         assert!(device.owner == before_owner);
         assert!(ETAG_CELL.load() == initial_etag);
@@ -2012,14 +1988,12 @@ mod kani_proofs {
 
         let inf_active: bool = kani::any();
         let inf_expected: u32 = kani::any();
-        #[cfg(not(any(feature = "bounded-inflate", feature = "zlib-rs")))]
         device.core.mux.inflater.kani_seed(inf_active, inf_expected);
 
         let before_active = device.core.mux.active;
         let before_phase = device.core.mux.pipe_receiver.phase();
         let before_written = device.core.mux.pipe_receiver.written_bytes();
         let before_expected_seq = device.core.mux.pipe_receiver.expected_seq();
-        #[cfg(not(any(feature = "bounded-inflate", feature = "zlib-rs")))]
         let before_inflater = device.core.mux.inflater.kani_snapshot();
         let before_owner = device.owner;
         let before_committed = device.core.mux.committed_etag();
@@ -2038,7 +2012,6 @@ mod kani_proofs {
         assert!(device.core.mux.pipe_receiver.phase() == before_phase);
         assert!(device.core.mux.pipe_receiver.written_bytes() == before_written);
         assert!(device.core.mux.pipe_receiver.expected_seq() == before_expected_seq);
-        #[cfg(not(any(feature = "bounded-inflate", feature = "zlib-rs")))]
         assert!(device.core.mux.inflater.kani_snapshot() == before_inflater);
         assert!(device.owner == before_owner);
         assert!(ETAG_CELL.load() == initial_etag);
@@ -2061,14 +2034,12 @@ mod kani_proofs {
 
         let inf_active: bool = kani::any();
         let inf_expected: u32 = kani::any();
-        #[cfg(not(any(feature = "bounded-inflate", feature = "zlib-rs")))]
         device.core.mux.inflater.kani_seed(inf_active, inf_expected);
 
         let before_active = device.core.mux.active;
         let before_phase = device.core.mux.pipe_receiver.phase();
         let before_written = device.core.mux.pipe_receiver.written_bytes();
         let before_expected_seq = device.core.mux.pipe_receiver.expected_seq();
-        #[cfg(not(any(feature = "bounded-inflate", feature = "zlib-rs")))]
         let before_inflater = device.core.mux.inflater.kani_snapshot();
         let before_owner = device.owner;
         let before_committed = device.core.mux.committed_etag();
@@ -2094,7 +2065,6 @@ mod kani_proofs {
         assert!(device.core.mux.pipe_receiver.phase() == before_phase);
         assert!(device.core.mux.pipe_receiver.written_bytes() == before_written);
         assert!(device.core.mux.pipe_receiver.expected_seq() == before_expected_seq);
-        #[cfg(not(any(feature = "bounded-inflate", feature = "zlib-rs")))]
         assert!(device.core.mux.inflater.kani_snapshot() == before_inflater);
         assert!(device.owner == before_owner);
         assert!(ETAG_CELL.load() == initial_etag);
@@ -2115,7 +2085,6 @@ mod kani_proofs {
         let initial_etag = if has_etag { Some(etag_val) } else { None };
         let (mut device, owner, other) = setup_active_direct(&ETAG_CELL, initial_etag);
 
-        #[cfg(not(any(feature = "bounded-inflate", feature = "zlib-rs")))]
         device.core.mux.inflater.kani_seed(true, 16);
 
         // Non-owner cannot abort or expire the owner's active transfer.
@@ -2136,7 +2105,6 @@ mod kani_proofs {
         assert!(device.owner.is_none());
         assert!(device.core.mux.active == ActiveProtocol::Idle);
         assert!(device.core.mux.receiver.phase() == DirectReceivePhase::Idle);
-        #[cfg(not(any(feature = "bounded-inflate", feature = "zlib-rs")))]
         {
             let snap = device.core.mux.inflater.kani_snapshot();
             assert!(!snap.active);
@@ -2167,7 +2135,6 @@ mod kani_proofs {
         let initial_etag = if has_etag { Some(etag_val) } else { None };
         let (mut device, owner, other) = setup_active_pipe(&ETAG_CELL, initial_etag);
 
-        #[cfg(not(any(feature = "bounded-inflate", feature = "zlib-rs")))]
         device.core.mux.inflater.kani_seed(true, 16);
 
         // Non-owner cannot abort or expire the owner's active transfer.
@@ -2188,7 +2155,6 @@ mod kani_proofs {
         assert!(device.owner.is_none());
         assert!(device.core.mux.active == ActiveProtocol::Idle);
         assert!(device.core.mux.pipe_receiver.phase() == PipeReceivePhase::Idle);
-        #[cfg(not(any(feature = "bounded-inflate", feature = "zlib-rs")))]
         {
             let snap = device.core.mux.inflater.kani_snapshot();
             assert!(!snap.active);

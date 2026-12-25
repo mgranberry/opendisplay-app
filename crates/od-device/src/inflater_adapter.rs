@@ -10,13 +10,13 @@
 
 use od_proto::direct_receiver::{DirectInflater, InflateChunkResult, InflateError};
 
-#[cfg(all(feature = "bounded-inflate", not(feature = "zlib-rs")))]
+#[cfg(all(feature = "bounded-inflate", not(feature = "zlib-rs"), not(kani)))]
 use od_proto::inflate::BoundedZlibInflater;
 
 #[cfg(all(not(any(feature = "bounded-inflate", feature = "zlib-rs")), not(kani)))]
 use od_proto::direct_receiver::NoInflater;
 
-#[cfg(feature = "zlib-rs")]
+#[cfg(all(feature = "zlib-rs", not(kani)))]
 #[derive(Default)]
 struct ZlibRsInflater {
     state: Option<alloc::boxed::Box<zlib_rs::Inflate>>,
@@ -25,14 +25,14 @@ struct ZlibRsInflater {
     stream_end: bool,
 }
 
-#[cfg(feature = "zlib-rs")]
+#[cfg(all(feature = "zlib-rs", not(kani)))]
 impl ZlibRsInflater {
     const fn is_active(&self) -> bool {
         self.expected > 0
     }
 }
 
-#[cfg(feature = "zlib-rs")]
+#[cfg(all(feature = "zlib-rs", not(kani)))]
 impl DirectInflater for ZlibRsInflater {
     fn begin(&mut self, expected_uncompressed: u32) -> Result<(), InflateError> {
         self.state = Some(alloc::boxed::Box::new(zlib_rs::Inflate::new(true, 15)));
@@ -252,10 +252,10 @@ impl DirectInflater for ZlibRsInflater {
     }
 }
 
-/// Lightweight stateful probe used only under `cfg(kani)` when compression
-/// features are disabled so CBMC observes `begin()`/`reset()` mutations on
-/// `TransferMux`'s inflater without pulling an LZ77 window into symex.
-#[cfg(all(kani, not(any(feature = "bounded-inflate", feature = "zlib-rs"))))]
+/// Lightweight stateful probe used under `cfg(kani)` so CBMC always observes
+/// `begin()`/`reset()` mutations on `TransferMux`'s inflater across all Cargo
+/// feature sets without pulling an LZ77 window into symbolic execution.
+#[cfg(kani)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct KaniInflaterProbe {
     pub(crate) active: bool,
@@ -263,7 +263,7 @@ pub(crate) struct KaniInflaterProbe {
     pub(crate) reset_count: u8,
 }
 
-#[cfg(all(kani, not(any(feature = "bounded-inflate", feature = "zlib-rs"))))]
+#[cfg(kani)]
 impl DirectInflater for KaniInflaterProbe {
     fn begin(&mut self, expected_uncompressed: u32) -> Result<(), InflateError> {
         self.active = true;
@@ -295,36 +295,36 @@ impl DirectInflater for KaniInflaterProbe {
 
 /// Unified zero-cost inflater wrapper owned by [`crate::transfer_mux::TransferMux`].
 pub(crate) struct DeviceInflater {
-    #[cfg(feature = "zlib-rs")]
+    #[cfg(all(feature = "zlib-rs", not(kani)))]
     inner: ZlibRsInflater,
-    #[cfg(all(feature = "bounded-inflate", not(feature = "zlib-rs")))]
+    #[cfg(all(feature = "bounded-inflate", not(feature = "zlib-rs"), not(kani)))]
     inner: BoundedZlibInflater,
     #[cfg(all(not(any(feature = "bounded-inflate", feature = "zlib-rs")), not(kani)))]
     inner: NoInflater,
-    #[cfg(all(kani, not(any(feature = "bounded-inflate", feature = "zlib-rs"))))]
+    #[cfg(kani)]
     inner: KaniInflaterProbe,
 }
 
 impl DeviceInflater {
     pub(crate) fn new() -> Self {
         Self {
-            #[cfg(feature = "zlib-rs")]
+            #[cfg(all(feature = "zlib-rs", not(kani)))]
             inner: ZlibRsInflater::default(),
-            #[cfg(all(feature = "bounded-inflate", not(feature = "zlib-rs")))]
+            #[cfg(all(feature = "bounded-inflate", not(feature = "zlib-rs"), not(kani)))]
             inner: BoundedZlibInflater::new(),
             #[cfg(all(not(any(feature = "bounded-inflate", feature = "zlib-rs")), not(kani)))]
             inner: NoInflater,
-            #[cfg(all(kani, not(any(feature = "bounded-inflate", feature = "zlib-rs"))))]
+            #[cfg(kani)]
             inner: KaniInflaterProbe::default(),
         }
     }
 
     pub(crate) fn is_active(&self) -> bool {
-        #[cfg(feature = "zlib-rs")]
+        #[cfg(all(feature = "zlib-rs", not(kani)))]
         {
             self.inner.is_active()
         }
-        #[cfg(all(feature = "bounded-inflate", not(feature = "zlib-rs")))]
+        #[cfg(all(feature = "bounded-inflate", not(feature = "zlib-rs"), not(kani)))]
         {
             self.inner.is_active()
         }
@@ -332,13 +332,13 @@ impl DeviceInflater {
         {
             false
         }
-        #[cfg(all(kani, not(any(feature = "bounded-inflate", feature = "zlib-rs"))))]
+        #[cfg(kani)]
         {
             self.inner.active
         }
     }
 
-    #[cfg(all(kani, not(any(feature = "bounded-inflate", feature = "zlib-rs"))))]
+    #[cfg(kani)]
     pub(crate) fn kani_seed(&mut self, active: bool, expected: u32) {
         self.inner = KaniInflaterProbe {
             active,
@@ -347,7 +347,7 @@ impl DeviceInflater {
         };
     }
 
-    #[cfg(all(kani, not(any(feature = "bounded-inflate", feature = "zlib-rs"))))]
+    #[cfg(kani)]
     pub(crate) fn kani_snapshot(&self) -> KaniInflaterProbe {
         self.inner
     }
@@ -399,6 +399,14 @@ impl od_proto::compress::RawDeflateDecoder for DeviceInflater {
         input: &[u8],
         out: &mut [u8],
     ) -> Result<od_proto::compress::RawDeflateProgress, Self::Error> {
-        self.inner.decode_raw(input, out)
+        #[cfg(not(kani))]
+        {
+            self.inner.decode_raw(input, out)
+        }
+        #[cfg(kani)]
+        {
+            let _ = (input, out);
+            Err(InflateError::CorruptStream)
+        }
     }
 }

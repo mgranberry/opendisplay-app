@@ -567,19 +567,40 @@ mod kani_proofs {
         assert!(RtcMarginRetention::empty().decode(policy).is_none());
 
         let mut est = Estimator::new(policy);
-        let bin_idx: usize = kani::any::<usize>() % LAST;
-        let bin_cnt: u8 = kani::any::<u8>() % 4;
+        let bin_idx: usize = kani::any();
+        kani::assume(bin_idx < LAST);
+        let bin_cnt: u8 = kani::any();
+        kani::assume(bin_cnt < 4);
         let mut inc = 0u8;
         while inc < bin_cnt {
             est.current.bin_inc(bin_idx);
             inc += 1;
         }
         est.current.count = u16::from(bin_cnt);
-        est.current.sum = kani::any();
-        est.current.squares = kani::any();
-        est.fast.ppm = kani::any::<u32>() % (STOCK + 1);
-        est.fast.next = kani::any::<usize>() % 8;
-        est.margin = kani::any::<u32>() % (STOCK + 1);
+        const MAX_MAG: u64 = (LAST as u64) * (WIDTH as u64);
+        const MAX_SQ: u64 = MAX_MAG * MAX_MAG;
+        let (max_sum, max_squares) = match bin_cnt {
+            0 => (0u64, 0u64),
+            1 => (MAX_MAG, MAX_SQ),
+            2 => (2 * MAX_MAG, 2 * MAX_SQ),
+            _ => (3 * MAX_MAG, 3 * MAX_SQ),
+        };
+        let sum: i32 = kani::any();
+        let squares: u64 = kani::any();
+        kani::assume(u64::from(sum.unsigned_abs()) <= max_sum);
+        kani::assume(squares <= max_squares);
+        est.current.sum = sum;
+        est.current.squares = squares;
+
+        let fast_ppm: u32 = kani::any();
+        kani::assume(fast_ppm <= STOCK);
+        est.fast.ppm = fast_ppm;
+        let fast_next: usize = kani::any();
+        kani::assume(fast_next < 8);
+        est.fast.next = fast_next;
+        let margin: u32 = kani::any();
+        kani::assume(margin <= STOCK);
+        est.margin = margin;
         est.quiet = kani::any();
         est.previous_period = 123_456;
         est.previous_ms = 999_999;
@@ -611,20 +632,98 @@ mod kani_proofs {
         };
         assert!(Estimator::from_retention(ret, other_policy).is_none());
         kani::cover!(true, "mismatched_policy_rejected");
+    }
 
-        // Any single-bit flip in any of the 49 words must be rejected.
+    #[kani::proof]
+    fn proof_rtc_margin_retention_single_bit_corruption_rejected() {
+        let policy = Policy {
+            coverage: if kani::any() {
+                Coverage::P99
+            } else {
+                Coverage::P999
+            },
+            confidence: if kani::any() {
+                Confidence::C95
+            } else {
+                Confidence::C99
+            },
+        };
+        let mut est = Estimator::new(policy);
+        let bin_cnt: u8 = kani::any();
+        kani::assume(bin_cnt < 4);
+        let mut inc = 0u8;
+        while inc < bin_cnt {
+            est.current.bin_inc(0);
+            inc += 1;
+        }
+        est.current.count = u16::from(bin_cnt);
+        let fast_ppm: u32 = kani::any();
+        kani::assume(fast_ppm <= STOCK);
+        est.fast.ppm = fast_ppm;
+        let margin: u32 = kani::any();
+        kani::assume(margin <= STOCK);
+        est.margin = margin;
+        est.quiet = kani::any();
+
+        let ret = est.to_retention();
+        // Any single-bit flip in any of the 21 words must be rejected.
         let mut words = ret.to_words();
-        let word_idx: usize = kani::any::<usize>() % RTC_MARGIN_RETENTION_WORDS;
-        let bit: u32 = kani::any::<u32>() % 32;
+        let word_idx: usize = kani::any();
+        kani::assume(word_idx < RTC_MARGIN_RETENTION_WORDS);
+        let bit: u32 = kani::any();
+        kani::assume(bit < 32);
         words[word_idx] ^= 1u32 << bit;
         assert!(RtcMarginRetention::from_words(words)
             .decode(policy)
             .is_none());
         kani::cover!(word_idx == 0, "flip_header_rejected");
         kani::cover!(
+            word_idx > 0 && word_idx + 1 < RTC_MARGIN_RETENTION_WORDS,
+            "flip_payload_rejected"
+        );
+        kani::cover!(
             word_idx == RTC_MARGIN_RETENTION_WORDS - 1,
             "flip_checksum_rejected"
         );
+    }
+
+    #[kani::proof]
+    #[kani::solver(kissat)]
+    fn proof_rtc_margin_retention_rejects_out_of_bounds_epoch_stats() {
+        let policy = Policy {
+            coverage: if kani::any() {
+                Coverage::P99
+            } else {
+                Coverage::P999
+            },
+            confidence: if kani::any() {
+                Confidence::C95
+            } else {
+                Confidence::C99
+            },
+        };
+        let mut est = Estimator::new(policy);
+        let bin_cnt: u8 = kani::any();
+        kani::assume(bin_cnt < 4);
+        let mut inc = 0u8;
+        while inc < bin_cnt {
+            est.current.bin_inc(0);
+            inc += 1;
+        }
+        est.current.count = u16::from(bin_cnt);
+        est.current.sum = kani::any();
+        est.current.squares = kani::any();
+
+        let max_mag = (LAST as u64) * u64::from(WIDTH);
+        let count_u64 = u64::from(est.current.count);
+        let bad_sum = u64::from(est.current.sum.unsigned_abs()) > count_u64 * max_mag;
+        let bad_squares = est.current.squares > count_u64 * (max_mag * max_mag);
+        kani::assume(bad_sum || bad_squares);
+
+        let ret = est.to_retention();
+        assert!(Estimator::from_retention(ret, policy).is_none());
+        kani::cover!(bad_sum, "out_of_bounds_sum_rejected");
+        kani::cover!(bad_squares, "out_of_bounds_squares_rejected");
     }
 }
 

@@ -29,6 +29,32 @@
 //! let raw_plain = [0x00u8, 0x70];
 //! send_protected(&raw_plain);
 //! ```
+//!
+//! Compiling twin (minting [`SealedReply`] via [`ConnectionSecurity::seal_reply`]):
+//!
+//! ```
+//! use od_device::control::{BoardCrypto, NoopBoardCrypto};
+//! use od_device::security::{
+//!     ConnectionSecurity, DeviceSecurityConfig, ReplyProtection, SealedReply,
+//! };
+//!
+//! fn send_protected(reply: SealedReply<'_>) -> &[u8] {
+//!     reply.as_bytes()
+//! }
+//!
+//! let mut sec = ConnectionSecurity::new(DeviceSecurityConfig::default());
+//! let mut out = [0u8; 16];
+//! let sealed = sec
+//!     .seal_reply(
+//!         NoopBoardCrypto.aes_engine(),
+//!         ReplyProtection::Plain,
+//!         &[0x00, 0x70],
+//!         0,
+//!         &mut out,
+//!     )
+//!     .expect("plain seal fits");
+//! assert_eq!(send_protected(sealed), &[0x00, 0x70]);
+//! ```
 
 use od_proto::budget::ProtectionOverhead;
 use od_proto::generated::wire_constants as wire;
