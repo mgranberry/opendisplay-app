@@ -1,5 +1,5 @@
-//! OpenThread persistent settings (`SrpEcdsaKey`, `KeySlaacIidSecretKey`) RAM
-//! backing buffers and background persistence loop.
+//! OpenThread persistent settings (`NetworkInfo`, `ParentInfo`, `SrpEcdsaKey`,
+//! `KeySlaacIidSecretKey`) RAM backing buffers and background persistence loop.
 
 use core::future::poll_fn;
 
@@ -13,7 +13,10 @@ pub(super) const RAM_SETTINGS_LEN: usize = 512;
 const SETTINGS_RETRY_SECS: u64 = 5;
 
 pub(super) fn should_persist_ot_key(key: u16) -> bool {
-    key == SettingsKey::SrpEcdsaKey as u16 || key == SettingsKey::KeySlaacIidSecretKey as u16
+    key == SettingsKey::NetworkInfo as u16
+        || key == SettingsKey::ParentInfo as u16
+        || key == SettingsKey::SrpEcdsaKey as u16
+        || key == SettingsKey::KeySlaacIidSecretKey as u16
 }
 
 fn load_persisted_entries<T: FnMut(RamSettingsChange) -> bool>(

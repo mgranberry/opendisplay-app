@@ -48,6 +48,23 @@ impl RadioCadence {
         self.state
     }
 
+    /// Returns the millisecond deadline at which [`RadioCadenceState::Grace`]
+    /// relaxes to [`RadioCadenceState::Idle`], if currently in grace.
+    pub const fn grace_deadline_ms(&self) -> Option<u64> {
+        match self.state {
+            RadioCadenceState::Grace { until_ms } => Some(until_ms),
+            RadioCadenceState::Idle | RadioCadenceState::Active => None,
+        }
+    }
+
+    /// Evaluates whether the radio should remain in high-energy mode at
+    /// `now_ms`, automatically relaxing expired [`RadioCadenceState::Grace`]
+    /// to [`RadioCadenceState::Idle`].
+    pub fn is_high_energy(&mut self, now_ms: u64) -> bool {
+        let _ = self.poll_interval_ms(now_ms);
+        !matches!(self.state, RadioCadenceState::Idle)
+    }
+
     /// Evaluates the desired poll period at `now_ms`, automatically relaxing
     /// from [`RadioCadenceState::Grace`] to [`RadioCadenceState::Idle`] once
     /// `now_ms >= until_ms`.
@@ -138,18 +155,32 @@ mod kani_proofs {
             grace_ms: grace,
         });
         assert!(cadence.poll_interval_ms(now_ms) == idle);
+        assert!(!cadence.is_high_energy(now_ms));
+        assert!(cadence.grace_deadline_ms().is_none());
 
         // Active upload pins fast poll regardless of elapsed time.
         assert!(cadence.on_activity(now_ms, true) == active);
         assert!(cadence.poll_interval_ms(now_ms.saturating_add(u64::from(grace))) == active);
+        assert!(cadence.is_high_energy(now_ms.saturating_add(u64::from(grace))));
+        assert!(cadence.grace_deadline_ms().is_none());
+
+        // Pre-refresh relaxation drops immediately to Idle without waiting for grace.
+        assert!(cadence.on_refresh_start() == idle);
+        assert!(cadence.state() == RadioCadenceState::Idle);
+        assert!(!cadence.is_high_energy(now_ms));
+        kani::cover!(cadence.state() == RadioCadenceState::Idle);
 
         // Transfer completion enters grace, stays fast before deadline, relaxes at deadline.
         assert!(cadence.on_transfer_done(now_ms) == active);
+        assert!(cadence.grace_deadline_ms() == Some(now_ms + u64::from(grace)));
         let before = now_ms + u64::from(grace) - 1;
         assert!(cadence.poll_interval_ms(before) == active);
+        assert!(cadence.is_high_energy(before));
         let at_deadline = now_ms + u64::from(grace);
         assert!(cadence.poll_interval_ms(at_deadline) == idle);
         assert!(cadence.state() == RadioCadenceState::Idle);
-        kani::cover!(true);
+        assert!(!cadence.is_high_energy(at_deadline));
+        assert!(cadence.grace_deadline_ms().is_none());
+        kani::cover!(cadence.grace_deadline_ms().is_none());
     }
 }

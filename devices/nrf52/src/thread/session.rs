@@ -11,7 +11,7 @@ use od_device::ota::OtaSink;
 use od_device::{DisplaySink, SharedDevice};
 use od_device_net::cadence::{RadioCadence, RadioCadenceConfig, RadioEnergyController};
 use od_device_net::discovery::OPENDISPLAY_TCP_PORT;
-use od_device_net::session::serve_tcp_connection_with_energy;
+use od_device_net::session::{serve_tcp_connection_with_energy, DEFAULT_TCP_IDLE_TIMEOUT_MS};
 use od_proto::generated::wire_constants as wire;
 use openthread::OpenThread;
 use static_cell::StaticCell;
@@ -160,6 +160,7 @@ pub(super) async fn run_session_loop<
     loop {
         let mut tcp_sock = TcpSocket::new(stack, &mut bufs.tcp_rx, &mut bufs.tcp_tx);
         tcp_sock.set_timeout(Some(Duration::from_secs(30)));
+        tcp_sock.set_keep_alive(Some(Duration::from_secs(10)));
 
         // Poll TCP accept once before publishing trial readiness so immediate
         // embassy-net listen errors (`InvalidState` / `InvalidPort`) fail closed
@@ -207,10 +208,12 @@ pub(super) async fn run_session_loop<
                     ota_sink,
                     &mut cadence,
                     &mut radio_energy,
+                    Some(DEFAULT_TCP_IDLE_TIMEOUT_MS),
                     &mut bufs.rx_buf,
                     &mut bufs.chunk_buf,
                     &mut bufs.config_scratch,
                     || Instant::now().as_millis(),
+                    async |deadline_ms| Timer::at(Instant::from_millis(deadline_ms)).await,
                 )
                 .await;
                 if res.is_err() {

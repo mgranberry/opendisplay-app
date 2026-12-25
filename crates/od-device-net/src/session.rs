@@ -26,7 +26,7 @@ pub const DEFAULT_TCP_PIPE_LIMITS: PipeLimits = PipeLimits {
 };
 
 use crate::cadence::{RadioCadence, RadioEnergyController};
-use crate::framing::{read_frame, write_frame, StreamFrameError};
+use crate::framing::{read_frame_after_first_byte, write_frame, StreamFrameError};
 
 #[derive(Debug)]
 pub enum TcpSessionError<IoErr, SinkErr> {
@@ -510,6 +510,36 @@ where
     Ok(FrameOutcome::Continue)
 }
 
+/// Default idle frame-boundary timeout (`15 s`) for TCP sessions when no
+/// upload/OTA/config write is in progress. Closes half-open peer connections
+/// cleanly so single-socket Thread/Wi-Fi servers cannot wedge or strand the
+/// radio in high-energy mode.
+pub const DEFAULT_TCP_IDLE_TIMEOUT_MS: u64 = 15_000;
+
+enum Select2<A, B> {
+    First(A),
+    Second(B),
+}
+
+async fn select2<A, B>(a: A, b: B) -> Select2<A::Output, B::Output>
+where
+    A: core::future::Future,
+    B: core::future::Future,
+{
+    let mut a = core::pin::pin!(a);
+    let mut b = core::pin::pin!(b);
+    core::future::poll_fn(|cx| {
+        if let core::task::Poll::Ready(v) = a.as_mut().poll(cx) {
+            return core::task::Poll::Ready(Select2::First(v));
+        }
+        if let core::task::Poll::Ready(v) = b.as_mut().poll(cx) {
+            return core::task::Poll::Ready(Select2::Second(v));
+        }
+        core::task::Poll::Pending
+    })
+    .await
+}
+
 /// Runs one OpenDisplay-over-TCP connection (`TCPlp` on Thread or `embassy-net`
 /// on Wi-Fi) to clean EOF or error using caller-supplied fixed scratch buffers.
 #[allow(clippy::too_many_arguments)]
@@ -541,19 +571,35 @@ where
         ota_sink,
         cadence,
         &mut noop_energy,
+        None,
         rx_buf,
         chunk_buf,
         config_scratch,
         now_ms,
+        async |_deadline_ms| core::future::pending::<()>().await,
     )
     .await
 }
 
 /// Runs one OpenDisplay-over-TCP connection with an explicit
-/// [`RadioEnergyController`] wakelock owner so the transport can drop out of
-/// high-energy RX mode before blocking display refreshes and on disconnect.
+/// [`RadioEnergyController`] wakelock owner, optional idle timeout
+/// (`idle_timeout_ms`, e.g. [`DEFAULT_TCP_IDLE_TIMEOUT_MS`]), and deadline
+/// sleeper so the transport can:
+/// - drop out of high-energy RX mode before blocking display refreshes,
+/// - relax out of high-energy RX mode once `RadioCadence`'s grace period expires
+///   while still connected (without losing frame alignment), and
+/// - close half-open idle connections cleanly when no transfer is active.
 #[allow(clippy::too_many_arguments)]
-pub async fn serve_tcp_connection_with_energy<const CAPACITY: usize, S, D, C, O, E, ClockFn>(
+pub async fn serve_tcp_connection_with_energy<
+    const CAPACITY: usize,
+    S,
+    D,
+    C,
+    O,
+    E,
+    ClockFn,
+    SleepFn,
+>(
     stream: &mut S,
     device: &mut SharedDevice<CAPACITY>,
     sink: &mut D,
@@ -561,10 +607,12 @@ pub async fn serve_tcp_connection_with_energy<const CAPACITY: usize, S, D, C, O,
     ota_sink: &mut O,
     cadence: &mut RadioCadence,
     energy: &mut E,
+    idle_timeout_ms: Option<u64>,
     rx_buf: &mut [u8],
     chunk_buf: &mut [u8],
     config_scratch: &mut [u8],
     mut now_ms: ClockFn,
+    mut sleep_until_ms: SleepFn,
 ) -> Result<(), TcpSessionError<S::Error, D::Error>>
 where
     S: Read + Write,
@@ -573,6 +621,7 @@ where
     O: OtaSink,
     E: RadioEnergyController,
     ClockFn: FnMut() -> u64,
+    SleepFn: core::ops::AsyncFnMut(u64),
 {
     let generation = device.connect().map_err(TcpSessionError::Device)?;
     let mut config_writer = ConfigWriteReassembler::new();
@@ -581,19 +630,64 @@ where
     let mut tracker = NetTransferTracker::new(TransferTransport::Tcp);
     let mut pending_reboot = false;
 
+    let mut last_activity_ms = now_ms();
+    cadence.on_activity(last_activity_ms, false);
     energy.set_high_energy(true);
 
     let outcome: Result<(), TcpSessionError<S::Error, D::Error>> = async {
         loop {
-            let Some(len) = read_frame(stream, rx_buf)
-                .await
-                .map_err(TcpSessionError::Frame)?
-            else {
-                return Ok(());
+            let first_byte = loop {
+                let transfer_active =
+                    device.is_upload_active() || ota_rx.is_active() || config_writer.is_active();
+                let now = now_ms();
+                if !cadence.is_high_energy(now) {
+                    energy.set_high_energy(false);
+                }
+                let grace_deadline = cadence.grace_deadline_ms();
+                let idle_deadline = if transfer_active {
+                    None
+                } else {
+                    idle_timeout_ms.map(|timeout| last_activity_ms.saturating_add(timeout))
+                };
+                if idle_deadline.is_some_and(|d| now >= d) {
+                    return Ok(());
+                }
+                let next_deadline = match (grace_deadline, idle_deadline) {
+                    (Some(g), Some(i)) => Some(g.min(i)),
+                    (Some(g), None) => Some(g),
+                    (None, Some(i)) => Some(i),
+                    (None, None) => None,
+                };
+
+                let mut byte = [0u8; 1];
+                match next_deadline {
+                    Some(deadline) => {
+                        match select2(stream.read(&mut byte), sleep_until_ms(deadline)).await {
+                            Select2::First(Ok(0)) => return Ok(()),
+                            Select2::First(Ok(_)) => break byte[0],
+                            Select2::First(Err(err)) => {
+                                return Err(TcpSessionError::Frame(StreamFrameError::Io(err)));
+                            }
+                            Select2::Second(()) => continue,
+                        }
+                    }
+                    None => match stream.read(&mut byte).await {
+                        Ok(0) => return Ok(()),
+                        Ok(_) => break byte[0],
+                        Err(err) => {
+                            return Err(TcpSessionError::Frame(StreamFrameError::Io(err)));
+                        }
+                    },
+                }
             };
 
-            let t_rx = now_ms();
             energy.set_high_energy(true);
+            let len = read_frame_after_first_byte(stream, first_byte, rx_buf)
+                .await
+                .map_err(TcpSessionError::Frame)?;
+
+            let t_rx = now_ms();
+            last_activity_ms = t_rx;
             let step = dispatch_frame_with_energy(
                 generation,
                 &rx_buf[..len],
@@ -614,6 +708,7 @@ where
                 async |reply| write_frame(stream, reply).await,
             )
             .await?;
+            last_activity_ms = now_ms();
 
             match step {
                 FrameOutcome::Continue => {}

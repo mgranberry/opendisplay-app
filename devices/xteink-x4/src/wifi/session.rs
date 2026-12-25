@@ -13,7 +13,9 @@ use od_device::{DisplayConfiguration, DisplaySink, SharedDevice};
 use od_device_net::cadence::{RadioCadence, RadioCadenceConfig};
 use od_device_net::discovery::{NetDeviceIdentity, OPENDISPLAY_TCP_PORT};
 use od_device_net::mdns::{MDNS_MULTICAST_V4, MDNS_PORT};
-use od_device_net::session::{serve_tcp_connection, DEFAULT_TCP_PIPE_LIMITS};
+use od_device_net::session::{
+    serve_tcp_connection_with_energy, DEFAULT_TCP_IDLE_TIMEOUT_MS, DEFAULT_TCP_PIPE_LIMITS,
+};
 use od_proto::generated::wire_constants as wire;
 use static_cell::StaticCell;
 
@@ -113,6 +115,7 @@ pub(super) async fn run_session_loop<
 
         let mut tcp_sock = TcpSocket::new(stack, &mut bufs.tcp_rx, &mut bufs.tcp_tx);
         tcp_sock.set_timeout(Some(Duration::from_secs(30)));
+        tcp_sock.set_keep_alive(Some(Duration::from_secs(10)));
 
         let event = {
             let mdns_recv_fut = async {
@@ -144,17 +147,21 @@ pub(super) async fn run_session_loop<
                 esp_println::println!("wifi: tcp accept");
                 activity.mark_activity(true);
                 let _ = device.set_pipe_limits(DEFAULT_TCP_PIPE_LIMITS);
-                let res = serve_tcp_connection(
+                let mut noop_energy = ();
+                let res = serve_tcp_connection_with_energy(
                     &mut tcp_sock,
                     device,
                     sink,
                     control,
                     ota_sink,
                     &mut cadence,
+                    &mut noop_energy,
+                    Some(DEFAULT_TCP_IDLE_TIMEOUT_MS),
                     &mut bufs.rx_buf,
                     &mut bufs.chunk_buf,
                     &mut bufs.config_scratch,
                     || Instant::now().as_millis(),
+                    async |deadline_ms| Timer::at(Instant::from_millis(deadline_ms)).await,
                 )
                 .await;
                 if res.is_err() {

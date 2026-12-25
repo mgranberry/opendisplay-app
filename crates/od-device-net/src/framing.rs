@@ -59,23 +59,35 @@ pub async fn read_frame<R: Read>(
     reader: &mut R,
     buf: &mut [u8],
 ) -> Result<Option<usize>, StreamFrameError<R::Error>> {
-    let mut header = [0u8; LAN_HEADER_LEN];
-    let mut got = 0usize;
-    while got < LAN_HEADER_LEN {
-        match reader.read(&mut header[got..]).await {
-            Ok(0) => {
-                return if got == 0 {
-                    Ok(None)
-                } else {
-                    Err(StreamFrameError::Frame(FrameError::TruncatedHeader))
-                };
-            }
-            Ok(n) => got += n,
-            Err(e) => return Err(StreamFrameError::Io(e)),
-        }
+    let mut first = [0u8; 1];
+    match reader.read(&mut first).await {
+        Ok(0) => Ok(None),
+        Ok(_) => read_frame_after_first_byte(reader, first[0], buf)
+            .await
+            .map(Some),
+        Err(e) => Err(StreamFrameError::Io(e)),
+    }
+}
+
+/// Finishes reading one `u16` LE length-prefixed OpenDisplay frame after the
+/// caller has already consumed `first_byte` at a clean frame boundary.
+///
+/// Splitting the 0-byte wait from the remainder lets session loops race idle
+/// and grace timers against `reader.read(&mut [0u8; 1])` without ever dropping
+/// a partial frame read or losing stream alignment.
+pub async fn read_frame_after_first_byte<R: Read>(
+    reader: &mut R,
+    first_byte: u8,
+    buf: &mut [u8],
+) -> Result<usize, StreamFrameError<R::Error>> {
+    let mut second = [0u8; 1];
+    match reader.read(&mut second).await {
+        Ok(0) => return Err(StreamFrameError::Frame(FrameError::TruncatedHeader)),
+        Ok(_) => {}
+        Err(e) => return Err(StreamFrameError::Io(e)),
     }
 
-    let declared = usize::from(u16::from_le_bytes(header));
+    let declared = usize::from(u16::from_le_bytes([first_byte, second[0]]));
     if declared == 0 {
         return Err(StreamFrameError::Frame(FrameError::EmptyPayload));
     }
@@ -98,7 +110,7 @@ pub async fn read_frame<R: Read>(
             ReadExactError::UnexpectedEof => StreamFrameError::Frame(FrameError::TruncatedPayload),
             ReadExactError::Other(io) => StreamFrameError::Io(io),
         })?;
-    Ok(Some(declared))
+    Ok(declared)
 }
 
 /// Writes one `u16` LE length-prefixed OpenDisplay frame to `writer` and flushes.
