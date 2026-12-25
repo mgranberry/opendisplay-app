@@ -527,6 +527,61 @@ impl<const N: usize> WakeScheduler<N> {
         }
     }
 
+    /// Earliest due offset (`ms` from `now_ms`) among non-suspended hooks whose required BLE
+    /// headroom still fits before `deadline_delta_ms` (`Some(delta)` from `now_ms`), preventing
+    /// a headroom-blocked queued hook from masking a runnable periodic hook (e.g. RC calibration).
+    pub fn next_runnable_due_delta_ms(
+        &self,
+        now_ms: u32,
+        deadline_delta_ms: Option<u32>,
+    ) -> Option<u32> {
+        let mut earliest: Option<u32> = None;
+        let mut i = 0;
+        while i < self.len {
+            if let Some(slot) = self.slots[i] {
+                if !slot.stats.suspended {
+                    let due_delta = if slot.queued {
+                        Some(0u32)
+                    } else if slot.spec.interval_ms > 0 {
+                        if !slot.has_run {
+                            Some(0u32)
+                        } else {
+                            let elapsed = now_ms.wrapping_sub(slot.last_run_ms);
+                            Some(slot.spec.interval_ms.saturating_sub(elapsed))
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(d) = due_delta {
+                        let fits = match deadline_delta_ms {
+                            Some(dl) => {
+                                if d >= dl {
+                                    false
+                                } else {
+                                    let req_us = spec_required_headroom_us(
+                                        slot.spec,
+                                        self.ble_safety_margin_us,
+                                    ) as u64;
+                                    let avail_us = (dl - d) as u64 * 1_000;
+                                    req_us == 0 || avail_us >= req_us
+                                }
+                            }
+                            None => true,
+                        };
+                        if fits {
+                            earliest = Some(match earliest {
+                                Some(cur) if cur <= d => cur,
+                                _ => d,
+                            });
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+        earliest
+    }
+
     /// Read telemetry for a registered hook.
     pub fn stats(&self, id: u8) -> Option<HookStats> {
         let idx = self.find_index(id)?;

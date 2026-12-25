@@ -1181,7 +1181,7 @@ dependencies = [
 [[package]]
 name = "hypnos"
 version = "0.1.0"
-source = "git+https://github.com/mgranberry/miser.git?rev=8be4ac62a6ba3c6467e984ffd1e755559cbe950a#8be4ac62a6ba3c6467e984ffd1e755559cbe950a"
+source = "git+https://github.com/mgranberry/miser.git?branch=main#13105e51e12b82c31ac13108cd75b963db0517ac"
 dependencies = [
  "embassy-futures",
  "embassy-sync",
@@ -1195,7 +1195,7 @@ dependencies = [
 [[package]]
 name = "hypnos-nrf"
 version = "0.1.0"
-source = "git+https://github.com/mgranberry/miser.git?rev=8be4ac62a6ba3c6467e984ffd1e755559cbe950a#8be4ac62a6ba3c6467e984ffd1e755559cbe950a"
+source = "git+https://github.com/mgranberry/miser.git?branch=main#13105e51e12b82c31ac13108cd75b963db0517ac"
 dependencies = [
  "cortex-m",
  "embassy-nrf",
@@ -1370,7 +1370,7 @@ checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
 [[package]]
 name = "miser"
 version = "0.1.0"
-source = "git+https://github.com/mgranberry/miser.git?rev=8be4ac62a6ba3c6467e984ffd1e755559cbe950a#8be4ac62a6ba3c6467e984ffd1e755559cbe950a"
+source = "git+https://github.com/mgranberry/miser.git?branch=main#13105e51e12b82c31ac13108cd75b963db0517ac"
 
 [[package]]
 name = "nb"

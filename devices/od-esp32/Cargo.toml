@@ -37,7 +37,7 @@ esp-hal = { version = "=1.3.0", features = ["unstable"] }
 esp-rtos = { version = "=0.5.0", features = ["embassy", "esp-radio", "esp-alloc"] }
 esp-radio = { version = "=1.0.0-rc.0", features = ["ble", "unstable"] }
 esp-rom-sys = "=0.1.6"
-hypnos-esp = { git = "https://github.com/mgranberry/miser.git", rev = "8be4ac62a6ba3c6467e984ffd1e755559cbe950a", default-features = false, features = ["rtos", "reclaimed-cpu-retention"] }
+hypnos-esp = { git = "https://github.com/mgranberry/miser.git", branch = "main", default-features = false, features = ["rtos", "reclaimed-cpu-retention"] }
 nb = "1"
 static_cell = "2"
 

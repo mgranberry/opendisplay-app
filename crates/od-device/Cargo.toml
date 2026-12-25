@@ -17,7 +17,7 @@ sec2-ecdh = []
 pipe-sr = []
 
 [dependencies]
-miser = { git = "https://github.com/mgranberry/miser.git", rev = "8be4ac62a6ba3c6467e984ffd1e755559cbe950a", default-features = false }
+miser = { git = "https://github.com/mgranberry/miser.git", branch = "main", default-features = false }
 od-crypto-rust = { path = "../od-crypto-rust", default-features = false }
 od-imaging = { path = "../od-imaging" }
 od-ota = { path = "../od-ota", default-features = false }

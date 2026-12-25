@@ -1182,7 +1182,7 @@ dependencies = [
 [[package]]
 name = "hypnos"
 version = "0.1.0"
-source = "git+https://github.com/mgranberry/miser.git?rev=8be4ac62a6ba3c6467e984ffd1e755559cbe950a#8be4ac62a6ba3c6467e984ffd1e755559cbe950a"
+source = "git+https://github.com/mgranberry/miser.git?branch=main#13105e51e12b82c31ac13108cd75b963db0517ac"
 dependencies = [
  "embassy-futures",
  "embassy-sync",
@@ -1196,7 +1196,7 @@ dependencies = [
 [[package]]
 name = "hypnos-nrf"
 version = "0.1.0"
-source = "git+https://github.com/mgranberry/miser.git?rev=8be4ac62a6ba3c6467e984ffd1e755559cbe950a#8be4ac62a6ba3c6467e984ffd1e755559cbe950a"
+source = "git+https://github.com/mgranberry/miser.git?branch=main#13105e51e12b82c31ac13108cd75b963db0517ac"
 dependencies = [
  "cortex-m",
  "embassy-nrf",
@@ -1371,7 +1371,7 @@ checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
 [[package]]
 name = "miser"
 version = "0.1.0"
-source = "git+https://github.com/mgranberry/miser.git?rev=8be4ac62a6ba3c6467e984ffd1e755559cbe950a#8be4ac62a6ba3c6467e984ffd1e755559cbe950a"
+source = "git+https://github.com/mgranberry/miser.git?branch=main#13105e51e12b82c31ac13108cd75b963db0517ac"
 
 [[package]]
 name = "nb"
@@ -1659,8 +1659,6 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 [[package]]
 name = "openthread"
 version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7f11b195c9935c43cd34772113d9a546dd3a6744d028520e1aae9294dd12f1eb"
 dependencies = [
  "bitflags 2.13.2",
  "defmt 1.2.0",
