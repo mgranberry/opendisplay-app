@@ -11,12 +11,14 @@ set -euo pipefail
 #   4. Filename containing spaces in crates/od-device-ble/src -> PASS when clean,
 #      FAIL with OD159-GATT when staged with violation
 #   5. Partially staged tools/deicide source -> defers cleanly with notice
+#   6. Clean index with unstaged OD-EXT-WIRE violation outside od-device-ble -> PASS
+#   7. Staged OD-EXT-WIRE violation outside od-device-ble + unstaged BLE edit -> FAIL with OD-EXT-WIRE
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TMP_REPO="$(mktemp -d)"
 trap 'rm -rf "$TMP_REPO"' EXIT
 
-mkdir -p "$TMP_REPO/scripts" "$TMP_REPO/crates/od-device-ble/src" "$TMP_REPO/tools/deicide"
+mkdir -p "$TMP_REPO/scripts" "$TMP_REPO/crates/od-device-ble/src" "$TMP_REPO/crates/od-device/src" "$TMP_REPO/tools/deicide"
 cp "$REPO_ROOT/scripts/quality-gate.sh" "$TMP_REPO/scripts/quality-gate.sh"
 cp -R "$REPO_ROOT/tools/deicide/Cargo.toml" "$REPO_ROOT/tools/deicide/Cargo.lock" "$REPO_ROOT/tools/deicide/src" "$TMP_REPO/tools/deicide/"
 
@@ -29,6 +31,10 @@ EOF
 cat > "$TMP_REPO/crates/od-device-ble/src/lib.rs" <<'EOF'
 mod gatt_reply;
 pub fn ok() {}
+EOF
+
+cat > "$TMP_REPO/crates/od-device/src/lib.rs" <<'EOF'
+pub fn device_ok() {}
 EOF
 
 git -C "$TMP_REPO" init -q
@@ -115,5 +121,33 @@ if ! grep -q "deferring staged checker verification to CI" <<<"$out"; then
     echo "FAIL: case 5 did not defer when tools/deicide is partially staged: $out" >&2
     exit 1
 fi
+git -C "$TMP_REPO" checkout -- tools/deicide/src/main.rs
 
-echo "test_quality_gate_deicide.sh: all 5 partial-staging cases passed"
+# 6. Clean index with unstaged OD-EXT-WIRE violation outside od-device-ble -> MUST PASS.
+cat > "$TMP_REPO/crates/od-device/src/lib.rs" <<'EOF'
+pub const CMD_UNSTAGED_EXT: u16 = 0x00A6;
+EOF
+"$TMP_REPO/scripts/quality-gate.sh" deicide-pre-commit >/dev/null
+git -C "$TMP_REPO" checkout -- crates/od-device/src/lib.rs
+
+# 7. Staged OD-EXT-WIRE violation outside od-device-ble + unstaged repair + unstaged BLE edit -> MUST FAIL with OD-EXT-WIRE.
+cat > "$TMP_REPO/crates/od-device/src/lib.rs" <<'EOF'
+pub const CMD_STAGED_EXT: u16 = 0x00A6;
+EOF
+git -C "$TMP_REPO" add crates/od-device/src/lib.rs
+cat > "$TMP_REPO/crates/od-device/src/lib.rs" <<'EOF'
+pub fn repaired_unstaged() {}
+EOF
+echo "// unstaged BLE edit" >> "$TMP_REPO/crates/od-device-ble/src/lib.rs"
+out=""
+if out="$("$TMP_REPO/scripts/quality-gate.sh" deicide-pre-commit 2>&1)"; then
+    echo "FAIL: case 7 (staged OD-EXT-WIRE + unstaged BLE edit) unexpectedly passed" >&2
+    exit 1
+fi
+if ! grep -q "OD-EXT-WIRE" <<<"$out"; then
+    echo "FAIL: case 7 did not report OD-EXT-WIRE: $out" >&2
+    exit 1
+fi
+git -C "$TMP_REPO" reset -q --hard HEAD
+
+echo "test_quality_gate_deicide.sh: all 7 partial-staging cases passed"

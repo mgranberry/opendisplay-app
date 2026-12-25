@@ -25,16 +25,14 @@ run_deicide_pre_commit() {
         echo "+ deicide: tools/deicide has unstaged edits; deferring staged checker verification to CI"
         return 0
     fi
-    if [[ -z "$(git status --porcelain -- crates/od-device-ble/src tools/deicide/exceptions.txt)" ]]; then
+    local deicide_paths=(crates devices vendor/trouble-host/Cargo.toml tools/deicide/exceptions.txt)
+    if [[ -z "$(git status --porcelain -- "${deicide_paths[@]}")" ]]; then
         run cargo run --quiet --locked --manifest-path tools/deicide/Cargo.toml
     else
         local stage_dir
         stage_dir="$(mktemp -d)"
         trap 'rm -rf "$stage_dir"' RETURN
-        git ls-files -z -- crates/od-device-ble/src | git checkout-index -f --prefix="$stage_dir/" --stdin -z
-        if git ls-files --error-unmatch -- tools/deicide/exceptions.txt >/dev/null 2>&1; then
-            git ls-files -z -- tools/deicide/exceptions.txt | git checkout-index -f --prefix="$stage_dir/" --stdin -z
-        fi
+        git ls-files -z -- "${deicide_paths[@]}" | git checkout-index -f --prefix="$stage_dir/" --stdin -z
         run cargo run --quiet --locked --manifest-path tools/deicide/Cargo.toml -- "$stage_dir"
     fi
 }
