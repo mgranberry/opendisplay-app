@@ -139,7 +139,7 @@ extension _DisplayCardStages on _DisplayStudioCardState {
           children: [
             Expanded(
               child: FilledButton.tonalIcon(
-                onPressed: widget.onClaim,
+                onPressed: _handleClaim,
                 icon: const Icon(Icons.add_circle_outline, size: 17),
                 label: const Text('Claim'),
                 style: FilledButton.styleFrom(

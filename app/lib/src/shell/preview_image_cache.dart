@@ -84,14 +84,15 @@ class PreviewImageSlot {
 
   ui.Image? _image;
   BigInt? _generation;
+  BigInt? _pendingGeneration;
   int _requestToken = 0;
   bool _disposed = false;
 
   ui.Image? get image => _image;
   BigInt? get generation => _generation;
 
-  /// Requests decoding of [pixels] for [generation] if not already decoded.
-  /// Passing an identical [generation] is a no-op.
+  /// Requests decoding of [pixels] for [generation] if not already decoded or
+  /// already in-flight for the same [generation].
   void update({
     required Uint8List pixels,
     required int width,
@@ -99,9 +100,17 @@ class PreviewImageSlot {
     required BigInt generation,
     required BigInt? Function() currentSourceGeneration,
   }) {
-    if (_disposed || _generation == generation) return;
+    if (_disposed ||
+        _generation == generation ||
+        _pendingGeneration == generation) {
+      return;
+    }
+    _pendingGeneration = generation;
     final token = ++_requestToken;
     _decoder(pixels, width, height, (decoded) {
+      if (_pendingGeneration == generation && token == _requestToken) {
+        _pendingGeneration = null;
+      }
       if (_disposed ||
           token != _requestToken ||
           generation != currentSourceGeneration()) {
@@ -119,6 +128,7 @@ class PreviewImageSlot {
   /// decode callback.
   void clear() {
     _requestToken += 1;
+    _pendingGeneration = null;
     if (_image != null || _generation != null) {
       _image?.dispose();
       _image = null;

@@ -98,15 +98,15 @@ internal class HeadlessMirrorRunSession(
      * and delivers an `"error"` outcome once.
      */
     fun start(wakeLockTimeoutMs: Long) {
-        resources.acquireWakeLock(wakeLockTimeoutMs)
-        resources.scheduleTimeout(safetyTimeoutMs) { onTimeout() }
         try {
+            resources.acquireWakeLock(wakeLockTimeoutMs)
+            resources.scheduleTimeout(safetyTimeoutMs) { onTimeout() }
             resources.launchEngine(
                 generation = generation,
                 isOwnerAlive = { isAlive },
                 onFinishRunCall = ::acceptChannelCompletion,
             )
-        } catch (err: Exception) {
+        } catch (err: Throwable) {
             val msg = err.message ?: "Failed to start headless Flutter engine"
             val outcome = HeadlessRunOutcome(
                 generation = generation,
@@ -114,8 +114,11 @@ internal class HeadlessMirrorRunSession(
                 summary = msg,
             )
             if (transitionToClosedFromActive(outcome)) {
-                onStatusRecorded("error", msg)
-                teardownOnce()
+                try {
+                    onStatusRecorded("error", msg)
+                } finally {
+                    teardownOnce()
+                }
                 onCompleted(outcome)
             }
         }
@@ -233,9 +236,15 @@ internal class HeadlessMirrorRunSession(
             }
         }
         if (!doRelease) return
-        resources.cancelTimeout()
-        resources.teardownResources()
-        resources.releaseWakeLock()
+        try {
+            resources.cancelTimeout()
+        } finally {
+            try {
+                resources.teardownResources()
+            } finally {
+                resources.releaseWakeLock()
+            }
+        }
     }
 }
 
@@ -358,26 +367,32 @@ internal class AndroidHeadlessRunResources(
     override fun teardownResources() {
         try {
             bgChannel?.setMethodCallHandler(null)
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
         }
         bgChannel = null
-        // Close channel registration BEFORE destroying the engine so late async
-        // replies are fenced and multicast + widget listening are released once.
-        val reg = channelRegistration
-        channelRegistration = null
-        if (reg != null) {
-            reg.close()
-        } else {
-            try {
-                widgetMirrorHost?.stopListening()
-            } catch (_: Exception) {
-            }
-        }
-        widgetMirrorHost = null
         try {
-            flutterEngine?.destroy()
-        } catch (_: Exception) {
+            // Close channel registration BEFORE destroying the engine so late async
+            // replies are fenced and multicast + widget listening are released once.
+            val reg = channelRegistration
+            channelRegistration = null
+            if (reg != null) {
+                try {
+                    reg.close()
+                } catch (_: Throwable) {
+                }
+            } else {
+                try {
+                    widgetMirrorHost?.stopListening()
+                } catch (_: Throwable) {
+                }
+            }
+            widgetMirrorHost = null
+        } finally {
+            try {
+                flutterEngine?.destroy()
+            } catch (_: Throwable) {
+            }
+            flutterEngine = null
         }
-        flutterEngine = null
     }
 }

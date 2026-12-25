@@ -9,6 +9,7 @@ class BleCloseTracker {
   bool _connectTerminal = true;
   bool _connectSucceeded = false;
   bool _connectionObserved = false;
+  bool _countedConnectSuccessWithoutEvent = false;
   bool _isConnected = false;
   bool _closeObserved = false;
   int _connectSeq = 0;
@@ -31,9 +32,20 @@ class BleCloseTracker {
   }
 
   /// Records that the in-flight `connect()` future resolved successfully.
+  ///
+  /// If the platform driver has not emitted a separate `connectionStream(true)`
+  /// event yet (`!_connectionObserved`), advances `_connectSeq` so a teardown
+  /// loop whose `initialDisconnect` settled before `connect()` finished issues
+  /// a follow-up `disconnect()` instead of hanging on `_armWake()`.
   void onConnectSucceeded() {
     _connectTerminal = true;
     _connectSucceeded = true;
+    if (!_closeObserved &&
+        !_connectionObserved &&
+        !_countedConnectSuccessWithoutEvent) {
+      _connectSeq += 1;
+      _countedConnectSuccessWithoutEvent = true;
+    }
     _wake();
   }
 
@@ -50,9 +62,14 @@ class BleCloseTracker {
       _connectionObserved = true;
       _isConnected = true;
       _closeObserved = false;
-      _connectSeq += 1;
+      if (_countedConnectSuccessWithoutEvent) {
+        _countedConnectSuccessWithoutEvent = false;
+      } else {
+        _connectSeq += 1;
+      }
     } else {
       _isConnected = false;
+      _countedConnectSuccessWithoutEvent = false;
       if (_connectionObserved || _connectSucceeded) {
         _closeObserved = true;
       }

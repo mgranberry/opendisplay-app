@@ -1,8 +1,7 @@
-import 'dart:io';
-
 import 'package:flutter/foundation.dart';
 
 import '../ble/universal_ble_adapter.dart';
+import '../platform/local_fs.dart';
 import '../rust/api.dart' as frb;
 import '../rust/frb_generated.dart' show RustLib;
 import 'gallery_settings.dart';
@@ -408,20 +407,14 @@ class FilePlaylistStateStore implements PlaylistStateStore {
 
   @override
   void save(PlaylistSchedulerSnapshot snapshot) {
-    final file = File(filePath);
-    file.parent.createSync(recursive: true);
-    final tmp = File('$filePath.tmp');
-    tmp.writeAsStringSync(snapshot.encodeJson(), flush: true);
-    tmp.renameSync(filePath);
+    writeLocalFileStringAtomicSync(filePath, snapshot.encodeJson());
   }
 
   @override
   PlaylistSchedulerSnapshot? load() {
-    final file = File(filePath);
-    if (!file.existsSync()) return null;
     try {
-      final raw = file.readAsStringSync();
-      if (raw.trim().isEmpty) return null;
+      final raw = readLocalFileStringSync(filePath);
+      if (raw == null || raw.trim().isEmpty) return null;
       return PlaylistSchedulerSnapshot.decodeJson(raw);
     } catch (_) {
       return null;

@@ -56,6 +56,17 @@ Future<void> runBackgroundMirror() async {
         globalPrivacyFilter: policy.privacyFilter,
         notificationsEnabled: accessEnabled && policy.notificationsEnabled,
         widgetsEnabled: policy.widgetsEnabled,
+        getLivePolicy: () async {
+          final liveAccess = await notifDriver.isAccessEnabled();
+          final livePolicy = await ruleStore.loadPolicy();
+          return MirrorPolicy(
+            notificationsEnabled:
+                liveAccess && livePolicy.notificationsEnabled,
+            widgetsEnabled: livePolicy.widgetsEnabled,
+            privacyFilter: livePolicy.privacyFilter,
+            generation: livePolicy.generation,
+          );
+        },
         getCapturedNotifications: notifDriver.getCapturedNotifications,
         getNotificationAssets: notifDriver.getNotificationAssets,
         captureWidgetSnapshot: widgetDriver.captureWidgetSnapshot,

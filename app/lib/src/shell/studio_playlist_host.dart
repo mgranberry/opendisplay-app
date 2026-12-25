@@ -1,6 +1,6 @@
-import 'dart:io' show Directory, Platform;
-
-import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, defaultTargetPlatform, kIsWeb;
+import 'package:flutter/services.dart' show MethodChannel;
 
 import '../ble/universal_ble_adapter.dart';
 import '../gallery/file_gallery_asset_store.dart';
@@ -11,6 +11,7 @@ import '../gallery/playlist_runtime.dart';
 import '../gallery/playlist_scheduler.dart';
 import '../gallery/playlist_transport.dart';
 import '../intake/image_intake.dart';
+import '../platform/local_fs.dart';
 
 /// Owns the durable file-backed [PlaylistRuntime] and [FileGalleryAssetStore]
 /// lifecycle for `StudioShellPage`, keeping `app/lib/main.dart` thin.
@@ -25,8 +26,37 @@ class StudioPlaylistHost {
   final BleBridgeController ble;
   final ImageIntakeController intake;
 
+  static const MethodChannel _deviceStoreChannel = MethodChannel(
+    'org.opendisplay.studio/device_store',
+  );
+
   PlaylistRuntime? _runtime;
   FileGalleryAssetStore? _fileAssetStore;
+  String? _warmedDataDir;
+
+  /// Resolves the durable internal app `filesDir` on Android off the startup
+  /// critical path so opening Automate persists playlist state and gallery
+  /// assets in durable storage rather than volatile `systemTemp`.
+  Future<void> warmDurableDataDir() async {
+    if (kIsWeb ||
+        defaultTargetPlatform != TargetPlatform.android ||
+        (platformConfig.playlistStatePath?.isNotEmpty ?? false)) {
+      return;
+    }
+    try {
+      final mirrorPath = await _deviceStoreChannel.invokeMethod<String>(
+        'getMirrorStatePath',
+      );
+      if (mirrorPath != null && mirrorPath.isNotEmpty) {
+        final idx = mirrorPath.lastIndexOf('/');
+        if (idx > 0) {
+          _warmedDataDir = '${mirrorPath.substring(0, idx)}/opendisplay_studio';
+        }
+      }
+    } catch (_) {
+      // Non-Android host or test environment without platform channel.
+    }
+  }
 
   String _resolveDataDir() {
     final configured = platformConfig.playlistStatePath;
@@ -34,13 +64,12 @@ class StudioPlaylistHost {
       final idx = configured.lastIndexOf('/');
       if (idx > 0) return configured.substring(0, idx);
     }
+    final warmed = _warmedDataDir;
+    if (warmed != null && warmed.isNotEmpty) {
+      return warmed;
+    }
     if (!kIsWeb) {
-      final envHome =
-          Platform.environment['XDG_DATA_HOME'] ?? Platform.environment['HOME'];
-      if (envHome != null && envHome.isNotEmpty) {
-        return '$envHome/.local/share/opendisplay_studio';
-      }
-      return '${Directory.systemTemp.path}/opendisplay_studio';
+      return resolveDefaultStudioDataDirSync();
     }
     return 'opendisplay_studio';
   }

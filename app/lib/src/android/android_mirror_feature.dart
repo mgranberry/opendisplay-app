@@ -154,7 +154,6 @@ class AndroidMirrorFeature extends ChangeNotifier {
 
   Map<String, Object?> _bgMirrorStatus = const {};
   String _lastNotifSnapshotSig = '';
-  Map<String, String> _lastNotifSigByPackage = const {};
   bool _autoMirrorBusy = false;
   bool _isForeground = true;
   bool _disposed = false;
@@ -288,6 +287,7 @@ class AndroidMirrorFeature extends ChangeNotifier {
       _scheduler.onHidden();
     } else if (state == AppLifecycleState.resumed) {
       _isForeground = true;
+      _pendingForegroundWorkSignal = false;
       unawaited(ruleStore.load().catchError((Object _) {}));
       if (notificationMirror != null) {
         unawaited(notificationMirror!.refresh());
@@ -411,43 +411,6 @@ class AndroidMirrorFeature extends ChangeNotifier {
       for (final item in board.items) {
         if (item.kind == LayoutItemKind.notification) {
           unawaited(refreshSingleLayoutItem(item));
-        }
-      }
-    }
-
-    final nowMs = _clock().millisecondsSinceEpoch;
-    final nextSigByPackage = <String, String>{};
-    for (final n in notif.notifications) {
-      final itemSig = n.contentFingerprint.isNotEmpty
-          ? '${n.key}:${n.contentFingerprint}'
-          : '${n.key}:${n.title}:${n.text}';
-      final prev = nextSigByPackage[n.packageName];
-      nextSigByPackage[n.packageName] =
-          prev == null ? itemSig : '$prev|$itemSig';
-    }
-    final changedPackages = <String>{};
-    for (final entry in nextSigByPackage.entries) {
-      if (_lastNotifSigByPackage[entry.key] != entry.value) {
-        changedPackages.add(entry.key);
-      }
-    }
-    for (final prevPkg in _lastNotifSigByPackage.keys) {
-      if (!nextSigByPackage.containsKey(prevPkg)) {
-        changedPackages.add(prevPkg);
-      }
-    }
-    _lastNotifSigByPackage = nextSigByPackage;
-
-    if (!ruleStore.usesRustEngine) {
-      for (final rule in ruleStore.rules) {
-        if (!rule.enabled || rule.kind != MirrorRuleKind.notification) continue;
-        if (!changedPackages.contains(rule.sourceId)) continue;
-        final cooling = [
-          for (final key in rule.targetDeviceKeys)
-            if (rule.remainingCooldownMs(key, nowMs) > 0) key,
-        ];
-        if (cooling.isNotEmpty) {
-          unawaited(ruleStore.markPending(rule.id, cooling));
         }
       }
     }

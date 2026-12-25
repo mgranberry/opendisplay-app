@@ -837,10 +837,18 @@ class TransportRunner {
       );
     } finally {
       await retireAttempt(attempt, 'claim_complete');
-      _activeByCanonical.remove(hw);
-      _activeByKey.remove(deviceKey);
+      if (identical(_activeByCanonical[hw], attempt)) {
+        _activeByCanonical.remove(hw);
+      }
+      if (identical(_activeByKey[deviceKey], attempt)) {
+        _activeByKey.remove(deviceKey);
+      }
       _onStateChanged();
     }
+  }
+
+  void clearLastError() {
+    _lastError = null;
   }
 
   Future<frb_ble.ProbedDisplayConfig?> probeTag({
@@ -848,6 +856,7 @@ class TransportRunner {
     required bool force,
     required bool isIgnored,
     required bool isSelected,
+    bool Function()? isStillSelected,
     TransportRoutePreference routePreference = TransportRoutePreference.auto,
   }) async {
     if (_closing || _uploadingDeviceKeys.contains(deviceKey) || isIgnored) {
@@ -997,7 +1006,7 @@ class TransportRunner {
       return null;
     } catch (err) {
       if (!_closing &&
-          isSelected &&
+          (isStillSelected?.call() ?? isSelected) &&
           err.toString() != 'probe cancelled' &&
           !attempt.cancelled) {
         _lastError = err.toString();

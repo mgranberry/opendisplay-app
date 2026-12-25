@@ -66,6 +66,7 @@ class ForegroundMirrorScheduler {
   bool _visible = true;
   bool _running = false;
   bool _rerunRequested = false;
+  Duration? _rerunMinDelay;
   DateTime? _queuedDeadlineAt;
   bool _disposed = false;
 
@@ -83,6 +84,9 @@ class ForegroundMirrorScheduler {
     final requested = delay ?? debounceDuration;
     if (_running) {
       _rerunRequested = true;
+      if (_rerunMinDelay == null || requested < _rerunMinDelay!) {
+        _rerunMinDelay = requested;
+      }
       return;
     }
     var effectiveDelay = requested;
@@ -186,6 +190,7 @@ class ForegroundMirrorScheduler {
     if (_disposed || !_visible || _running) return;
     _running = true;
     _rerunRequested = false;
+    _rerunMinDelay = null;
     _queuedDeadlineAt = null;
 
     int? nextDelayMs;
@@ -205,13 +210,15 @@ class ForegroundMirrorScheduler {
     // Reconcile coalesced wake hints + committed deadline from the run.
     if (_rerunRequested) {
       _rerunRequested = false;
+      final followUpDelay = _rerunMinDelay;
+      _rerunMinDelay = null;
       final queued = _queuedDeadlineAt;
       _queuedDeadlineAt = null;
       if (queued != null) {
         final rem = queued.difference(_clock());
         scheduleHardDeadline(rem.isNegative ? Duration.zero : rem);
       }
-      requestDebounced();
+      requestDebounced(delay: followUpDelay);
       return;
     }
 

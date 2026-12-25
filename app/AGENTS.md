@@ -11,15 +11,17 @@ Follow the [Anti-Apotheosis covenant](../AGENTS.md#anti-apotheosis-covenant) and
 ## 2. Anti-Apotheosis & single owners
 
 - Keep one authoritative owner per concern across `app/lib/src/`:
-  - **Device registry**: [`DeviceRegistry`](lib/src/ble/device_registry.dart) — single source of truth for discovered, remembered, and active display targets.
-  - **Transport & lease runner**: [`TransportRunner`](lib/src/ble/transport_runner.dart) — single owner of BLE/LAN/Thread transport execution and FFI lease lifecycle.
+  - **Device registry & discovery observations**: [`DeviceRegistry`](lib/src/ble/device_registry.dart) (serialized CAS mutations & committed remembered targets) + [`DiscoveryObservationTable`](lib/src/ble/discovery_observation_table.dart) (ephemeral BLE/LAN observations & pure `resolveTargetFromSnapshot`) + [`BleDiscoveryScanner`](lib/src/ble/ble_discovery_scanner.dart) (scan subscription, Android 5/30s rate limit, mDNS multicast lock, & prefetch).
+  - **Transport & lease runner**: [`TransportRunner`](lib/src/ble/transport_runner.dart) (single owner of BLE/LAN/Thread admission, route selection, & FFI lease lifecycle) + [`BleAttemptLink`](lib/src/ble/ble_attempt_link.dart) / [`BleCloseTracker`](lib/src/ble/ble_disconnect_recovery.dart) / [`LanTransportAdapter`](lib/src/ble/lan_transport_adapter.dart).
+  - **Android auto-mirroring (`OD-161`)**: [`MirrorRuleStore`](lib/src/android/mirror_rules.dart) (FRB facade over Rust single-writer store) + [`MirrorDispatcher`](lib/src/android/mirror_dispatcher.dart) + [`mirror_source_renderer.dart`](lib/src/android/mirror_source_renderer.dart) + [`MirrorPolicyEditor`](lib/src/android/mirror_policy_editor.dart) + [`MirrorPreviewCache`](lib/src/android/mirror_preview_cache.dart) + [`MirrorLayoutEditor`](lib/src/android/mirror_layout_editor.dart) + [`ForegroundMirrorScheduler`](lib/src/android/foreground_mirror_scheduler.dart).
   - **Bridge facade**: [`StudioBridge`](lib/src/bridge/studio_bridge.dart) — single Dart entry point into `od-bridge` FRB bindings.
-  - **Shared UI badges & labels**: [`studio_primitives.dart`](lib/src/widgets/studio_primitives.dart) — single shared owner for panel color-scheme labels and `Thread`/`Wi-Fi`/`LAN`/`BLE` transport badges (do not duplicate badge or color-scheme formatters across screens or cards).
+  - **Preview slots & companion state (`OD-161`)**: [`PreviewImageSlot`](lib/src/shell/preview_image_cache.dart) + [`PreparedStudioSendRequest`](lib/src/shell/preview_image_cache.dart) + [`CompanionAssociationController`](lib/src/widgets/companion_association_controller.dart).
+  - **Shared UI badges & labels**: [`display_badges.dart`](lib/src/widgets/display_badges.dart) (re-exported by [`studio_primitives.dart`](lib/src/widgets/studio_primitives.dart)) — single shared owner for panel color-scheme labels and `Thread`/`Wi-Fi`/`LAN`/`BLE` transport badges (do not duplicate badge or color-scheme formatters across screens or cards).
 - Keep widget and controller files small and single-responsibility. Never build 1,000+ LOC monoliths or parallel shadow controllers that duplicate state or policy already owned by a controller or `od-bridge`.
 
 ## 3. Production reachability from `app/lib/main.dart`
 
-- Every new screen or user-facing feature must be mounted and reachable from [`app/lib/main.dart`](lib/main.dart) (or from a screen already mounted in [`StudioShellPage`](lib/src/shell/studio_shell.dart)).
+- Every new screen or user-facing feature must be mounted and reachable from [`StudioShellPage` in `app/lib/main.dart`](lib/main.dart#L107) (or from a screen already mounted in [`StudioShell`](lib/src/shell/studio_shell.dart)).
 - Wire production flows to real `od-bridge` FFI, `TransportRunner`, and durable storage (SQLite vault / persisted stores) — never ship orphaned test-only widgets or `InMemory*`-only stores in production paths.
 
 ## 4. No local-only stubs for device-mutating actions

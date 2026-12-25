@@ -1,10 +1,10 @@
 import 'dart:async';
-import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import '../bridge/studio_bridge.dart';
+import '../platform/local_fs.dart';
 import '../rust/api.dart' as frb;
 
 enum ImageIntakeSource {
@@ -234,7 +234,7 @@ class AndroidImageIntakeDriver implements ImageIntakeDriver {
     if (path == null) {
       throw StateError(item.errorMessage ?? 'Image bytes unavailable');
     }
-    return File(path).readAsBytes();
+    return readLocalFileBytes(path);
   }
 }
 

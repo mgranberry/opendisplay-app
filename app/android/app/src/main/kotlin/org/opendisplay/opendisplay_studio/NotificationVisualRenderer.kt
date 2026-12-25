@@ -16,7 +16,6 @@ import android.widget.RemoteViews
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.roundToInt
 
 /**
@@ -73,24 +72,40 @@ internal class NotificationVisualRenderer(
         val bitmap = if (Looper.myLooper() == Looper.getMainLooper()) {
             renderRemoteViewBitmap(notification)
         } else {
-            val result = AtomicReference<Bitmap?>(null)
-            val timedOut = java.util.concurrent.atomic.AtomicBoolean(false)
+            val handoffLock = Any()
+            var timedOut = false
+            var handedOff: Bitmap? = null
             val latch = CountDownLatch(1)
             mainHandler.post {
                 val rendered = renderRemoteViewBitmap(notification)
-                if (timedOut.get()) {
+                var recycleNow = false
+                synchronized(handoffLock) {
+                    if (timedOut) {
+                        recycleNow = true
+                    } else {
+                        handedOff = rendered
+                    }
+                }
+                if (recycleNow) {
                     rendered?.recycle()
-                } else {
-                    result.set(rendered)
                 }
                 latch.countDown()
             }
             if (!latch.await(MAIN_THREAD_RENDER_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
-                timedOut.set(true)
-                result.getAndSet(null)?.recycle()
+                val leaked = synchronized(handoffLock) {
+                    timedOut = true
+                    val prev = handedOff
+                    handedOff = null
+                    prev
+                }
+                leaked?.recycle()
                 return null
             }
-            result.getAndSet(null)
+            synchronized(handoffLock) {
+                val out = handedOff
+                handedOff = null
+                out
+            }
         } ?: return null
 
         // Run pixel normalization (up to 800x600) and PNG compression off the

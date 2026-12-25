@@ -757,4 +757,74 @@ class NotificationMirrorInboxPolicyTest {
             )
         }
     }
+
+    @Test
+    fun od161_overlappingListenerTeardownPreservesNewInstanceSnapshot_andConcurrentRecaptureReservesWindow() {
+        val s1 = Any()
+        val s2 = Any()
+        NotificationMirrorService.onListenerTokenConnected(s1)
+        NotificationMirrorService.inbox.replaceAll(
+            listOf(
+                CapturedNotification(
+                    meta = mapOf(
+                        "key" to "0|pkg.a|1",
+                        "packageName" to "pkg.a",
+                        "contentFingerprint" to "fp1",
+                    ),
+                    assets = null,
+                ),
+            ),
+        )
+        assertTrue(NotificationMirrorService.isSnapshotReady())
+
+        // Replacement listener instance S2 connects and enumerates BEFORE S1's
+        // delayed onListenerDisconnected() / onDestroy() runs.
+        NotificationMirrorService.onListenerTokenConnected(s2)
+        NotificationMirrorService.onListenerTokenDisconnected(s1)
+        NotificationMirrorService.onListenerTokenDestroyed(s1)
+        assertTrue(
+            "Stale S1 teardown must not mark S2's shared inbox unavailable",
+            NotificationMirrorService.isSnapshotReady(),
+        )
+        assertEquals(1, NotificationMirrorService.getCapturedOrNull()?.size)
+
+        // S2's own disconnect marks inbox unavailable as expected.
+        NotificationMirrorService.onListenerTokenDisconnected(s2)
+        assertFalse(NotificationMirrorService.isSnapshotReady())
+        assertEquals(null, NotificationMirrorService.getCapturedOrNull())
+
+        // Concurrent recapture calls within one interval window burn at most 1 attempt.
+        val inbox = NotificationCaptureInbox(
+            maxRecaptureAttempts = 3,
+            minRecaptureIntervalMs = 4_000L,
+        )
+        inbox.replaceAll(
+            listOf(
+                CapturedNotification(
+                    meta = mapOf(
+                        "key" to "0|pkg.rv|1",
+                        "packageName" to "pkg.rv",
+                        "contentFingerprint" to "fp-rv",
+                        "expectsRemoteView" to true,
+                        "hasRemoteView" to false,
+                    ),
+                    assets = null,
+                ),
+            ),
+            nowMs = 1_000L,
+        )
+        var calls = 0
+        inbox.recaptureMissingRemoteViews(nowMs = 6_000L) {
+            calls += 1
+            // Re-entrant / concurrent reader arriving before the first recapture commits.
+            val nested = inbox.recaptureMissingRemoteViews(nowMs = 6_050L) {
+                calls += 1
+                NotificationMirrorService.RecaptureLookupResult.StillMissing
+            }
+            assertFalse("Second reader in same window must be gated by reserved timestamp", nested)
+            NotificationMirrorService.RecaptureLookupResult.StillMissing
+        }
+        assertEquals(1, calls)
+        assertEquals(1, inbox.getCaptured().single()["remoteViewRecaptureAttempts"])
+    }
 }

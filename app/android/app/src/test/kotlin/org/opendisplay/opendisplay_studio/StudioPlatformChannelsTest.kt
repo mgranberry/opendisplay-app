@@ -778,4 +778,45 @@ class StudioPlatformChannelsTest {
         assertEquals(true, okAttempt["committed"])
         assertEquals(8L, okAttempt["revision"])
     }
+
+    @Test
+    fun overlappingMulticastLockAcquiresStayHeldUntilLastReleaseOrClose() {
+        val messenger = FakeMessenger()
+        val multicast = FakeMulticastLock()
+        val reg = StudioChannelRegistration(
+            capabilities = StudioChannelCapabilities.ACTIVITY,
+            registrar = messenger,
+            executor = ManualExecutor(),
+            deviceStore = FakeDeviceStore(),
+            notifications = FakeNotifications(),
+            widgets = FakeWidgets(),
+            multicastLock = multicast,
+            ownWidgetHostLifecycle = false,
+        )
+
+        // Two overlapping discoverLanTags() calls acquire multicast lock.
+        assertEquals(
+            true,
+            messenger.invoke(StudioChannelNames.DEVICE_STORE, "acquireMulticastLock").lastSuccess,
+        )
+        assertEquals(
+            true,
+            messenger.invoke(StudioChannelNames.DEVICE_STORE, "acquireMulticastLock").lastSuccess,
+        )
+        assertTrue(multicast.held)
+        assertEquals(0, multicast.releaseCalls)
+
+        // First call finishing must NOT drop the Wi-Fi multicast lock while call #2 is active.
+        messenger.invoke(StudioChannelNames.DEVICE_STORE, "releaseMulticastLock")
+        assertTrue(multicast.held)
+        assertEquals(0, multicast.releaseCalls)
+
+        // Second call finishing releases the underlying lock once.
+        messenger.invoke(StudioChannelNames.DEVICE_STORE, "releaseMulticastLock")
+        assertFalse(multicast.held)
+        assertEquals(1, multicast.releaseCalls)
+
+        reg.close()
+        assertEquals(1, multicast.releaseCalls)
+    }
 }

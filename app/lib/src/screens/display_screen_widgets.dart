@@ -4,7 +4,6 @@ import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 
-import '../android/companion_device_bridge.dart';
 import '../ble/universal_ble_adapter.dart';
 import '../intake/image_intake.dart';
 import '../rust/ble.dart' as frb_ble;
@@ -118,17 +117,7 @@ class DisplayCardViewCallbacks {
       progress: isUploadingThis ? ble.progressForDevice(tag.deviceKey) : null,
       report: matchingReport,
       onSelect: () => ble.selectTag(tag),
-      onClaim: () {
-        ble.claimTag(tag.deviceKey);
-        final mac = normalizeHardwareMac(tag.deviceKey);
-        if (mac != null) {
-          unawaited(() async {
-            if (await CompanionDeviceBridge.isSupported()) {
-              await CompanionDeviceBridge.associate(address: mac);
-            }
-          }());
-        }
-      },
+      onClaim: () => ble.claimTag(tag.deviceKey),
       onIgnore: () => ble.ignoreTag(tag.deviceKey),
       onPickPhoto: () {
         if (!allowGalleryInput) return;

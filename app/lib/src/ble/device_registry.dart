@@ -395,9 +395,8 @@ class DeviceRegistry {
     final target = findRememberedTarget(key);
     if (target != null) {
       if (target.manualLanEndpoint != null) return target.manualLanEndpoint;
-      for (final route in target.verifiedRoutes) {
-        if (route.lanEndpoint != null) return route.lanEndpoint;
-      }
+      // Prefer live active mDNS observations over persisted verifiedRoutes so
+      // DHCP IP rotations take effect immediately without latching old IPs.
       final obs = activeObservationFor(target.legacyDeviceKey);
       if (obs?.lanEndpoint != null) return obs!.lanEndpoint;
       for (final alias in target.verifiedAliases) {
@@ -411,6 +410,10 @@ class DeviceRegistry {
             return o.lanEndpoint;
           }
         }
+      }
+      for (var i = target.verifiedRoutes.length - 1; i >= 0; i--) {
+        final route = target.verifiedRoutes[i];
+        if (route.lanEndpoint != null) return route.lanEndpoint;
       }
     }
     final direct = activeObservationFor(key);
@@ -658,9 +661,7 @@ class DeviceRegistry {
       await load();
     }
 
-    if (readOnlyMembership &&
-        command is! ApplyProbeMetadataCommand &&
-        command is! RecordVerifiedAliasCommand) {
+    if (readOnlyMembership && command is! ApplyProbeMetadataCommand) {
       const err = RegistryError(
         code: RegistryErrorCode.readOnly,
         message: 'Membership mutations are disabled on this read-only client',
@@ -1279,8 +1280,8 @@ class DeviceRegistry {
         aliases.add(cmd.deviceKey);
       }
       final routes = List<VerifiedRouteBinding>.from(existing.verifiedRoutes);
-      if (cmd.route != null && !routes.contains(cmd.route)) {
-        routes.add(cmd.route!);
+      if (cmd.route != null) {
+        _upsertVerifiedRoute(routes, cmd.route!);
       }
 
       final updated = existing.copyWith(
@@ -1351,10 +1352,10 @@ class DeviceRegistry {
 
     final mergedRoutes = List<VerifiedRouteBinding>.from(primary.verifiedRoutes);
     for (final r in secondary.verifiedRoutes) {
-      if (!mergedRoutes.contains(r)) mergedRoutes.add(r);
+      _upsertVerifiedRoute(mergedRoutes, r);
     }
-    if (cmd.route != null && !mergedRoutes.contains(cmd.route)) {
-      mergedRoutes.add(cmd.route!);
+    if (cmd.route != null) {
+      _upsertVerifiedRoute(mergedRoutes, cmd.route!);
     }
 
     final mergedConfig = secondary.cachedConfig != null
@@ -1441,6 +1442,20 @@ class DeviceRegistry {
     );
   }
 
+  static void _upsertVerifiedRoute(
+    List<VerifiedRouteBinding> routes,
+    VerifiedRouteBinding incoming,
+  ) {
+    final existingIdx = routes.indexWhere(
+      (r) => r.kind == incoming.kind && r.address == incoming.address,
+    );
+    if (existingIdx >= 0) {
+      routes[existingIdx] = incoming;
+    } else {
+      routes.add(incoming);
+    }
+  }
+
   static bool _configsEqual(
     frb_ble.ProbedDisplayConfig? a,
     frb_ble.ProbedDisplayConfig? b,
@@ -1460,6 +1475,8 @@ class DeviceRegistry {
         a.activeHeightMm != b.activeHeightMm ||
         a.screenDiagonalTenthsInch != b.screenDiagonalTenthsInch ||
         a.displayCount != b.displayCount ||
+        a.capacityEstimatorWire != b.capacityEstimatorWire ||
+        a.powerModeWire != b.powerModeWire ||
         a.driveModes.length != b.driveModes.length) {
       return false;
     }

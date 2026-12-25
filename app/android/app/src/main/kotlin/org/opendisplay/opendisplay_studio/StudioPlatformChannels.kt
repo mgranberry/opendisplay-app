@@ -186,8 +186,9 @@ class StudioChannelRegistration(
     val registrationId: Long = nextId.getAndIncrement()
 
     private val active = AtomicBoolean(true)
-    private val multicastAcquired = AtomicBoolean(false)
-    private val multicastReleased = AtomicBoolean(false)
+    private val multicastSync = Any()
+    private var multicastHoldCount = 0
+    private var multicastClosed = false
     private val widgetHostStopped = AtomicBoolean(false)
 
     val isActive: Boolean
@@ -233,15 +234,8 @@ class StudioChannelRegistration(
         registrationId = registrationId,
         transportOwnerFencing = transportOwnerFencing,
         isFencedAlive = ::isFencedAlive,
-        onAcquireMulticast = {
-            val acquired = multicastLock.acquire()
-            if (acquired) {
-                multicastAcquired.set(true)
-                multicastReleased.set(false)
-            }
-            acquired
-        },
-        onReleaseMulticast = ::releaseMulticastOnce,
+        onAcquireMulticast = ::acquireMulticastRef,
+        onReleaseMulticast = ::releaseMulticastRef,
     )
 
     private val notificationHandler = NotificationMirrorChannelHandler(
@@ -269,8 +263,34 @@ class StudioChannelRegistration(
         }
     }
 
-    private fun releaseMulticastOnce() {
-        if (multicastAcquired.get() && multicastReleased.compareAndSet(false, true)) {
+    private fun acquireMulticastRef(): Boolean = synchronized(multicastSync) {
+        if (multicastClosed || !active.get()) return false
+        if (multicastHoldCount > 0) {
+            multicastHoldCount += 1
+            return true
+        }
+        val acquired = multicastLock.acquire()
+        if (acquired) {
+            multicastHoldCount = 1
+        }
+        acquired
+    }
+
+    private fun releaseMulticastRef(): Unit = synchronized(multicastSync) {
+        if (multicastHoldCount <= 0) return
+        multicastHoldCount -= 1
+        if (multicastHoldCount == 0) {
+            try {
+                multicastLock.release()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun forceReleaseMulticastOnClose() = synchronized(multicastSync) {
+        multicastClosed = true
+        if (multicastHoldCount > 0) {
+            multicastHoldCount = 0
             try {
                 multicastLock.release()
             } catch (_: Exception) {
@@ -296,7 +316,7 @@ class StudioChannelRegistration(
                 registrar.setHandler(StudioChannelNames.WIDGET_MIRROR, null)
             } catch (_: Exception) {
             }
-            releaseMulticastOnce()
+            forceReleaseMulticastOnClose()
             if (ownWidgetHostLifecycle && widgetHostStopped.compareAndSet(false, true)) {
                 try {
                     widgets.stopListening()

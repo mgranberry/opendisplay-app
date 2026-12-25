@@ -46,6 +46,28 @@ class NotificationMirrorService : NotificationListenerService() {
         @Volatile
         private var activeInstance: NotificationMirrorService? = null
 
+        @Volatile
+        private var activeListenerToken: Any? = null
+
+        internal fun onListenerTokenConnected(token: Any) {
+            activeListenerToken = token
+        }
+
+        internal fun onListenerTokenDisconnected(token: Any) {
+            if (activeListenerToken === token) {
+                activeListenerToken = null
+                // Treat listener disconnect as unavailable, never as confirmed removal.
+                inbox.markUnavailableAndClear()
+            }
+        }
+
+        internal fun onListenerTokenDestroyed(token: Any) {
+            if (activeListenerToken === token) {
+                activeListenerToken = null
+                inbox.markUnavailable()
+            }
+        }
+
         private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
         private val inboxExecutor = Executors.newSingleThreadExecutor()
         internal val inbox = NotificationCaptureInbox()
@@ -202,6 +224,7 @@ class NotificationMirrorService : NotificationListenerService() {
     override fun onListenerConnected() {
         super.onListenerConnected()
         activeInstance = this
+        onListenerTokenConnected(this)
         connectedAtMs = System.currentTimeMillis()
         enumRetryAttempt = 0
         mainHandler.removeCallbacks(enumRetryRunnable)
@@ -218,18 +241,17 @@ class NotificationMirrorService : NotificationListenerService() {
         if (activeInstance === this) {
             activeInstance = null
         }
-        // Treat listener disconnect as unavailable, never as confirmed removal.
-        inbox.markUnavailableAndClear()
+        onListenerTokenDisconnected(this)
         super.onListenerDisconnected()
     }
 
     override fun onDestroy() {
         mainHandler.removeCallbacks(enumRetryRunnable)
         enumRetryAttempt = 0
-        inbox.markUnavailable()
         if (activeInstance === this) {
             activeInstance = null
         }
+        onListenerTokenDestroyed(this)
         super.onDestroy()
     }
 
@@ -276,15 +298,15 @@ class NotificationMirrorService : NotificationListenerService() {
             // Finding #3: if an existing key is replaced by a secret, group-summary,
             // or ineligible alert, remove the stale prior alert immediately and
             // record a durable removal change.
-            if (inbox.removeByKey(sbn.key)) {
-                val ver = inbox.currentVersion()
+            val removedVer = inbox.removeByKeyWithVersion(sbn.key)
+            if (removedVer != null) {
                 val appCtx = applicationContext
                 inboxExecutor.execute {
                     MirrorDemandInbox.recordPackageChange(
                         appCtx,
                         pkg,
                         MirrorDemandInbox.CHANGE_REMOVED,
-                        ver,
+                        removedVer,
                     )
                     if (!MainActivity.isInForeground) {
                         MirrorJobScheduler.reconcileFromCommittedPlan(appCtx)
@@ -329,8 +351,8 @@ class NotificationMirrorService : NotificationListenerService() {
     override fun onNotificationRemoved(sbn: StatusBarNotification?) {
         if (sbn == null) return
         val pkg = sbn.packageName ?: return
-        if (inbox.removeByKey(sbn.key)) {
-            val captureVer = inbox.currentVersion()
+        val captureVer = inbox.removeByKeyWithVersion(sbn.key)
+        if (captureVer != null) {
             val appCtx = applicationContext
             inboxExecutor.execute {
                 MirrorDemandInbox.recordPackageChange(

@@ -806,6 +806,8 @@ class DeviceRegistryCodec {
     'activeHeightMm',
     'screenDiagonalTenthsInch',
     'displayCount',
+    'capacityEstimatorWire',
+    'powerModeWire',
     'driveModes',
   };
 

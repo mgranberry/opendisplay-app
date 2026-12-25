@@ -1,6 +1,7 @@
 // ignore_for_file: deprecated_member_use
 import 'dart:async';
 import 'dart:typed_data';
+import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 
@@ -20,6 +21,7 @@ import 'src/editor/photo_editor_screen.dart';
 import 'src/intake/image_intake.dart';
 import 'src/mock/studio_mocks.dart';
 import 'src/platform/studio_platform_config.dart';
+import 'src/rust/api.dart' as frb;
 import 'src/rust/ble.dart' as frb_ble;
 import 'src/screens/automate_screen.dart';
 import 'src/screens/display_screen_widgets.dart';
@@ -221,6 +223,7 @@ class _StudioShellPageState extends State<StudioShellPage>
       ble: _ble,
       intake: _intake,
     );
+    unawaited(_playlistHost.warmDurableDataDir());
 
     unawaited(_controller.initialize());
     if (_ownsPrefs) unawaited(_prefs.load());
@@ -379,6 +382,7 @@ class _StudioShellPageState extends State<StudioShellPage>
       _lastSelectedTagKey = selectedKey;
       _selectedDriveMode = null;
       _colorModeWire = 0xFF;
+      _blePreviewSlot.clear();
       if (selectedKey != null) _androidMirror?.onSelectedTagChanged();
     }
     final target = _resolvedBleTarget();
@@ -484,41 +488,81 @@ class _StudioShellPageState extends State<StudioShellPage>
     final tag = _ble.selectedTag;
     if (photo == null || tag == null) return false;
 
-    final capturedImage = _blePreviewSlot.image?.clone();
-    final capturedPreview = _intake.preview;
-    final target = _resolvedBleTarget();
+    final request = PreparedStudioSendRequest(
+      deviceKey: tag.deviceKey,
+      encodedImage: photo,
+      refreshMode: refreshModeOverride,
+      algorithm: _intake.algorithm,
+      colorSchemeWire: _colorModeWire,
+      driveMode: _selectedDriveMode,
+      rotationDeg: _intake.rotationDeg,
+      fitMode: _intake.fitMode,
+      contrast: _intake.contrast,
+      exposure: _intake.exposure,
+      saturation: _intake.saturation,
+      toneMapKnee: _intake.toneMapKnee,
+      autoContrast: _intake.autoContrast,
+      trigger: trigger,
+    );
+    final currentPreview = _intake.preview;
+    final matchingPreview =
+        (currentPreview != null &&
+            currentPreview.generation == _intake.previewGeneration)
+        ? currentPreview
+        : null;
+    final matchingImage =
+        (matchingPreview != null &&
+            _blePreviewSlot.generation == matchingPreview.generation)
+        ? _blePreviewSlot.image?.clone()
+        : null;
+    return _sendPreparedRequest(
+      request,
+      capturedPreview: matchingPreview,
+      capturedImage: matchingImage,
+      fallbackTarget: _resolvedBleTarget(),
+    );
+  }
+
+  Future<bool> _sendPreparedRequest(
+    PreparedStudioSendRequest request, {
+    frb.PreviewResponse? capturedPreview,
+    ui.Image? capturedImage,
+    ({int width, int height, int colorSchemeWire})? fallbackTarget,
+  }) async {
     try {
       final report = await _ble.sendTestPattern(
-        deviceKeyOverride: tag.deviceKey,
-        refreshMode: refreshModeOverride,
-        algorithm: _intake.algorithm,
-        colorSchemeWire: _colorModeWire,
-        driveMode: _selectedDriveMode,
-        encodedImage: photo,
-        rotationDeg: _intake.rotationDeg,
-        fitMode: _intake.fitMode,
-        contrast: _intake.contrast,
-        exposure: _intake.exposure,
-        saturation: _intake.saturation,
-        toneMapKnee: _intake.toneMapKnee,
-        autoContrast: _intake.autoContrast,
-        trigger: trigger,
+        deviceKeyOverride: request.deviceKey,
+        refreshMode: request.refreshMode,
+        algorithm: request.algorithm,
+        colorSchemeWire: request.colorSchemeWire,
+        driveMode: request.driveMode,
+        encodedImage: request.encodedImage,
+        rotationDeg: request.rotationDeg,
+        fitMode: request.fitMode,
+        contrast: request.contrast,
+        exposure: request.exposure,
+        saturation: request.saturation,
+        toneMapKnee: request.toneMapKnee,
+        autoContrast: request.autoContrast,
+        trigger: request.trigger,
       );
       final completed = report != null && report.outcome == 'completed';
       if (completed) {
         await _lastSentStore.recordSent(
-          deviceKey: tag.deviceKey,
+          deviceKey: request.deviceKey,
           width:
               capturedPreview?.width ??
-              (report.panelWidth > 0 ? report.panelWidth : target?.width ?? 800),
+              (report.panelWidth > 0
+                  ? report.panelWidth
+                  : fallbackTarget?.width ?? 800),
           height:
               capturedPreview?.height ??
               (report.panelHeight > 0
                   ? report.panelHeight
-                  : target?.height ?? 480),
+                  : fallbackTarget?.height ?? 480),
           colorSchemeWire:
               capturedPreview?.colorSchemeWire ?? report.colorSchemeWire,
-          algorithm: _intake.algorithm,
+          algorithm: request.algorithm,
           paletteId:
               capturedPreview?.paletteId ??
               colorSchemeLabel(report.colorSchemeWire),

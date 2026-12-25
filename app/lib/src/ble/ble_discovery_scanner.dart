@@ -31,6 +31,7 @@ class BleDiscoveryScanner {
     required List<String> Function() visibleTagKeys,
     required Future<frb_ble.ProbedDisplayConfig?> Function(String deviceKey)
     probeTagByKey,
+    bool Function(String? currentPrefetchKey)? isUserProbeActive,
     required void Function(BleAdapterStatus status, {String? error})
     onStatusChanged,
     required void Function() onObservationsChanged,
@@ -53,6 +54,7 @@ class BleDiscoveryScanner {
        _hasCachedConfig = hasCachedConfig,
        _visibleTagKeys = visibleTagKeys,
        _probeTagByKey = probeTagByKey,
+       _isUserProbeActive = isUserProbeActive,
        _onStatusChanged = onStatusChanged,
        _onObservationsChanged = onObservationsChanged,
        _onVerifiedAliasDiscovered = onVerifiedAliasDiscovered,
@@ -73,6 +75,7 @@ class BleDiscoveryScanner {
   final List<String> Function() _visibleTagKeys;
   final Future<frb_ble.ProbedDisplayConfig?> Function(String deviceKey)
   _probeTagByKey;
+  final bool Function(String? currentPrefetchKey)? _isUserProbeActive;
   final void Function(BleAdapterStatus status, {String? error})
   _onStatusChanged;
   final void Function() _onObservationsChanged;
@@ -85,6 +88,7 @@ class BleDiscoveryScanner {
   final void Function(LanEndpoint endpoint)? _onLanEndpointDiscovered;
 
   BigInt? _scanGeneration;
+  Future<void> _scanOpChain = Future<void>.value();
   final List<DateTime> _recentScanStarts = [];
   StreamSubscription<BlePlatformAdv>? _scanSub;
   bool _bound = false;
@@ -97,7 +101,26 @@ class BleDiscoveryScanner {
     _status = next;
   }
 
-  Future<BleAdapterStatus> startScan({bool requestPermissions = true}) async {
+  Future<T> _enqueueScanOp<T>(Future<T> Function() op) {
+    final completer = Completer<T>();
+    _scanOpChain = _scanOpChain.catchError((_) {}).then((_) async {
+      try {
+        completer.complete(await op());
+      } catch (err, st) {
+        completer.completeError(err, st);
+      }
+    });
+    return completer.future;
+  }
+
+  Future<BleAdapterStatus> startScan({bool requestPermissions = true}) =>
+      _enqueueScanOp(() => _startScanSerialized(
+        requestPermissions: requestPermissions,
+      ));
+
+  Future<BleAdapterStatus> _startScanSerialized({
+    required bool requestPermissions,
+  }) async {
     await _ensureBound();
     _bound = true;
     if (_isDisposed()) return BleAdapterStatus.error;
@@ -112,7 +135,7 @@ class BleDiscoveryScanner {
       return ready;
     }
 
-    await stopScan();
+    await _stopActiveScanOnly();
     if (_isDisposed()) return BleAdapterStatus.error;
 
     await _loadRememberedDevices();
@@ -140,6 +163,8 @@ class BleDiscoveryScanner {
     _status = BleAdapterStatus.scanning;
     _onStatusChanged(_status, error: null);
 
+    // Cancel any lingering subscription defensively before attaching a new one.
+    await _scanSub?.cancel();
     // Capture scanGen when binding the callback so late results after stopScan are dropped.
     _scanSub = _driver.scanStream.listen((adv) {
       if (_isDisposed() || _scanGeneration != scanGen) return;
@@ -187,15 +212,21 @@ class BleDiscoveryScanner {
 
     try {
       await _driver.startScan();
+      if (_isDisposed()) {
+        await _stopActiveScanOnly();
+        return BleAdapterStatus.error;
+      }
     } catch (err) {
-      await stopScan();
+      await _stopActiveScanOnly();
       _status = BleAdapterStatus.error;
       _onStatusChanged(_status, error: err.toString());
     }
     return _status;
   }
 
-  Future<void> stopScan() async {
+  Future<void> stopScan() => _enqueueScanOp(_stopActiveScanOnly);
+
+  Future<void> _stopActiveScanOnly() async {
     final gen = _scanGeneration;
     _scanGeneration = null;
     _registry.endBleScan(gen);
@@ -308,13 +339,20 @@ class BleDiscoveryScanner {
     for (final key in keys) {
       if (_isDisposed() ||
           _isUploading() ||
-          (_scanGeneration != null && _scanGeneration != myScanGen)) {
+          (_scanGeneration != null && _scanGeneration != myScanGen) ||
+          (_isUserProbeActive?.call(null) ?? false)) {
         break;
       }
       if (_isEffectivelyIgnored(key)) continue;
       if (!_registry.isHeard(key)) continue;
       if (_hasCachedConfig(key)) continue;
       await _probeTagByKey(key);
+      // If a user selection initiated a probe for a different tag while our
+      // background prefetch was awaiting `key`, yield immediately instead of
+      // cancelling the user's explicit probe on the next iteration.
+      if (_isUserProbeActive?.call(key) ?? false) {
+        break;
+      }
     }
   }
 

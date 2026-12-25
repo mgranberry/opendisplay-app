@@ -118,6 +118,49 @@ class CompanionAssociationController extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Ensures this BLE target is associated with Android CompanionDeviceManager
+  /// when claimed (`OD-161` Item 10), serializing with [state.busy] so UI claim
+  /// taps never bypass controller state.
+  Future<void> ensureAssociated() async {
+    if (_disposed ||
+        _state.busy ||
+        _state.associated ||
+        !_supportsBleCompanion) {
+      return;
+    }
+    final gen = _generation;
+    final supported = _state.supported || await _isSupported();
+    if (_disposed ||
+        gen != _generation ||
+        !supported ||
+        _state.busy ||
+        _state.associated) {
+      return;
+    }
+    final mac = _normalizedBleMac;
+    _state = CompanionAssociationState(
+      supported: true,
+      associated: _state.associated,
+      present: _state.present,
+      busy: true,
+    );
+    notifyListeners();
+    try {
+      await _associate(mac);
+      await refresh();
+    } finally {
+      if (!_disposed) {
+        _state = CompanionAssociationState(
+          supported: _state.supported,
+          associated: _state.associated,
+          present: _state.present,
+          busy: false,
+        );
+        notifyListeners();
+      }
+    }
+  }
+
   Future<void> toggle() async {
     if (_disposed ||
         _state.busy ||

@@ -74,11 +74,12 @@ class MirrorPolicyEditor {
 
   /// Hydrates persisted mirror policy silently in one step BEFORE transitioning
   /// out of [_Uninitialized] so opening a preconfigured store emits zero policy
-  /// writes (`OD-145` #1).
-  Future<void> loadPersistedPolicy() async {
-    if (_state is _Disposed) return;
+  /// writes (`OD-145` #1). Never clobbers an active [_Saving] state unless
+  /// explicitly reverting a failed save.
+  Future<void> loadPersistedPolicy({bool revertFailedSave = false}) async {
+    if (_state is _Disposed || (!revertFailedSave && _state is _Saving)) return;
     final policy = await ruleStore.loadPolicy();
-    if (_state is _Disposed) return;
+    if (_state is _Disposed || (!revertFailedSave && _state is _Saving)) return;
     mocks.hydrateMirrorPolicy(
       notificationsEnabled: policy.notificationsEnabled,
       widgetsEnabled: policy.widgetsEnabled,
@@ -173,7 +174,12 @@ class MirrorPolicyEditor {
             policy.copyWith(generation: generation),
             expectedPolicyGeneration: generation > 0 ? generation : null,
           )
-          .then((_) {
+          .then((_) async {
+            if (ruleStore.isFailedClosed) {
+              if (_state is _Disposed) return;
+              await loadPersistedPolicy(revertFailedSave: true);
+              return;
+            }
             switch (_state) {
               case _Disposed() || _Uninitialized() || _Idle():
                 return;
@@ -193,7 +199,7 @@ class MirrorPolicyEditor {
           })
           .catchError((_) async {
             if (_state is _Disposed) return;
-            await loadPersistedPolicy();
+            await loadPersistedPolicy(revertFailedSave: true);
           }),
     );
   }

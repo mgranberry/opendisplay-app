@@ -1,6 +1,5 @@
-import 'dart:io' show Platform;
-
-import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, defaultTargetPlatform, kIsWeb;
 import 'package:flutter/services.dart';
 
 /// Thin Dart client for the Android `TextureRegistry.SurfaceProducer`
@@ -16,7 +15,8 @@ class PreviewSurfaceClient {
     'org.opendisplay.studio/preview_surface',
   );
 
-  bool get isSupported => !kIsWeb && Platform.isAndroid;
+  bool get isSupported =>
+      !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
 
   Future<int?> create({required int width, required int height}) async {
     if (!isSupported) return null;

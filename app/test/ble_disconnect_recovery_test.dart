@@ -88,6 +88,36 @@ void main() {
   });
 
   test(
+    'BleDisconnectRetrier issues follow-up disconnect when pendingConnect resolves after initialDisconnect without connectionStream(true)',
+    () async {
+      final t = BleCloseTracker()..onConnectStarted();
+      final pendingConnect = Completer<void>();
+      var disconnects = 0;
+
+      // Simulate `BleAttemptLink.close()` where initialDisconnect already ran
+      // at seq 0 while `connect()` was still in flight.
+      final done = const BleDisconnectRetrier().drainUntilClosed(
+        tracker: t,
+        disconnect: () async {
+          disconnects += 1;
+          // Driver closes connection on explicit disconnect without ever having
+          // emitted `connectionStream(true)`.
+          t.onConnectionEvent(false);
+        },
+        timeout: const Duration(milliseconds: 20),
+        pendingConnect: pendingConnect.future,
+        initialDisconnect: null,
+        initialDisconnectSeq: 0,
+      );
+
+      pendingConnect.complete();
+      await done.timeout(const Duration(seconds: 1));
+      expect(disconnects, 1);
+      expect(t.needsClose, isFalse);
+    },
+  );
+
+  test(
     'OD-161 item 6: BleAttemptLink and LanTransportAdapter cannot release owner leases or mutate registry',
     () {
       for (final path in const [

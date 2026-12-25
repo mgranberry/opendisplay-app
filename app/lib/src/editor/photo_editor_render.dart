@@ -270,24 +270,36 @@ extension _PhotoEditorRenderAndSend on PhotoEditorController {
 
   Future<bool> _sendImpl() async {
     if (_disposed || !hasPhoto || isSending) return false;
-    final deviceKey = _selectedPanel.deviceKey;
+    final panelSnapshot = _selectedPanel;
+    final deviceKey = panelSnapshot.deviceKey;
     if (deviceKey == null) {
       _sendError = 'Select a discovered display before sending.';
       _safeNotify();
       return false;
     }
+    final capturedAlgorithm = _ditherMethodId;
+    final effectiveScheme = effectiveColorSchemeWire;
+    final effectiveVibrance = isEffectiveMonochrome ? 0.0 : _vibrance;
+    final capturedPreviewWidth = _latestPreviewWidth > 0
+        ? _latestPreviewWidth
+        : panelSnapshot.width;
+    final capturedPreviewHeight = _latestPreviewHeight > 0
+        ? _latestPreviewHeight
+        : panelSnapshot.height;
+    final capturedPaletteId = _paletteId ?? panelSnapshot.schemeLabel;
+    final capturedFingerprintHex = _fingerprintHex ?? '';
+    final capturedPreviewRgba = _latestPreviewRgba;
+
     _isSending = true;
     _sendError = null;
-    _sendStatusMessage = 'Sending to ${_selectedPanel.name}…';
+    _sendStatusMessage = 'Sending to ${panelSnapshot.name}…';
     _safeNotify();
 
     try {
-      final effectiveScheme = effectiveColorSchemeWire;
-      final effectiveVibrance = isEffectiveMonochrome ? 0.0 : _vibrance;
       final report = await _ble.sendTestPattern(
         deviceKeyOverride: deviceKey,
         refreshMode: effectiveRefreshMode,
-        algorithm: _ditherMethodId,
+        algorithm: capturedAlgorithm,
         colorSchemeWire: effectiveScheme,
         driveMode: _selectedDriveMode,
         encodedImage: _encodedBytes,
@@ -310,20 +322,16 @@ extension _PhotoEditorRenderAndSend on PhotoEditorController {
       _lastSendReport = report;
       final ok = report != null && report.outcome == 'completed';
       if (ok) {
-        _sendStatusMessage = 'Sent to ${_selectedPanel.name}';
+        _sendStatusMessage = 'Sent to ${panelSnapshot.name}';
         await onSendCompleted?.call(
           deviceKey: deviceKey,
-          width: _latestPreviewWidth > 0
-              ? _latestPreviewWidth
-              : _selectedPanel.width,
-          height: _latestPreviewHeight > 0
-              ? _latestPreviewHeight
-              : _selectedPanel.height,
+          width: capturedPreviewWidth,
+          height: capturedPreviewHeight,
           colorSchemeWire: effectiveScheme,
-          algorithm: _ditherMethodId,
-          paletteId: _paletteId ?? _selectedPanel.schemeLabel,
-          fingerprintHex: _fingerprintHex ?? '',
-          previewRgba: _latestPreviewRgba,
+          algorithm: capturedAlgorithm,
+          paletteId: capturedPaletteId,
+          fingerprintHex: capturedFingerprintHex,
+          previewRgba: capturedPreviewRgba,
         );
       } else {
         _sendError = report?.error ?? 'Send ${report?.outcome ?? "failed"}';

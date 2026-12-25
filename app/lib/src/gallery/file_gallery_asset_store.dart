@@ -1,8 +1,8 @@
 import 'dart:convert';
-import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 
+import '../platform/local_fs.dart';
 import 'gallery_asset_store.dart';
 
 /// Durable file-backed [GalleryAssetStore] that persists retained playlist photo
@@ -30,9 +30,9 @@ class FileGalleryAssetStore implements GalleryAssetStore {
 
   void _loadIndexSync() {
     try {
-      final file = File(_indexPath);
-      if (!file.existsSync()) return;
-      final raw = jsonDecode(file.readAsStringSync());
+      final rawStr = readLocalFileStringSync(_indexPath);
+      if (rawStr == null) return;
+      final raw = jsonDecode(rawStr);
       if (raw is! Map<String, dynamic>) return;
       final assets = raw['assets'];
       if (assets is! List) return;
@@ -65,10 +65,6 @@ class FileGalleryAssetStore implements GalleryAssetStore {
 
   void _persistIndexSync() {
     try {
-      final dir = Directory(directoryPath);
-      if (!dir.existsSync()) {
-        dir.createSync(recursive: true);
-      }
       final payload = jsonEncode({
         'version': 1,
         'assets': [
@@ -85,9 +81,7 @@ class FileGalleryAssetStore implements GalleryAssetStore {
             },
         ],
       });
-      final tmp = File('$_indexPath.tmp');
-      tmp.writeAsStringSync(payload, flush: true);
-      tmp.renameSync(_indexPath);
+      writeLocalFileStringAtomicSync(_indexPath, payload);
     } catch (_) {
       // Non-fatal if storage is temporarily unavailable.
     }
@@ -101,14 +95,8 @@ class FileGalleryAssetStore implements GalleryAssetStore {
     String mimeType = 'image/png',
     String? renewableRef,
   }) {
-    final dir = Directory(directoryPath);
-    if (!dir.existsSync()) {
-      dir.createSync(recursive: true);
-    }
     final blobPath = _blobPathFor(assetId);
-    final tmpBlob = File('$blobPath.tmp');
-    tmpBlob.writeAsBytesSync(bytes, flush: true);
-    tmpBlob.renameSync(blobPath);
+    writeLocalFileBytesAtomicSync(blobPath, bytes);
 
     final existing = _index[assetId];
     if (existing != null) {
@@ -141,8 +129,7 @@ class FileGalleryAssetStore implements GalleryAssetStore {
     if (existing.ownerPlaylistIds.isEmpty) {
       _index.remove(assetId);
       try {
-        final blob = File(_blobPathFor(assetId));
-        if (blob.existsSync()) blob.deleteSync();
+        deleteLocalFileIfExistsSync(_blobPathFor(assetId));
       } catch (_) {}
       _persistIndexSync();
       return true;
@@ -160,7 +147,7 @@ class FileGalleryAssetStore implements GalleryAssetStore {
     final meta = _index[assetId];
     if (meta == null) return AssetAvailability.missing;
     if (meta.availability == AssetAvailability.available &&
-        !File(_blobPathFor(assetId)).existsSync()) {
+        !localFileExistsSync(_blobPathFor(assetId))) {
       return AssetAvailability.missing;
     }
     return meta.availability;
@@ -185,15 +172,15 @@ class FileGalleryAssetStore implements GalleryAssetStore {
             'Asset "$assetId" is ${meta.availability.name}',
       );
     }
-    final blob = File(_blobPathFor(assetId));
-    if (!await blob.exists()) {
+    final blobPath = _blobPathFor(assetId);
+    if (!await localFileExists(blobPath)) {
       return AssetLoadResult.unavailable(
         assetId: assetId,
         availability: AssetAvailability.missing,
         reason: 'Persisted file missing for asset "$assetId"',
       );
     }
-    final bytes = await blob.readAsBytes();
+    final bytes = await readLocalFileBytes(blobPath);
     return AssetLoadResult.available(assetId: assetId, bytes: bytes);
   }
 }

@@ -106,6 +106,10 @@ class MirrorLayoutEditor {
           privacyFilter: mocks.privacyFilter,
         );
     await ruleStore.upsert(rule);
+    if (ruleStore.isFailedClosed) {
+      onShowSnack('Mirror store unavailable');
+      return;
+    }
     onShowSnack(
       'Auto-updating ${item.appLabel} → ${rule.targetDeviceKeys.length} tag(s) every ${formatMirrorInterval(rule.minIntervalSeconds)}',
     );
@@ -143,6 +147,10 @@ class MirrorLayoutEditor {
           enabled: true,
         );
     await ruleStore.upsert(rule);
+    if (ruleStore.isFailedClosed) {
+      onShowSnack('Mirror store unavailable');
+      return;
+    }
     onShowSnack(
       'Auto-updating ${bound.label} → ${rule.targetDeviceKeys.length} tag(s) every ${formatMirrorInterval(rule.minIntervalSeconds)}',
     );
@@ -181,6 +189,10 @@ class MirrorLayoutEditor {
         );
     await layouts.saveBoard(board);
     await ruleStore.upsert(rule);
+    if (ruleStore.isFailedClosed) {
+      onShowSnack('Mirror store unavailable');
+      return;
+    }
     onShowSnack(
       'Auto-updating layout → ${rule.targetDeviceKeys.length} tag(s) every ${formatMirrorInterval(rule.minIntervalSeconds)}',
     );

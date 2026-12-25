@@ -132,12 +132,21 @@ internal class NotificationCaptureInbox(
     fun pushIfChanged(
         item: CapturedNotification,
         nowMs: Long = System.currentTimeMillis(),
-    ): Boolean {
+    ): Boolean = pushIfChangedWithVersion(item, nowMs = nowMs) != null
+
+    /**
+     * Stores [item] and returns the committed monotonic capture version when
+     * the notification's content fingerprint changed, or `null` when unchanged.
+     */
+    fun pushIfChangedWithVersion(
+        item: CapturedNotification,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Long? {
         val key = item.meta["key"] as? String
         val fp = item.meta["contentFingerprint"] as? String
-        val (changed, version, snapshot) = synchronized(lock) {
+        val (version, snapshot) = synchronized(lock) {
             if (key != null && fp != null && fingerprintByKey[key] == fp) {
-                return false
+                return null
             }
             if (key != null) {
                 captured.removeAll { it["key"] == key }
@@ -166,26 +175,26 @@ internal class NotificationCaptureInbox(
                     lastAttemptMs = nowMs,
                 )
             }
-            Triple(true, nextVer, captured.toList())
+            nextVer to captured.toList()
         }
-        if (changed) {
-            notifyListeners(version, snapshot)
-        }
-        return changed
+        notifyListeners(version, snapshot)
+        return version
     }
 
-    fun removeByKey(key: String?): Boolean {
-        if (key == null) return false
+    fun removeByKey(key: String?): Boolean = removeByKeyWithVersion(key) != null
+
+    fun removeByKeyWithVersion(key: String?): Long? {
+        if (key == null) return null
         val (version, snapshot) = synchronized(lock) {
             val removedMeta = captured.removeAll { it["key"] == key }
             val removedAssets = assetsByKey.remove(key) != null
             fingerprintByKey.remove(key)
             recaptureStateByKey.remove(key)
-            if (!removedMeta && !removedAssets) return false
+            if (!removedMeta && !removedAssets) return null
             seq.incrementAndGet() to captured.toList()
         }
         notifyListeners(version, snapshot)
-        return true
+        return version
     }
 
     /**
@@ -212,6 +221,9 @@ internal class NotificationCaptureInbox(
                 if (nowMs - state.lastAttemptMs < minRecaptureIntervalMs) {
                     return@mapNotNull null
                 }
+                // Reserve this window atomically under `lock` so concurrent
+                // `getCapturedOrNull()` readers cannot burn two attempts at once.
+                recaptureStateByKey[key] = state.copy(lastAttemptMs = nowMs)
                 key to state.captureVersion
             }
         }
@@ -280,11 +292,9 @@ internal class NotificationCaptureInbox(
         recordDemand: (packageName: String, captureVersion: Long) -> Unit,
     ): Boolean {
         val pkg = item.meta["packageName"] as? String ?: return false
-        val changed = pushIfChanged(item, nowMs = nowMs)
-        if (!changed) {
-            return false
-        }
-        recordDemand(pkg, seq.get())
+        val committedVer = pushIfChangedWithVersion(item, nowMs = nowMs)
+            ?: return false
+        recordDemand(pkg, committedVer)
         return true
     }
 

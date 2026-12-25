@@ -95,25 +95,39 @@ class MirrorDispatcher {
   final MirrorPrivacyFilter globalPrivacyFilter;
   final bool notificationsEnabled;
   final bool widgetsEnabled;
-  final MirrorPolicy Function()? getLivePolicy;
+  final FutureOr<MirrorPolicy> Function()? getLivePolicy;
 
   Future<MirrorPolicy> _loadLivePolicy() async {
-    if (getLivePolicy != null) {
-      final uiPolicy = getLivePolicy!();
-      if (ruleStore.usesRustEngine || ruleStore.isFailedClosed) {
-        final committed = ruleStore.currentPolicy;
-        return MirrorPolicy(
-          notificationsEnabled:
-              uiPolicy.notificationsEnabled && committed.notificationsEnabled,
-          widgetsEnabled: uiPolicy.widgetsEnabled && committed.widgetsEnabled,
-          privacyFilter: mostRestrictivePrivacy(
-            uiPolicy.privacyFilter,
-            committed.privacyFilter,
-          ),
-          generation: committed.generation,
-        );
+    const failClosed = MirrorPolicy(
+      notificationsEnabled: false,
+      widgetsEnabled: false,
+      privacyFilter: MirrorPrivacyFilter.icon,
+    );
+    if (ruleStore.isFailedClosed) {
+      return failClosed;
+    }
+    if (!ruleStore.isLoaded) {
+      await ruleStore.load();
+      if (ruleStore.isFailedClosed || !ruleStore.usesRustEngine) {
+        return failClosed;
       }
-      return uiPolicy;
+    }
+    if (getLivePolicy != null) {
+      final uiPolicy = await getLivePolicy!();
+      if (!ruleStore.usesRustEngine || ruleStore.isFailedClosed) {
+        return failClosed;
+      }
+      final committed = ruleStore.currentPolicy;
+      return MirrorPolicy(
+        notificationsEnabled:
+            uiPolicy.notificationsEnabled && committed.notificationsEnabled,
+        widgetsEnabled: uiPolicy.widgetsEnabled && committed.widgetsEnabled,
+        privacyFilter: mostRestrictivePrivacy(
+          uiPolicy.privacyFilter,
+          committed.privacyFilter,
+        ),
+        generation: committed.generation,
+      );
     }
     final persisted = await ruleStore.loadPolicy();
     return MirrorPolicy(
@@ -124,6 +138,7 @@ class MirrorDispatcher {
         globalPrivacyFilter,
         persisted.privacyFilter,
       ),
+      generation: persisted.generation,
     );
   }
 
@@ -137,6 +152,9 @@ class MirrorDispatcher {
     String trigger = 'auto_mirror',
     bool Function()? shouldContinue,
   }) async {
+    if (!ruleStore.isLoaded) {
+      await ruleStore.load();
+    }
     final nowMs = DateTime.now().millisecondsSinceEpoch;
     var sent = 0;
     var failed = 0;
@@ -214,9 +232,10 @@ class MirrorDispatcher {
         }
 
         try {
-          // Check latest persisted rule state right before claiming/rendering.
-          final liveRule = ruleStore.ruleForId(rule.id);
+          // Refresh live policy/snapshot first so [liveRule] reflects the
+          // freshest committed state across multi-rule and headless passes.
           final policyAtStart = await _loadLivePolicy();
+          final liveRule = ruleStore.ruleForId(rule.id);
           if (liveRule == null ||
               !liveRule.enabled ||
               !liveRule.targetDeviceKeys.contains(targetKey)) {

@@ -1273,7 +1273,11 @@ class MirrorRuleStore extends ChangeNotifier
   _MirrorStoreEngine _engine;
   int _stateGeneration = -1;
   int _policyGeneration = 0;
-  MirrorPolicy _cachedPolicy = const MirrorPolicy();
+  MirrorPolicy _cachedPolicy = const MirrorPolicy(
+    notificationsEnabled: false,
+    widgetsEnabled: false,
+    privacyFilter: MirrorPrivacyFilter.icon,
+  );
   int? _nextGlobalWakeAtMs;
   final Map<String, MirrorRule> _rules = {};
   final Map<String, Map<String, Object?>> _boardsJson = {};
@@ -1313,14 +1317,8 @@ class MirrorRuleStore extends ChangeNotifier
       Map.unmodifiable(_boardsJson);
   int boardGenerationFor(String boardId) => _boardGenerations[boardId] ?? 0;
 
-  final Map<String, int> _localDemandSeq = <String, int>{};
-
   @override
   MirrorRule? ruleForId(String id) => _rules[id];
-
-  /// Monotonic local demand sequence for [id] in the non-Rust test/fallback
-  /// path so an old completion cannot clear newer pending demand.
-  int demandSeqForRule(String id) => _localDemandSeq[id] ?? 0;
 
   MirrorRule? ruleForNotification(String packageName) =>
       _rules[MirrorRule.notificationId(packageName)];
@@ -1504,10 +1502,14 @@ class MirrorRuleStore extends ChangeNotifier
     if (decoded is! Map<String, Object?>) return null;
     final doc = decoded['document'];
     if (doc is Map<String, Object?>) {
+      final prevGen = _stateGeneration;
+      final wasLoaded = _loaded;
       _applyCommittedRustDocument(doc);
       _loaded = true;
-      _safeNotify();
-      unawaited(_persistence.reconcileMirrorSchedule(_stateGeneration));
+      if (_stateGeneration != prevGen || !wasLoaded) {
+        _safeNotify();
+        unawaited(_persistence.reconcileMirrorSchedule(_stateGeneration));
+      }
     }
     return decoded;
   }
@@ -1707,7 +1709,7 @@ class MirrorRuleStore extends ChangeNotifier
 
   @override
   Future<bool> validateClaim(int attemptId) async {
-    if (!usesRustEngine || !RustLib.instance.initialized) return true;
+    if (!usesRustEngine || !RustLib.instance.initialized) return false;
     try {
       await _runRustOp({'op': 'validateClaim', 'attempt_id': attemptId});
       return true;

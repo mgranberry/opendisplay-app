@@ -7,7 +7,9 @@ import org.junit.Test
 import java.io.File
 
 private class FakeHeadlessRunResources(
-    private val throwOnLaunch: Exception? = null,
+    private val throwOnLaunch: Throwable? = null,
+    private val throwOnCancelTimeout: Throwable? = null,
+    private val throwOnTeardownResources: Throwable? = null,
 ) : HeadlessRunResources {
     val events = mutableListOf<String>()
     var wakeLockHeld = false
@@ -39,6 +41,7 @@ private class FakeHeadlessRunResources(
     override fun cancelTimeout() {
         events.add("cancelTimeout")
         timeoutCallback = null
+        throwOnCancelTimeout?.let { throw it }
     }
 
     override fun postToMain(action: () -> Unit) {
@@ -61,6 +64,7 @@ private class FakeHeadlessRunResources(
     override fun teardownResources() {
         events.add("teardownResources")
         retainedEngines = 0
+        throwOnTeardownResources?.let { throw it }
     }
 
     fun drainMainQueue() {
@@ -302,5 +306,75 @@ class HeadlessMirrorRunSessionTest {
                 Regex("\\b$forbidden\\b").containsMatchIn(stripped),
             )
         }
+    }
+
+    @Test
+    fun `teardownOnce still releases wakeLock when cancelTimeout or teardownResources throws Throwable, and start catches Error`() {
+        // 1. JNI Error during launchEngine still releases wake lock and records error outcome.
+        val jniLaunchError = FakeHeadlessRunResources(
+            throwOnLaunch = UnsatisfiedLinkError("missing native symbol"),
+        )
+        val outcomes1 = mutableListOf<HeadlessRunOutcome>()
+        val s1 = HeadlessMirrorRunSession(
+            generation = 101L,
+            resources = jniLaunchError,
+            safetyTimeoutMs = 85_000L,
+            onStatusRecorded = { _, _ -> },
+            onCompleted = { outcomes1.add(it) },
+        )
+        s1.start(95_000L)
+        assertTrue(s1.isClosed)
+        assertEquals(1, outcomes1.size)
+        assertEquals("error", outcomes1.single().status)
+        jniLaunchError.assertIdleWithZeroRetainedResources()
+
+        // 2. Exception in teardownResources still releases wakeLock via finally.
+        val throwingTeardown = FakeHeadlessRunResources(
+            throwOnTeardownResources = IllegalStateException("channel close boom"),
+        )
+        val s2 = HeadlessMirrorRunSession(
+            generation = 102L,
+            resources = throwingTeardown,
+            safetyTimeoutMs = 85_000L,
+            onStatusRecorded = { _, _ -> },
+            onCompleted = {},
+        )
+        s2.start(95_000L)
+        assertTrue(throwingTeardown.wakeLockHeld)
+        var caught = false
+        try {
+            s2.close()
+        } catch (_: IllegalStateException) {
+            caught = true
+        }
+        assertTrue(caught)
+        throwingTeardown.assertIdleWithZeroRetainedResources()
+    }
+
+    @Test
+    fun `overlapping ServiceInstanceFlagTracker ignores stale oldService onDestroy after replacement starts`() {
+        val tracker = ServiceInstanceFlagTracker<Any>()
+        val oldService = Any()
+        val newService = Any()
+
+        tracker.claimOwner(oldService, persistentAlive = true)
+        tracker.setRunning(oldService, true)
+        assertTrue(tracker.isPersistentAlive)
+        assertTrue(tracker.isRunning)
+
+        // Replacement service starts before Android delivers oldService.onDestroy().
+        tracker.claimOwner(newService, persistentAlive = true)
+        tracker.setRunning(newService, true)
+
+        // Stale oldService teardown must not clear newService's running/persistent flags.
+        tracker.setRunning(oldService, false)
+        tracker.stopOwner(oldService, releaseOwnership = true)
+        assertTrue(tracker.isPersistentAlive)
+        assertTrue(tracker.isRunning)
+
+        // Current owner teardown clears flags cleanly.
+        tracker.stopOwner(newService, releaseOwnership = true)
+        assertFalse(tracker.isPersistentAlive)
+        assertFalse(tracker.isRunning)
     }
 }

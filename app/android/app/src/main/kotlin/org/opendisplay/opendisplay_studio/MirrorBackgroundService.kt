@@ -194,6 +194,45 @@ internal object HeadlessRunLifecyclePolicy {
  *   active mirror runs, then destroys the engine and returns to quiet standby
  *   (or stops itself if all mirror rules are disabled).
  */
+/**
+ * Tracks the currently active [MirrorBackgroundService] instance so a delayed
+ * `onDestroy()` from an older stopped service instance can never clobber
+ * `isRunning` or `isPersistentAlive` owned by a replacement instance.
+ */
+internal class ServiceInstanceFlagTracker<T : Any> {
+    private val lock = Any()
+    private var activeOwner: T? = null
+
+    @Volatile
+    var isRunning: Boolean = false
+        private set
+
+    @Volatile
+    var isPersistentAlive: Boolean = false
+        private set
+
+    fun claimOwner(owner: T, persistentAlive: Boolean) = synchronized(lock) {
+        activeOwner = owner
+        isPersistentAlive = persistentAlive
+    }
+
+    fun setRunning(owner: T, running: Boolean) = synchronized(lock) {
+        if (activeOwner === owner) {
+            isRunning = running
+        }
+    }
+
+    fun stopOwner(owner: T, releaseOwnership: Boolean) = synchronized(lock) {
+        if (activeOwner === owner) {
+            isRunning = false
+            isPersistentAlive = false
+            if (releaseOwnership) {
+                activeOwner = null
+            }
+        }
+    }
+}
+
 class MirrorBackgroundService : Service() {
     companion object {
         const val ACTION_ENSURE_PERSISTENT = "org.opendisplay.studio.ACTION_BG_MIRROR_PERSISTENT"
@@ -208,13 +247,13 @@ class MirrorBackgroundService : Service() {
         private const val WAKELOCK_TIMEOUT_MS = 95_000L
         private const val IMMEDIATE_TRIGGER_DEBOUNCE_MS = 1_500L
 
-        @Volatile
-        var isRunning: Boolean = false
-            private set
+        internal val instanceFlags = ServiceInstanceFlagTracker<MirrorBackgroundService>()
 
-        @Volatile
-        var isPersistentAlive: Boolean = false
-            private set
+        val isRunning: Boolean
+            get() = instanceFlags.isRunning
+
+        val isPersistentAlive: Boolean
+            get() = instanceFlags.isPersistentAlive
 
         private fun hasBluetoothConnectPermission(context: Context): Boolean {
             return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -363,7 +402,7 @@ class MirrorBackgroundService : Service() {
             stopServiceCompletely()
             return START_NOT_STICKY
         }
-        isPersistentAlive = persistentMode
+        instanceFlags.claimOwner(this, persistentMode)
 
         if (!rulesEnabled) {
             stopServiceCompletely()
@@ -472,7 +511,7 @@ class MirrorBackgroundService : Service() {
             onCompleted = { outcome -> onSessionCompleted(outcome) },
         )
         activeSession = session
-        isRunning = true
+        instanceFlags.setRunning(this, true)
 
         updateNotification("Syncing auto-mirror rules to e-paper tags…")
         MirrorJobScheduler.recordStatus(
@@ -565,14 +604,14 @@ class MirrorBackgroundService : Service() {
     private fun closeActiveSession() {
         val session = activeSession
         activeSession = null
-        isRunning = false
+        instanceFlags.setRunning(this, false)
         session?.close()
     }
 
     private fun onSessionCompleted(outcome: HeadlessRunOutcome) {
         if (activeSession?.generation != outcome.generation) return
         activeSession = null
-        isRunning = false
+        instanceFlags.setRunning(this, false)
         val shouldRerun = pendingRerun
         pendingRerun = false
 
@@ -647,7 +686,7 @@ class MirrorBackgroundService : Service() {
         scheduledDelayedAtMs = 0L
         pendingRerun = false
         closeActiveSession()
-        isPersistentAlive = false
+        instanceFlags.stopOwner(this, releaseOwnership = false)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             stopForeground(STOP_FOREGROUND_REMOVE)
         } else {
@@ -660,7 +699,7 @@ class MirrorBackgroundService : Service() {
     override fun onDestroy() {
         mainHandler.removeCallbacks(delayedRunRunnable)
         closeActiveSession()
-        isPersistentAlive = false
+        instanceFlags.stopOwner(this, releaseOwnership = true)
         ioExecutor.shutdownNow()
         super.onDestroy()
     }

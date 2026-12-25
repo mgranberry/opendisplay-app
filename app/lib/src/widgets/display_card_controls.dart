@@ -116,7 +116,7 @@ extension _DisplayCardControls on _DisplayStudioCardState {
                 ),
                 const SizedBox(width: 4),
                 FilledButton.tonalIcon(
-                  onPressed: widget.onClaim,
+                  onPressed: _handleClaim,
                   icon: const Icon(Icons.add_circle_outline, size: 16),
                   label: const Text('Claim'),
                   style: FilledButton.styleFrom(

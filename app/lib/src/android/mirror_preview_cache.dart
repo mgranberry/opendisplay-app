@@ -333,6 +333,11 @@ class MirrorPreviewCache {
       if (effectivePrivacy == MirrorPrivacyFilter.full &&
           (match.hasVisuals || match.hasLargeIcon)) {
         assets = await notif.getAssets(match.key);
+        if (_disposed ||
+            cacheGen != _layoutCacheGeneration ||
+            notifGen != _notifPreviewGeneration) {
+          return;
+        }
       }
       snap = await renderNotificationCardPng(
         match,
@@ -484,8 +489,17 @@ class MirrorPreviewCache {
         privacyFilter: filter,
         assets: assets,
       );
-      if (!_disposed && gen == _notifPreviewGeneration && notif.accessEnabled) {
+      if (!_disposed &&
+          gen == _notifPreviewGeneration &&
+          notif.accessEnabled &&
+          mocks.mirrorNotificationsEnabled &&
+          filter == mocks.privacyFilter &&
+          resolveDimensions() == dims) {
         final cacheKey = notifPreviewCacheKey(match);
+        if (!_notifCardPreviews.containsKey(cacheKey) &&
+            _notifCardPreviews.length >= _maxCachedNotifPreviews) {
+          _notifCardPreviews.remove(_notifCardPreviews.keys.first);
+        }
         _notifCardPreviews[cacheKey] = png;
         _notify();
       }

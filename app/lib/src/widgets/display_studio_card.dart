@@ -159,6 +159,11 @@ class _DisplayStudioCardState extends State<DisplayStudioCard> {
     setState(() => _controlsExpanded = !_controlsExpanded);
   }
 
+  void _handleClaim() {
+    widget.onClaim();
+    unawaited(_companion.ensureAssociated());
+  }
+
   @override
   void didUpdateWidget(covariant DisplayStudioCard oldWidget) {
     super.didUpdateWidget(oldWidget);
