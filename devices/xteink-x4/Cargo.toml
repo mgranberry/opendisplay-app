@@ -15,7 +15,6 @@ wifi = [
     "esp-radio/coex",
     "od-device/inflate-compact",
 ]
-wifi-twt = ["wifi"]
 gray4 = []
 sleep-diagnostics = ["od-device-ble/sleep-trace"]
 calibrated-guard = ["sleep-diagnostics", "dynamic-cpu-clock"]
