@@ -1506,7 +1506,7 @@ dependencies = [
 [[package]]
 name = "hypnos"
 version = "0.1.0"
-source = "git+https://github.com/mgranberry/miser.git?branch=main#13105e51e12b82c31ac13108cd75b963db0517ac"
+source = "git+https://github.com/mgranberry/miser.git?branch=main#1814a387f90a8d4841ac6ba6e86da30421ffc6fd"
 dependencies = [
  "embassy-futures",
  "embassy-sync 0.8.0",
@@ -1520,7 +1520,7 @@ dependencies = [
 [[package]]
 name = "hypnos-esp"
 version = "0.1.0"
-source = "git+https://github.com/mgranberry/miser.git?branch=main#13105e51e12b82c31ac13108cd75b963db0517ac"
+source = "git+https://github.com/mgranberry/miser.git?branch=main#1814a387f90a8d4841ac6ba6e86da30421ffc6fd"
 dependencies = [
  "embassy-time",
  "esp-hal",
@@ -1706,7 +1706,7 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 [[package]]
 name = "miser"
 version = "0.1.0"
-source = "git+https://github.com/mgranberry/miser.git?branch=main#13105e51e12b82c31ac13108cd75b963db0517ac"
+source = "git+https://github.com/mgranberry/miser.git?branch=main#1814a387f90a8d4841ac6ba6e86da30421ffc6fd"
 
 [[package]]
 name = "mutex-traits"
@@ -1808,6 +1808,7 @@ name = "od-device-net"
 version = "0.1.0"
 dependencies = [
  "embedded-io-async 0.7.0",
+ "miser",
  "od-device",
  "od-ota",
  "od-proto",

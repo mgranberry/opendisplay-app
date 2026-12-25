@@ -1182,7 +1182,7 @@ dependencies = [
 [[package]]
 name = "hypnos"
 version = "0.1.0"
-source = "git+https://github.com/mgranberry/miser.git?branch=main#13105e51e12b82c31ac13108cd75b963db0517ac"
+source = "git+https://github.com/mgranberry/miser.git?branch=main#1814a387f90a8d4841ac6ba6e86da30421ffc6fd"
 dependencies = [
  "embassy-futures",
  "embassy-sync",
@@ -1196,7 +1196,7 @@ dependencies = [
 [[package]]
 name = "hypnos-nrf"
 version = "0.1.0"
-source = "git+https://github.com/mgranberry/miser.git?branch=main#13105e51e12b82c31ac13108cd75b963db0517ac"
+source = "git+https://github.com/mgranberry/miser.git?branch=main#1814a387f90a8d4841ac6ba6e86da30421ffc6fd"
 dependencies = [
  "cortex-m",
  "embassy-nrf",
@@ -1371,7 +1371,7 @@ checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
 [[package]]
 name = "miser"
 version = "0.1.0"
-source = "git+https://github.com/mgranberry/miser.git?branch=main#13105e51e12b82c31ac13108cd75b963db0517ac"
+source = "git+https://github.com/mgranberry/miser.git?branch=main#1814a387f90a8d4841ac6ba6e86da30421ffc6fd"
 
 [[package]]
 name = "nb"
@@ -1562,6 +1562,7 @@ name = "od-device-net"
 version = "0.1.0"
 dependencies = [
  "embedded-io-async 0.7.0",
+ "miser",
  "od-device",
  "od-ota",
  "od-proto",
