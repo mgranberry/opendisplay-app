@@ -75,8 +75,39 @@ impl Default for DiscoveryPolicy {
 /// [`DiscoveryPublisherState::begin_publish`] and consumed by
 /// [`DiscoveryPublisherState::on_publish_ok`] or `on_publish_err` (`D2`, `OD-160`).
 ///
-/// Intentionally neither `Copy` nor `Clone` so Rust's move semantics statically
-/// forbid double-completing the same attempt.
+/// Intentionally neither `Copy` nor `Clone` with private fields so callers
+/// outside `discovery_state` cannot forge a token or double-complete an attempt:
+///
+/// ```compile_fail
+/// use od_device_net::discovery_state::PublishToken;
+///
+/// let _forged = PublishToken {
+///     attempt_gen: 1,
+///     dirty_gen: 1,
+/// };
+/// ```
+///
+/// ```compile_fail
+/// use od_device_net::discovery_state::{DiscoveryPolicy, DiscoveryPublisherState};
+///
+/// let mut state = DiscoveryPublisherState::new(DiscoveryPolicy::mdns_default());
+/// state.on_bind_state(true);
+/// let token = state.begin_publish().unwrap();
+/// state.on_publish_ok(token, 1_000);
+/// state.on_publish_err(token, 1_000);
+/// ```
+///
+/// Compiling twin (single move-only completion of an active attempt):
+///
+/// ```
+/// use od_device_net::discovery_state::{DiscoveryPolicy, DiscoveryPublisherState};
+///
+/// let mut state = DiscoveryPublisherState::new(DiscoveryPolicy::mdns_default());
+/// state.on_bind_state(true);
+/// let token = state.begin_publish().expect("bound and dirty");
+/// state.on_publish_ok(token, 1_000);
+/// assert!(!state.is_dirty());
+/// ```
 #[must_use = "complete every publish attempt with on_publish_ok or on_publish_err"]
 #[derive(Debug, PartialEq, Eq)]
 pub struct PublishToken {
