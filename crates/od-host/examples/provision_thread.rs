@@ -22,7 +22,10 @@ use od_proto::generated::wire_constants as wire;
 
 fn parse_hex(s: &str) -> Vec<u8> {
     let clean: String = s.chars().filter(|c| !c.is_whitespace()).collect();
-    assert!(clean.len() % 2 == 0, "dataset hex must have even length");
+    assert!(
+        clean.len().is_multiple_of(2),
+        "dataset hex must have even length"
+    );
     (0..clean.len())
         .step_by(2)
         .map(|i| u8::from_str_radix(&clean[i..i + 2], 16).expect("valid hex"))
