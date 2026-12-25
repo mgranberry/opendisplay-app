@@ -12,7 +12,7 @@ Follows the [repository architecture and ownership registry rule](../../AGENTS.m
 | --- | --- | --- | --- | --- |
 | Color scheme metadata & canonical palette-to-plane codes | [src/scheme.rs](src/scheme.rs#L7-L249) (`ColorScheme`, `planes`, `bits_per_pixel`, `row_bytes`, `plane_code`, `pack_row_plane`, `pack_row_plane_by`, `palette_plane_code`, `palette_panel_code`, `spectra6_panel_code`, `GRAY4_DEFAULT_CODE_MAP`) | Stateless (`ColorScheme` value enum) | None | `framebuffer`, `profile`, `scanline`, `od-photo`, `od-device::boot_screen`, firmware/host callers; excludes retired wire scheme `8` and mode-only `10` (`BWRY16`) |
 | Panel frame-layout validation & wire packing | [src/layout.rs](src/layout.rs#L9-L376) (`FrameLayout`, `FrameGeometry`, `PlanePackOptions`, `resolve_layout`, `pack_plane`, `pack_plane_by`, `map_layout_cell`, `pack_code_byte`) | Stateless; caller owns input/output slices | Caller slice written only after all preflight checks pass | `framebuffer::pack_layout`, `scanline::ScanlinePacker`, direct plane packers; aligns `part_stride * bits % 8 == 0` to match Python and `Firmware_Unified` rather than `cell_bits` in prose/JS |
-| Display mode color & calibration profile resolution | [src/profile.rs](src/profile.rs#L35-L448) (`ColorProfile<'a>`, `CalibrationPalette<'a>`, `CalibrationEntry`) | Immutable zero-copy borrow over `od_proto::config::FlexEnvelope<'a>` | None (constructed via `ColorProfile::from_flex`) | `Framebuffer::new_for_profile`, `Framebuffer::draw_profile_target`, `Framebuffer::pack_profile_layout`, `ScanlinePacker::new_for_profile`; always emits final panel codes (`uses_raw_panel_codes() == true`) |
+| Display mode color & calibration profile resolution | [src/profile.rs](src/profile.rs) (`ColorProfile<'a>`, `CalibrationPalette<'a>`, `CalibrationEntry`, `multipass_code_bits`, `unpack_pass_code`) | Immutable zero-copy borrow over `od_proto::config::FlexEnvelope<'a>` | None (constructed via `ColorProfile::from_flex`) | `Framebuffer::new_for_profile`, `Framebuffer::draw_profile_target`, `Framebuffer::pack_profile_layout`, `ScanlinePacker::new_for_profile`, `ScanlinePacker::new_raw`, `od-host::update` multi-pass unpacking; always emits final panel codes (`uses_raw_panel_codes() == true`) |
 | Row-padded plane-major framebuffer & `DrawTarget` | [src/framebuffer.rs](src/framebuffer.rs#L38-L391) (`Framebuffer<'a>`, `FramebufferDrawTarget`) | Mutable borrow `&'a mut [u8]`, geometry, `raw_panel_codes`, `raw_white_code` | `Framebuffer::new`, `new_for_profile`, `set_pixel`, `as_bytes_mut`, `FramebufferDrawTarget::draw_iter` | `embedded-graphics` renderers, `od-photo::RenderResult::pack_with_layout`; delegates layout packing to `layout::pack_plane_by` |
 | Pull-based scanline packing | [src/scanline.rs](src/scanline.rs#L9-L466) (`ScanlinePlan`, `ScanlineRequest`, `ScanlineShape`, `ScanlineSource`, `ScanlinePacker<'a>`) | `ScanlinePacker` owns monotonic byte cursor `cursor: usize` (`0..=total_bytes`), `plan`, optional `ColorProfile<'a>` + `profile_pass`; caller owns pixel scratch and output buffers | `ScanlinePacker::write_next`, `ScanlinePacker::reset` | `CompressedFrameStream`, `ScanlineUploadGenerator`, firmware/host pull renderers; invokes `ScanlineSource::render_block` in sequential wire order (plane 0 before plane 1) |
 | Streaming zlib compression & upload-source adapter | [src/stream.rs](src/stream.rs#L37-L369) (`CompressedFrameStream`, `ScanlineUploadGenerator`, `NoZlibEncoder`) | `CompressedFrameStream` owns `ScanlinePacker`, caller-borrowed `raw: &'a mut [u8]`, `consumed`/`available`, sticky `finished`/`failed`; `ScanlineUploadGenerator` owns `mode: Option<GeneratorMode>`, `source`, `pixel_scratch`, `allow_raw_fallback` | `CompressedFrameStream::next_payload`, `ScanlineUploadGenerator::pull_bytes`, `reset_to_raw` | Implements `od_proto::image_upload::NonSeekableUploadGenerator` for `od-proto` upload pipelines (`OD-114` / `OD-117`); delegates compression to pluggable `od_proto::compress::ZlibEncoder` |
@@ -26,13 +26,15 @@ flowchart LR
     Proto["od-proto (FlexEnvelope, ZlibEncoder, NonSeekableUploadGenerator)"]
     EG["embedded-graphics-core (DrawTarget, PixelColor)"]
 
-    Scheme["scheme.rs (ColorScheme, palette maps)"]
+    Scheme["scheme.rs (ColorScheme, palette maps, pack_row_plane)"]
     Layout["layout.rs (FrameLayout, resolve_layout, pack_plane)"]
-    Profile["profile.rs (ColorProfile, CalibrationPalette)"]
+    Profile["profile.rs (ColorProfile, CalibrationPalette, unpack_pass_code)"]
     FB["framebuffer.rs (Framebuffer, FramebufferDrawTarget)"]
     Scanline["scanline.rs (ScanlinePacker, ScanlinePlan, ScanlineSource)"]
     Stream["stream.rs (CompressedFrameStream, ScanlineUploadGenerator)"]
-    Update["update.rs (SceneBaseline, RegionScope, Patched/Replay sources, diff)"]
+    Update["update.rs (DisplayRect, SceneBaseline, RegionScope, Patched/Replay sources, diff)"]
+    Boot["od-device::boot_screen (external caller)"]
+    HostUpdate["od-host::update (external caller)"]
 
     Proto -->|"FlexEnvelope TLVs"| Profile
     Scheme --> Profile
@@ -47,6 +49,10 @@ flowchart LR
     Profile --> Scanline
     Update -->|"ScanlineSource impls"| Scanline
     EG -->|"ClippedStripeTarget"| Update
+
+    Scheme -->|"8-scheme row packing"| Boot
+    Update -->|"8-px rect align, diff, 2-plane partial"| HostUpdate
+    Profile -->|"multi-pass unpack"| HostUpdate
 
     Scanline --> Stream
     Proto -->|"ZlibEncoder"| Stream
@@ -88,4 +94,4 @@ flowchart LR
 
 ### Known Gaps & Follow-Ups
 - **Remaining Kani harnesses in `od-imaging`**: `SceneBaseline` attempt correlation/stale-completion invariants, `RegionScope::normalize` fixed-point merge bounds, `CompressedFrameStream` sticky failure/encoder-progress validation, and `ScanlineUploadGenerator::reset_to_raw` are not yet backed by Kani proofs.
-- **Direct unit-test visibility for `stream.rs` and `update.rs`**: `src/stream.rs` and `src/update.rs` do not have inline `#[cfg(test)]` modules; verify any downstream integration coverage in `od-proto` / host crates or add focused crate-local tests when modifying those modules.
+- **Integration-test coverage for `stream.rs` and `update.rs`**: `src/stream.rs` and `src/update.rs` are exercised through crate integration suites ([tests/image_upload_bridge.rs](tests/image_upload_bridge.rs) and [tests/partial_update_source.rs](tests/partial_update_source.rs)) rather than inline `#[cfg(test)]` modules.
