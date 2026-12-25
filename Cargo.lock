@@ -1466,6 +1466,7 @@ dependencies = [
  "embedded-io-async",
  "flutter_rust_bridge",
  "futures",
+ "image",
  "loom",
  "od-crypto-rust",
  "od-device",
