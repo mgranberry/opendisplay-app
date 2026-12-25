@@ -53,11 +53,13 @@ EOF
 # without mutating devices/xteink-x4/Cargo.lock (which ordinary --locked builds depend on).
 mkdir -p "$dest/diag-workspace"
 ln -sfn "$board/src" "$dest/diag-workspace/src"
+ln -sfn "$board/build.rs" "$dest/diag-workspace/build.rs"
 cp "$board/Cargo.lock" "$dest/diag-workspace/Cargo.lock"
 sed -E "s|path = \"\.\./|path = \"$board/../|g" "$board/Cargo.toml" > "$dest/diag-workspace/Cargo.toml"
+if ! grep -q '^\[patch\.crates-io\]' "$dest/diag-workspace/Cargo.toml"; then
+    printf '\n[patch.crates-io]\n' >> "$dest/diag-workspace/Cargo.toml"
+fi
 cat >> "$dest/diag-workspace/Cargo.toml" <<EOF
-
-[patch.crates-io]
 esp-hal = { path = "$dest/esp-hal" }
 esp-rtos = { path = "$dest/esp-rtos" }
 esp-radio = { path = "$dest/esp-radio" }
