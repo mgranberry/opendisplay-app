@@ -215,6 +215,7 @@ impl TargetLeaseRegistry {
         reg.leases.is_leased(canonical_target_id)
     }
 
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn check_or_acquire_route<'a>(
         &'a self,
         canonical_target_id: &str,
@@ -325,6 +326,7 @@ pub fn transport_is_target_leased(canonical_target_id: String) -> bool {
 
 /// RAII lease guard used by direct Rust route entrypoints when no outer caller
 /// lease is already held for `(canonical_target_id, job_id)`.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) struct ScopedTargetLease<'a> {
     registry: &'a TargetLeaseRegistry,
     canonical_target_id: String,
@@ -347,6 +349,7 @@ impl Drop for ScopedTargetLease<'_> {
 /// Ensures `canonical_target_id` is either already leased by `job_id` (from an outer
 /// `TransportRunner` admission) or acquires a scoped RAII lease for direct Rust callers.
 /// Rejects immediately if another job holds the target.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn check_or_acquire_route_lease(
     canonical_target_id: &str,
     job_id: u64,

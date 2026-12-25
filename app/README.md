@@ -1,17 +1,53 @@
-# opendisplay_studio
+# OpenDisplay Studio (`app/`)
 
-A new Flutter project.
+Flutter Studio shell over the pure-Rust `od-bridge` (`flutter_rust_bridge` v2) workspace crate. See [`AGENTS.md`](AGENTS.md) and [`../crates/od-bridge/ARCHITECTURE.md`](../crates/od-bridge/ARCHITECTURE.md) for ownership boundaries.
 
-## Getting Started
+## Prerequisites
 
-This project is a starting point for a Flutter application.
+- **Rust** stable toolchain (+ `wasm32-unknown-unknown` for Web/WASM and `aarch64-linux-android` + Android NDK `28.2.13676358` / `cargo-ndk` for Android)
+- **Flutter** SDK (`>= 3.38`, Dart `>= 3.11`)
+- **`flutter_rust_bridge_codegen` `=2.13.0`** (only when regenerating FFI/WASM bindings after changing `crates/od-bridge/src/api.rs`)
 
-A few resources to get you started if this is your first Flutter project:
+## Bridge Code Generation
 
-- [Learn Flutter](https://docs.flutter.dev/get-started/learn-flutter)
-- [Write your first Flutter app](https://docs.flutter.dev/get-started/codelab)
-- [Flutter learning resources](https://docs.flutter.dev/reference/learning-resources)
+`app/flutter_rust_bridge.yaml` binds `crates/od-bridge` (`crate::api`) to `app/lib/src/rust` with `web: true`:
 
-For help getting started with Flutter development, view the
-[online documentation](https://docs.flutter.dev/), which offers tutorials,
-samples, guidance on mobile development, and a full API reference.
+```bash
+cd app
+flutter_rust_bridge_codegen generate
+```
+
+## Verification & Local Development
+
+Build the host `od-bridge` shared library (`libod_bridge.so` / `.dylib` / `.dll` in workspace `target/debug/`) before running Flutter FFI tests:
+
+```bash
+# From repository root:
+cargo build -p od-bridge
+cargo test -p od-bridge
+cargo check --target wasm32-unknown-unknown -p od-bridge --lib
+
+# From app/:
+cd app
+flutter analyze
+flutter test --concurrency=4
+```
+
+## Target Platform Matrix
+
+- **Android (`arm64-v8a`):**
+  ```bash
+  cargo ndk -t arm64-v8a -o app/android/app/src/main/jniLibs build -p od-bridge --release
+  cd app && flutter build apk --debug --target-platform android-arm64
+  ```
+- **Linux / macOS / Windows Desktop:**
+  Build `cargo build -p od-bridge --release` and bundle the resulting `libod_bridge.so` / `libod_bridge.dylib` / `od_bridge.dll` alongside `flutter build linux` / `flutter build macos` / `flutter build windows`.
+- **Web (WASM):**
+  ```bash
+  cargo check --target wasm32-unknown-unknown -p od-bridge --lib
+  cd app && flutter build web
+  ```
+- **Unsigned iOS:**
+  ```bash
+  cd app && flutter build ios --no-codesign
+  ```

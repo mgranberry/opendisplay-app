@@ -36,13 +36,13 @@ pub use claim::{
     fleet_claim_device_sec2, fleet_forget_local_key, fleet_mark_device_locked,
     fleet_rotate_device_key, fleet_unclaim_device,
 };
+pub(crate) use telemetry::record_telemetry_from_adv;
 pub use telemetry::{
     fleet_record_telemetry, fleet_telemetry_snapshot, fleet_telemetry_snapshots,
     MAX_TELEMETRY_SAMPLES_PER_DEVICE,
 };
-pub(crate) use telemetry::{
-    record_telemetry_from_adv, record_telemetry_from_lan_discovery, record_telemetry_from_lan_probe,
-};
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use telemetry::{record_telemetry_from_lan_discovery, record_telemetry_from_lan_probe};
 pub use vault_api::{
     fleet_device_vault_summary, fleet_export_device_key_hex, fleet_export_redacted_vault_json,
     fleet_import_device_key_hex, fleet_validate_key_input, fleet_vault_init, fleet_vault_summary,
@@ -151,6 +151,7 @@ pub(crate) fn canonical_hardware_key(device_key: &str) -> String {
         .to_owned()
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn is_fw3_sec2_version(fw: Option<&str>) -> bool {
     let Some(raw) = fw.map(str::trim).filter(|s| !s.is_empty()) else {
         return false;

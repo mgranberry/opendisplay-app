@@ -1,9 +1,9 @@
 //! Vault initialization, redacted summaries, and explicit Home Assistant /
 //! boot-QR key import/export (`OD-50` / `OD-33`).
 
+use od_host::vault::KeyMaterial;
 #[cfg(not(target_arch = "wasm32"))]
-use od_host::vault::{AuthProtocol, ClaimState, DeviceRecord, KeyKind, KeyMaterial, KeySlot};
-#[cfg(not(target_arch = "wasm32"))]
+use od_host::vault::{AuthProtocol, ClaimState, DeviceRecord, KeyKind, KeySlot};
 use od_proto::crypto::CRYPTO_KEY_LEN;
 
 use super::{canonical_hardware_key, FleetVaultDeviceSummary, FleetVaultSummary};
@@ -74,7 +74,6 @@ fn encode_key_hex_lower(bytes: &[u8; CRYPTO_KEY_LEN]) -> String {
     out
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn decode_base64_flexible(input: &str) -> Result<Vec<u8>, String> {
     let mut vals = Vec::with_capacity(input.len());
     let mut saw_pad = false;
@@ -140,7 +139,6 @@ fn decode_base64_flexible(input: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn parse_device_key_hex_strict(raw: &str) -> Result<KeyMaterial, String> {
     let trimmed = raw.trim();
     let without_prefix = trimmed
@@ -198,7 +196,6 @@ fn parse_device_key_hex_strict(raw: &str) -> Result<KeyMaterial, String> {
 /// - an `opendisplay.org/l/?...` boot QR / claim URL (`SECURITY_V2.md` §7.8.1:
 ///   23-byte base64url payload with 16-byte key at bytes `5..21`, rejecting
 ///   all-zero unclaimed keys and `f=1` setup URLs).
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn parse_device_key_input(raw: &str) -> Result<KeyMaterial, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {

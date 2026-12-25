@@ -5,9 +5,11 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Mutex, OnceLock};
 
+#[cfg(not(target_arch = "wasm32"))]
 use od_host::coordinator::types::DeviceSnapshot;
 
 use crate::ble::DiscoveredDisplay;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::lan::LanDiscoveredTag;
 
 use super::{canonical_hardware_key, DeviceTelemetrySnapshot, TelemetrySample};
@@ -282,6 +284,7 @@ pub(crate) fn record_telemetry_from_adv(tag: &DiscoveredDisplay) {
     );
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn classify_lan_route_kind(link_class: Option<&str>, host: &str) -> &'static str {
     let parsed = link_class.and_then(od_host::lan::discovery::LanLinkClass::parse);
     if let Some(cls) = parsed {
@@ -299,6 +302,7 @@ fn classify_lan_route_kind(link_class: Option<&str>, host: &str) -> &'static str
 }
 
 /// Records battery and route telemetry from a LAN/Thread mDNS discovery record (`OD-50`).
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn record_telemetry_from_lan_discovery(tag: &LanDiscoveredTag) {
     let route_kind = classify_lan_route_kind(tag.link_class.as_deref(), &tag.host);
     let estimator = resolve_device_capacity_estimator(&tag.device_key);
@@ -314,6 +318,7 @@ pub(crate) fn record_telemetry_from_lan_discovery(tag: &LanDiscoveredTag) {
 }
 
 /// Records battery and route telemetry from a completed LAN/Thread probe (`OD-50` / `OD-185`).
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn record_telemetry_from_lan_probe(device_key: &str, host: &str, snap: &DeviceSnapshot) {
     let route_kind = classify_lan_route_kind(None, host);
     let estimator = snap

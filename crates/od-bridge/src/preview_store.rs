@@ -83,6 +83,7 @@ impl HotPreviewLru {
         Some(entry)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn peek_handle(&self, device_key: &str) -> Option<u64> {
         self.entries
             .iter()
@@ -111,6 +112,7 @@ impl HotPreviewLru {
         out
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn clear(&mut self) {
         self.entries.clear();
     }
@@ -121,6 +123,7 @@ fn hot_preview_lru() -> &'static Mutex<HotPreviewLru> {
     LRU.get_or_init(|| Mutex::new(HotPreviewLru::default()))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn reset_preview_store_cache() {
     hot_preview_lru()
         .lock()
@@ -136,6 +139,7 @@ fn canonical_device_key(raw: &str) -> Result<String, String> {
     Ok(key)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn fnv1a_hex(device_key: &str, fingerprint_hex: &str) -> String {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in device_key

@@ -663,6 +663,7 @@ fn finalize_upload_prepare_stage(
 }
 
 /// Converged upload preparation policy shared by LAN, proxy, and scheduled routes.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn prepare_upload_request<F>(
     input: &UploadPreparationInput,
     snap_opt: Option<&DeviceSnapshot>,

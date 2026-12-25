@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
 
 use crate::ble::TransferProgressEvent;
@@ -75,6 +76,7 @@ pub(crate) fn register_test_progress_sink(
 /// RAII progress emitter for a single transport job. Removes the registered
 /// stream sink automatically when dropped so completed, failed, or cancelled
 /// jobs never leak sinks.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct JobProgressGuard {
     pub(crate) job_id: u64,
     started: Instant,
@@ -87,6 +89,7 @@ pub(crate) struct JobProgressGuard {
     total_bytes: u64,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl JobProgressGuard {
     pub(crate) fn new(
         job_id: u64,
@@ -142,6 +145,7 @@ impl JobProgressGuard {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for JobProgressGuard {
     fn drop(&mut self) {
         job_progress_sinks()

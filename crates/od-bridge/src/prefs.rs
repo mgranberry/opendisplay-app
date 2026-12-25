@@ -38,6 +38,7 @@ fn prefs_cache() -> &'static Mutex<Option<StudioAppPrefs>> {
     CACHE.get_or_init(|| Mutex::new(None))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn reset_prefs_cache() {
     *prefs_cache().lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
@@ -96,6 +97,7 @@ pub fn get_app_prefs() -> Result<StudioAppPrefs, String> {
         return Ok(cached);
     }
 
+    #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
     let mut prefs = StudioAppPrefs::default();
 
     #[cfg(not(target_arch = "wasm32"))]
