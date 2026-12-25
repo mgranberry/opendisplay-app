@@ -1686,17 +1686,24 @@ mod tests {
     #[test]
     fn golden_matrix_covers_every_palette_and_every_algorithm() {
         let rgb = sample_asymmetric_5x3_rgb();
-        let palettes = [
-            DisplayPalette::builtin(ColorScheme::Mono1Bpp).unwrap(),
-            DisplayPalette::builtin(ColorScheme::BwrDualPlane).unwrap(),
-            DisplayPalette::builtin(ColorScheme::BwyDualPlane).unwrap(),
-            DisplayPalette::builtin(ColorScheme::Bwry2Bpp).unwrap(),
-            DisplayPalette::builtin(ColorScheme::Spectra6Nibble).unwrap(),
-            DisplayPalette::builtin(ColorScheme::Gray4Bpp2).unwrap(),
-            DisplayPalette::builtin_by_name("ideal_grayscale4").unwrap(),
-            DisplayPalette::builtin(ColorScheme::Gray16Bpp4).unwrap(),
-            DisplayPalette::builtin(ColorScheme::SevenColor).unwrap(),
+        let palette_names = [
+            "ideal_mono",
+            "ideal_bwr",
+            "ideal_bwy",
+            "ideal_bwry",
+            "ideal_bwgbry",
+            "spectra_7_3_6color",
+            "spectra_7_3_6color_v2",
+            "spectra_7_3_6color_cr30",
+            "carta_4gray",
+            "ideal_grayscale4",
+            "ideal_grayscale16",
+            "ideal_seven_color",
         ];
+        let palettes: Vec<DisplayPalette> = palette_names
+            .iter()
+            .map(|name| DisplayPalette::builtin_by_name(name).unwrap())
+            .collect();
         let algorithms = [
             DitherAlgorithm::None,
             DitherAlgorithm::Burkes,
@@ -1711,6 +1718,7 @@ mod tests {
         ];
         for pal in &palettes {
             let max_idx = pal.provenance().scheme.palette_len();
+            let preview_lut = pal.canonical_preview_srgb();
             for &algo in &algorithms {
                 let settings = RenderSettings {
                     algorithm: algo,
@@ -1724,6 +1732,25 @@ mod tests {
                     "out-of-range canonical index for {} / {algo}",
                     pal.provenance().id
                 );
+                // Non-vacuity: asymmetric black/white/red/gray sample must never collapse
+                // to a single uniform index under any palette or algorithm.
+                assert!(
+                    res.canonical_pixels
+                        .iter()
+                        .any(|&px| px != res.canonical_pixels[0]),
+                    "degenerate uniform output for {} / {algo}",
+                    pal.provenance().id
+                );
+                // Every preview RGB triplet must match canonical_preview_srgb[canonical_pixel].
+                for (i, &canonical) in res.canonical_pixels.iter().enumerate() {
+                    let expected_rgb = preview_lut[usize::from(canonical)];
+                    assert_eq!(
+                        &res.preview_rgb[i * 3..i * 3 + 3],
+                        &expected_rgb,
+                        "preview/canonical mismatch at pixel {i} for {} / {algo}",
+                        pal.provenance().id
+                    );
+                }
                 let packed = res.pack_with_layout(FrameLayout::default()).unwrap();
                 assert_eq!(
                     packed.len(),

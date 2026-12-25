@@ -1,6 +1,5 @@
 //! Perceptual OKLab tone adjustments, sharpening, gallery matte framing, and
 //! named Studio tone presets (`od-photo` SSOT shared with `od-bridge`).
-//! `od-bridge`).
 
 use std::fmt;
 use std::str::FromStr;
