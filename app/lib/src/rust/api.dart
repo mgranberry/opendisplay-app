@@ -597,6 +597,23 @@ Future<PreviewResponse> smartCropRenderEncoded({
   required SmartCropEncodedPreviewRequest req,
 }) => RustLib.instance.api.crateApiSmartCropRenderEncoded(req: req);
 
+/// Decodes encoded image bytes (`PNG`, `JPEG`, `WebP`, `BMP`) in Rust into
+/// bounded RGBA8888 pixels for interactive Studio framing (`OD-56`).
+Future<SmartCropRgbaResult> decodeImageToRgba({required List<int> bytes}) =>
+    RustLib.instance.api.crateApiDecodeImageToRgba(bytes: bytes);
+
+/// Losslessly encodes an exact-panel RGBA8888 buffer into PNG bytes in Rust so
+/// pre-cropped `OD-56` frames traverse BLE/LAN upload pipelines bit-identically.
+Uint8List encodeRgbaToPng({
+  required int width,
+  required int height,
+  required List<int> rgba,
+}) => RustLib.instance.api.crateApiEncodeRgbaToPng(
+  width: width,
+  height: height,
+  rgba: rgba,
+);
+
 // Rust type: RustOpaqueMoi<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<BleLink>>
 abstract class BleLink implements RustOpaqueInterface {
   /// Binds this link to `(owner_id, job_id)` so forced owner retirement can

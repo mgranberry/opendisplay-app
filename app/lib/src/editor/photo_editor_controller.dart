@@ -11,6 +11,7 @@ import '../rust/api.dart' as frb;
 import '../rust/ble.dart' as frb_ble;
 import '../rust/prefs.dart' as frb_prefs;
 import '../shell/preview_image_cache.dart';
+import '../studio/smart_crop_models.dart' show SmartCropRect;
 import 'photo_editor_models.dart';
 import 'preview_surface_client.dart';
 
@@ -153,6 +154,8 @@ class PhotoEditorController extends ChangeNotifier {
   bool _flipHorizontal = false;
   bool _flipVertical = false;
   bool _saliencyFraming = false;
+  String _aspectPreset = 'panel';
+  SmartCropRect? _manualCropRect;
 
   bool _splitEnabled = false;
   double _curtainPosition = 0.5;
@@ -167,6 +170,7 @@ class PhotoEditorController extends ChangeNotifier {
   bool _paletteMeasured = false;
   String? _fingerprintHex;
   Uint8List? _latestPreviewRgba;
+  Uint8List? _latestSourceRgba;
   int _latestPreviewWidth = 0;
   int _latestPreviewHeight = 0;
 
@@ -187,6 +191,8 @@ class PhotoEditorController extends ChangeNotifier {
   List<EditorPanelTarget> get panels => _panels;
   EditorPanelTarget get selectedPanel => _selectedPanel;
   bool get hasPhoto => _encodedBytes != null && _encodedBytes!.isNotEmpty;
+  Uint8List? get encodedBytes => _encodedBytes;
+  Uint8List? get latestSourceRgba => _latestSourceRgba;
   BigInt? get sourceHandle => _sourceHandle;
 
   String? get activePresetId => _activePresetId;
@@ -233,11 +239,15 @@ class PhotoEditorController extends ChangeNotifier {
   bool get flipHorizontal => _flipHorizontal;
   bool get flipVertical => _flipVertical;
   bool get saliencyFraming => _saliencyFraming;
+  String get aspectPreset => _aspectPreset;
+  SmartCropRect? get manualCropRect => _manualCropRect;
   bool get hasCustomGeometry =>
       _userRotationDeg.abs() > 0.01 ||
       _flipHorizontal ||
       _flipVertical ||
-      _saliencyFraming;
+      _saliencyFraming ||
+      _aspectPreset != 'panel' ||
+      _manualCropRect != null;
 
   bool get splitEnabled => _splitEnabled;
   double get curtainPosition => _curtainPosition;
@@ -473,17 +483,29 @@ class PhotoEditorController extends ChangeNotifier {
     bool? flipHorizontal,
     bool? flipVertical,
     bool? saliencyFraming,
+    String? aspectPreset,
+    SmartCropRect? manualCropRect,
+    bool clearManualCrop = false,
     bool immediate = true,
   }) async {
     if (_disposed) return;
     if (fitMode != null) _fitMode = fitMode;
     if (rotationDeg != null) _rotationDeg = rotationDeg % 360;
     if (userRotationDeg != null) {
-      _userRotationDeg = userRotationDeg.clamp(-45.0, 45.0);
+      _userRotationDeg = userRotationDeg.clamp(-180.0, 180.0);
     }
     if (flipHorizontal != null) _flipHorizontal = flipHorizontal;
     if (flipVertical != null) _flipVertical = flipVertical;
-    if (saliencyFraming != null) _saliencyFraming = saliencyFraming;
+    if (saliencyFraming != null) {
+      _saliencyFraming = saliencyFraming;
+      if (saliencyFraming) _manualCropRect = null;
+    }
+    if (aspectPreset != null) _aspectPreset = aspectPreset;
+    if (clearManualCrop) {
+      _manualCropRect = null;
+    } else if (manualCropRect != null) {
+      _manualCropRect = manualCropRect;
+    }
     _invalidateSourceHandle();
     await _scheduleRender(immediate: immediate);
   }
@@ -495,6 +517,8 @@ class PhotoEditorController extends ChangeNotifier {
     flipHorizontal: false,
     flipVertical: false,
     saliencyFraming: false,
+    aspectPreset: 'panel',
+    clearManualCrop: true,
     immediate: true,
   );
 
@@ -611,6 +635,24 @@ class PhotoEditorController extends ChangeNotifier {
 
   Future<bool> send() => _sendImpl();
 
+  /// Sends an already exact-sized (`width × height`) Rust-cropped RGBA8888
+  /// buffer (`OD-56` upward flick-to-send) through the normal upload queue.
+  Future<frb_ble.TransferSessionReport?> sendPreCroppedFrame({
+    required int width,
+    required int height,
+    required Uint8List croppedRgba,
+    required Uint8List previewRgba,
+    required String fingerprintHex,
+    String? refreshModeOverride,
+  }) => _sendPreCroppedRgbaImpl(
+    width: width,
+    height: height,
+    croppedRgba: croppedRgba,
+    previewRgba: previewRgba,
+    fingerprintHex: fingerprintHex,
+    refreshModeOverride: refreshModeOverride,
+  );
+
   void _safeNotify() {
     if (!_disposed) notifyListeners();
   }
@@ -629,6 +671,7 @@ class PhotoEditorController extends ChangeNotifier {
     _sourceSlot.dispose();
     _encodedBytes = null;
     _latestPreviewRgba = null;
+    _latestSourceRgba = null;
     super.dispose();
   }
 }

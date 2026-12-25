@@ -75,6 +75,14 @@ class GalleryAssetRecord {
 
 /// Portable contract for resolving retained gallery assets (`OD-150`).
 abstract class GalleryAssetStore {
+  GalleryAssetRecord retainBytes({
+    required String assetId,
+    required Uint8List bytes,
+    required String playlistId,
+    String mimeType = 'image/png',
+    String? renewableRef,
+  });
+
   Future<AssetLoadResult> loadAsset(String assetId);
   AssetAvailability availabilityOf(String assetId);
 }
@@ -89,6 +97,7 @@ class InMemoryGalleryAssetStore implements GalleryAssetStore {
 
   /// Retains bytes or a renewable reference under a durable [assetId] for
   /// [playlistId].
+  @override
   GalleryAssetRecord retainBytes({
     required String assetId,
     required Uint8List bytes,

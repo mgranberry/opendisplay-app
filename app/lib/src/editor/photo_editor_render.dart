@@ -76,8 +76,15 @@ extension _PhotoEditorRenderAndSend on PhotoEditorController {
             flipHorizontal: _flipHorizontal,
             flipVertical: _flipVertical,
             fitMode: _fitMode,
-            aspectPreset: 'panel',
-            manualCrop: null,
+            aspectPreset: _aspectPreset,
+            manualCrop: _manualCropRect == null
+                ? null
+                : frb.SmartCropRectDto(
+                    x: _manualCropRect!.x,
+                    y: _manualCropRect!.y,
+                    width: _manualCropRect!.width,
+                    height: _manualCropRect!.height,
+                  ),
             saliencyFraming: _saliencyFraming,
             contrast: _contrast,
             exposure: _exposure,
@@ -238,6 +245,9 @@ extension _PhotoEditorRenderAndSend on PhotoEditorController {
     _paletteMeasured = paletteMeasured;
     _fingerprintHex = fingerprintHex;
     _latestPreviewRgba = previewRgba.isNotEmpty ? previewRgba : null;
+    _latestSourceRgba = (sourceRgba != null && sourceRgba.isNotEmpty)
+        ? sourceRgba
+        : null;
     _latestPreviewWidth = width;
     _latestPreviewHeight = height;
     _isRendering = false;
@@ -268,6 +278,18 @@ extension _PhotoEditorRenderAndSend on PhotoEditorController {
     _safeNotify();
   }
 
+  Future<Uint8List?> _encodeRgbaToPng(
+    Uint8List rgba,
+    int width,
+    int height,
+  ) async {
+    if (rgba.length != width * height * 4 || width <= 0 || height <= 0) {
+      return null;
+    }
+    await ensureRustLibInitialized();
+    return frb.encodeRgbaToPng(width: width, height: height, rgba: rgba);
+  }
+
   Future<bool> _sendImpl() async {
     if (_disposed || !hasPhoto || isSending) return false;
     final panelSnapshot = _selectedPanel;
@@ -289,6 +311,11 @@ extension _PhotoEditorRenderAndSend on PhotoEditorController {
     final capturedPaletteId = _paletteId ?? panelSnapshot.schemeLabel;
     final capturedFingerprintHex = _fingerprintHex ?? '';
     final capturedPreviewRgba = _latestPreviewRgba;
+    final useCustomGeometryPng =
+        hasCustomGeometry &&
+        _latestSourceRgba != null &&
+        capturedPreviewWidth > 0 &&
+        capturedPreviewHeight > 0;
 
     _isSending = true;
     _sendError = null;
@@ -296,15 +323,30 @@ extension _PhotoEditorRenderAndSend on PhotoEditorController {
     _safeNotify();
 
     try {
+      Uint8List? sendBytes = _encodedBytes;
+      var sendRotation = _rotationDeg;
+      var sendFitMode = _fitMode;
+      if (useCustomGeometryPng) {
+        final png = await _encodeRgbaToPng(
+          _latestSourceRgba!,
+          capturedPreviewWidth,
+          capturedPreviewHeight,
+        );
+        if (png != null && png.isNotEmpty) {
+          sendBytes = png;
+          sendRotation = 0;
+          sendFitMode = 'stretch';
+        }
+      }
       final report = await _ble.sendTestPattern(
         deviceKeyOverride: deviceKey,
         refreshMode: effectiveRefreshMode,
         algorithm: capturedAlgorithm,
         colorSchemeWire: effectiveScheme,
         driveMode: _selectedDriveMode,
-        encodedImage: _encodedBytes,
-        rotationDeg: _rotationDeg,
-        fitMode: _fitMode,
+        encodedImage: sendBytes,
+        rotationDeg: sendRotation,
+        fitMode: sendFitMode,
         contrast: _contrast,
         exposure: _exposure,
         saturation: _saturation,
@@ -344,6 +386,83 @@ extension _PhotoEditorRenderAndSend on PhotoEditorController {
         _sendStatusMessage = null;
       }
       return false;
+    } finally {
+      if (!_disposed) {
+        _isSending = false;
+        _safeNotify();
+      }
+    }
+  }
+
+  Future<frb_ble.TransferSessionReport?> _sendPreCroppedRgbaImpl({
+    required int width,
+    required int height,
+    required Uint8List croppedRgba,
+    required Uint8List previewRgba,
+    required String fingerprintHex,
+    String? refreshModeOverride,
+  }) async {
+    if (_disposed || isSending) return null;
+    final panelSnapshot = _selectedPanel;
+    final deviceKey = panelSnapshot.deviceKey;
+    if (deviceKey == null) {
+      throw StateError('Select a discovered display before sending.');
+    }
+    final png = await _encodeRgbaToPng(croppedRgba, width, height);
+    if (png == null || png.isEmpty) {
+      throw StateError('Failed to encode cropped panel frame.');
+    }
+    final capturedAlgorithm = _ditherMethodId;
+    final effectiveScheme = effectiveColorSchemeWire;
+    final effectiveVibrance = isEffectiveMonochrome ? 0.0 : _vibrance;
+    final capturedPaletteId = _paletteId ?? panelSnapshot.schemeLabel;
+
+    _isSending = true;
+    _sendError = null;
+    _sendStatusMessage = 'Sending to ${panelSnapshot.name}…';
+    _safeNotify();
+    try {
+      final report = await _ble.sendTestPattern(
+        deviceKeyOverride: deviceKey,
+        refreshMode: refreshModeOverride ?? effectiveRefreshMode,
+        algorithm: capturedAlgorithm,
+        colorSchemeWire: effectiveScheme,
+        driveMode: _selectedDriveMode,
+        encodedImage: png,
+        rotationDeg: 0,
+        fitMode: 'stretch',
+        contrast: _contrast,
+        exposure: _exposure,
+        saturation: _saturation,
+        toneMapKnee: 0.0,
+        autoContrast: _autoContrast,
+        gamma: _gamma,
+        shadowBoost: _shadowBoost,
+        highlightCompress: _highlightCompress,
+        vibrance: effectiveVibrance,
+        sharpen: _sharpen,
+        mattePx: _mattePx,
+        trigger: 'flick_send',
+      );
+      if (_disposed) return report;
+      _lastSendReport = report;
+      if (report != null && report.outcome == 'completed') {
+        _sendStatusMessage = 'Sent to ${panelSnapshot.name}';
+        await onSendCompleted?.call(
+          deviceKey: deviceKey,
+          width: width,
+          height: height,
+          colorSchemeWire: effectiveScheme,
+          algorithm: capturedAlgorithm,
+          paletteId: capturedPaletteId,
+          fingerprintHex: fingerprintHex,
+          previewRgba: previewRgba,
+        );
+      } else {
+        _sendError = report?.error ?? 'Send ${report?.outcome ?? "failed"}';
+        _sendStatusMessage = null;
+      }
+      return report;
     } finally {
       if (!_disposed) {
         _isSending = false;

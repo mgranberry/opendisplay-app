@@ -61,6 +61,9 @@ class PlaylistScheduler {
 
   List<PlaylistEvent> get events => List.unmodifiable(_events);
 
+  /// Backing gallery asset store owned by this scheduler.
+  GalleryAssetStore get assetStore => _assetStore;
+
   void clearEvents() => _events.clear();
 
   PlaylistDefinition? playlistOf(String playlistId) => _playlists[playlistId];

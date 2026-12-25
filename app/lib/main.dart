@@ -33,7 +33,9 @@ import 'src/shell/preview_image_cache.dart';
 import 'src/shell/studio_playlist_host.dart';
 import 'src/shell/studio_shell.dart';
 import 'src/theme/studio_theme.dart';
-import 'src/widgets/display_badges.dart';
+import 'src/widgets/dither_loupe_controller.dart';
+import 'src/widgets/split_curtain_dither_loupe.dart';
+import 'src/widgets/studio_primitives.dart';
 
 /// Top-level headless entrypoint invoked by Android's `MirrorBackgroundService`.
 @pragma('vm:entry-point')
@@ -298,10 +300,12 @@ class _StudioShellPageState extends State<StudioShellPage>
         state == AppLifecycleState.hidden) {
       _isForeground = false;
       _androidMirror?.onLifecycleChanged(state, activeDestination: _destination);
+      _playlistHost.onLifecycleChanged(state);
       if (_ble.isScanning) unawaited(_ble.stopScan());
     } else if (state == AppLifecycleState.detached) {
       _isForeground = false;
       _androidMirror?.onLifecycleChanged(state, activeDestination: _destination);
+      _playlistHost.onLifecycleChanged(state);
       unawaited(_ble.retireAll('engine_detached', newStatus: null));
     } else if (state == AppLifecycleState.resumed) {
       final wasForeground = _isForeground;
@@ -313,6 +317,7 @@ class _StudioShellPageState extends State<StudioShellPage>
           state,
           activeDestination: _destination,
         );
+        _playlistHost.onLifecycleChanged(state);
       }
     }
   }
@@ -586,6 +591,49 @@ class _StudioShellPageState extends State<StudioShellPage>
     }
   }
 
+  Future<void> _openSplitLoupe() async {
+    final bytes = _intake.selectedBytes;
+    if (!mounted || bytes == null || bytes.isEmpty) return;
+    final target = _resolvedBleTarget();
+    final width = target?.width ?? _intake.targetWidth;
+    final height = target?.height ?? _intake.targetHeight;
+    final scheme = _colorModeWire == 0xFF
+        ? (target?.colorSchemeWire ?? _intake.targetColorSchemeWire)
+        : _colorModeWire;
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => _SplitLoupeRoute(
+          encodedBytes: bytes,
+          panelWidth: width,
+          panelHeight: height,
+          colorSchemeWire: scheme,
+          initialParams: DitherLoupeParams(
+            exposure: _intake.exposure,
+            contrast: _intake.contrast,
+            saturation: _intake.saturation,
+            toneMapKnee: _intake.toneMapKnee,
+            algorithm: _intake.algorithm,
+            autoContrast: _intake.autoContrast,
+            rotationDeg: _intake.rotationDeg,
+            fitMode: _intake.fitMode,
+          ),
+          onParamsChanged: (p) => unawaited(
+            _intake.setToneAdjustments(
+              exposure: p.exposure,
+              contrast: p.contrast,
+              saturation: p.saturation,
+              toneMapKnee: p.toneMapKnee,
+              algorithm: p.algorithm,
+              autoContrast: p.autoContrast,
+            ),
+          ),
+          canSend: _ble.selectedTag != null,
+          onSend: () => _sendToSelectedTag(),
+        ),
+      ),
+    );
+  }
+
   Future<void> _openPhotoEditor(
     frb_ble.DiscoveredDisplay tag, {
     bool autoPickOnEmpty = false,
@@ -695,6 +743,7 @@ class _StudioShellPageState extends State<StudioShellPage>
       onDriveModeChanged: _onDriveModeChanged,
       onSendToSelectedTag: () => unawaited(_sendToSelectedTag()),
       onDismissReport: _onDismissReport,
+      onOpenLoupe: () => unawaited(_openSplitLoupe()),
       onOpenEditor: (tag, {bool autoPickOnEmpty = false}) =>
           unawaited(_openPhotoEditor(tag, autoPickOnEmpty: autoPickOnEmpty)),
     );
@@ -763,6 +812,90 @@ class _StudioShellPageState extends State<StudioShellPage>
           ),
         };
       },
+    );
+  }
+}
+
+class _SplitLoupeRoute extends StatefulWidget {
+  const _SplitLoupeRoute({
+    required this.encodedBytes,
+    required this.panelWidth,
+    required this.panelHeight,
+    required this.colorSchemeWire,
+    required this.initialParams,
+    required this.onParamsChanged,
+    required this.canSend,
+    required this.onSend,
+  });
+
+  final Uint8List encodedBytes;
+  final int panelWidth;
+  final int panelHeight;
+  final int colorSchemeWire;
+  final DitherLoupeParams initialParams;
+  final ValueChanged<DitherLoupeParams> onParamsChanged;
+  final bool canSend;
+  final Future<bool> Function() onSend;
+
+  @override
+  State<_SplitLoupeRoute> createState() => _SplitLoupeRouteState();
+}
+
+class _SplitLoupeRouteState extends State<_SplitLoupeRoute> {
+  late final DitherLoupeController _loupe;
+  bool _sending = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _loupe = DitherLoupeController(
+      panelWidth: widget.panelWidth,
+      panelHeight: widget.panelHeight,
+      colorSchemeWire: widget.colorSchemeWire,
+      initialParams: widget.initialParams,
+      debounce: const Duration(milliseconds: 24),
+      onParamsChanged: widget.onParamsChanged,
+    );
+    unawaited(_loupe.setEncodedSource(widget.encodedBytes));
+  }
+
+  @override
+  void dispose() {
+    _loupe.dispose();
+    super.dispose();
+  }
+
+  Future<void> _handleSend() async {
+    if (_sending || !widget.canSend) return;
+    setState(() => _sending = true);
+    try {
+      final ok = await widget.onSend();
+      if (mounted && ok) Navigator.of(context).pop();
+    } finally {
+      if (mounted) setState(() => _sending = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      key: const ValueKey('split_loupe_screen'),
+      backgroundColor: StudioColors.canvas,
+      appBar: AppBar(title: const Text('Split-Curtain Dither Loupe')),
+      body: SingleChildScrollView(
+        padding: const EdgeInsets.all(16),
+        child: SplitCurtainDitherLoupe(
+          controller: _loupe,
+          footerAction: StudioPrimaryButton(
+            label: _sending ? 'Sending…' : 'Send to Display',
+            icon: Icons.send_rounded,
+            busy: _sending,
+            onPressed: (!widget.canSend || _sending)
+                ? null
+                : () => unawaited(_handleSend()),
+          ),
+        ),
+      ),
     );
   }
 }

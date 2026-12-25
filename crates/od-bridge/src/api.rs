@@ -2024,6 +2024,62 @@ pub fn smart_crop_render_encoded(
     )
 }
 
+/// Decodes encoded image bytes (`PNG`, `JPEG`, `WebP`, `BMP`) in Rust into
+/// bounded RGBA8888 pixels for interactive Studio framing (`OD-56`).
+pub fn decode_image_to_rgba(bytes: Vec<u8>) -> Result<SmartCropRgbaResult, String> {
+    let limits = DecodeLimits::default();
+    let max_alloc = limits.max_alloc_bytes;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_alloc {
+        return Err(format!(
+            "encoded image exceeds {} byte limit",
+            limits.max_alloc_bytes
+        ));
+    }
+    let dyn_img =
+        image::load_from_memory(&bytes).map_err(|e| format!("image decode failed: {e}"))?;
+    let w = dyn_img.width();
+    let h = dyn_img.height();
+    if w == 0 || h == 0 || w > limits.max_width || h > limits.max_height {
+        return Err(format!("invalid image dimensions {w}x{h}"));
+    }
+    if u64::from(w) * u64::from(h) * 4 > max_alloc {
+        return Err(format!("image allocation {w}x{h} exceeds limit"));
+    }
+    let rgba = dyn_img.into_rgba8().into_raw();
+    Ok(SmartCropRgbaResult {
+        width: w,
+        height: h,
+        rgba,
+    })
+}
+
+/// Losslessly encodes an exact-panel RGBA8888 buffer into PNG bytes in Rust so
+/// pre-cropped `OD-56` frames traverse BLE/LAN upload pipelines bit-identically.
+#[flutter_rust_bridge::frb(sync)]
+pub fn encode_rgba_to_png(width: u16, height: u16, rgba: Vec<u8>) -> Result<Vec<u8>, String> {
+    use image::ImageEncoder as _;
+    let expected = usize::from(width)
+        .checked_mul(usize::from(height))
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "RGBA dimensions overflow".to_owned())?;
+    if width == 0 || height == 0 || rgba.len() != expected {
+        return Err(format!(
+            "RGBA length mismatch for {width}x{height}: expected {expected}, got {}",
+            rgba.len()
+        ));
+    }
+    let mut out = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut out)
+        .write_image(
+            &rgba,
+            u32::from(width),
+            u32::from(height),
+            image::ExtendedColorType::Rgba8,
+        )
+        .map_err(|e| format!("PNG encode failed: {e}"))?;
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

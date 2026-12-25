@@ -1,9 +1,15 @@
 // ignore_for_file: deprecated_member_use
 import 'dart:async';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 
+import '../bridge/studio_bridge.dart';
+import '../rust/api.dart' as frb;
 import '../rust/ble.dart' as frb_ble;
+import '../studio/smart_crop_controller.dart';
+import '../studio/smart_crop_models.dart';
+import '../studio/smart_crop_viewport.dart';
 import '../theme/studio_theme.dart';
 import '../widgets/display_badges.dart';
 import 'photo_editor_controller.dart';
@@ -409,7 +415,7 @@ class _CropTab extends StatelessWidget {
         _CompactSlider(
           sliderKey: const ValueKey('crop_straighten_slider'),
           label: 'Straighten',
-          value: controller.userRotationDeg,
+          value: controller.userRotationDeg.clamp(-45.0, 45.0),
           min: -45.0,
           max: 45.0,
           valueLabel: '${controller.userRotationDeg.toStringAsFixed(1)}°',
@@ -417,15 +423,209 @@ class _CropTab extends StatelessWidget {
             controller.setGeometry(userRotationDeg: v, immediate: false),
           ),
         ),
-        Align(
-          alignment: Alignment.centerRight,
-          child: TextButton(
-            key: const ValueKey('crop_reset_button'),
-            onPressed: () => unawaited(controller.resetGeometry()),
-            child: const Text('Reset Framing'),
-          ),
+        const SizedBox(height: 8),
+        Row(
+          children: [
+            Expanded(
+              child: OutlinedButton.icon(
+                key: const ValueKey('crop_open_interactive_sheet'),
+                onPressed: controller.hasPhoto
+                    ? () => unawaited(_openInteractiveCropScreen(context))
+                    : null,
+                icon: const Icon(Icons.crop_rotate_rounded, size: 16),
+                label: const Text('Interactive Crop, Dial & Flick Send'),
+              ),
+            ),
+            const SizedBox(width: 8),
+            TextButton(
+              key: const ValueKey('crop_reset_button'),
+              onPressed: () => unawaited(controller.resetGeometry()),
+              child: const Text('Reset Framing'),
+            ),
+          ],
         ),
       ],
+    );
+  }
+
+  Future<void> _openInteractiveCropScreen(BuildContext context) async {
+    final encoded = controller.encodedBytes;
+    if (encoded == null || encoded.isEmpty) return;
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => _InteractiveSmartCropRoute(
+          editorController: controller,
+          encodedBytes: encoded,
+        ),
+      ),
+    );
+  }
+}
+
+class _InteractiveSmartCropRoute extends StatefulWidget {
+  const _InteractiveSmartCropRoute({
+    required this.editorController,
+    required this.encodedBytes,
+  });
+
+  final PhotoEditorController editorController;
+  final Uint8List encodedBytes;
+
+  @override
+  State<_InteractiveSmartCropRoute> createState() =>
+      _InteractiveSmartCropRouteState();
+}
+
+class _InteractiveSmartCropRouteState
+    extends State<_InteractiveSmartCropRoute> {
+  late final SmartCropController _cropController;
+
+  @override
+  void initState() {
+    super.initState();
+    final ed = widget.editorController;
+    final panel = ed.selectedPanel;
+    final target = SmartCropTargetDevice(
+      deviceId: panel.deviceKey ?? panel.id,
+      displayName: panel.name,
+      panelWidth: panel.width,
+      panelHeight: panel.height,
+      colorSchemeWire: ed.effectiveColorSchemeWire,
+      supportsPipe: true,
+      deviceRotationDeg: ed.rotationDeg,
+    );
+    final preset = SmartCropAspectPreset.values.firstWhere(
+      (p) =>
+          p.name == ed.aspectPreset ||
+          p.label.toLowerCase() == ed.aspectPreset.toLowerCase(),
+      orElse: () => SmartCropAspectPreset.panel,
+    );
+    final fit = ed.fitMode == 'contain'
+        ? SmartCropFitMode.contain
+        : SmartCropFitMode.cover;
+    _cropController = SmartCropController(
+      initialDevice: target,
+      initialTransform: SmartCropTransformState(
+        rotationDeg: ed.userRotationDeg,
+        flipHorizontal: ed.flipHorizontal,
+        flipVertical: ed.flipVertical,
+        fitMode: fit,
+        aspectPreset: preset,
+        cropRect: ed.manualCropRect ?? SmartCropRect.full,
+        saliencyEnabled: ed.saliencyFraming,
+        isManualCrop: ed.manualCropRect != null,
+      ),
+      algorithm: ed.ditherMethodId,
+      exposure: ed.exposure,
+      contrast: ed.contrast,
+      saturation: ed.saturation,
+      autoContrast: ed.autoContrast,
+      onSend: (payload, onProgress) async {
+        onProgress(
+          SmartCropTransferProgress(
+            stage: SmartCropTransferStage.sending,
+            fraction: 0.35,
+            message: 'Uploading exact ${payload.frame.width}×${payload.frame.height} frame…',
+            downgradedNotice: payload.downgradeReason,
+          ),
+        );
+        final report = await ed.sendPreCroppedFrame(
+          width: payload.frame.width,
+          height: payload.frame.height,
+          croppedRgba: payload.frame.croppedRgba,
+          previewRgba: payload.frame.previewRgba,
+          fingerprintHex: payload.frame.fingerprintHex,
+          refreshModeOverride: payload.refreshIntent,
+        );
+        if (report == null || report.outcome != 'completed') {
+          throw StateError(report?.error ?? 'Upload ${report?.outcome ?? "failed"}');
+        }
+        return SmartCropUploadOutcome(
+          usedPipe: payload.preferPipe,
+          downgradedNotice: payload.downgradeReason,
+          summaryMessage: 'Sent ${payload.frame.width}×${payload.frame.height} to ${payload.device.displayName}',
+        );
+      },
+    );
+    unawaited(_decodeAndLoadSource());
+  }
+
+  Future<void> _decodeAndLoadSource() async {
+    try {
+      await ensureRustLibInitialized();
+      final decoded = await frb.decodeImageToRgba(bytes: widget.encodedBytes);
+      if (!mounted) return;
+      await _cropController.loadSourceRgba(
+        width: decoded.width,
+        height: decoded.height,
+        rgba: decoded.rgba,
+      );
+    } catch (_) {
+      final fallback = widget.editorController.latestSourceRgba;
+      final panel = widget.editorController.selectedPanel;
+      if (mounted &&
+          fallback != null &&
+          fallback.length == panel.width * panel.height * 4) {
+        await _cropController.loadSourceRgba(
+          width: panel.width,
+          height: panel.height,
+          rgba: fallback,
+        );
+      }
+    }
+  }
+
+  Future<void> _applyAndClose() async {
+    final t = _cropController.transform;
+    final presetStr = switch (t.aspectPreset) {
+      SmartCropAspectPreset.panel => 'panel',
+      SmartCropAspectPreset.ratio4x3 => '4:3',
+      SmartCropAspectPreset.ratio16x9 => '16:9',
+      SmartCropAspectPreset.ratio1x1 => '1:1',
+      SmartCropAspectPreset.free => 'free',
+    };
+    await widget.editorController.setGeometry(
+      fitMode: t.fitMode.wireName,
+      userRotationDeg: t.rotationDeg,
+      flipHorizontal: t.flipHorizontal,
+      flipVertical: t.flipVertical,
+      saliencyFraming: t.saliencyEnabled && !t.isManualCrop,
+      aspectPreset: presetStr,
+      manualCropRect: t.isManualCrop ? t.cropRect : null,
+      clearManualCrop: !t.isManualCrop,
+      immediate: true,
+    );
+    if (mounted) Navigator.of(context).pop();
+  }
+
+  @override
+  void dispose() {
+    _cropController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      key: const ValueKey('smart_crop_studio_screen'),
+      backgroundColor: StudioColors.canvas,
+      appBar: AppBar(
+        title: const Text('Smart Crop & Flick Send'),
+        actions: [
+          Padding(
+            padding: const EdgeInsets.only(right: 12),
+            child: FilledButton(
+              key: const ValueKey('smart_crop_apply_button'),
+              onPressed: () => unawaited(_applyAndClose()),
+              child: const Text('Apply'),
+            ),
+          ),
+        ],
+      ),
+      body: SingleChildScrollView(
+        padding: const EdgeInsets.all(16),
+        child: SmartCropStudioPanel(controller: _cropController),
+      ),
     );
   }
 }

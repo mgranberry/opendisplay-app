@@ -88,6 +88,7 @@ class FileGalleryAssetStore implements GalleryAssetStore {
   }
 
   /// Retains photo bytes durably on disk for [playlistId].
+  @override
   GalleryAssetRecord retainBytes({
     required String assetId,
     required Uint8List bytes,

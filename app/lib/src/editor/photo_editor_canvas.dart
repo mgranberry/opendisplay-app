@@ -133,52 +133,8 @@ class PhotoEditorCanvas extends StatelessWidget {
       );
     }
 
-    Widget content;
-    if (!controller.hasPreviewOutput) {
-      content = Container(
-        color: StudioColors.epaperSubstrate,
-        child: Center(
-          child: controller.renderError != null
-              ? Padding(
-                  padding: const EdgeInsets.all(12),
-                  child: Text(
-                    controller.renderError!,
-                    textAlign: TextAlign.center,
-                    style: const TextStyle(
-                      fontSize: 12,
-                      color: StudioColors.crimsonAccent,
-                    ),
-                  ),
-                )
-              : const CircularProgressIndicator(
-                  strokeWidth: 2.2,
-                  color: StudioColors.terracotta,
-                ),
-        ),
-      );
-    } else if (controller.zoom1to1) {
-      content = GestureDetector(
-        onTap: controller.toggleZoom1to1,
-        child: InteractiveViewer(
-          key: const ValueKey('editor_zoom_viewer'),
-          minScale: 1.0,
-          maxScale: 4.0,
-          constrained: false,
-          child: SizedBox(
-            width: (useTexture
-                    ? controller.previewTextureWidth
-                    : preview!.width)
-                .toDouble(),
-            height: (useTexture
-                    ? controller.previewTextureHeight
-                    : preview!.height)
-                .toDouble(),
-            child: buildPreviewVisual(pixelExact: true),
-          ),
-        ),
-      );
-    } else if (controller.splitEnabled && source != null) {
-      content = LayoutBuilder(
+    Widget buildSplitLayer({required bool pixelExact}) {
+      return LayoutBuilder(
         builder: (context, constraints) {
           final w = constraints.maxWidth;
           final splitX = (w * controller.curtainPosition).clamp(0.0, w);
@@ -193,13 +149,15 @@ class PhotoEditorCanvas extends StatelessWidget {
             child: Stack(
               fit: StackFit.expand,
               children: [
-                buildPreviewVisual(pixelExact: false),
+                buildPreviewVisual(pixelExact: pixelExact),
                 ClipRect(
                   clipper: _LeftSplitClipper(controller.curtainPosition),
                   child: RawImage(
                     image: source,
-                    fit: BoxFit.contain,
-                    filterQuality: FilterQuality.low,
+                    fit: pixelExact ? BoxFit.none : BoxFit.contain,
+                    filterQuality: pixelExact
+                        ? FilterQuality.none
+                        : FilterQuality.low,
                   ),
                 ),
                 Positioned(
@@ -244,6 +202,58 @@ class PhotoEditorCanvas extends StatelessWidget {
           );
         },
       );
+    }
+
+    Widget content;
+    if (!controller.hasPreviewOutput) {
+      content = Container(
+        color: StudioColors.epaperSubstrate,
+        child: Center(
+          child: controller.renderError != null
+              ? Padding(
+                  padding: const EdgeInsets.all(12),
+                  child: Text(
+                    controller.renderError!,
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(
+                      fontSize: 12,
+                      color: StudioColors.crimsonAccent,
+                    ),
+                  ),
+                )
+              : const CircularProgressIndicator(
+                  strokeWidth: 2.2,
+                  color: StudioColors.terracotta,
+                ),
+        ),
+      );
+    } else if (controller.zoom1to1) {
+      final exactW = (useTexture
+              ? controller.previewTextureWidth
+              : preview!.width)
+          .toDouble();
+      final exactH = (useTexture
+              ? controller.previewTextureHeight
+              : preview!.height)
+          .toDouble();
+      content = GestureDetector(
+        onTap: controller.toggleZoom1to1,
+        child: InteractiveViewer(
+          key: const ValueKey('editor_zoom_viewer'),
+          minScale: 1.0,
+          maxScale: 4.0,
+          constrained: false,
+          child: SizedBox(
+            width: exactW,
+            height: exactH,
+            child: (controller.splitEnabled && source != null)
+                ? buildSplitLayer(pixelExact: true)
+                : buildPreviewVisual(pixelExact: true),
+          ),
+        ),
+      );
+    } else if (controller.splitEnabled && source != null) {
+      content = buildSplitLayer(pixelExact: false);
     } else {
       content = GestureDetector(
         onTap: controller.toggleZoom1to1,

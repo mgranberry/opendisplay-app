@@ -10,6 +10,7 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 
 [dependencies]
 flutter_rust_bridge = "=2.13.0"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "webp"] }
 od-host = { path = "../od-host", default-features = false }
 od-imaging = { path = "../od-imaging" }
 od-photo = { path = "../od-photo", features = ["decode"] }

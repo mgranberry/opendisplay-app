@@ -1,6 +1,9 @@
+import 'dart:async' show unawaited;
+
 import 'package:flutter/foundation.dart'
     show TargetPlatform, defaultTargetPlatform, kIsWeb;
 import 'package:flutter/services.dart' show MethodChannel;
+import 'package:flutter/widgets.dart' show AppLifecycleState;
 
 import '../ble/universal_ble_adapter.dart';
 import '../gallery/file_gallery_asset_store.dart';
@@ -20,11 +23,15 @@ class StudioPlaylistHost {
     required this.platformConfig,
     required this.ble,
     required this.intake,
+    this.useInMemoryStoresOverride,
   });
 
   final StudioPlatformConfig platformConfig;
   final BleBridgeController ble;
   final ImageIntakeController intake;
+  final bool? useInMemoryStoresOverride;
+
+  bool get _useInMemoryStores => useInMemoryStoresOverride ?? kIsWeb;
 
   static const MethodChannel _deviceStoreChannel = MethodChannel(
     'org.opendisplay.studio/device_store',
@@ -82,10 +89,10 @@ class StudioPlaylistHost {
     final statePath =
         platformConfig.playlistStatePath ?? '$dataDir/playlist_schedule_v1.json';
     const clock = SystemPlaylistClock();
-    final store = kIsWeb
+    final store = _useInMemoryStores
         ? InMemoryPlaylistStateStore()
         : FilePlaylistStateStore(filePath: statePath);
-    final GalleryAssetStore assetStore = kIsWeb
+    final GalleryAssetStore assetStore = _useInMemoryStores
         ? InMemoryGalleryAssetStore()
         : (_fileAssetStore ??= FileGalleryAssetStore(
             directoryPath: '$dataDir/gallery_assets',
@@ -97,7 +104,9 @@ class StudioPlaylistHost {
       transportKind: kIsWeb
           ? PlaylistTransportKind.webBluetooth
           : PlaylistTransportKind.ble,
-      evidenceKind: VerificationEvidenceKind.physical,
+      evidenceKind: ble.simulated
+          ? VerificationEvidenceKind.scripted
+          : VerificationEvidenceKind.physical,
       delegate: BleControllerPlaylistTransport(ble: ble),
       clock: clock,
     );
@@ -173,7 +182,7 @@ class StudioPlaylistHost {
     if (playlist == null) return false;
     final assetId =
         'photo_${DateTime.now().millisecondsSinceEpoch}_${bytes.length}';
-    _fileAssetStore?.retainBytes(
+    runtime.scheduler.assetStore.retainBytes(
       assetId: assetId,
       bytes: bytes,
       playlistId: playlist.id,
@@ -183,6 +192,15 @@ class StudioPlaylistHost {
       playlist.copyWith(assetIds: [...playlist.assetIds, assetId]),
     );
     return true;
+  }
+
+  /// Forwards `StudioShellPage` platform lifecycle transitions to the active
+  /// [PlaylistRuntime] (`OD-151`) so foreground timers suspend on pause/detach
+  /// and re-evaluate missed slots cleanly on resume.
+  void onLifecycleChanged(AppLifecycleState state) {
+    final runtime = _runtime;
+    if (runtime == null || runtime.isDisposed) return;
+    unawaited(runtime.handleLifecycleState(state));
   }
 
   void dispose() {

@@ -11,6 +11,10 @@ extension _DisplayCardControls on _DisplayStudioCardState {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
+          if (widget.photoCount > 1 && !_controlsExpanded) ...[
+            _buildSelectedPhotoStepper(),
+            const SizedBox(height: 8),
+          ],
           Row(
             children: [
               InkWell(
@@ -23,12 +27,12 @@ extension _DisplayCardControls on _DisplayStudioCardState {
                     vertical: 10,
                   ),
                   decoration: BoxDecoration(
-                    color: _controlsExpanded
+                    color: _controlsExpanded && widget.onOpenEditor == null
                         ? StudioColors.terracottaSoft
                         : StudioColors.pillSurface,
                     borderRadius: BorderRadius.circular(StudioRadii.pill),
                     border: Border.all(
-                      color: _controlsExpanded
+                      color: _controlsExpanded && widget.onOpenEditor == null
                           ? StudioColors.terracotta.withValues(alpha: 0.4)
                           : StudioColors.hairline,
                     ),
@@ -39,7 +43,7 @@ extension _DisplayCardControls on _DisplayStudioCardState {
                       Icon(
                         Icons.tune_rounded,
                         size: 17,
-                        color: _controlsExpanded
+                        color: _controlsExpanded && widget.onOpenEditor == null
                             ? StudioColors.terracotta
                             : StudioColors.charcoal,
                       ),
@@ -49,7 +53,7 @@ extension _DisplayCardControls on _DisplayStudioCardState {
                         style: TextStyle(
                           fontSize: 13,
                           fontWeight: FontWeight.w600,
-                          color: _controlsExpanded
+                          color: _controlsExpanded && widget.onOpenEditor == null
                               ? StudioColors.terracotta
                               : StudioColors.charcoal,
                         ),
@@ -73,6 +77,37 @@ extension _DisplayCardControls on _DisplayStudioCardState {
                   ),
                 ),
               ),
+              if (widget.onOpenEditor != null) ...[
+                const SizedBox(width: 6),
+                IconButton(
+                  key: ValueKey('display_more_controls_${widget.tag.deviceKey}'),
+                  tooltip: 'More options',
+                  visualDensity: VisualDensity.compact,
+                  style: IconButton.styleFrom(
+                    backgroundColor: _controlsExpanded
+                        ? StudioColors.terracottaSoft
+                        : StudioColors.pillSurface,
+                    side: BorderSide(
+                      color: _controlsExpanded
+                          ? StudioColors.terracotta.withValues(alpha: 0.4)
+                          : StudioColors.hairline,
+                    ),
+                  ),
+                  onPressed: _toggleControlsExpanded,
+                  icon: AnimatedRotation(
+                    turns: _controlsExpanded ? 0.5 : 0.0,
+                    duration: const Duration(milliseconds: 220),
+                    curve: Curves.easeOutCubic,
+                    child: Icon(
+                      Icons.expand_more_rounded,
+                      size: 18,
+                      color: _controlsExpanded
+                          ? StudioColors.terracotta
+                          : StudioColors.charcoal,
+                    ),
+                  ),
+                ),
+              ],
               const SizedBox(width: 10),
               Expanded(
                 child: StudioPrimaryButton(
@@ -143,6 +178,47 @@ extension _DisplayCardControls on _DisplayStudioCardState {
     };
   }
 
+  Widget _buildSelectedPhotoStepper() {
+    return Row(
+      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+      children: [
+        const Text(
+          'Selected Photo',
+          style: TextStyle(
+            fontSize: 12,
+            fontWeight: FontWeight.w600,
+            color: StudioColors.mutedInk,
+          ),
+        ),
+        Row(
+          children: [
+            IconButton(
+              visualDensity: VisualDensity.compact,
+              onPressed: widget.selectedPhotoIndex > 0
+                  ? widget.onPrevPhoto
+                  : null,
+              icon: const Icon(Icons.chevron_left),
+            ),
+            Text(
+              '${widget.selectedPhotoIndex + 1} / ${widget.photoCount}',
+              style: const TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+            IconButton(
+              visualDensity: VisualDensity.compact,
+              onPressed: widget.selectedPhotoIndex + 1 < widget.photoCount
+                  ? widget.onNextPhoto
+                  : null,
+              icon: const Icon(Icons.chevron_right),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+
   Widget _buildMoreCaretDropdown({
     required bool isColorPanel,
     required frb_ble.ProbedDisplayConfig? cfg,
@@ -159,44 +235,7 @@ extension _DisplayCardControls on _DisplayStudioCardState {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           if (widget.photoCount > 1) ...[
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                const Text(
-                  'Selected Photo',
-                  style: TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600,
-                    color: StudioColors.mutedInk,
-                  ),
-                ),
-                Row(
-                  children: [
-                    IconButton(
-                      visualDensity: VisualDensity.compact,
-                      onPressed: widget.selectedPhotoIndex > 0
-                          ? widget.onPrevPhoto
-                          : null,
-                      icon: const Icon(Icons.chevron_left),
-                    ),
-                    Text(
-                      '${widget.selectedPhotoIndex + 1} / ${widget.photoCount}',
-                      style: const TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                    IconButton(
-                      visualDensity: VisualDensity.compact,
-                      onPressed: widget.selectedPhotoIndex + 1 < widget.photoCount
-                          ? widget.onNextPhoto
-                          : null,
-                      icon: const Icon(Icons.chevron_right),
-                    ),
-                  ],
-                ),
-              ],
-            ),
+            _buildSelectedPhotoStepper(),
             const SizedBox(height: 8),
           ],
           Wrap(
