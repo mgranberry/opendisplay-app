@@ -53,7 +53,9 @@ pub(super) struct SessionLoopConfig<'a> {
 
 fn set_radio_sleepy(ot: &OpenThread<'_>, idle_ms: u16) {
     crate::app::TELEMETRY.set_ip_transfer_active(false);
-    let _ = apply_sleepy_mode(ot, idle_ms);
+    let allow_csl =
+        !matches!(ot.device_role(), openthread::DeviceRole::Child) || ot.is_csl_supported();
+    let _ = apply_sleepy_mode(ot, idle_ms, allow_csl);
 }
 
 fn set_radio_active(ot: &OpenThread<'_>, active_ms: u16) {

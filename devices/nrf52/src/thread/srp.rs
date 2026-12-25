@@ -105,12 +105,13 @@ pub(super) async fn run_addr_and_srp(
 
     loop {
         let role = ot.device_role();
-        if !crate::app::TELEMETRY.is_ip_transfer_active() {
-            let csl_supported =
-                matches!(role, openthread::DeviceRole::Child) && ot.is_csl_supported();
+        if !crate::app::TELEMETRY.is_ip_transfer_active()
+            && matches!(role, openthread::DeviceRole::Child)
+        {
+            let csl_supported = ot.is_csl_supported();
             if last_csl_supported != Some(csl_supported) {
                 last_csl_supported = Some(csl_supported);
-                let csl_active = super::apply_sleepy_mode(ot, idle_ms);
+                let csl_active = super::apply_sleepy_mode(ot, idle_ms, csl_supported);
                 crate::usb_println!(
                     "thread: idle mode -> {} (parent_csl={})",
                     if csl_active { "SSED(CSL 2s)" } else { "SED" },
