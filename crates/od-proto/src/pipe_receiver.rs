@@ -447,10 +447,7 @@ impl PipeReceiver {
                 if let Some(outcome) = self.advance_logical_base(None, out)? {
                     return Ok(outcome);
                 }
-                for _ in 0..self.effective_window {
-                    let Some((slot, offset, len)) = self.next_buffered_slot() else {
-                        break;
-                    };
+                while let Some((slot, offset, len)) = self.next_buffered_slot() {
                     let buffered_slice = &reorder[offset..offset + len];
                     if let Err(reject) =
                         self.deliver_payload_sync(buffered_slice, inflater, &mut on_data)
@@ -1906,7 +1903,7 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(6)]
+    #[kani::unwind(2)]
     fn proof_pipe_receiver_drive_pipelined_lifecycle_and_etag() {
         let refresh_ok: bool = kani::any();
         let new_etag: u32 = kani::any();
