@@ -123,6 +123,13 @@ fn parse_args(args: &[String]) -> Result<OtaArgs, String> {
     if encryption_key.is_none() {
         encryption_key = resolve_encryption_key(None)?;
     }
+    if encryption_key.is_none() {
+        if let Some(vault) = super::open_cli_vault() {
+            encryption_key =
+                od_host::auth::VaultAuthenticator::lookup_sec2_key_for_target(&vault, &device)
+                    .map(|k| *k.expose_bytes());
+        }
+    }
     Ok(OtaArgs {
         device,
         transport,

@@ -55,6 +55,17 @@ impl<T> VaultAuthTransport<T> {
         &mut self.inner
     }
 
+    /// Returns the actual [`od_proto::budget::ProtectionOverhead`] negotiated
+    /// on the active connection (`Sec2H2d` when a SEC2 record session is active,
+    /// `Plain` when connected to an open/unclaimed or v1 peer, `OD-165`).
+    pub const fn negotiated_protection_overhead(&self) -> od_proto::budget::ProtectionOverhead {
+        if self.sec2_session.is_some() {
+            od_proto::budget::ProtectionOverhead::Sec2H2d
+        } else {
+            od_proto::budget::ProtectionOverhead::Plain
+        }
+    }
+
     fn alloc_internal_write_id(&mut self) -> WriteId {
         let id = WriteId(self.next_internal_write_id);
         self.next_internal_write_id = self.next_internal_write_id.saturating_sub(1);

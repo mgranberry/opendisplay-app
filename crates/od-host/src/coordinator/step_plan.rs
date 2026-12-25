@@ -17,7 +17,10 @@
 //! Valid partial plan using a [`ValidatedBaseline`] obtained from [`PartialState`]:
 //!
 //! ```
-//! use od_host::coordinator::step_plan::{UploadRefreshIntent, ValidatedBaseline};
+//! use od_host::coordinator::step_plan::{
+//!     FallbackPermit, FallbackTrigger, NormalConfigReadResult, UploadRefreshIntent,
+//!     ValidatedBaseline, VerifyConfigReadResult,
+//! };
 //! use od_proto::drive_modes::PartialState;
 //!
 //! let mut state = PartialState::default();
@@ -25,6 +28,14 @@
 //! let baseline = ValidatedBaseline::from_partial_state(&state).expect("verified baseline");
 //! let intent = UploadRefreshIntent::Partial { baseline };
 //! assert_eq!(intent.baseline_etag(), Some(0x1234_5678));
+//!
+//! let receipt = FallbackPermit::mint_for_doctest()
+//!     .consume(FallbackTrigger::DrivePipeUnsupported, false)
+//!     .expect("single-use fallback permit accepted");
+//! assert_eq!(receipt.drive_mode(), 0);
+//!
+//! let verify = VerifyConfigReadResult::new_for_doctest("post-write");
+//! assert_eq!(verify.label(), "post-write");
 //! ```
 //!
 //! Constructing a partial plan without a [`ValidatedBaseline`] (forging the private token)

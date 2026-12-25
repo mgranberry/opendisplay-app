@@ -517,7 +517,7 @@ fn run_job_tcp(args: &ConfigArgs, spec: JobSpec) -> Result<JobResult, (u8, Strin
     let max_payload = args.mtu.unwrap_or(LAN_MAX_PAYLOAD).min(LAN_MAX_PAYLOAD);
     let effective_payload = super::effective_cli_payload(
         max_payload,
-        super::cli_protection_overhead(args.encryption_key.as_ref()),
+        super::configured_cli_protection_overhead(&ep, args.encryption_key.as_ref()),
     )
     .map_err(usage_err)?;
     let mut coord = new_coordinator(args.timeout_ms);
@@ -525,7 +525,7 @@ fn run_job_tcp(args: &ConfigArgs, spec: JobSpec) -> Result<JobResult, (u8, Strin
         &mut coord,
         RouteKind::Lan { host, port },
         effective_payload,
-        args.encryption_key.is_some(),
+        true,
         &ep,
     )?;
     let mut clock = SystemAsyncClock::new();
@@ -539,6 +539,7 @@ fn run_job_tcp(args: &ConfigArgs, spec: JobSpec) -> Result<JobResult, (u8, Strin
         &mut transport,
         &mut clock,
         &mut auth,
+        max_payload,
         spec,
     ))
     .map_err(runtime)
@@ -560,7 +561,7 @@ fn run_job_ble(args: &ConfigArgs, spec: JobSpec) -> Result<JobResult, (u8, Strin
     let raw_payload = raw_transport.max_payload();
     let effective_payload = super::effective_cli_payload(
         raw_payload,
-        super::cli_protection_overhead(args.encryption_key.as_ref()),
+        super::configured_cli_protection_overhead(&args.device, args.encryption_key.as_ref()),
     )
     .map_err(usage_err)?;
     let mut coord = new_coordinator(args.timeout_ms);
@@ -583,6 +584,7 @@ fn run_job_ble(args: &ConfigArgs, spec: JobSpec) -> Result<JobResult, (u8, Strin
         &mut transport,
         &mut clock,
         &mut auth,
+        raw_payload,
         spec,
     ));
     raw_transport.disconnect_blocking();
@@ -636,9 +638,10 @@ fn ingest(
 async fn drive_job<T: AsyncTransport, C: AsyncClock>(
     coord: &mut Coordinator<MemoryStorage>,
     dev: DeviceId,
-    transport: &mut T,
+    transport: &mut VaultAuthTransport<T>,
     clock: &mut C,
     auth: &mut VaultAuthenticator,
+    raw_max_payload: usize,
     spec: JobSpec,
 ) -> Result<JobResult, String> {
     let caller = CallerId::new("od-cli-config");
@@ -658,6 +661,14 @@ async fn drive_job<T: AsyncTransport, C: AsyncClock>(
         .map_err(|e| format!("submit job failed: {e:?}"))?;
     let mut pending_event: Option<CoordinatorEvent> = None;
     loop {
+        if matches!(pending_event, Some(CoordinatorEvent::AuthCompleted { .. })) {
+            if let Ok(negotiated_payload) = super::effective_cli_payload(
+                raw_max_payload,
+                transport.negotiated_protection_overhead(),
+            ) {
+                let _ = coord.update_device_max_payload(dev, negotiated_payload);
+            }
+        }
         let now_ms = clock.now_ms();
         let turn = coord.step_turn(now_ms, pending_event.take(), auth);
         let effects: Vec<CoordinatorEffect> = turn.effects.into_vec();

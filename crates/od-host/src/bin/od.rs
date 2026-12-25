@@ -419,16 +419,16 @@ fn run_info(args: &[String]) -> u8 {
             Ok((host, port)) => {
                 let ep = format!("{host}:{port}");
                 let max_payload = mtu.unwrap_or(LAN_MAX_PAYLOAD).min(LAN_MAX_PAYLOAD);
-                let effective_payload = match effective_cli_payload(
-                    max_payload,
-                    cli_protection_overhead(encryption_key.as_ref()),
-                ) {
-                    Ok(p) => p,
-                    Err(msg) => {
-                        eprintln!("error: {msg}");
-                        return EXIT_USAGE;
-                    }
-                };
+                let configured_overhead =
+                    configured_cli_protection_overhead(&ep, encryption_key.as_ref());
+                let effective_payload =
+                    match effective_cli_payload(max_payload, configured_overhead) {
+                        Ok(p) => p,
+                        Err(msg) => {
+                            eprintln!("error: {msg}");
+                            return EXIT_USAGE;
+                        }
+                    };
                 let probe_ms = timeout_ms.unwrap_or(5_000);
                 let cfg = CoordinatorConfig {
                     connect_timeout_ms: probe_ms,
@@ -446,7 +446,7 @@ fn run_info(args: &[String]) -> u8 {
                             },
                             route_caps: RouteCapabilities {
                                 max_payload: effective_payload,
-                                supports_encryption: encryption_key.is_some(),
+                                supports_encryption: true,
                                 ..RouteCapabilities::default()
                             },
                             display_name: Some(ep.clone()),
@@ -473,7 +473,12 @@ fn run_info(args: &[String]) -> u8 {
                 ));
                 match probe_res {
                     Ok(snap) => {
-                        emit_snapshot_info(transport.as_str(), &ep, max_payload, &snap, jsonl);
+                        let reported_payload = effective_cli_payload(
+                            max_payload,
+                            sec_transport.negotiated_protection_overhead(),
+                        )
+                        .unwrap_or(effective_payload);
+                        emit_snapshot_info(transport.as_str(), &ep, reported_payload, &snap, jsonl);
                         EXIT_OK
                     }
                     Err(msg) => {
@@ -1101,10 +1106,9 @@ fn run_upload(args: &[String]) -> u8 {
                 };
             let ep = format!("{host}:{port}");
             let max_payload = opts.mtu.unwrap_or(LAN_MAX_PAYLOAD).min(LAN_MAX_PAYLOAD);
-            let effective_payload = match effective_cli_payload(
-                max_payload,
-                cli_protection_overhead(opts.encryption_key.as_ref()),
-            ) {
+            let configured_overhead =
+                configured_cli_protection_overhead(&ep, opts.encryption_key.as_ref());
+            let effective_payload = match effective_cli_payload(max_payload, configured_overhead) {
                 Ok(p) => p,
                 Err(msg) => {
                     eprintln!("error: {msg}");
@@ -1132,7 +1136,7 @@ fn run_upload(args: &[String]) -> u8 {
                         },
                         route_caps: RouteCapabilities {
                             max_payload: effective_payload,
-                            supports_encryption: opts.encryption_key.is_some(),
+                            supports_encryption: true,
                             ..RouteCapabilities::default()
                         },
                         display_name: Some(ep.clone()),
@@ -1176,6 +1180,11 @@ fn run_upload(args: &[String]) -> u8 {
                     return EXIT_RUNTIME;
                 }
             };
+            if let Ok(negotiated_payload) =
+                effective_cli_payload(max_payload, transport.negotiated_protection_overhead())
+            {
+                let _ = coord.update_device_max_payload(dev, negotiated_payload);
+            }
             let (frame, resolved_drive_mode, multipass) =
                 match resolve_upload_frame(fixture_name, named_frame, &snap, &opts) {
                     Ok(f) => f,
@@ -1397,32 +1406,54 @@ async fn execute_single_update(
     }
 }
 
-/// Selects the [`od_proto::budget::ProtectionOverhead`] for a CLI transport session
-/// based on the negotiated/configured session protection (`OD-165` / `OD-172`).
-pub(crate) const fn cli_protection_overhead(
+/// Selects the initial [`od_proto::budget::ProtectionOverhead`] for a CLI
+/// transport session from an explicit `--encryption-key` / `OD_ENCRYPTION_KEY`
+/// or a claimed SEC2 record in [`open_cli_vault`] (`OD-165` / `OD-33`).
+pub(crate) fn configured_cli_protection_overhead(
+    device_key: &str,
     encryption_key: Option<&[u8; 16]>,
 ) -> od_proto::budget::ProtectionOverhead {
-    match encryption_key {
-        Some(_) => od_proto::budget::ProtectionOverhead::Sec2H2d,
-        None => od_proto::budget::ProtectionOverhead::Plain,
+    if encryption_key.is_some() {
+        return od_proto::budget::ProtectionOverhead::Sec2H2d;
+    }
+    let probe_id = DeviceId(1);
+    let auth = build_cli_authenticator(probe_id, device_key, None);
+    auth.configured_protection_overhead(probe_id)
+}
+
+/// Record-sealing byte expansion added on top of an unsealed `[cmd_hi, cmd_lo, ...]`
+/// command frame (`OD_SEC2_SEALED_OVERHEAD_H2D = 18` includes the 2-byte command
+/// opcode already counted in `Coordinator`'s frame budget, so sealing adds `4 B ctr + 12 B tag = 16 B`).
+const fn record_expansion_bytes(overhead: od_proto::budget::ProtectionOverhead) -> usize {
+    match overhead {
+        od_proto::budget::ProtectionOverhead::Plain => 0,
+        od_proto::budget::ProtectionOverhead::Sec2H2d => {
+            (od_proto::generated::wire_constants::OD_SEC2_SEALED_OVERHEAD_H2D as usize)
+                .saturating_sub(2)
+        }
+        other => other.bytes(),
     }
 }
 
-/// Checked CLI plaintext payload budget after accounting for session
+/// Checked CLI plaintext command-frame budget after accounting for session
 /// [`od_proto::budget::ProtectionOverhead`] (`OD-165` / `OD-172`). Rejects routes
 /// too small to carry even a 2-byte command header instead of clamping upward to 20 bytes.
 pub(crate) fn effective_cli_payload(
     raw_payload: usize,
     overhead: od_proto::budget::ProtectionOverhead,
 ) -> Result<usize, String> {
-    let overhead_bytes = overhead.bytes();
-    od_proto::budget::effective_plaintext_budget(raw_payload, overhead_bytes, 2)
-        .map(|cap| cap.0)
-        .map_err(|err| {
-            format!(
-                "route payload budget too small (raw={raw_payload} B, overhead={overhead_bytes} B): {err:?}"
-            )
-        })
+    let overhead_bytes = record_expansion_bytes(overhead);
+    od_proto::budget::effective_plaintext_budget(
+        raw_payload,
+        overhead_bytes,
+        od_host::coordinator::types::MIN_VIABLE_ROUTE_PAYLOAD,
+    )
+    .map(|cap| cap.0)
+    .map_err(|err| {
+        format!(
+            "route payload budget too small (raw={raw_payload} B, overhead={overhead_bytes} B): {err:?}"
+        )
+    })
 }
 
 fn parse_tcp_endpoint(spec: &str) -> Result<(String, u16), String> {
@@ -2222,7 +2253,7 @@ fn run_info_ble(
     let raw_payload = raw_transport.max_payload();
     let effective_payload = match effective_cli_payload(
         raw_payload,
-        cli_protection_overhead(encryption_key.as_ref()),
+        configured_cli_protection_overhead(device_id, encryption_key.as_ref()),
     ) {
         Ok(p) => p,
         Err(msg) => {
@@ -2270,7 +2301,10 @@ fn run_info_ble(
     )) {
         Ok(snap) => {
             raw_transport.disconnect_blocking();
-            emit_snapshot_info("ble", device_id, effective_payload, &snap, jsonl);
+            let reported_payload =
+                effective_cli_payload(raw_payload, transport.negotiated_protection_overhead())
+                    .unwrap_or(effective_payload);
+            emit_snapshot_info("ble", device_id, reported_payload, &snap, jsonl);
             EXIT_OK
         }
         Err(msg) => {
@@ -2343,7 +2377,7 @@ fn run_upload_ble(
     let raw_payload = raw_transport.max_payload();
     let effective_payload = match effective_cli_payload(
         raw_payload,
-        cli_protection_overhead(opts.encryption_key.as_ref()),
+        configured_cli_protection_overhead(device_id, opts.encryption_key.as_ref()),
     ) {
         Ok(p) => p,
         Err(msg) => {
@@ -2414,6 +2448,11 @@ fn run_upload_ble(
             return EXIT_RUNTIME;
         }
     };
+    if let Ok(negotiated_payload) =
+        effective_cli_payload(raw_payload, transport.negotiated_protection_overhead())
+    {
+        let _ = coord.update_device_max_payload(dev, negotiated_payload);
+    }
     let (frame, resolved_drive_mode, multipass) =
         match resolve_upload_frame(fixture_name, named_frame, &snap, opts) {
             Ok(f) => f,
@@ -2497,19 +2536,26 @@ mod od165_budget_tests {
 
     #[test]
     fn od165_cli_effective_payload_never_clamps_up_to_twenty() {
-        let h2d = ProtectionOverhead::Sec2H2d.bytes();
-        // 20 B wire - 16 B SEC2 overhead = 4 B (NOT 20 B).
+        // SEC2 H2D record sealing adds 4 B counter + 12 B tag = 16 B on top of `[cmd_hi, cmd_lo, ...]`.
+        let h2d_expansion = 16usize;
+        // 20 B wire - 16 B SEC2 expansion = 4 B (NOT 20 B).
         assert_eq!(
             effective_cli_payload(20, ProtectionOverhead::Sec2H2d),
-            Ok(20 - h2d)
+            Ok(20 - h2d_expansion)
         );
-        // Exact 2 B minimum passes; 1 B short rejects.
+        // 100 B wire - 16 B SEC2 expansion = 84 B exact unsealed command frame.
         assert_eq!(
-            effective_cli_payload(h2d + 2, ProtectionOverhead::Sec2H2d),
-            Ok(2)
+            effective_cli_payload(100, ProtectionOverhead::Sec2H2d),
+            Ok(84)
         );
-        assert!(effective_cli_payload(h2d + 1, ProtectionOverhead::Sec2H2d).is_err());
-        assert!(effective_cli_payload(h2d, ProtectionOverhead::Sec2H2d).is_err());
+        // Exact 4 B minimum viable route payload (`MIN_VIABLE_ROUTE_PAYLOAD`) passes; 1 B short (19 B) rejects.
+        assert_eq!(
+            effective_cli_payload(h2d_expansion + 4, ProtectionOverhead::Sec2H2d),
+            Ok(4)
+        );
+        assert!(effective_cli_payload(h2d_expansion + 3, ProtectionOverhead::Sec2H2d).is_err());
+        assert!(effective_cli_payload(h2d_expansion + 2, ProtectionOverhead::Sec2H2d).is_err());
+        assert!(effective_cli_payload(h2d_expansion, ProtectionOverhead::Sec2H2d).is_err());
         // Standard BLE 244 B and larger LAN 1024 B frames across Plain, V1 (+31), and Sec2 (+16).
         assert_eq!(
             effective_cli_payload(244, ProtectionOverhead::Plain),
@@ -2517,7 +2563,7 @@ mod od165_budget_tests {
         );
         assert_eq!(
             effective_cli_payload(244, ProtectionOverhead::Sec2H2d),
-            Ok(244 - h2d)
+            Ok(244 - h2d_expansion)
         );
         assert_eq!(
             effective_cli_payload(244, ProtectionOverhead::Custom(31)),
@@ -2529,12 +2575,12 @@ mod od165_budget_tests {
         );
         assert_eq!(
             effective_cli_payload(1024, ProtectionOverhead::Sec2H2d),
-            Ok(1024 - h2d)
+            Ok(1024 - h2d_expansion)
         );
         // MTU reduction across attempts reflects the smaller route ceiling immediately.
         assert_eq!(
             effective_cli_payload(185 - 3, ProtectionOverhead::Sec2H2d),
-            Ok(182 - h2d)
+            Ok(182 - h2d_expansion)
         );
     }
 }

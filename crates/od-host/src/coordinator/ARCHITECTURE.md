@@ -20,7 +20,7 @@ The multiplexer is split into two layers:
 
 | File | Responsibility |
 | :--- | :--- |
-| `mod.rs` | `Coordinator<S>` entrypoints (`seed_verified_etag`, `seed_cached_snapshot`), queue scheduling, step progression, and `finish_active_job`. |
+| `mod.rs` | `Coordinator<S>` entrypoints (`seed_verified_etag`, `seed_cached_snapshot`, `update_device_max_payload`), queue scheduling, step progression (`apply_completed_step_state` / `advance_completed_step`), and `finish_active_job`. |
 | `types.rs` | Public IDs (`DeviceId`, `RouteId`, `JobId`, `DrainToken`, `CallerId`), `CoordinatorConfig`, `JobSpec`, `CompoundStep`, `CoordinatorEffect`, `CoordinatorEvent`, `TerminalOutcome`. |
 | `ports.rs` | Portable traits & test doubles: `Clock` (`FakeClock`, `SharedFakeClock`, `SystemClock`), `Storage` (`MemoryStorage`, `RecoveryObligation`), and `Authenticator` (`FakeAuthenticator`). |
 | `identity.rs` | `HardwareKey`, `IdentityRegistry` (1:1 hardware key ↔ `DeviceId`, `RouteKind` ↔ `DeviceId`), and MSD/READ_IDENT discovery payload parsing. |
@@ -30,7 +30,7 @@ The multiplexer is split into two layers:
 | `retirement.rs` | Single legality table and retirement owner (`RetirementPermit`, `decide_exit_cleanup`, `decide_cleanup_completion`, `decide_disconnect`, `Coordinator::begin_job_retirement`) shared by `cancel_job`, `retire_link_and_finish`, `poll_timers_internal`, `complete_link_cleanup`, and `on_disconnected` (`OD-167`). |
 | `step_plan.rs` | Single step-planning and fallback-preparation boundary (`OD-168`): `ValidatedBaseline`, `UploadRefreshIntent`, `ConfigReadPurpose`, typed completed-read results (`NormalConfigReadResult` / `VerifyConfigReadResult` / `ReconcileConfigReadResult`), move-only single-use `FallbackPermit`/`FallbackReceipt`, shared `prepare_config_read` / `prepare_upload_driver`, and `classify_completed_step_result`. |
 | `turn.rs` | Single deterministic turn API (`Coordinator::step_turn`, `Coordinator::wake_plan`), non-`Clone` `#[must_use]` `EffectBatch`, exhaustive `WakePlan` (`Ready` / `WaitUntil` / `Parked`), and pure `classify_wake_plan` / `min_live_deadline` / `resolve_deadline_tie` helpers (`OD-166`). Used by all 5 production loops (`od-bridge` BLE/LAN probes, `od` CLI info/config, `DisplayDriver`) and `AdapterCore`. |
-| `events.rs` | Transport & auth event handlers (`on_connected`, `on_connect_failed`, `on_write_completed`, `on_notification`, `on_disconnected`, `on_ordered_drain_completed`, `on_receive_path_retired`, `on_auth_completed`). |
+| `events.rs` | Pure `Copy` event-admission predicate (`admit_coordinator_event`, `DeviceEventGate`, `EventIdentity`, `EventAdmission`, `OD-164`) plus transport & auth event handlers (`on_connected`, `on_connect_failed`, `on_write_completed`, `on_notification`, `on_disconnected`, `on_ordered_drain_completed`, `on_receive_path_retired`, `on_auth_completed`). |
 | `cache.rs` | Bounded FIFO `ResultCache` (count + TTL eviction, caller ownership) and `ProgressBroker` (coalescing latest-value subscriptions, `max_progress_subscriptions`). |
 | `invariants.rs` | `Coordinator::debug_check_invariants` runtime oracle checking job/byte conservation, registry bijections, `hw_confirmed_routes`, and `ActivePhase` ↔ `LinkState` consistency. |
 | `async_adapter.rs` | `AdapterCore`, `LocalCoordinatorDriver` / `LocalJobHandle` / `LocalProgressStream`, `NativeCoordinatorDriver` / `NativeJobHandle` / `NativeProgressStream`. |
@@ -132,7 +132,7 @@ stateDiagram-v2
 
 ### 3. Staged `PlannedReconnect` & Post-Reboot Identity Verification
 
-When `PlannedReconnect` targets a new endpoint (`new_route: Some(kind)`), `verify_identity: true` is mandatory. The candidate route is held as a staged route (`staged_route_id`, `verified = false`): while staged, discovery (`ingest_discovery_at`) and `clear_provisional_conflicts` record `hw_confirmed_routes` evidence only and **never** promote `verified = true` or call `save_verified_alias`. Promotion + `save_verified_alias` happen in one place (`complete_driver_step`) **only** when both `hw_confirmed_routes` has independent `HardwareKey` confirmation **and** post-reboot `CMD_READ_IDENT` confirms target + panel compatibility.
+When `PlannedReconnect` targets a new endpoint (`new_route: Some(kind)`), `verify_identity: true` is mandatory. The candidate route is held as a staged route (`staged_route_id`, `verified = false`): while staged, discovery (`ingest_discovery_at`) and `clear_provisional_conflicts` record `hw_confirmed_routes` evidence only and **never** promote `verified = true` or call `save_verified_alias`. Promotion + `save_verified_alias` happen in one place (`apply_completed_step_state`) **only** when both `hw_confirmed_routes` has independent `HardwareKey` confirmation **and** post-reboot `CMD_READ_IDENT` confirms target + panel compatibility.
 
 ```mermaid
 sequenceDiagram
@@ -176,42 +176,42 @@ sequenceDiagram
     end
 ```
 
-### 4. Dependent `[ReadConfig, UploadImage]` Capability Sync & Tagged `WriteKind` Pacing
+### 4. Unified `ImageUploadDriver` Normal & Verified-Baseline Partial Flows (`OD-115` / `OD-168`)
+
+Both standalone (`JobSpec::UploadImage`) and compound (`CompoundStep::UploadImage`) jobs resolve through `step_plan::plan_upload_attempt` -> `step_plan::prepare_upload_driver` into a single `ImageUploadDriver` over `od_proto::image_upload::ImageUpload`. Every transmitted upload frame is tagged with `WriteKind::UploadTx(UploadWriteToken)`; Pipe-to-Direct `0x0085` fallback consumes a move-only single-use `FallbackPermit` while preserving the original absolute inactivity deadline, and partial requests require a private `ValidatedBaseline` token extracted from `PartialState`.
 
 ```mermaid
 sequenceDiagram
-    participant Coord as Coordinator
-    participant Drv as Read and Pipe Drivers
-    participant Proto as od-proto Engine
+    participant Coord as Coordinator and step_plan
+    participant Drv as ConfigReadDriver and ImageUploadDriver
+    participant Proto as od-proto (ConfigReader and ImageUpload)
     participant Xport as BLE or LAN Transport
 
-    Coord->>Drv: Step 0 - Start ConfigReadDriver (0x0040)
-    Drv->>Proto: Session start(CMD_CONFIG_READ) and poll()
-    Proto-->>Drv: Transmit(CMD_CONFIG_READ)
+    Note over Coord,Xport: Normal Upload - [ReadConfig, UploadImage (Full)]
+    Coord->>Drv: Step 0 - prepare_config_read (Normal)
+    Drv->>Proto: Session start(CMD_CONFIG_READ)
     Drv->>Xport: Transmit(WriteId 1 [Control], CMD_CONFIG_READ)
-    Xport-->>Coord: WriteCompleted(WriteId 1) + Multi-Chunk FlexTLV Notifications
-    Coord->>Drv: Deliver WriteCompleted and Notifications
+    Xport-->>Coord: WriteCompleted(1) + Multi-Chunk FlexTLV Notifications
     Drv->>Proto: ConfigReader push produces FlexEnvelope
-    Proto-->>Coord: Derive panel + DriveModeCapabilities + TransferCapabilities (transmission_modes)
+    Proto-->>Coord: Apply panel + DriveModeCapabilities + TransferCapabilities
 
-    Coord->>Drv: Step 1 - Start PipeUploadDriver (clamped to PIPE_MAX_FRAME and route max_payload)
-    Drv->>Proto: PipeSender poll_tx reserves START (TxId 1)
-    Note over Drv: Verify control frame len <= route max_payload
-    Drv->>Xport: Transmit(WriteId 2 [PipeTx(1)], CMD_PIPE_WRITE_START)
-    Xport-->>Coord: WriteCompleted(WriteId 2) + Pipe START ACK
-    Coord->>Drv: Deliver WriteCompleted and Notification
-    Drv->>Proto: PipeSender emits PipeEvent Negotiated
+    Coord->>Drv: Step 1 - plan_upload_attempt (Full) and start_from_plan
+    Drv->>Proto: ImageUpload poll_tx reserves START (UploadWriteToken 1)
+    Drv->>Xport: Transmit(WriteId 2 [UploadTx(1)], CMD_PIPE_WRITE_START or CMD_DIRECT_WRITE_START)
+    Xport-->>Coord: WriteCompleted(2) + START ACK
+    Drv->>Proto: Pipelined DATA up to max_in_flight_writes (UploadTx tokens)
+    Drv->>Xport: Transmit(WriteId 3..N [UploadTx], DATA + END)
+    Xport-->>Coord: WriteCompleted + SACK / END ACK + RefreshSuccess (0x0073)
+    Proto-->>Coord: UploadCompletion updates PartialState with committed_etag
 
-    Note over Drv,Xport: Pipelined DATA window up to max_concurrent_pipe_writes
-    Drv->>Proto: PipeSender poll_tx reserves DATA (TxId 2, TxId 3)
-    Drv->>Xport: Transmit(WriteId 3 [PipeTx(2)], DATA seq 0)
-    Drv->>Xport: Transmit(WriteId 4 [PipeTx(3)], DATA seq 1)
-    Note over Coord,Xport: Local write queue bounded by write_timeout_ms and ack_retry_deadline_ms is NOT armed on submit
-    Xport-->>Coord: WriteCompleted(WriteId 3 [PipeTx(2)])
-    Note over Drv: PipeSender 4-byte eligible_mask arms PTO/TailProbe only when window_base drains
-    Xport-->>Coord: Notification(SACK)
-    Drv->>Proto: Advance window, release replay slots >= min(base, min_pending_tx), queue FIFO retries
-    Note over Drv: Suppress explicit CMD_PIPE_WRITE_END only on uncompressed 0x0080 full-frame once all_acked and data_writes_in_flight are 0
+    Note over Coord,Xport: Partial Upload - Requires ValidatedBaseline from PartialState
+    Coord->>Coord: ValidatedBaseline::from_partial_state (rejects missing or zero ETag with StaleEtag)
+    Coord->>Drv: plan_upload_attempt (Partial with ValidatedBaseline) and start_from_plan
+    Drv->>Proto: ImageUpload poll_tx encodes partial rect + verified baseline ETag
+    Drv->>Xport: Transmit(WriteId N+1 [UploadTx], CMD_PIPE_WRITE_START or CMD_PARTIAL_WRITE_START)
+    Xport-->>Coord: WriteCompleted + START ACK / NACK(EtagMismatch -> invalidate PartialState)
+    Drv->>Xport: Transmit(DATA + END)
+    Xport-->>Coord: RefreshSuccess advances PartialState displayed_etag
 ```
 
 ## Key Safety Invariants & Contracts
@@ -222,7 +222,7 @@ Discovery checks route ID capacity before publishing a new device or binding a n
   - `ValidateConfiguration` (`needs_config_reconciliation`): blocks all mutating jobs. Cleared **only** by `JobSpec::ReconcileState` completing with a validated non-empty FlexTLV config (`capabilities.is_some()`). `NoConfig` and non-empty configs lacking `DisplayConfig` reset cached `drive_caps` and `transfer_caps`, invalidate `PartialState`, and preserve all recovery barriers. `VerifyOrRecover` never clears recovery.
   - `ConfirmDisplayBaseline` (`needs_display_baseline`): set on uncertain upload commits; blocks partial updates (`want_partial: true`) until a confirmed full-frame `UploadImage` completes.
 - **Request-Scoped Early Frames (`control_epoch`)**:
-  - `SessionBuffers` tags early notifications with `control_epoch`. When `DirectUploadDriver` restarts uncompressed after `CompressionRefused`, `begin_new_control_request()` increments `control_epoch` and discards stale buffered frames so an earlier reply cannot authorize bare `START`.
+  - `SessionBuffers` (for control/config drivers) and `ImageUploadDriver::early_notifications` tag early notifications with `control_epoch`. When `ImageUpload` restarts uncompressed Direct after `CompressionRefused`, `ImageUpload::control_epoch()` increments and stale buffered frames from the compressed attempt are discarded so an earlier reply cannot authorize bare `START`.
   - Oversized early notifications (`frame.len() > reply.len()`) fail closed before allocating.
 - **Caller Trust Boundary (`CallerId`)**:
   - `lookup_result`, `active_step_results`, `subscribe_progress`, `cancel_job`, and `resume_compound_step` enforce caller ownership across live, queued, and cached terminal states (`Unauthorized` / `Expired` / `AlreadyTerminal`).

@@ -26,7 +26,7 @@ pub mod async_adapter;
 mod cache;
 mod discovery;
 mod driver;
-mod events;
+pub mod events;
 pub mod identity;
 mod invariants;
 pub mod ports;
@@ -366,6 +366,29 @@ impl<S: Storage> Coordinator<S> {
             } => expires_at,
             _ => None,
         }
+    }
+
+    /// Updates the maximum route payload budget across routes owned by `device_id`
+    /// after session protection negotiation (e.g., when a configured key connects
+    /// to an unclaimed/open peer and negotiates `Plain` instead of `Sec2H2d`, `OD-165`).
+    pub fn update_device_max_payload(&mut self, device_id: DeviceId, max_payload: usize) -> bool {
+        if max_payload < types::MIN_VIABLE_ROUTE_PAYLOAD {
+            return false;
+        }
+        let mut updated = false;
+        if let Some(dev) = self.devices.get_mut(&device_id) {
+            for route in &mut dev.routes {
+                if route.capabilities.max_payload != max_payload {
+                    route.capabilities.max_payload = max_payload;
+                    updated = true;
+                }
+            }
+        }
+        if updated {
+            self.bump_revision();
+        }
+        self.check_invariants_if_debug();
+        updated
     }
 
     pub fn max_route_payload(&self, device_id: DeviceId) -> Option<usize> {

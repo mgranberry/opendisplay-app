@@ -213,6 +213,68 @@ impl VaultAuthenticator {
         None
     }
 
+    /// Returns the worst-case record-protection overhead configured for
+    /// `device_id` (via explicit override or persistent SQLite vault) prior to
+    /// running `StartAuth` (`OD-165` / `OD-33`).
+    pub fn configured_protection_overhead(
+        &self,
+        device_id: DeviceId,
+    ) -> od_proto::budget::ProtectionOverhead {
+        if self.resolve_sec2_key(device_id).is_some() {
+            return od_proto::budget::ProtectionOverhead::Sec2H2d;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some((claim_state, protocol, _, _)) = self.lookup_vault_auth(device_id) {
+            if claim_state == ClaimState::Claimed && protocol == AuthProtocol::Sec2Ecdh {
+                return od_proto::budget::ProtectionOverhead::Sec2H2d;
+            }
+        }
+        od_proto::budget::ProtectionOverhead::Plain
+    }
+
+    /// Resolves a stored SEC2 master/backup key for `raw_target` (hardware key
+    /// or `ble:`/`lan:` route alias) directly from `vault`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn lookup_sec2_key_for_target(
+        vault: &SharedDeviceVault,
+        raw_target: &str,
+    ) -> Option<KeyMaterial> {
+        vault.with_vault(|v| {
+            let hw = Self::resolve_canonical_hardware_key(v, raw_target);
+            let dev = v.get_device(&hw).ok().flatten();
+            let primary = v.get_key(&hw, KeySlot::PRIMARY).ok().flatten()?;
+            let proto = dev.map_or(AuthProtocol::None, |d| d.auth_protocol);
+            let (kind, mat, _) = primary;
+            let is_sec2 = proto == AuthProtocol::Sec2Ecdh
+                || (proto == AuthProtocol::None
+                    && matches!(kind, KeyKind::Sec2Master | KeyKind::Sec2Backup));
+            is_sec2.then_some(mat)
+        })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn resolve_canonical_hardware_key(v: &crate::vault::DeviceVault, raw_key: &str) -> String {
+        if let Some(hw) = v.resolve_hardware_key(raw_key).ok().flatten() {
+            return hw;
+        }
+        let lan_alias = format!("lan:{raw_key}");
+        if let Some(hw) = v.resolve_hardware_key(&lan_alias).ok().flatten() {
+            return hw;
+        }
+        let ble_alias = format!("ble:{raw_key}");
+        if let Some(hw) = v.resolve_hardware_key(&ble_alias).ok().flatten() {
+            return hw;
+        }
+        let lower = raw_key.to_ascii_lowercase();
+        if lower != raw_key
+            && (v.get_device(&lower).ok().flatten().is_some()
+                || !v.list_key_slots(&lower).ok().unwrap_or_default().is_empty())
+        {
+            return lower;
+        }
+        raw_key.to_string()
+    }
+
     fn alloc_session_tag(&self) -> u64 {
         let tag = self.next_session_tag.fetch_add(1, Ordering::Relaxed);
         if tag == 0 {
@@ -230,11 +292,7 @@ impl VaultAuthenticator {
         let vault = self.vault.as_ref()?;
         let raw_key = self.device_keys.get(&device_id)?;
         vault.with_vault(|v| {
-            let hw = v
-                .resolve_hardware_key(raw_key)
-                .ok()
-                .flatten()
-                .unwrap_or_else(|| raw_key.clone());
+            let hw = Self::resolve_canonical_hardware_key(v, raw_key);
             let dev = v.get_device(&hw).ok().flatten();
             let slots = v.list_key_slots(&hw).ok().unwrap_or_default();
             let has_key = !slots.is_empty();
@@ -254,11 +312,7 @@ impl VaultAuthenticator {
         let vault = self.vault.as_ref()?;
         let raw_key = self.device_keys.get(&device_id)?;
         vault.with_vault(|v| {
-            let hw = v
-                .resolve_hardware_key(raw_key)
-                .ok()
-                .flatten()
-                .unwrap_or_else(|| raw_key.clone());
+            let hw = Self::resolve_canonical_hardware_key(v, raw_key);
             let dev = v.get_device(&hw).ok().flatten();
             let primary = v.get_key(&hw, KeySlot::PRIMARY).ok().flatten();
             let (claim, mut proto, ttl) = match dev {
