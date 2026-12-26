@@ -128,6 +128,7 @@ impl ConfigWriteTx {
 
     /// Explicitly retire the transaction after header write succeeds.
     pub fn commit(mut self) {
+        let _ = &mut self;
         #[cfg(any(test, debug_assertions, kani))]
         {
             self.disarmed = true;
@@ -136,6 +137,7 @@ impl ConfigWriteTx {
 
     /// Explicitly abort the transaction on erase/write failure.
     pub fn abort(mut self) {
+        let _ = &mut self;
         #[cfg(any(test, debug_assertions, kani))]
         {
             self.disarmed = true;

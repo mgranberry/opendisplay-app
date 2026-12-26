@@ -1163,6 +1163,7 @@ impl PanelPowerLease {
 
     /// Explicitly retire the obligation once the panel power rail is parked off.
     pub fn park(mut self) {
+        let _ = &mut self;
         #[cfg(any(test, debug_assertions, kani))]
         {
             self.disarmed = true;
@@ -1225,6 +1226,7 @@ impl EpdRefreshGuard {
 
     /// Explicitly complete the EPD refresh obligation and clear telemetry.
     pub fn complete(mut self, telemetry: Option<&crate::power::BoardTelemetry>) {
+        let _ = &mut self;
         if let Some(tel) = telemetry {
             tel.set_epd_refresh_active(false);
         }
