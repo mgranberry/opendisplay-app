@@ -970,13 +970,65 @@ mod imp {
         progress: &mut JobProgressGuard,
         transport_cancel: &LanTransport,
         cancel_flag: &AtomicBool,
+        refreshed_emitted: bool,
         run_res: Result<Result<od_host::update::UpdateOutcome, UpdateError>, String>,
     ) -> Result<TransferSessionReport, String> {
         let raw_bytes = send_req.prepared().raw_bytes();
         let out = match run_res {
             Ok(Ok(out)) => out,
+            Ok(Err(UpdateError::UncertainOutcome(reason))) => {
+                transport_cancel.cancel_pending_connect();
+                device_cache()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .invalidate_baseline(send_req.target_id());
+                progress.emit(
+                    "uncertain",
+                    progress.last_fraction,
+                    progress.last_sent,
+                    progress.last_acked,
+                    raw_bytes,
+                );
+                return Ok(build_lan_transfer_report(
+                    req,
+                    send_req,
+                    config_read_ok,
+                    panel_w,
+                    panel_h,
+                    snap_opt,
+                    started,
+                    "uncertain",
+                    0,
+                    Some(reason),
+                ));
+            }
             Ok(Err(UpdateError::Cancelled)) => {
                 transport_cancel.cancel_pending_connect();
+                if refreshed_emitted {
+                    device_cache()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .invalidate_baseline(send_req.target_id());
+                    progress.emit(
+                        "uncertain",
+                        progress.last_fraction,
+                        progress.last_sent,
+                        progress.last_acked,
+                        raw_bytes,
+                    );
+                    return Ok(build_lan_transfer_report(
+                        req,
+                        send_req,
+                        config_read_ok,
+                        panel_w,
+                        panel_h,
+                        snap_opt,
+                        started,
+                        "uncertain",
+                        0,
+                        Some("cancelled during e-paper refresh after payload commit".to_owned()),
+                    ));
+                }
                 progress.emit(
                     "cancelled",
                     progress.last_fraction,
@@ -999,6 +1051,31 @@ mod imp {
             }
             Err(ref e) if e == "cancelled" => {
                 transport_cancel.cancel_pending_connect();
+                if refreshed_emitted {
+                    device_cache()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .invalidate_baseline(send_req.target_id());
+                    progress.emit(
+                        "uncertain",
+                        progress.last_fraction,
+                        progress.last_sent,
+                        progress.last_acked,
+                        raw_bytes,
+                    );
+                    return Ok(build_lan_transfer_report(
+                        req,
+                        send_req,
+                        config_read_ok,
+                        panel_w,
+                        panel_h,
+                        snap_opt,
+                        started,
+                        "uncertain",
+                        0,
+                        Some("cancelled during e-paper refresh after payload commit".to_owned()),
+                    ));
+                }
                 progress.emit(
                     "cancelled",
                     progress.last_fraction,
@@ -1021,6 +1098,31 @@ mod imp {
             }
             Ok(Err(_)) | Err(_) if cancel_flag.load(Ordering::SeqCst) => {
                 transport_cancel.cancel_pending_connect();
+                if refreshed_emitted {
+                    device_cache()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .invalidate_baseline(send_req.target_id());
+                    progress.emit(
+                        "uncertain",
+                        progress.last_fraction,
+                        progress.last_sent,
+                        progress.last_acked,
+                        raw_bytes,
+                    );
+                    return Ok(build_lan_transfer_report(
+                        req,
+                        send_req,
+                        config_read_ok,
+                        panel_w,
+                        panel_h,
+                        snap_opt,
+                        started,
+                        "uncertain",
+                        0,
+                        Some("cancelled during e-paper refresh after payload commit".to_owned()),
+                    ));
+                }
                 progress.emit(
                     "cancelled",
                     progress.last_fraction,
@@ -1039,28 +1141,6 @@ mod imp {
                     "cancelled",
                     0,
                     None,
-                ));
-            }
-            Ok(Err(UpdateError::UncertainOutcome(reason))) => {
-                transport_cancel.cancel_pending_connect();
-                progress.emit(
-                    "uncertain",
-                    progress.last_fraction,
-                    progress.last_sent,
-                    progress.last_acked,
-                    raw_bytes,
-                );
-                return Ok(build_lan_transfer_report(
-                    req,
-                    send_req,
-                    config_read_ok,
-                    panel_w,
-                    panel_h,
-                    snap_opt,
-                    started,
-                    "uncertain",
-                    0,
-                    Some(reason),
                 ));
             }
             Ok(Err(e)) => {
@@ -1228,6 +1308,7 @@ mod imp {
             &mut progress,
             &transport_cancel,
             &cancel_flag,
+            refreshed_emitted,
             run_res,
         )
     }

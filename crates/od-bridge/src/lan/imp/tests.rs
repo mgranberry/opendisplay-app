@@ -758,3 +758,22 @@ fn od197_lan_cancelled_upload_preserves_cached_snapshot() {
         "cancelled LAN upload must NOT invalidate cached tag config"
     );
 }
+
+#[test]
+fn od197_lan_release_job_id_clears_stale_progress_replay() {
+    let job_id = 920;
+    {
+        let mut guard = JobProgressGuard::new(job_id, Instant::now(), 24, 8, 0);
+        guard.emit("completed", 1.0, 24, 24, 24);
+    }
+    crate::api::release_job_id(job_id);
+    let replayed = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let cb = Arc::clone(&replayed);
+    crate::progress::register_test_progress_sink(job_id, move |ev| {
+        cb.lock().unwrap().push(ev.stage);
+    });
+    assert!(
+        replayed.lock().unwrap().is_empty(),
+        "release_job_id must clear buffered replay state for reused job IDs"
+    );
+}

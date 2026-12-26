@@ -1378,6 +1378,39 @@ impl BleLinkHandle {
                     error: None,
                 })
             }
+            Err(UpdateError::UncertainOutcome(reason)) => {
+                device_cache()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .invalidate_baseline(send_req.target_id());
+                self.inner
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .emit_terminal_progress("uncertain", raw_bytes);
+                Ok(TransferSessionReport {
+                    job_id: req.job_id,
+                    connection_id: 1,
+                    device_key: req.device_key,
+                    simulated: req.simulated,
+                    att_mtu,
+                    max_write_value,
+                    max_write_nr_value,
+                    config_read_ok,
+                    panel_width: frame.width,
+                    panel_height: frame.height,
+                    color_scheme_wire: frame.scheme as u8,
+                    compressed_upload: actually_compressed,
+                    outcome: "uncertain".to_owned(),
+                    writes: metrics.image_writes as u64,
+                    retransmissions: 0,
+                    raw_bytes,
+                    encoded_bytes: metrics.encoded_bytes as u64,
+                    transfer_us,
+                    refresh_us,
+                    e2e_us,
+                    error: Some(reason),
+                })
+            }
             Err(UpdateError::Cancelled) => {
                 self.inner
                     .lock()
@@ -1407,35 +1440,6 @@ impl BleLinkHandle {
                     frame.scheme as u8,
                     raw_bytes,
                 ))
-            }
-            Err(UpdateError::UncertainOutcome(reason)) => {
-                self.inner
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .emit_terminal_progress("uncertain", raw_bytes);
-                Ok(TransferSessionReport {
-                    job_id: req.job_id,
-                    connection_id: 1,
-                    device_key: req.device_key,
-                    simulated: req.simulated,
-                    att_mtu,
-                    max_write_value,
-                    max_write_nr_value,
-                    config_read_ok,
-                    panel_width: frame.width,
-                    panel_height: frame.height,
-                    color_scheme_wire: frame.scheme as u8,
-                    compressed_upload: actually_compressed,
-                    outcome: "uncertain".to_owned(),
-                    writes: metrics.image_writes as u64,
-                    retransmissions: 0,
-                    raw_bytes,
-                    encoded_bytes: metrics.encoded_bytes as u64,
-                    transfer_us,
-                    refresh_us,
-                    e2e_us,
-                    error: Some(reason),
-                })
             }
             Err(err) => {
                 if crate::cache::should_invalidate_cache_for_upload_error(&err) {
@@ -2414,7 +2418,18 @@ async fn await_ble_upload_job(
         drain_ble_upload_progress(link, display);
         if cancel_flag.load(Ordering::SeqCst) {
             let _ = display.cancel(job).await;
-            return Err(UpdateError::Cancelled);
+            return match select2(
+                display.wait_outcome(job),
+                Some(WallAsyncClock::new().sleep_until(250)),
+            )
+            .await
+            {
+                Select2::First(Ok(done)) => Ok(done),
+                Select2::First(Err(UpdateError::UncertainOutcome(reason))) => {
+                    Err(UpdateError::UncertainOutcome(reason))
+                }
+                Select2::First(Err(_)) | Select2::Second(()) => Err(UpdateError::Cancelled),
+            };
         }
         match select2(
             display.wait_outcome(job),
@@ -2424,10 +2439,14 @@ async fn await_ble_upload_job(
         {
             Select2::First(out) => {
                 drain_ble_upload_progress(link, display);
-                if out.is_err() && cancel_flag.load(Ordering::SeqCst) {
-                    return Err(UpdateError::Cancelled);
-                }
-                return out;
+                return match out {
+                    Ok(done) => Ok(done),
+                    Err(UpdateError::UncertainOutcome(reason)) => {
+                        Err(UpdateError::UncertainOutcome(reason))
+                    }
+                    Err(_) if cancel_flag.load(Ordering::SeqCst) => Err(UpdateError::Cancelled),
+                    Err(err) => Err(err),
+                };
             }
             Select2::Second(()) => {}
         }

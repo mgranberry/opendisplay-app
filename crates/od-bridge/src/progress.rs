@@ -80,6 +80,19 @@ impl JobProgressHub {
         self.sinks.insert(job_id, sink);
         self.latest.get(&job_id).cloned()
     }
+
+    fn clear_latest(&mut self, job_id: u64) {
+        self.latest.remove(&job_id);
+        self.latest_order.retain(|&id| id != job_id);
+    }
+}
+
+/// Clears any buffered progress replay state for `job_id` when the job ID is
+/// released (`OD-197`), preventing cross-job stale replay if a job ID is reused.
+pub(crate) fn clear_job_progress(job_id: u64) {
+    let mut hub = job_progress_hub().lock().unwrap_or_else(|e| e.into_inner());
+    hub.sinks.remove(&job_id);
+    hub.clear_latest(job_id);
 }
 
 fn job_progress_hub() -> &'static Mutex<JobProgressHub> {
@@ -143,6 +156,10 @@ impl JobProgressGuard {
         height: u16,
         scheme_wire: u8,
     ) -> Self {
+        job_progress_hub()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear_latest(job_id);
         Self {
             job_id,
             started,

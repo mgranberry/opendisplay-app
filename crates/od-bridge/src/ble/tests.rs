@@ -1290,3 +1290,94 @@ fn od197_ble_monotonic_stages_cache_hit_skips_reading_config_and_late_sink_repla
     assert_eq!(late_evs[0].stage, "completed");
     assert_eq!(late_evs[0].fraction, 1.0);
 }
+
+#[test]
+fn od197_ble_cancel_after_write_end_preserves_uncertain_outcome() {
+    let key = "od197-ble-post-end-uncertain".to_owned();
+    let link = BleLinkHandle::create(key.clone(), true, true, true, Some(247), None, None).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_tx = Arc::clone(&cancel);
+    let link_tx = link.clone();
+
+    // Simulate a device that ACKs ReadIdent, ReadConfig, DirectStart, DirectData,
+    // and on DirectEnd ACKs END (entering refreshing) — then user cancels & disconnects
+    // BEFORE REFRESH_COMPLETE arrives. Post-END cancel MUST report "uncertain", never "cancelled".
+    let flex_cfg = {
+        let mut buf = [0u8; 128];
+        let mut b = od_proto::config::FlexBuilder::new(&mut buf).unwrap();
+        let mut d = od_proto::generated::tlv_schema::DisplayConfig::zeroed();
+        d.set_instance_number(0);
+        d.set_pixel_width(9);
+        d.set_pixel_height(3);
+        d.set_color_scheme(0);
+        b.push(&d).unwrap();
+        b.finish().unwrap().to_vec()
+    };
+    link.set_test_tx_handler(move |cmd| {
+        assert!(link_tx.on_write_complete(cmd.write_token, None));
+        if cmd.data.len() < 2 {
+            return;
+        }
+        let op = u32::from(u16::from_be_bytes([cmd.data[0], cmd.data[1]]));
+        match op {
+            wire::CMD_READ_IDENT => {
+                let mut reply = vec![wire::RESP_ACK as u8, op as u8];
+                reply.extend_from_slice(&[0x01, 0x00, 0x00, 0x09, 0x00, 0x03, 0x00, 0x01]);
+                let _ = link_tx.on_notification(reply);
+            }
+            wire::CMD_CONFIG_READ => {
+                let mut reply = vec![wire::RESP_ACK as u8, op as u8, 0, 0];
+                reply.extend_from_slice(&(flex_cfg.len() as u16).to_le_bytes());
+                reply.extend_from_slice(&flex_cfg);
+                let _ = link_tx.on_notification(reply);
+            }
+            wire::CMD_DIRECT_WRITE_START | wire::CMD_DIRECT_WRITE_DATA => {
+                let _ = link_tx.on_notification(vec![wire::RESP_ACK as u8, op as u8]);
+            }
+            wire::CMD_DIRECT_WRITE_END => {
+                let _ = link_tx.on_notification(vec![wire::RESP_ACK as u8, op as u8]);
+                cancel_tx.store(true, Ordering::SeqCst);
+                let _ = link_tx.on_disconnected("user_cancelled_during_refresh".to_owned());
+            }
+            _ => {}
+        }
+    });
+
+    let report = futures::executor::block_on(link.run_upload(
+        BleUploadSessionRequest {
+            job_id: 830,
+            device_key: key,
+            simulated: true,
+            fixture_name: Some("mono_odd".to_owned()),
+            width: 9,
+            height: 3,
+            color_scheme_wire: 0,
+            drive_mode: None,
+            rgba: Vec::new(),
+            encoded_image: Vec::new(),
+            rotation_deg: 0,
+            fit_mode: "cover".to_owned(),
+            contrast: 1.0,
+            exposure: 1.0,
+            saturation: 1.0,
+            tone_map_knee: 0.0,
+            auto_contrast: false,
+            gamma: None,
+            shadow_boost: None,
+            highlight_compress: None,
+            vibrance: None,
+            sharpen: None,
+            matte_px: None,
+            algorithm: "ordered".to_owned(),
+            refresh_mode: "full".to_owned(),
+        },
+        cancel,
+    ))
+    .expect("post-END cancelled disconnect must return Ok(uncertain report)");
+
+    assert_eq!(
+        report.outcome, "uncertain",
+        "post-WRITE_END cancel must preserve uncertain outcome, not downgrade to cancelled"
+    );
+    assert!(report.error.is_some());
+}

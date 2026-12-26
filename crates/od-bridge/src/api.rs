@@ -358,6 +358,7 @@ pub fn is_job_cancelled(job_id: u64) -> bool {
 #[flutter_rust_bridge::frb(sync)]
 pub fn release_job_id(job_id: u64) {
     crate::ble::discard_prepared_upload_frame(job_id);
+    crate::progress::clear_job_progress(job_id);
     let mut st = cancel_state().lock().unwrap_or_else(|e| e.into_inner());
     st.1.remove(&job_id);
 }
