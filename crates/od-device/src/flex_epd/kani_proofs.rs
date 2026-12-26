@@ -219,7 +219,9 @@ fn prove_frame_len_monotonic_for_in_bounds_rect() {
         supports_partial: true,
     };
     if let Some(full_len) = full.frame_len() {
-        let sub_len = sub.frame_len().expect("in-bounds rect must not overflow");
+        let Some(sub_len) = sub.frame_len() else {
+            panic!("in-bounds rect must not overflow");
+        };
         assert!(sub_len > 0);
         assert!(sub_len <= full_len);
         kani::cover!(color_scheme == 0);
@@ -239,8 +241,9 @@ fn prove_compressed_stage_partition_never_aliases_mode_sequence() {
     const TOTAL_STAGE_LEN: usize = MODE_SEQUENCE_OUTPUT_MAX + MIN_DMA_STAGE_WITH_COMPRESSED_SEQ;
     let mut stage = [0u8; TOTAL_STAGE_LEN];
     let mut sink = FlexDisplaySink::new(DummySpi, DummyPin, DummyPin, DummyPin, &mut stage, &[]);
-    let seq_start = compressed_stage_partition(TOTAL_STAGE_LEN)
-        .expect("minimum compressed stage length must partition");
+    let Some(seq_start) = compressed_stage_partition(TOTAL_STAGE_LEN) else {
+        panic!("minimum compressed stage length must partition");
+    };
     sink.active_mode_in_stage = true;
     sink.active_mode_stage_start = seq_start;
     let cap = sink.dma_stage_cap();

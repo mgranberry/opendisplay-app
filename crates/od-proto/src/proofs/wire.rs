@@ -12,8 +12,12 @@ fn proof_cursor_bounds() {
     let mut writer = WireWriter::new(&mut output[..length]);
     let offset: usize = kani::any();
     kani::assume(offset <= length);
-    reader.take(offset).unwrap();
-    writer.write(&bytes[..offset]).unwrap();
+    let Ok(_) = reader.take(offset) else {
+        panic!("reader.take(offset) must succeed within length");
+    };
+    let Ok(_) = writer.write(&bytes[..offset]) else {
+        panic!("writer.write(offset) must succeed within length");
+    };
     let remaining = reader.remaining();
     let value: u32 = kani::any();
     if length - offset >= 4 {
@@ -61,7 +65,9 @@ fn proof_reader_take_preserves_cursor_on_arbitrary_length() {
     let initial = reader.remaining();
     let result = reader.take(requested);
     if requested <= usize::from(length) {
-        let taken = result.unwrap();
+        let Ok(taken) = result else {
+            panic!("reader.take within length must succeed");
+        };
         assert_eq!(taken.as_ptr(), initial.as_ptr());
         assert_eq!(taken.len(), requested);
         assert_eq!(reader.remaining().as_ptr(), initial[requested..].as_ptr());

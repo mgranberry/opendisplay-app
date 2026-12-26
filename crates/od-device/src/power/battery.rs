@@ -258,10 +258,18 @@ mod kani_proofs {
         let max_v = s0.max(s1).max(s2).max(s3);
 
         let mut policy = BatterySamplerPolicy::new(5_000);
-        let r0 = policy.observe(s0, 10, false, 0).unwrap();
-        let r1 = policy.observe(s1, 20, false, 0).unwrap();
-        let r2 = policy.observe(s2, 30, false, 0).unwrap();
-        let r3 = policy.observe(s3, 40, false, 0).unwrap();
+        let Some(r0) = policy.observe(s0, 10, false, 0) else {
+            panic!("settled sample 0 must be accepted");
+        };
+        let Some(r1) = policy.observe(s1, 20, false, 0) else {
+            panic!("settled sample 1 must be accepted");
+        };
+        let Some(r2) = policy.observe(s2, 30, false, 0) else {
+            panic!("settled sample 2 must be accepted");
+        };
+        let Some(r3) = policy.observe(s3, 40, false, 0) else {
+            panic!("settled sample 3 must be accepted");
+        };
 
         assert!(r0 == s0);
         assert!(r1 >= min_v && r1 <= max_v);

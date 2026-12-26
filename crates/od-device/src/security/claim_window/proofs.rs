@@ -30,7 +30,9 @@ fn proof_od29_a14_closed_base_and_open_step() {
     let now: u32 = kani::any();
     let req_raw: u32 = kani::any();
     kani::assume(req_raw != 0);
-    let req_gen = ClaimGeneration::new(req_raw).unwrap();
+    let Some(req_gen) = ClaimGeneration::new(req_raw) else {
+        panic!("non-zero req_raw must construct ClaimGeneration");
+    };
 
     let initial = ClaimWindow::new();
     invariant(&initial);
@@ -47,7 +49,9 @@ fn proof_od29_a14_closed_base_and_open_step() {
     if duration == 0 {
         assert!(id.is_none() && !w.is_active(now));
     } else {
-        let g = id.expect("non-zero duration must return ClaimGeneration");
+        let Some(g) = id else {
+            panic!("non-zero duration must return ClaimGeneration");
+        };
         assert!(g.get() != 0 && g.get() != previous && g.get() == w.generation.get());
         assert!(u64::from(w.remaining_seconds(now)) == end - u64::from(now));
         assert!(!w.is_active(end as u32));
@@ -68,7 +72,9 @@ fn proof_od29_a14_admission_step() {
     let now: u32 = kani::any();
     let request_raw: u32 = kani::any();
     kani::assume(request_raw != 0);
-    let request = ClaimGeneration::new(request_raw).unwrap();
+    let Some(request) = ClaimGeneration::new(request_raw) else {
+        panic!("non-zero request_raw must construct ClaimGeneration");
+    };
 
     let tok = w.try_reserve(now, request);
     let accepted = tok.is_some();
@@ -78,7 +84,9 @@ fn proof_od29_a14_admission_step() {
         let t_raw = t.get();
         assert!(t_raw != 0);
         assert!(w.reserved_token.get() == t_raw);
-        let active_gen = ClaimGeneration::new(generation).unwrap();
+        let Some(active_gen) = ClaimGeneration::new(generation) else {
+            panic!("active generation must be non-zero");
+        };
         assert!(
             w.try_reserve(now, active_gen).is_none(),
             "competing transport must wait"
@@ -108,7 +116,10 @@ fn proof_od29_a14_completion_step() {
     let owner = w.reserved_token.get();
     let token_raw: u32 = kani::any();
     kani::assume(token_raw != 0);
-    let token = ClaimToken(NonZeroU32::new(token_raw).unwrap());
+    let Some(token_nz) = NonZeroU32::new(token_raw) else {
+        panic!("non-zero token_raw must construct NonZeroU32");
+    };
+    let token = ClaimToken(token_nz);
     let success: bool = kani::any();
     let matches = token_raw == owner;
     if success {
@@ -133,10 +144,18 @@ fn proof_od29_a14_reopen_while_suspended() {
     let w = arbitrary_window();
     let now: u32 = kani::any();
     kani::assume(now < u32::MAX);
-    let first = w.open(now, 120).unwrap();
-    let tok1 = w.try_reserve(now, first).unwrap();
-    let second = w.open(now, 120).unwrap();
-    let tok2 = w.try_reserve(now, second).unwrap();
+    let Some(first) = w.open(now, 120) else {
+        panic!("open must return first generation");
+    };
+    let Some(tok1) = w.try_reserve(now, first) else {
+        panic!("try_reserve must succeed for first generation");
+    };
+    let Some(second) = w.open(now, 120) else {
+        panic!("open must return second generation");
+    };
+    let Some(tok2) = w.try_reserve(now, second) else {
+        panic!("try_reserve must succeed for second generation");
+    };
     if kani::any() {
         w.consume_reservation(tok1);
     } else {
@@ -145,7 +164,9 @@ fn proof_od29_a14_reopen_while_suspended() {
     assert!(w.active_generation(now) == Some(second));
     assert!(w.try_reserve(now, second).is_none());
     w.release_reservation(tok2);
-    let tok3 = w.try_reserve(now, second).unwrap();
+    let Some(tok3) = w.try_reserve(now, second) else {
+        panic!("try_reserve must succeed after release");
+    };
     w.consume_reservation(tok3);
     assert!(!w.is_active(now));
 }
@@ -153,8 +174,12 @@ fn proof_od29_a14_reopen_while_suspended() {
 #[kani::proof]
 fn proof_od29_a14_release_then_late_success() {
     let w = ClaimWindow::new();
-    let id = w.open(100, 120).unwrap();
-    let tok = w.try_reserve(101, id).unwrap();
+    let Some(id) = w.open(100, 120) else {
+        panic!("open must return generation");
+    };
+    let Some(tok) = w.try_reserve(101, id) else {
+        panic!("try_reserve must succeed");
+    };
     let raw = tok.0;
     w.release_reservation(tok);
     w.consume_reservation(ClaimToken(raw));
@@ -169,11 +194,17 @@ fn proof_od29_a14_release_then_late_success() {
 #[kani::proof]
 fn proof_od29_a14_same_window_retry_owns_reservation() {
     let w = ClaimWindow::new();
-    let generation = w.open(100, 120).unwrap();
-    let tok1 = w.try_reserve(101, generation).unwrap();
+    let Some(generation) = w.open(100, 120) else {
+        panic!("open must return generation");
+    };
+    let Some(tok1) = w.try_reserve(101, generation) else {
+        panic!("first try_reserve must succeed");
+    };
     let tok1_raw = tok1.0;
     w.release_reservation(tok1);
-    let tok2 = w.try_reserve(102, generation).unwrap();
+    let Some(tok2) = w.try_reserve(102, generation) else {
+        panic!("retry try_reserve must succeed");
+    };
     assert!(tok1_raw != tok2.0);
     w.release_reservation(ClaimToken(tok1_raw)); // duplicate release from the first attempt
     assert!(

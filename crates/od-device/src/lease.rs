@@ -810,7 +810,9 @@ mod kani_proofs {
         assert!(owner.try_acquire(0).is_none());
 
         {
-            let lease_a = owner.try_acquire(tag_a).expect("initial acquire succeeds");
+            let Some(lease_a) = owner.try_acquire(tag_a) else {
+                panic!("initial acquire succeeds");
+            };
             assert!(lease_a.tag() == tag_a);
             assert!(owner.current_owner() == tag_a);
             assert!(owner.is_available_for(tag_a));
@@ -826,9 +828,9 @@ mod kani_proofs {
         }
 
         assert!(owner.current_owner() == 0);
-        let lease_b = owner
-            .try_acquire(tag_b)
-            .expect("rival transport acquires after release");
+        let Some(lease_b) = owner.try_acquire(tag_b) else {
+            panic!("rival transport acquires after release");
+        };
         assert!(owner.current_owner() == tag_b);
         drop(lease_b);
         assert!(owner.current_owner() == 0);

@@ -65,11 +65,15 @@ fn proof_tlv_unused_bits_zero_and_roundtrip() {
     let flags: u8 = kani::any();
     packet.set_communication_modes(flags);
     let mut bytes = [0; SystemConfig::<()>::HEAD_LEN];
-    packet.encode(&mut bytes).unwrap();
+    let Ok(_) = packet.encode(&mut bytes) else {
+        panic!("SystemConfig::encode must succeed");
+    };
     assert!((bytes[2]) == (flags & 0x07));
     assert!((SystemConfig::decode(&bytes)) == (Ok(packet)));
     bytes[2] |= 0x80;
-    let tolerated = SystemConfig::decode(&bytes).unwrap();
+    let Ok(tolerated) = SystemConfig::decode(&bytes) else {
+        panic!("SystemConfig::decode must tolerate reserved bits");
+    };
     assert!((tolerated.as_bytes()[2]) == (bytes[2]));
     assert!((tolerated.validate_reserved_bits()) == (Err(ConfigError::ReservedBits)));
     let expected_byte = bytes[2];
@@ -95,7 +99,9 @@ macro_rules! packed_field_mask {
             assert!(bytes[FIELD_OFFSET] == value & VALID_MASK);
             assert!(($packet::decode(&bytes)) == (Ok(packet)));
             bytes[FIELD_OFFSET] |= RESERVED_BIT;
-            let tolerated = $packet::decode(&bytes).unwrap();
+            let Ok(tolerated) = $packet::decode(&bytes) else {
+                panic!("decode must tolerate reserved bits");
+            };
             assert!(tolerated.as_bytes()[FIELD_OFFSET] == bytes[FIELD_OFFSET]);
             assert!((tolerated.validate_reserved_bits()) == (Err(ConfigError::ReservedBits)));
             let expected_byte = bytes[FIELD_OFFSET];
@@ -232,7 +238,9 @@ fn proof_mask_display_lut_slot() {
     body[SLOT_OFFSET] = slot;
     body[2] = 0xff;
     body[3] = 0xff; // CRC-16/CCITT-FALSE of an empty LUT tail.
-    let decoded = DisplayLut::decode(&body).unwrap();
+    let Ok(decoded) = DisplayLut::decode(&body) else {
+        panic!("DisplayLut::decode must succeed");
+    };
     let mut encoded = [0; DisplayLut::HEAD_LEN];
     if slot & !SLOT_MASK != 0 {
         assert!(matches!(
@@ -249,7 +257,9 @@ fn proof_mask_display_lut_slot() {
         assert!(decoded.encode(&mut encoded) == Ok(DisplayLut::HEAD_LEN));
         assert!(encoded[SLOT_OFFSET] == slot);
         body[SLOT_OFFSET] |= RESERVED_SLOT_BIT;
-        let tolerated = DisplayLut::decode(&body).unwrap();
+        let Ok(tolerated) = DisplayLut::decode(&body) else {
+            panic!("DisplayLut::decode must tolerate reserved slot bit");
+        };
         assert!(matches!(
             tolerated.validate_reserved_bits(),
             Err(ConfigError::ReservedBits)
@@ -275,7 +285,9 @@ fn proof_mask_display_calibration_flags() {
         0
     };
     let body_length = BASE_BODY_LEN + tail_length;
-    let decoded = DisplayCalibration::decode(&body[..body_length]).unwrap();
+    let Ok(decoded) = DisplayCalibration::decode(&body[..body_length]) else {
+        panic!("DisplayCalibration::decode must succeed");
+    };
     let mut encoded = [0; DisplayCalibration::HEAD_LEN + 14];
     if flags & !FLAGS_MASK != 0 {
         assert!(matches!(
@@ -292,7 +304,9 @@ fn proof_mask_display_calibration_flags() {
         assert!(decoded.encode(&mut encoded) == Ok(body_length));
         assert!(encoded[FLAGS_OFFSET] == flags);
         body[FLAGS_OFFSET] |= RESERVED_FLAG_BIT;
-        let tolerated = DisplayCalibration::decode(&body[..body_length]).unwrap();
+        let Ok(tolerated) = DisplayCalibration::decode(&body[..body_length]) else {
+            panic!("DisplayCalibration::decode must tolerate reserved flag bit");
+        };
         assert!(matches!(
             tolerated.validate_reserved_bits(),
             Err(ConfigError::ReservedBits)
@@ -310,7 +324,9 @@ fn proof_mask_display_panel_flags() {
     let mut body = [0; DisplayPanel::HEAD_LEN];
     body[FLAGS_OFFSET] = flags;
     body[SLEEP_SEQUENCE_LENGTH_OFFSET] = 0;
-    let decoded = DisplayPanel::decode(&body).unwrap();
+    let Ok(decoded) = DisplayPanel::decode(&body) else {
+        panic!("DisplayPanel::decode must succeed");
+    };
     let mut encoded = [0; DisplayPanel::HEAD_LEN];
     if flags & !FLAGS_MASK != 0 {
         assert!(matches!(
@@ -327,7 +343,9 @@ fn proof_mask_display_panel_flags() {
         assert!(decoded.encode(&mut encoded) == Ok(DisplayPanel::HEAD_LEN));
         assert!(encoded[FLAGS_OFFSET] == flags);
         body[FLAGS_OFFSET] |= RESERVED_FLAG_BIT;
-        let tolerated = DisplayPanel::decode(&body).unwrap();
+        let Ok(tolerated) = DisplayPanel::decode(&body) else {
+            panic!("DisplayPanel::decode must tolerate reserved flag bit");
+        };
         assert!(matches!(
             tolerated.validate_reserved_bits(),
             Err(ConfigError::ReservedBits)
@@ -343,7 +361,9 @@ fn proof_config_writer_201_byte_chunk_and_ack_state() {
     // public constructor's CRC/TLV checks remain covered by integration tests.
     let mut writer = ConfigWriter::from_validated_for_proof(&CONFIG_201_BYTES);
     let mut frame_storage = [0; CONFIG_FIRST_FRAME_LEN];
-    let first = writer.next_frame(&mut frame_storage).unwrap().unwrap();
+    let Ok(Some(first)) = writer.next_frame(&mut frame_storage) else {
+        panic!("first config frame must be emitted");
+    };
     assert!(first.opcode == 0x0041);
     assert!((first.bytes[..2]) == ([0, CONFIG_WRITE]));
     assert!((first.bytes[2..4]) == (CONFIG_TOTAL_201_LE));
@@ -358,7 +378,9 @@ fn proof_config_writer_201_byte_chunk_and_ack_state() {
     assert!(writer.next_frame(&mut frame_storage) == Err(ConfigError::AwaitingResponse));
     assert!(writer.accept_response(&[ACK, CONFIG_WRITE]) == Ok(WriteProgress::ChunkAccepted));
 
-    let last = writer.next_frame(&mut frame_storage).unwrap().unwrap();
+    let Ok(Some(last)) = writer.next_frame(&mut frame_storage) else {
+        panic!("last config frame must be emitted");
+    };
     assert!(last.opcode == 0x0042);
     assert!((last.bytes) == ([0, CONFIG_CHUNK, CONFIG_201_BYTES[200]]));
     let reject_final_chunk: bool = kani::any();
@@ -389,7 +411,9 @@ macro_rules! single_frame_boundary_proof {
             let config = [0xa5; $config_len];
             let mut writer = ConfigWriter::from_validated_for_proof(&config);
             let mut output = [0; CONFIG_SINGLE_200_LEN + CONFIG_COMMAND_HEADER_LEN];
-            let frame = writer.next_frame(&mut output).unwrap().unwrap();
+            let Ok(Some(frame)) = writer.next_frame(&mut output) else {
+                panic!("single config frame must be emitted");
+            };
             assert!(frame.opcode == u16::from(CONFIG_WRITE));
             assert!((frame.bytes[..CONFIG_COMMAND_HEADER_LEN]) == ([0, CONFIG_WRITE]));
             assert!(frame.bytes.len() == $config_len + CONFIG_COMMAND_HEADER_LEN);
@@ -419,7 +443,9 @@ macro_rules! variable_roundtrip {
             kani::cover!(parsed.is_err());
             if let Ok(packet) = parsed {
                 let mut encoded = [0; $bound];
-                let len = packet.encode(&mut encoded).unwrap();
+                let Ok(len) = packet.encode(&mut encoded) else {
+                    panic!("decoded packet must re-encode within bound");
+                };
                 kani::cover!(len == $bound);
                 assert!(len == size);
                 let index: usize = kani::any();
@@ -476,7 +502,9 @@ macro_rules! continuation_boundary_proof {
             kani::assume(witness < 200);
             let mut writer = ConfigWriter::from_validated_for_proof(&config);
             let mut output = [0; 204];
-            let first = writer.next_frame(&mut output).unwrap().unwrap();
+            let Ok(Some(first)) = writer.next_frame(&mut output) else {
+                panic!("first continuation frame must be emitted");
+            };
             assert_eq!(first.opcode, 0x0041);
             assert_eq!(first.bytes.len(), 204);
             assert_eq!(&first.bytes[..2], &[0x00, 0x41]);
@@ -486,7 +514,9 @@ macro_rules! continuation_boundary_proof {
                 writer.accept_response(&[ACK, CONFIG_WRITE]),
                 Ok(WriteProgress::ChunkAccepted)
             );
-            let second = writer.next_frame(&mut output).unwrap().unwrap();
+            let Ok(Some(second)) = writer.next_frame(&mut output) else {
+                panic!("second continuation frame must be emitted");
+            };
             assert_eq!(second.opcode, 0x0042);
             assert_eq!(second.bytes.len(), 202);
             assert_eq!(&second.bytes[..2], &[0x00, 0x42]);
@@ -501,7 +531,9 @@ macro_rules! continuation_boundary_proof {
                     writer.accept_response(&[ACK, CONFIG_CHUNK]),
                     Ok(WriteProgress::ChunkAccepted)
                 );
-                let last = writer.next_frame(&mut output).unwrap().unwrap();
+                let Ok(Some(last)) = writer.next_frame(&mut output) else {
+                    panic!("final continuation frame must be emitted");
+                };
                 assert_eq!(last.bytes, &[0, CONFIG_CHUNK, config[400]]);
                 assert_eq!(
                     writer.accept_response(&[ACK, CONFIG_CHUNK]),
@@ -561,7 +593,9 @@ fn proof_calibration_entry_counts_and_white_point() {
     let mut body = [0; HEAD + 32 * ENTRY + WHITE_POINT];
     body[2] = if white { 8 } else { 0 };
     body[3] = entries;
-    let calibration = DisplayCalibration::decode(&body[..length]).unwrap();
+    let Ok(calibration) = DisplayCalibration::decode(&body[..length]) else {
+        panic!("DisplayCalibration::decode must succeed");
+    };
     assert_eq!(calibration.entry_count(), entries);
     assert_eq!(calibration.tail().len(), length - HEAD);
     assert_eq!(

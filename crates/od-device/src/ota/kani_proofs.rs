@@ -428,7 +428,9 @@ fn proof_ota_receiver_admission_and_abort_invariants() {
         target: req_target,
     };
     let mut start_frame = [0u8; 40];
-    let slen = encode_start(&req, &mut start_frame).unwrap();
+    let Ok(slen) = encode_start(&req, &mut start_frame) else {
+        panic!("encode_start must fit in 40-byte frame");
+    };
     let action = poll_ready_once(rx.handle_frame(
         &start_frame[..slen],
         &mut sink,
@@ -469,7 +471,9 @@ fn proof_ota_receiver_admission_and_abort_invariants() {
         assert!(matches!(decode_reply(&reply[..12]), Ok(OtaReply::Ready(_))));
         // Abort must always deactivate and invoke sink.abort().
         let mut abort_frame = [0u8; 2];
-        encode_abort(&mut abort_frame).unwrap();
+        let Ok(_) = encode_abort(&mut abort_frame) else {
+            panic!("encode_abort must fit in 2-byte frame");
+        };
         let a_act = poll_ready_once(rx.handle_frame(
             &abort_frame,
             &mut sink,
@@ -523,7 +527,9 @@ fn proof_ota_receiver_sequence_ack_and_length_bounds() {
     // Fixed 4-byte payload tests both fits (total_len >= 4) and overflow (total_len < 4).
     let payload = [0xAAu8; 4];
     let mut data_frame = [0u8; 7];
-    encode_data(recv_seq, &payload, &mut data_frame).unwrap();
+    let Ok(_) = encode_data(recv_seq, &payload, &mut data_frame) else {
+        panic!("encode_data must fit in 7-byte frame");
+    };
 
     let act = poll_ready_once(rx.handle_frame(
         &data_frame,
@@ -577,7 +583,9 @@ fn proof_ota_receiver_sequence_ack_and_length_bounds() {
         // Early Finish when written_len < total_len must reject with LengthMismatch.
         if total_len > 4 {
             let mut fin_frame = [0u8; 2];
-            encode_finish(&mut fin_frame).unwrap();
+            let Ok(_) = encode_finish(&mut fin_frame) else {
+                panic!("encode_finish must fit in 2-byte frame");
+            };
             let fin_act = poll_ready_once(rx.handle_frame(
                 &fin_frame,
                 &mut sink,

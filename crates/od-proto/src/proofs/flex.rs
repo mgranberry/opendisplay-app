@@ -79,10 +79,14 @@ fn proof_flex_builder_and_view_roundtrip() {
         OUTER_HEADER_LEN + LEGACY_HEADER_LEN + DISPLAY_CONFIG_BODY_LEN + OUTER_CRC_LEN;
     let display = DisplayConfig::symbolic();
     let mut storage = [0; TOTAL];
-    let mut builder = FlexBuilder::new(&mut storage).unwrap();
+    let Ok(mut builder) = FlexBuilder::new(&mut storage) else {
+        panic!("FlexBuilder::new must succeed");
+    };
     assert!(builder.push(&display) == Ok(0));
     let running = builder.running_crc();
-    let bytes = builder.finish().unwrap();
+    let Ok(bytes) = builder.finish() else {
+        panic!("FlexBuilder::finish must succeed");
+    };
     assert!(bytes.len() == TOTAL);
     assert!(u16::from_le_bytes([bytes[TOTAL - 2], bytes[TOTAL - 1]]) == running);
     let body_start = OUTER_HEADER_LEN + LEGACY_HEADER_LEN;
@@ -125,15 +129,22 @@ fn proof_flex_builder_sequence_and_order() {
         + 2 * (LEGACY_HEADER_LEN + DISPLAY_CONFIG_BODY_LEN)
         + OUTER_CRC_LEN;
     let mut storage = [0; TOTAL];
-    let mut builder = FlexBuilder::new(&mut storage).unwrap();
+    let Ok(mut builder) = FlexBuilder::new(&mut storage) else {
+        panic!("FlexBuilder::new must succeed");
+    };
     assert!(builder.push(&SystemConfig::zeroed()) == Ok(0));
     assert!(builder.push(&DisplayConfig::zeroed()) == Ok(1));
     assert!(builder.push(&DisplayConfig::zeroed()) == Ok(2));
-    assert!(builder.finish().unwrap().len() == TOTAL);
+    let Ok(finished) = builder.finish() else {
+        panic!("FlexBuilder::finish must succeed");
+    };
+    assert!(finished.len() == TOTAL);
 
     // A legacy record after a length-prefixed one is out of order.
     let mut small = [0; 64];
-    let mut ordered = FlexBuilder::new(&mut small).unwrap();
+    let Ok(mut ordered) = FlexBuilder::new(&mut small) else {
+        panic!("FlexBuilder::new must succeed");
+    };
     let lut = DisplayLutWrite {
         instance_number: 0,
         lut_slot: 0,
@@ -142,7 +153,10 @@ fn proof_flex_builder_sequence_and_order() {
     assert!(ordered.push(&lut) == Ok(0));
     assert!(ordered.push(&SystemConfig::zeroed()) == Err(ConfigError::InvalidPacketOrder));
     assert!(ordered.push(&lut) == Ok(1));
-    assert!(FlexEnvelope::parse_validated(ordered.finish().unwrap()).is_ok());
+    let Ok(ordered_frame) = ordered.finish() else {
+        panic!("FlexBuilder::finish must succeed");
+    };
+    assert!(FlexEnvelope::parse_validated(ordered_frame).is_ok());
 }
 
 /// Preflight capacity includes the trailing CRC: one byte short rejects without writes, while
@@ -165,7 +179,9 @@ fn proof_flex_builder_crc_capacity_boundary() {
         lut_bytes: &[],
     };
     let mut short_storage = [0xa5; SHORT_CAPACITY];
-    let mut short_builder = FlexBuilder::new(&mut short_storage).unwrap();
+    let Ok(mut short_builder) = FlexBuilder::new(&mut short_storage) else {
+        panic!("FlexBuilder::new must succeed for short_storage");
+    };
     let crc_before_rejection = short_builder.running_crc();
     assert!(short_builder.push(&lut) == Err(ConfigError::BufferTooShort));
     assert!(short_builder.running_crc() == crc_before_rejection);
@@ -173,9 +189,13 @@ fn proof_flex_builder_crc_capacity_boundary() {
     assert!(short_storage == [0xa5; SHORT_CAPACITY]);
 
     let mut exact_storage = [0; EXACT_CAPACITY];
-    let mut exact_builder = FlexBuilder::new(&mut exact_storage).unwrap();
+    let Ok(mut exact_builder) = FlexBuilder::new(&mut exact_storage) else {
+        panic!("FlexBuilder::new must succeed for exact_storage");
+    };
     assert!(exact_builder.push(&lut) == Ok(0));
-    let frame = exact_builder.finish().unwrap();
+    let Ok(frame) = exact_builder.finish() else {
+        panic!("FlexBuilder::finish must succeed for exact_storage");
+    };
     assert!(frame.len() == EXACT_CAPACITY);
     assert!(FlexEnvelope::parse_validated(frame).is_ok());
 }
@@ -198,17 +218,23 @@ fn proof_flex_builder_rejects_overflowing_encoded_length() {
     }
 
     let mut storage = [0xa5; 64];
-    let mut builder = FlexBuilder::new(&mut storage).unwrap();
+    let Ok(mut builder) = FlexBuilder::new(&mut storage) else {
+        panic!("FlexBuilder::new must succeed");
+    };
     let crc_before_rejection = builder.running_crc();
     assert!(builder.push(&OversizedRecord) == Err(ConfigError::TooLarge));
     assert!(builder.running_crc() == crc_before_rejection);
     drop(builder);
     assert!(storage == [0xa5; 64]);
 
-    let mut builder = FlexBuilder::new(&mut storage).unwrap();
+    let Ok(mut builder) = FlexBuilder::new(&mut storage) else {
+        panic!("FlexBuilder::new must succeed");
+    };
     assert!(builder.push(&OversizedRecord) == Err(ConfigError::TooLarge));
     assert!(builder.push(&SystemConfig::zeroed()) == Ok(0));
-    let frame = builder.finish().unwrap();
+    let Ok(frame) = builder.finish() else {
+        panic!("FlexBuilder::finish must succeed");
+    };
     assert!(FlexEnvelope::parse_validated(frame).is_ok());
 }
 
@@ -235,7 +261,9 @@ fn proof_flex_builder_rejects_each_length_overflow_before_encoding() {
         _ => usize::MAX - 7,
     };
     let mut storage = [0xa5; 64];
-    let mut builder = FlexBuilder::new(&mut storage).unwrap();
+    let Ok(mut builder) = FlexBuilder::new(&mut storage) else {
+        panic!("FlexBuilder::new must succeed");
+    };
     assert_eq!(
         builder.push(&ReportedLength(length)),
         Err(ConfigError::TooLarge)
@@ -244,13 +272,18 @@ fn proof_flex_builder_rejects_each_length_overflow_before_encoding() {
     let witness = usize::from(kani::any::<u8>());
     kani::assume(witness < 64);
     assert_eq!(storage[witness], 0xa5);
-    let mut builder = FlexBuilder::new(&mut storage).unwrap();
+    let Ok(mut builder) = FlexBuilder::new(&mut storage) else {
+        panic!("FlexBuilder::new must succeed");
+    };
     assert_eq!(
         builder.push(&ReportedLength(length)),
         Err(ConfigError::TooLarge)
     );
     assert_eq!(builder.push(&SystemConfig::zeroed()), Ok(0));
-    assert!(FlexEnvelope::parse_validated(builder.finish().unwrap()).is_ok());
+    let Ok(frame) = builder.finish() else {
+        panic!("FlexBuilder::finish must succeed");
+    };
+    assert!(FlexEnvelope::parse_validated(frame).is_ok());
     kani::cover!(overflow_stage == 0);
     kani::cover!(overflow_stage == 1);
     kani::cover!(overflow_stage == 2);
@@ -359,7 +392,9 @@ fn proof_flex_builder_multiplicity_rejection_leaves_output_unchanged() {
     let test_repeatable: bool = kani::any();
     let mut storage = [0xa5; STORAGE_LEN];
     {
-        let mut builder = FlexBuilder::new(&mut storage).unwrap();
+        let Ok(mut builder) = FlexBuilder::new(&mut storage) else {
+            panic!("FlexBuilder::new must succeed");
+        };
         let crc_before = builder.running_crc();
         if test_repeatable {
             builder.set_multiplicity_for_proof(NfcConfig::<()>::ID, NfcConfig::<()>::MAX_INSTANCES);
@@ -387,7 +422,9 @@ fn proof_flex_builder_multiplicity_rejection_leaves_output_unchanged() {
     const FIRST_RECORD_END: usize = OUTER_HEADER_LEN + LEGACY_HEADER_LEN + SYSTEM_CONFIG_BODY_LEN;
     let mut live_storage = [0xa5; STORAGE_LEN];
     {
-        let mut builder = FlexBuilder::new(&mut live_storage).unwrap();
+        let Ok(mut builder) = FlexBuilder::new(&mut live_storage) else {
+            panic!("FlexBuilder::new must succeed");
+        };
         assert_eq!(builder.push(&SystemConfig::zeroed()), Ok(0));
         let crc_before = builder.running_crc();
         assert_eq!(
@@ -401,13 +438,17 @@ fn proof_flex_builder_multiplicity_rejection_leaves_output_unchanged() {
     assert_eq!(live_storage[tail_witness], 0xa5);
 
     let mut finish_storage = [0xa5; STORAGE_LEN];
-    let mut builder = FlexBuilder::new(&mut finish_storage).unwrap();
+    let Ok(mut builder) = FlexBuilder::new(&mut finish_storage) else {
+        panic!("FlexBuilder::new must succeed");
+    };
     assert_eq!(builder.push(&SystemConfig::zeroed()), Ok(0));
     assert_eq!(
         builder.push(&PanicSingleton),
         Err(ConfigError::TooManyPackets)
     );
-    let frame = builder.finish().unwrap();
+    let Ok(frame) = builder.finish() else {
+        panic!("FlexBuilder::finish must succeed");
+    };
     assert_eq!(frame.len(), FIRST_RECORD_END + OUTER_CRC_LEN);
     assert!(FlexEnvelope::parse_validated(frame).is_ok());
 
