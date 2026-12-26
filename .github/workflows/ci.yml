@@ -15,11 +15,16 @@ jobs:
           submodules: recursive
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy, rustfmt
+          components: clippy, rustfmt, llvm-tools-preview
           targets: thumbv7em-none-eabihf, wasm32-unknown-unknown
+      - uses: taiki-e/install-action@cargo-llvm-cov
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
+      - name: Install pinned Python imaging shadow dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r tools/od-imaging/requirements-shadow.txt
       - name: Checkout pinned py-opendisplay shadow reference
         run: |
           git clone https://github.com/OpenDisplay-org/py-opendisplay.git /tmp/py-opendisplay

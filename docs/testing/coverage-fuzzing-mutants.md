@@ -18,62 +18,64 @@ This document records the coverage baseline and regression gates, libFuzzer targ
 
 Line and region totals are tracked **separately**, both for the full `od-proto` crate and for handwritten `od-proto` sources excluding schema-generated code (`generated/tlv_schema.rs`, `generated/wire_constants.rs`).
 
-### Summary Totals (Before vs. After `OD-25`)
+### Summary Totals (Before vs. After `OD-25` Wave 2 Gate Ratchet)
 
-| Scope | Metric | Baseline (`da5f48a`) | After `OD-25` | Delta |
-| --- | --- | ---: | ---: | ---: |
-| **All `od-proto`** | **Regions** | 62.87% (9,570 / 15,221) | **64.58%** (9,830 / 15,221) | **+1.71%** (+260 regions) |
-| **All `od-proto`** | **Lines** | 66.39% (10,023 / 15,098) | **67.86%** (10,246 / 15,098) | **+1.47%** (+223 lines) |
-| **All `od-proto`** | Functions | 51.88% (840 / 1,619) | **52.81%** (855 / 1,619) | +0.93% (+15 functions) |
-| **Handwritten `od-proto`** (excl. `generated/`) | **Regions** | 74.79% (8,989 / 12,019) | **76.95%** (9,249 / 12,019) | **+2.16%** (+260 regions) |
-| **Handwritten `od-proto`** (excl. `generated/`) | **Lines** | 77.46% (9,483 / 12,242) | **79.28%** (9,706 / 12,242) | **+1.82%** (+223 lines) |
-| **Handwritten `od-proto`** (excl. `generated/`) | Functions | 81.22% (718 / 884) | **82.92%** (733 / 884) | +1.70% (+15 functions) |
+| Scope | Metric | Baseline (`da5f48a`) | Wave 1 (`6c3e81d`) | Wave 2 (Enforced in CI) | Total Delta |
+| --- | --- | ---: | ---: | ---: | ---: |
+| **All `od-proto`** | **Regions** | 62.87% (9,570 / 15,221) | 64.58% (9,830 / 15,221) | **72.24%** (11,379 / 15,752) | **+9.37%** (+1,809 regions) |
+| **All `od-proto`** | **Lines** | 66.39% (10,023 / 15,098) | 67.86% (10,246 / 15,098) | **75.62%** (11,738 / 15,523) | **+9.23%** (+1,715 lines) |
+| **All `od-proto`** | Functions | 51.88% (840 / 1,619) | 52.81% (855 / 1,619) | **59.79%** (980 / 1,639) | +7.91% (+140 functions) |
+| **Handwritten `od-proto`** (excl. `generated/`) | **Regions** | 74.79% (8,989 / 12,019) | 76.95% (9,249 / 12,019) | **85.82%** (10,770 / 12,550) | **+11.03%** (+1,781 regions) |
+| **Handwritten `od-proto`** (excl. `generated/`) | **Lines** | 77.46% (9,483 / 12,242) | 79.28% (9,706 / 12,242) | **88.18%** (11,170 / 12,667) | **+10.72%** (+1,687 lines) |
+| **Handwritten `od-proto`** (excl. `generated/`) | Functions | 81.22% (718 / 884) | 82.92% (733 / 884) | **94.25%** (852 / 904) | **+13.03%** (+134 functions) |
 
-### Per-Module Breakdown (After `OD-25`)
+### Per-Module Breakdown (Wave 2)
 
 | File | Regions | Region Cover | Lines | Line Cover |
 | --- | ---: | ---: | ---: | ---: |
 | `wire.rs` | 80 | 100.00% | 65 | 100.00% |
 | `battery.rs` | 275 | 98.55% | 139 | 97.12% |
 | `upload_policy.rs` | 124 | 98.39% | 111 | 98.20% |
+| `drive_modes/rectangle.rs` | 128 | 96.88% | 125 | 96.80% |
 | `sack.rs` | 405 | 96.54% | 400 | 96.50% |
-| `drive_modes/rectangle.rs` | 128 | 96.09% | 125 | 96.00% |
 | `budget.rs` | 120 | 95.83% | 100 | 95.00% |
 | `crypto.rs` | 305 | **94.75%** (was 47.54%) | 294 | **97.96%** (was 52.04%) |
-| `command.rs` | 317 | 91.48% | 294 | 97.28% |
+| `drive_modes.rs` | 204 | **94.61%** (was 68.14%) | 209 | **96.17%** (was 62.68%) |
+| `drive_modes/sequence.rs` | 401 | **94.26%** (was 29.18%) | 384 | **96.09%** (was 29.95%) |
+| `command.rs` | 317 | 92.11% | 294 | 97.96% |
+| `inflate.rs` | 1,588 | **91.94%** (was 72.91%) | 1,389 | **92.37%** (was 71.97%) |
+| `drive_modes/partial.rs` | 115 | **89.57%** (was 82.61%) | 138 | **91.30%** (was 85.51%) |
+| `config.rs` | 689 | **88.68%** (was 74.89%) | 624 | **94.23%** (was 79.49%) |
+| `battery_cal.rs` | 311 | 88.10% | 308 | 88.96% |
 | `session.rs` | 435 | 87.36% | 483 | 90.06% |
 | `pipe_sender.rs` | 1,138 | 86.20% | 1,225 | 85.55% |
 | `identity.rs` | 295 | 85.76% | 254 | 94.88% |
-| `response.rs` | 360 | 83.89% | 387 | 87.86% |
-| `drive_modes/partial.rs` | 115 | 82.61% | 138 | 85.51% |
+| `response.rs` | 360 | 85.56% | 387 | 90.96% |
+| `config_read.rs` | 358 | **84.08%** (was 66.76%) | 339 | **87.91%** (was 71.39%) |
+| `image_upload/source.rs` | 492 | **83.74%** (was 73.98%) | 563 | **85.44%** (was 77.09%) |
 | `lifecycle.rs` | 211 | 81.99% | 226 | 89.38% |
 | `drive_modes/config.rs` | 140 | 80.71% | 163 | 87.12% |
+| `image_upload.rs` | 804 | **80.10%** (was 63.31%) | 974 | **80.90%** (was 65.71%) |
+| `image_upload/direct_sender.rs` | 338 | 78.70% | 380 | 77.89% |
+| `pipe_receiver.rs` | 864 | **78.24%** (was 75.17%) | 965 | **83.32%** (was 79.11%) |
 | `direct.rs` | 410 | 78.05% | 415 | 84.58% |
-| `image_upload/direct_sender.rs` | 338 | 76.63% | 380 | 76.32% |
-| `pipe_receiver.rs` | 866 | 75.17% | 967 | 79.11% |
-| `pipe.rs` | 713 | 75.04% | 705 | 84.11% |
-| `config.rs` | 689 | 74.89% | 624 | 79.49% |
-| `image_upload/source.rs` | 492 | 73.98% | 563 | 77.09% |
-| `inflate.rs` | 1,366 | 72.91% | 1,270 | 71.97% |
-| `drive_modes.rs` | 204 | 68.14% | 209 | 62.68% |
-| `config_read.rs` | 358 | 66.76% | 339 | 71.39% |
-| `image_upload.rs` | 804 | 63.31% | 974 | 65.71% |
-| `direct_receiver.rs` | 930 | 62.58% | 1,008 | 67.86% |
-| `drive_modes/sequence.rs` | 401 | **39.65%** (was 29.18%) | 384 | **40.10%** (was 29.95%) |
-| `generated/tlv_schema.rs` | 2,721 | 19.37% | 2,375 | 20.46% |
-| `generated/wire_constants.rs` | 481 | 11.23% | 481 | 11.23% |
+| `pipe.rs` | 713 | 76.02% | 705 | 85.11% |
+| `direct_receiver.rs` | 930 | **75.05%** (was 62.58%) | 1,008 | **79.76%** (was 67.86%) |
+| `generated/tlv_schema.rs` | 2,721 | 19.81% | 2,375 | 20.97% |
+| `generated/wire_constants.rs` | 481 | 14.55% | 481 | 14.55% |
 
-### Regression Gate Commands
+### Regression Gate Commands (Wired into `scripts/quality-gate.sh ci` & `.github/workflows/ci.yml`)
 
-Enforce separate line and region floors (ratchet upward as uncovered branches in `drive_modes/sequence.rs`, `direct_receiver.rs`, and `image_upload.rs` are closed):
+Enforce separate line and region floors automatically in CI (`scripts/quality-gate.sh ci`):
 
 ```bash
-# Full crate gate (line and region thresholds enforced independently)
-cargo llvm-cov -p od-proto --summary-only --fail-under-regions 64.0 --fail-under-lines 67.5
-
-# Handwritten core gate (excluding schema-generated codecs/constants)
+# Handwritten core gate enforced in scripts/quality-gate.sh ci (excluding schema-generated codecs/constants)
 cargo llvm-cov -p od-proto --ignore-filename-regex 'generated/' --summary-only \
-  --fail-under-regions 76.5 --fail-under-lines 79.0
+  --fail-under-regions 85.0 --fail-under-lines 87.5 --locked
+
+# Full crate gate (line and region thresholds enforced independently)
+cargo llvm-cov -p od-proto --summary-only \
+  --fail-under-regions 71.5 --fail-under-lines 75.0 --locked
 ```
 
 ---

@@ -20,3 +20,4 @@ All palette JSON files in this directory are copied verbatim from:
 | `spectra_7_3_6color_v2.json` | `Spectra6Nibble` | Measured (v2) | `75559cdfb338bdd5900a2467d3984995ec2fde28f7d21144502e741bd7801fbc` |
 | `spectra_7_3_6color_cr30.json` | `Spectra6Nibble` | Measured (CR30) | `db50bb5c804ee690fb34775022e6f719b01d3b1fd48ddc2af3bc2bdd39568536` |
 | `carta_4gray.json` | `Gray4Bpp2` | Measured (X4 glass) | `78ecf10be948c27801a93998253d8aa34935b12f0395609bc78940ff34d951a0` |
+| `ep397yr_bwry.json` | `Bwry2Bpp` | Measured (EP397YR 3.97") | `42be451709e3f87687c7cabee8486efd27b68580e5e151ccdfc0f715207ef9d0` |

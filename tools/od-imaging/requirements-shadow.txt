@@ -1,0 +1,5 @@
+# Pinned Python shadow imaging dependencies (matching py-opendisplay f4065cf7 uv.lock
+# and crates/od-photo epaper-dithering-core 7.1.0).
+pillow==13.0.0
+numpy==2.5.5
+epaper-dithering==7.1.0

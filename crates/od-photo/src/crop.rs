@@ -618,6 +618,102 @@ pub fn dither_smart_crop_bytes(
     Ok((norm, rendered))
 }
 
+/// Apply clockwise `rotation` and unscaled 1:1 center-crop (or centered `background_rgb`
+/// padding when the source dimension is smaller than target), matching `py-opendisplay`
+/// `FitMode.CROP`.
+pub fn center_crop_or_pad_rgb(
+    src_width: u32,
+    src_height: u32,
+    rgb: &[u8],
+    target_width: u16,
+    target_height: u16,
+    rotation: Rotation,
+    background_rgb: [u8; 3],
+) -> Result<NormalizedImage, PhotoError> {
+    if src_width == 0 || src_height == 0 || target_width == 0 || target_height == 0 {
+        return Err(PhotoError::ZeroDimension);
+    }
+    let expected = (src_width as usize)
+        .checked_mul(src_height as usize)
+        .and_then(|px| px.checked_mul(3))
+        .ok_or(PhotoError::DimensionOverflow)?;
+    if rgb.len() != expected {
+        return Err(PhotoError::InvalidRgbLength {
+            expected,
+            actual: rgb.len(),
+        });
+    }
+    let (sw, sh, rotated) = rotate_90_steps(src_width, src_height, rgb, rotation);
+    let tw = u32::from(target_width);
+    let th = u32::from(target_height);
+    let crop_w = sw.min(tw);
+    let crop_h = sh.min(th);
+    let left = (sw - crop_w) / 2;
+    let top = (sh - crop_h) / 2;
+    let cropped = extract_subrect_rgb(sw, &rotated, left, top, crop_w, crop_h);
+
+    let out = if crop_w == tw && crop_h == th {
+        cropped
+    } else {
+        let mut canvas = Vec::with_capacity((tw as usize) * (th as usize) * 3);
+        for _ in 0..((tw as usize) * (th as usize)) {
+            canvas.extend_from_slice(&background_rgb);
+        }
+        let paste_x = (tw - crop_w) / 2;
+        let paste_y = (th - crop_h) / 2;
+        let row_bytes = (crop_w as usize) * 3;
+        for y in 0..crop_h {
+            let src_start = (y as usize) * row_bytes;
+            let dst_start = (((paste_y + y) * tw + paste_x) * 3) as usize;
+            canvas[dst_start..dst_start + row_bytes]
+                .copy_from_slice(&cropped[src_start..src_start + row_bytes]);
+        }
+        canvas
+    };
+    let sha256 = Sha256::digest(&out).into();
+    Ok(NormalizedImage {
+        width: target_width,
+        height: target_height,
+        rgb: out,
+        sha256,
+    })
+}
+
+/// Decode encoded image bytes (`PNG`, `JPEG`, `BMP`, `WebP`) under explicit bounds,
+/// composite alpha over `background_rgb`, rotate by `device_rotation + user_rotation`,
+/// and apply unscaled 1:1 center-crop / background padding (`py-opendisplay` `FitMode.CROP`).
+#[cfg(feature = "decode")]
+pub fn decode_and_center_crop_bytes(
+    bytes: &[u8],
+    target_width: u16,
+    target_height: u16,
+    device_rotation: Rotation,
+    user_rotation: Rotation,
+    background_rgb: [u8; 3],
+    limits: crate::DecodeLimits,
+) -> Result<NormalizedImage, PhotoError> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| PhotoError::ImageDecode {
+            path: "<memory>".to_owned(),
+            reason: e.to_string(),
+        })?;
+    reader.limits(crate::build_image_limits(limits));
+    let dyn_img = crate::decode_oriented_image(reader, "<memory>")?;
+    let rgba = dyn_img.to_rgba8();
+    let rgb_img = crate::composite_rgba_over_background(&rgba, background_rgb);
+    let (w, h) = rgb_img.dimensions();
+    center_crop_or_pad_rgb(
+        w,
+        h,
+        rgb_img.as_raw(),
+        target_width,
+        target_height,
+        device_rotation.combine(user_rotation),
+        background_rgb,
+    )
+}
+
 /// Apply EXIF orientation (`1..=8`) to RGB24 pixels.
 pub fn apply_exif_orientation_rgb(
     src_width: u32,

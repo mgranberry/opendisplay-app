@@ -10,11 +10,13 @@ pub mod tone;
 
 pub use crop::{
     analyze_saliency_ratio_rgb, analyze_saliency_rgb, apply_exif_orientation_rgb,
-    cover_crop_fraction, prepare_oriented_rgb, smart_crop_and_dither_rgb, smart_crop_rgb,
-    AspectPreset, CropRect, SaliencyFocus, SmartCropTransform,
+    center_crop_or_pad_rgb, cover_crop_fraction, prepare_oriented_rgb, smart_crop_and_dither_rgb,
+    smart_crop_rgb, AspectPreset, CropRect, SaliencyFocus, SmartCropTransform,
 };
 #[cfg(feature = "decode")]
-pub use crop::{decode_and_smart_crop_bytes, dither_smart_crop_bytes};
+pub use crop::{
+    decode_and_center_crop_bytes, decode_and_smart_crop_bytes, dither_smart_crop_bytes,
+};
 pub use tone::{all_tone_presets, StudioTonePreset, ToneParams, TonePresetInfo};
 
 use std::fmt;
@@ -43,6 +45,7 @@ const SPECTRA6_MEASURED_JSON: &str = include_str!("../palettes/spectra_7_3_6colo
 const SPECTRA6_V2_JSON: &str = include_str!("../palettes/spectra_7_3_6color_v2.json");
 const SPECTRA6_CR30_JSON: &str = include_str!("../palettes/spectra_7_3_6color_cr30.json");
 const CARTA_4GRAY_JSON: &str = include_str!("../palettes/carta_4gray.json");
+const EP397YR_BWRY_JSON: &str = include_str!("../palettes/ep397yr_bwry.json");
 
 /// Supported dithering algorithms mapped onto `epaper-dithering-core`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
@@ -542,9 +545,41 @@ impl DisplayPalette {
             "spectra_7_3_6color" => (ColorScheme::Spectra6Nibble, SPECTRA6_MEASURED_JSON),
             "spectra_7_3_6color_v2" => (ColorScheme::Spectra6Nibble, SPECTRA6_V2_JSON),
             "spectra_7_3_6color_cr30" => (ColorScheme::Spectra6Nibble, SPECTRA6_CR30_JSON),
+            "ep397yr_bwry" => (ColorScheme::Bwry2Bpp, EP397YR_BWRY_JSON),
             other => return Err(PhotoError::UnknownBuiltinPalette(other.to_owned())),
         };
         Self::from_json(name, scheme, json)
+    }
+
+    /// Resolve the upstream-aligned palette for `(panel_ic_type, scheme, use_measured)`,
+    /// matching `py-opendisplay`'s `get_palette_for_display`.
+    pub fn builtin_for_panel(
+        panel_ic_type: Option<u16>,
+        scheme: ColorScheme,
+        use_measured: bool,
+    ) -> Result<Self, PhotoError> {
+        if use_measured {
+            match (panel_ic_type, scheme) {
+                (Some(35 | 66), ColorScheme::Spectra6Nibble) => {
+                    return Self::builtin_by_name("spectra_7_3_6color_v2");
+                }
+                (Some(55), ColorScheme::Bwry2Bpp) => {
+                    return Self::builtin_by_name("ep397yr_bwry");
+                }
+                _ => {}
+            }
+        }
+        let ideal_name = match scheme {
+            ColorScheme::Mono1Bpp => "ideal_mono",
+            ColorScheme::BwrDualPlane => "ideal_bwr",
+            ColorScheme::BwyDualPlane => "ideal_bwy",
+            ColorScheme::Bwry2Bpp => "ideal_bwry",
+            ColorScheme::Spectra6Nibble => "ideal_bwgbry",
+            ColorScheme::Gray4Bpp2 => "ideal_grayscale4",
+            ColorScheme::Gray16Bpp4 => "ideal_grayscale16",
+            ColorScheme::SevenColor => "ideal_seven_color",
+        };
+        Self::builtin_by_name(ideal_name)
     }
 
     /// Build a measured [`DisplayPalette`] from device `DisplayCalibration` (`0xB0`)
@@ -1695,6 +1730,7 @@ mod tests {
             "spectra_7_3_6color",
             "spectra_7_3_6color_v2",
             "spectra_7_3_6color_cr30",
+            "ep397yr_bwry",
             "carta_4gray",
             "ideal_grayscale4",
             "ideal_grayscale16",

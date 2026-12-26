@@ -60,12 +60,37 @@ if [[ "$mode" == pre-push || "$mode" == ci ]]; then
         echo "note: flutter not found on PATH; skipping Dart BLE boundary test (test/ble_disconnect_recovery_test.dart)" >&2
     fi
     run python3 tools/od-specgen/tests/check_drift.py
+    if [[ -n "${PY_OPENDISPLAY_ROOT:-}" ]]; then
+        shadow_py="${OD_SHADOW_PYTHON:-}"
+        if [[ -z "$shadow_py" ]]; then
+            if [[ -x "$PY_OPENDISPLAY_ROOT/.venv/bin/python" ]]; then
+                shadow_py="$PY_OPENDISPLAY_ROOT/.venv/bin/python"
+            else
+                shadow_py="python3"
+            fi
+        fi
+        run "$shadow_py" tools/od-imaging/check_python_layout_fixtures.py --python-opendisplay-root "$PY_OPENDISPLAY_ROOT"
+        run "$shadow_py" tools/od-imaging/generate_python_dual_plane.py --python-opendisplay-root "$PY_OPENDISPLAY_ROOT" --check
+        run "$shadow_py" tools/od-imaging/generate_python_photo_fixtures.py --python-opendisplay-root "$PY_OPENDISPLAY_ROOT" --check
+    elif [[ "$mode" == ci ]]; then
+        echo "error: PY_OPENDISPLAY_ROOT must be set in ci mode to verify Python shadow fixtures" >&2
+        exit 1
+    fi
     run cargo test --workspace --locked
+    run cargo test -p od-photo --features decode --locked
     run cargo test --doc --workspace --locked
     run cargo test -p od-proto --test od25_fuzz_corpus --locked
     run cargo test -p od-host --test od25_inflate_differential_fuzz --locked
     run cargo check -p od-proto --target thumbv7em-none-eabihf --locked
     run env RUSTFLAGS="-D warnings" cargo build --target wasm32-unknown-unknown -p od-host --lib --locked
+    if [[ "$mode" == ci ]]; then
+        if command -v cargo-llvm-cov >/dev/null 2>&1; then
+            run cargo llvm-cov -p od-proto --ignore-filename-regex 'generated/' --summary-only \
+                --fail-under-regions 85.0 --fail-under-lines 87.5 --locked
+        else
+            echo "note: cargo-llvm-cov not found on PATH; skipping od-proto coverage gate" >&2
+        fi
+    fi
     if [[ "$mode" == pre-push ]]; then
         run cargo xtask kani --all --check-budgets
     fi
