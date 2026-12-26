@@ -38,7 +38,7 @@ The multiplexer is split into two layers:
 | `cache.rs` | Bounded FIFO `ResultCache` (count + TTL eviction, caller ownership) and `ProgressBroker` (coalescing latest-value subscriptions, `max_progress_subscriptions`). |
 | `invariants.rs` | `Coordinator::debug_check_invariants` runtime oracle checking job/byte conservation, registry bijections, `hw_confirmed_routes`, and `ActivePhase` ↔ `LinkState` consistency. |
 | `async_adapter.rs` | `AdapterCore`, `LocalCoordinatorDriver` / `LocalJobHandle` / `LocalProgressStream`, `NativeCoordinatorDriver` / `NativeJobHandle` / `NativeProgressStream`. |
-| `driver/mod.rs` | `DriverStep`, `SessionBuffers` (`control_epoch` + bounded early-frame queue), `UploadDeadlines`, and shared wire helpers. |
+| `driver/mod.rs` | `DriverStep`, `SessionBuffers` (`control_epoch: TransferGen` + bounded early-frame queue), `UploadDeadlines`, and shared wire helpers. |
 | `driver/read.rs` | `ConfigReadDriver` (FlexTLV envelope parsing & `panel`/`drive_caps`/`transfer_caps` derivation) and `ReadIdentDriver`. |
 | `driver/upload.rs` | `ImageUploadDriver` (unified host clock / early-notification / progress adapter over `od_proto::image_upload::ImageUpload` for Pipe, Direct, Partial1bpp, and FW 3.x `drive_mode`, tagging every transmit with a unique `WriteKind::UploadTx(UploadWriteToken)`). |
 

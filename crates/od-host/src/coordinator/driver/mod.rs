@@ -25,6 +25,7 @@ use std::collections::VecDeque;
 use od_proto::compress::{EncodeStatus, ZlibEncoder};
 use od_proto::direct::TransferCapabilities;
 use od_proto::identity::DeviceIdentity;
+use od_proto::obligations::TransferGen;
 use od_proto::response::SessionPhase;
 use od_proto::session::{
     OperationId, Outcome, PollResult, ReplyMode, Request, Session, SessionState, TransportEvent,
@@ -220,8 +221,8 @@ pub(super) struct SessionBuffers {
     reply: Vec<u8>,
     operation: OperationId,
     write_in_flight: bool,
-    control_epoch: u64,
-    early_frames: VecDeque<(u64, Vec<u8>)>,
+    control_epoch: TransferGen,
+    early_frames: VecDeque<(TransferGen, Vec<u8>)>,
     early_cap: usize,
 }
 
@@ -239,7 +240,7 @@ impl SessionBuffers {
             reply,
             operation,
             write_in_flight: false,
-            control_epoch: 0,
+            control_epoch: TransferGen::new(0),
             early_frames: VecDeque::new(),
             early_cap,
         }
