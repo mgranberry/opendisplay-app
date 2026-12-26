@@ -59,7 +59,9 @@ Future<void> openStudioSplitLoupe(
           onSend: () => shell.sendToSelectedTag(),
           ble: shell.ble,
           deviceKey: shell.ble.selectedTag?.deviceKey,
-          displayName: shell.ble.selectedTag?.localName,
+          displayName:
+              shell.ble.selectedTagConfig?.friendlyName ??
+              shell.ble.selectedTag?.localName,
         ),
       ),
     ),

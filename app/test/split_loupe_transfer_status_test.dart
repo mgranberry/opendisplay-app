@@ -155,16 +155,18 @@ void main() {
         find.byKey(const ValueKey('transfer_status_compact_active')),
         findsOneWidget,
       );
+      expect(find.text('Sending…'), findsOneWidget);
       expect(find.text('60%'), findsOneWidget);
       expect(find.text('Cancel'), findsOneWidget);
 
       // Tapping Cancel scopes cancelUpload to deviceKey and transitions to
-      // neutral cancelled report.
+      // neutral cancelled report; Send CTA returns to ready state.
       await tester.ensureVisible(find.text('Cancel'));
       await tester.tap(find.text('Cancel'));
       await tester.pump();
 
       expect(ble.cancelledDeviceKeys, [deviceKey]);
+      expect(find.text('Send to Display'), findsOneWidget);
       expect(
         find.byKey(const ValueKey('transfer_status_compact_report')),
         findsOneWidget,
