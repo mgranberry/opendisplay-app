@@ -499,7 +499,7 @@ impl DirectSender {
         &mut self,
         frame: &[u8],
         source: &mut S,
-        control_epoch: &mut u32,
+        control_epoch: &mut crate::obligations::TransferGen,
     ) -> Result<DirectNotifyResult, ImageUploadError<S::Error>> {
         let handle_res = self.transfer.handle_frame(frame);
         let is_partial_compressed_refusal = self.partial_rect.is_some()
@@ -565,7 +565,7 @@ impl DirectSender {
     fn handle_compression_refusal<S: UploadSource>(
         &mut self,
         source: &mut S,
-        control_epoch: &mut u32,
+        control_epoch: &mut crate::obligations::TransferGen,
     ) -> Result<DirectNotifyResult, ImageUploadError<S::Error>> {
         if self.compression_downgraded || self.encoding != UploadEncoding::Compressed {
             return Err(ImageUploadError::Direct(DirectError::StartRejected));
@@ -587,7 +587,8 @@ impl DirectSender {
         self.last_chunk_len = 0;
         self.input_eof = false;
         self.lifecycle = DirectLifecycle::NeedRawRestart;
-        *control_epoch = control_epoch.saturating_add(1);
+        *control_epoch =
+            crate::obligations::TransferGen::new(control_epoch.get().saturating_add(1));
         Ok(DirectNotifyResult::Progress {
             phase: PhaseTimerEffect::RenewInactivity,
             progress: self.progress_snapshot(source),

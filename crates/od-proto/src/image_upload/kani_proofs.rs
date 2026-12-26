@@ -506,7 +506,7 @@ fn proof_image_upload_direct_drain_etag_and_late_failure_precedence() {
         active_encoding: UploadEncoding::Uncompressed,
         pipe_bytes_sent: 0,
         pipe_frames_acked: 0,
-        control_epoch: 0,
+        control_epoch: crate::obligations::TransferGen::new(0),
         terminal: TerminalState::Active,
     };
     verify_drain_etag_and_late_failure_precedence(engine, target_etag);
@@ -557,7 +557,7 @@ fn proof_image_upload_pipe_drain_etag_and_late_failure_precedence() {
         active_encoding: UploadEncoding::Compressed,
         pipe_bytes_sent: 4,
         pipe_frames_acked: 1,
-        control_epoch: 0,
+        control_epoch: crate::obligations::TransferGen::new(0),
         terminal: TerminalState::Active,
     };
     verify_drain_etag_and_late_failure_precedence(engine, target_etag);
@@ -620,7 +620,7 @@ fn proof_image_upload_compression_refusal_rewinds_cursor_and_fails_closed() {
         active_encoding: UploadEncoding::Compressed,
         pipe_bytes_sent: 0,
         pipe_frames_acked: 0,
-        control_epoch: 0,
+        control_epoch: crate::obligations::TransferGen::new(0),
         terminal: TerminalState::Active,
     };
 
@@ -702,7 +702,7 @@ fn proof_image_upload_drive_pipe_refusal_only_pre_commit() {
         active_encoding: UploadEncoding::Uncompressed,
         pipe_bytes_sent: 0,
         pipe_frames_acked: 0,
-        control_epoch: 0,
+        control_epoch: crate::obligations::TransferGen::new(0),
         terminal: TerminalState::Active,
     };
     let mut src = CompactDualSource {

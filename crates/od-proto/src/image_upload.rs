@@ -534,7 +534,7 @@ pub struct ImageUpload {
     active_encoding: UploadEncoding,
     pipe_bytes_sent: u32,
     pipe_frames_acked: u32,
-    control_epoch: u32,
+    control_epoch: crate::obligations::TransferGen,
     terminal: TerminalState,
 }
 
@@ -601,7 +601,7 @@ impl ImageUpload {
             active_encoding: op.plan.encoding,
             pipe_bytes_sent: 0,
             pipe_frames_acked: 0,
-            control_epoch: 0,
+            control_epoch: crate::obligations::TransferGen::new(0),
             terminal: TerminalState::Active,
         })
     }
@@ -830,6 +830,11 @@ impl ImageUpload {
 
     /// Current control-epoch counter (increments on Direct compression-refusal restart).
     pub const fn control_epoch(&self) -> u32 {
+        self.control_epoch.get()
+    }
+
+    /// Typed [`TransferGen`] for the current control epoch.
+    pub const fn control_epoch_gen(&self) -> crate::obligations::TransferGen {
         self.control_epoch
     }
 
@@ -840,7 +845,7 @@ impl ImageUpload {
             Engine::Pipe(p) => {
                 if p.is_control_write_in_flight() {
                     NotificationGate::GateUntilWriteComplete {
-                        epoch: self.control_epoch,
+                        epoch: self.control_epoch.get(),
                     }
                 } else {
                     NotificationGate::Accept
@@ -849,7 +854,7 @@ impl ImageUpload {
             Engine::Direct(d) => {
                 if d.is_control_gate_active() {
                     NotificationGate::GateUntilWriteComplete {
-                        epoch: self.control_epoch,
+                        epoch: self.control_epoch.get(),
                     }
                 } else {
                     NotificationGate::Accept
@@ -1597,7 +1602,7 @@ impl ImageUpload {
                 completed: None,
             });
         }
-        early.prune_stale_epochs(self.control_epoch);
+        early.prune_stale_epochs(self.control_epoch.get());
         if let NotificationGate::GateUntilWriteComplete { epoch } = self.notification_gate() {
             if early.push(epoch, frame).is_err() {
                 return Err(self.fail_now(ImageUploadError::EarlyNotificationOverflow));
@@ -1610,7 +1615,7 @@ impl ImageUpload {
             });
         }
         if !early.is_empty() {
-            if early.push(self.control_epoch, frame).is_err() {
+            if early.push(self.control_epoch.get(), frame).is_err() {
                 return Err(self.fail_now(ImageUploadError::EarlyNotificationOverflow));
             }
             return self.drain_early_notifications(source, early);
@@ -1665,7 +1670,7 @@ impl ImageUpload {
         while matches!(self.terminal, TerminalState::Active)
             && self.notification_gate() == NotificationGate::Accept
         {
-            let Some(len) = early.pop_into(self.control_epoch, &mut scratch) else {
+            let Some(len) = early.pop_into(self.control_epoch.get(), &mut scratch) else {
                 break;
             };
             let step = self.on_notification(&scratch[..len], source)?;
@@ -1685,7 +1690,7 @@ impl ImageUpload {
                 break;
             }
         }
-        early.prune_stale_epochs(self.control_epoch);
+        early.prune_stale_epochs(self.control_epoch.get());
         Ok(last)
     }
 
