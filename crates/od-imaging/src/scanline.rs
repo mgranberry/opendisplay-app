@@ -346,43 +346,68 @@ impl<'a> ScanlinePacker<'a> {
                 });
             }
             for byte_offset in 0..request.rows * request.byte_columns {
-                let mut codes = [0u8; MAX_CELLS_PER_BYTE];
                 let first_pixel = byte_offset * cells_per_byte;
-                for (slot, code) in codes.iter_mut().enumerate().take(cells_per_byte) {
-                    let cell = first_pixel + slot;
-                    *code = match request.source_cell(&self.plan, cell) {
-                        None => 0,
-                        Some(source_cell) if !source_cell.inside_panel => self
-                            .mapped_padding_code(request.plane)
-                            .expect("the scheme padding code is valid for each plane"),
-                        Some(_) => {
-                            match self.mapped_palette_code(pixel_scratch[cell], request.plane) {
-                                Some(code) => code,
-                                None => {
-                                    return Err(ScanlineWriteError {
-                                        written,
-                                        error: ScanlineError::InvalidPaletteIndex {
-                                            index: pixel_scratch[cell],
-                                            scheme: self.plan.scheme,
-                                        },
-                                    });
-                                }
-                            }
-                        }
-                    };
-                }
-                output[written] = pack_code_byte(
-                    &codes,
-                    self.plan.scheme.bits(),
-                    self.plan.geometry.cell_bits,
-                    self.plan.layout,
-                    request.plane,
-                );
+                let byte = match self.pack_request_byte(
+                    request,
+                    first_pixel,
+                    cells_per_byte,
+                    pixel_scratch,
+                ) {
+                    Ok(byte) => byte,
+                    Err(index) => {
+                        return Err(ScanlineWriteError {
+                            written,
+                            error: ScanlineError::InvalidPaletteIndex {
+                                index,
+                                scheme: self.plan.scheme,
+                            },
+                        });
+                    }
+                };
+                output[written] = byte;
                 written += 1;
                 self.cursor += 1;
             }
         }
         Ok(written)
+    }
+
+    fn pack_request_byte(
+        &self,
+        request: ScanlineRequest,
+        first_pixel: usize,
+        cells_per_byte: usize,
+        pixel_scratch: &[u8],
+    ) -> Result<u8, u8> {
+        let mut codes = [0u8; MAX_CELLS_PER_BYTE];
+        for (slot, code) in codes.iter_mut().enumerate().take(cells_per_byte) {
+            let cell = first_pixel + slot;
+            *code = self.resolve_cell_code(request, cell, pixel_scratch[cell])?;
+        }
+        Ok(pack_code_byte(
+            &codes,
+            self.plan.scheme.bits(),
+            self.plan.geometry.cell_bits,
+            self.plan.layout,
+            request.plane,
+        ))
+    }
+
+    fn resolve_cell_code(
+        &self,
+        request: ScanlineRequest,
+        cell: usize,
+        pixel: u8,
+    ) -> Result<u8, u8> {
+        let Some(source_cell) = request.source_cell(&self.plan, cell) else {
+            return Ok(0);
+        };
+        if !source_cell.inside_panel {
+            return Ok(self
+                .mapped_padding_code(request.plane)
+                .expect("the scheme padding code is valid for each plane"));
+        }
+        self.mapped_palette_code(pixel, request.plane).ok_or(pixel)
     }
 
     fn mapped_palette_code(&self, index: u8, plane: usize) -> Option<u8> {
