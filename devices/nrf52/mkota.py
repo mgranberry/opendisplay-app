@@ -22,6 +22,7 @@ from mkuf2 import (
 BOOT_ORIGIN = 0x00001000
 APP_ORIGIN = 0x00003000
 ACTIVE_SLOT_END = 0x00072000
+XIAO_QSPI_ACTIVE_SLOT_END = 0x000E2000
 
 
 def pad_to_payload(data: bytes, size: int | None = None) -> bytes:
@@ -57,11 +58,25 @@ def make_uf2_blocks(images: list[tuple[int, bytes]]) -> bytes:
 
 
 def main() -> None:
-    if len(sys.argv) != 5:
+    args = sys.argv[1:]
+    slot_end = ACTIVE_SLOT_END
+    positional: list[str] = []
+    i = 0
+    while i < len(args):
+        if args[i] == "--xiao":
+            slot_end = XIAO_QSPI_ACTIVE_SLOT_END
+            i += 1
+        elif args[i] == "--slot-end" and i + 1 < len(args):
+            slot_end = int(args[i + 1], 0)
+            i += 2
+        else:
+            positional.append(args[i])
+            i += 1
+    if len(positional) != 4:
         raise SystemExit(
-            "usage: mkota.py <boot.elf> <app.elf> <out-app.bin> <out-combined.uf2>"
+            "usage: mkota.py [--xiao | --slot-end <HEX>] <boot.elf> <app.elf> <out-app.bin> <out-combined.uf2>"
         )
-    boot_elf, app_elf, out_bin, out_uf2 = map(Path, sys.argv[1:5])
+    boot_elf, app_elf, out_bin, out_uf2 = map(Path, positional)
     boot_data, boot_base = elf32_to_bin(boot_elf.read_bytes(), BOOT_ORIGIN)
     app_data, app_base = elf32_to_bin(app_elf.read_bytes(), APP_ORIGIN)
     if boot_base != BOOT_ORIGIN or app_base != APP_ORIGIN:
@@ -71,8 +86,10 @@ def main() -> None:
         )
     if len(boot_data) > APP_ORIGIN - BOOT_ORIGIN:
         raise SystemExit("stage-2 bootloader exceeds its flash slot")
-    if len(app_data) > ACTIVE_SLOT_END - APP_ORIGIN:
-        raise SystemExit("application exceeds the active flash slot")
+    if len(app_data) > slot_end - APP_ORIGIN:
+        raise SystemExit(
+            f"application ({len(app_data)} B) exceeds active flash slot ({slot_end - APP_ORIGIN} B)"
+        )
     checker = Path(__file__).resolve().parents[2] / "tools" / "check_stack.py"
     subprocess.run(
         [sys.executable, str(checker), str(app_elf)],
