@@ -181,6 +181,414 @@ where
     .await
 }
 
+struct SinkValidatedControl<'a, C, D> {
+    control: &'a mut C,
+    sink: &'a mut D,
+}
+
+impl<C: DeviceControl, D: DisplaySink> DeviceControl for SinkValidatedControl<'_, C, D> {
+    type Crypto = C::Crypto;
+
+    fn board_crypto(&self) -> &Self::Crypto {
+        self.control.board_crypto()
+    }
+
+    fn board_crypto_mut(&mut self) -> &mut Self::Crypto {
+        self.control.board_crypto_mut()
+    }
+
+    fn ident(&self) -> od_device::control::DeviceIdentConfig {
+        self.control.ident()
+    }
+
+    fn current_config(&self) -> &[u8] {
+        self.control.current_config()
+    }
+
+    async fn commit_config(
+        &mut self,
+        blob: &[u8],
+    ) -> Result<(), od_device::control::ControlCommitError> {
+        if !self.sink.validate_config_commit(blob) {
+            return Err(od_device::control::ControlCommitError::Failed);
+        }
+        self.control.commit_config(blob).await
+    }
+
+    fn allow_write(&self) -> bool {
+        self.control.allow_write()
+    }
+
+    fn clear_reboot_flag(&mut self) {
+        self.control.clear_reboot_flag();
+    }
+
+    fn msd_payload(&self) -> Option<[u8; 14]> {
+        self.control.msd_payload()
+    }
+
+    fn temperature_c(&self) -> i8 {
+        self.control.temperature_c()
+    }
+
+    fn power_off(&mut self) -> bool {
+        self.control.power_off()
+    }
+
+    fn reboot(&mut self) -> ! {
+        self.control.reboot()
+    }
+}
+
+async fn stage_protected_reply<IoErr, SinkErr, SendFn>(
+    reply: &[u8],
+    protection: od_device::security::ReplyProtection,
+    staged: &mut SealedReplyStaging,
+    send_reply: &mut SendFn,
+) -> Result<(), TcpSessionError<IoErr, SinkErr>>
+where
+    SendFn: core::ops::AsyncFnMut(&[u8]) -> Result<(), StreamFrameError<IoErr>>,
+{
+    if protection.is_protected() {
+        if !staged.push(reply) {
+            // Never fall back to unprotected plaintext on overflow (A8).
+            return Err(TcpSessionError::Device(DeviceError::FrameTooLarge));
+        }
+        return Ok(());
+    }
+    send_reply(reply).await.map_err(TcpSessionError::Frame)
+}
+
+async fn flush_protected_reply<C, IoErr, SinkErr, SendFn>(
+    sec: &mut ConnectionSecurity,
+    control: &C,
+    protection: od_device::security::ReplyProtection,
+    t_rx: u64,
+    staged: &mut SealedReplyStaging,
+    send_reply: &mut SendFn,
+) -> Result<(), TcpSessionError<IoErr, SinkErr>>
+where
+    C: DeviceControl,
+    SendFn: core::ops::AsyncFnMut(&[u8]) -> Result<(), StreamFrameError<IoErr>>,
+{
+    if !protection.is_protected() {
+        return Ok(());
+    }
+    let res = staged
+        .flush_protected(
+            sec,
+            od_device::control::BoardCrypto::aes_engine(control.board_crypto()),
+            protection,
+            t_rx,
+            send_reply,
+        )
+        .await;
+    *staged = SealedReplyStaging::new();
+    res.map_err(|err| match err {
+        EncryptedConfigReadError::CapacityOrSeal => {
+            TcpSessionError::Device(DeviceError::FrameTooLarge)
+        }
+        EncryptedConfigReadError::Send(io) => TcpSessionError::Frame(io),
+    })
+}
+
+async fn send_staged_reply<C, IoErr, SinkErr, SendFn>(
+    reply: &[u8],
+    sec: &mut ConnectionSecurity,
+    control: &C,
+    protection: od_device::security::ReplyProtection,
+    t_rx: u64,
+    staged: &mut SealedReplyStaging,
+    send_reply: &mut SendFn,
+) -> Result<(), TcpSessionError<IoErr, SinkErr>>
+where
+    C: DeviceControl,
+    SendFn: core::ops::AsyncFnMut(&[u8]) -> Result<(), StreamFrameError<IoErr>>,
+{
+    stage_protected_reply(reply, protection, staged, send_reply).await?;
+    flush_protected_reply(sec, control, protection, t_rx, staged, send_reply).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn try_dispatch_ota_phase<const CAPACITY: usize, D, C, O, IoErr, SendFn>(
+    frame: &[u8],
+    t_rx: u64,
+    protection: od_device::security::ReplyProtection,
+    device: &mut SharedDevice<CAPACITY>,
+    control: &C,
+    ota_sink: &mut O,
+    config_writer: &mut ConfigWriteReassembler,
+    ota_rx: &mut OtaReceiver,
+    sec: &mut ConnectionSecurity,
+    cadence: &mut RadioCadence,
+    config_scratch: &mut [u8],
+    staged: &mut SealedReplyStaging,
+    send_reply: &mut SendFn,
+) -> Result<Option<FrameOutcome>, TcpSessionError<IoErr, D::Error>>
+where
+    D: DisplaySink,
+    C: DeviceControl,
+    O: OtaSink,
+    SendFn: core::ops::AsyncFnMut(&[u8]) -> Result<(), StreamFrameError<IoErr>>,
+{
+    let mut ota_reply = [0u8; 32];
+    let Some(action) = od_device::ota::dispatch_ota_frame(
+        frame,
+        device,
+        ota_rx,
+        ota_sink,
+        config_writer,
+        config_scratch,
+        control.allow_write(),
+        &mut ota_reply,
+    )
+    .await
+    else {
+        return Ok(None);
+    };
+
+    cadence.on_activity(t_rx, ota_rx.is_active());
+    let send_res = match action {
+        OtaAction::None => Ok(()),
+        OtaAction::Reply(n) | OtaAction::RebootAfterReply(n) => {
+            send_staged_reply(
+                &ota_reply[..n],
+                sec,
+                control,
+                protection,
+                t_rx,
+                staged,
+                send_reply,
+            )
+            .await
+        }
+    };
+    let outcome = match finalize_ota_action(action, send_res)? {
+        CommandOutcome::Silence
+        | CommandOutcome::SingleReply { .. }
+        | CommandOutcome::StreamedConfigRead { .. }
+        | CommandOutcome::Unhandled => FrameOutcome::Continue,
+        CommandOutcome::Close => FrameOutcome::Close,
+        CommandOutcome::CommittedReboot(ob) => {
+            let _ = ob.into_reason();
+            FrameOutcome::Reboot
+        }
+    };
+    Ok(Some(outcome))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn try_dispatch_control_phase<D, C, IoErr, SendFn>(
+    frame: &[u8],
+    t_rx: u64,
+    busy: bool,
+    protection: od_device::security::ReplyProtection,
+    sink: &mut D,
+    control: &mut C,
+    config_writer: &mut ConfigWriteReassembler,
+    sec: &mut ConnectionSecurity,
+    cadence: &mut RadioCadence,
+    config_scratch: &mut [u8],
+    staged: &mut SealedReplyStaging,
+    send_reply: &mut SendFn,
+) -> Result<Option<FrameOutcome>, TcpSessionError<IoErr, D::Error>>
+where
+    D: DisplaySink,
+    C: DeviceControl,
+    SendFn: core::ops::AsyncFnMut(&[u8]) -> Result<(), StreamFrameError<IoErr>>,
+{
+    let ctrl_outcome = {
+        let mut validated_control = SinkValidatedControl { control, sink };
+        let mut scratch = TransferScratch::new(config_scratch);
+        dispatch_control_frame(
+            frame,
+            busy,
+            &mut validated_control,
+            config_writer,
+            &mut scratch,
+            async |reply| stage_protected_reply(reply, protection, staged, send_reply).await,
+        )
+        .await?
+    };
+    let flush_res =
+        flush_protected_reply(sec, control, protection, t_rx, staged, send_reply).await;
+    match ctrl_outcome {
+        CommandOutcome::CommittedReboot(ob) => {
+            // Preserve committed reboot obligation even if flushing the final reply failed.
+            let _ = flush_res;
+            let _ = ob.into_reason();
+            Ok(Some(FrameOutcome::Reboot))
+        }
+        CommandOutcome::Silence
+        | CommandOutcome::SingleReply { .. }
+        | CommandOutcome::StreamedConfigRead { .. } => {
+            flush_res?;
+            cadence.on_activity(t_rx, false);
+            Ok(Some(FrameOutcome::Continue))
+        }
+        CommandOutcome::Close => {
+            flush_res?;
+            Ok(Some(FrameOutcome::Close))
+        }
+        CommandOutcome::Unhandled => {
+            flush_res?;
+            Ok(None)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn try_dispatch_upload_start_phase<const CAPACITY: usize, D, C, IoErr, SendFn>(
+    generation: u32,
+    frame: &[u8],
+    t_rx: u64,
+    protection: od_device::security::ReplyProtection,
+    device: &mut SharedDevice<CAPACITY>,
+    sink: &mut D,
+    control: &C,
+    config_writer: &mut ConfigWriteReassembler,
+    sec: &mut ConnectionSecurity,
+    cadence: &mut RadioCadence,
+    tracker: &mut NetTransferTracker,
+    chunk_buf: &mut [u8],
+    config_scratch: &mut [u8],
+    staged: &mut SealedReplyStaging,
+    now_ms: &mut impl FnMut() -> u64,
+    send_reply: &mut SendFn,
+) -> Result<Option<FrameOutcome>, TcpSessionError<IoErr, D::Error>>
+where
+    D: DisplaySink,
+    C: DeviceControl,
+    SendFn: core::ops::AsyncFnMut(&[u8]) -> Result<(), StreamFrameError<IoErr>>,
+{
+    let Some(outcome) = device
+        .dispatch_upload_start_with_sink(
+            generation,
+            frame,
+            control.current_config(),
+            control.temperature_c(),
+            control.ident().display,
+            false,
+            config_scratch,
+            chunk_buf,
+            sink,
+        )
+        .await
+        .map_err(TcpSessionError::Device)?
+    else {
+        return Ok(None);
+    };
+
+    config_writer.reset();
+    let active = device.is_upload_active();
+    cadence.on_activity(t_rx, active);
+    if active {
+        let init_ms = now_ms().saturating_sub(t_rx);
+        tracker.on_start(t_rx, init_ms, frame.len());
+    }
+    if !outcome.reply.response().is_empty() {
+        send_staged_reply(
+            outcome.reply.response(),
+            sec,
+            control,
+            protection,
+            t_rx,
+            staged,
+            send_reply,
+        )
+        .await?;
+    }
+    Ok(Some(FrameOutcome::Continue))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_device_request_phase<const CAPACITY: usize, D, C, E, IoErr, SendFn>(
+    generation: u32,
+    frame: &[u8],
+    t_rx: u64,
+    protection: od_device::security::ReplyProtection,
+    device: &mut SharedDevice<CAPACITY>,
+    sink: &mut D,
+    control: &mut C,
+    sec: &mut ConnectionSecurity,
+    cadence: &mut RadioCadence,
+    energy: &mut E,
+    tracker: &mut NetTransferTracker,
+    chunk_buf: &mut [u8],
+    staged: &mut SealedReplyStaging,
+    now_ms: &mut impl FnMut() -> u64,
+    send_reply: &mut SendFn,
+) -> Result<FrameOutcome, TcpSessionError<IoErr, D::Error>>
+where
+    D: DisplaySink,
+    C: DeviceControl,
+    E: RadioEnergyController,
+    SendFn: core::ops::AsyncFnMut(&[u8]) -> Result<(), StreamFrameError<IoErr>>,
+{
+    let reply = device
+        .on_request_with_display_sink(generation, frame, chunk_buf, sink)
+        .await
+        .map_err(TcpSessionError::Device)?;
+
+    cadence.on_activity(t_rx, device.is_upload_active());
+
+    if reply.abort_pending {
+        sink.abort().await;
+        tracker.on_abort(now_ms(), control);
+    }
+    if reply.begin_frame_pending {
+        let display = reply.active_display.unwrap_or(control.ident().display);
+        let t_init0 = now_ms();
+        sink.select_drive_mode(reply.drive_mode);
+        sink.begin_frame(display, reply.partial_rect)
+            .await
+            .map_err(TcpSessionError::Sink)?;
+        tracker.on_start(t_rx, now_ms().saturating_sub(t_init0), frame.len());
+    } else if !reply.abort_pending {
+        tracker.on_frame(frame.len(), reply.response());
+    }
+
+    if !reply.response().is_empty() {
+        send_staged_reply(
+            reply.response(),
+            sec,
+            control,
+            protection,
+            t_rx,
+            staged,
+            send_reply,
+        )
+        .await?;
+    }
+
+    if reply.refresh_pending {
+        let t_before_refresh = now_ms();
+        cadence.on_refresh_start();
+        energy.set_high_energy(false);
+        let ok = sink.refresh(reply.refresh_mode).await.is_ok();
+        let t_after_refresh = now_ms();
+        let done_reply = device
+            .complete_refresh(generation, ok)
+            .map_err(TcpSessionError::Device)?;
+        if !done_reply.response().is_empty() {
+            send_staged_reply(
+                done_reply.response(),
+                sec,
+                control,
+                protection,
+                t_rx,
+                staged,
+                send_reply,
+            )
+            .await?;
+        }
+        tracker.on_refresh(t_before_refresh, t_after_refresh, ok, control);
+        cadence.on_transfer_done(t_after_refresh);
+    }
+
+    Ok(FrameOutcome::Continue)
+}
+
 /// Dispatches one decoded frame with an explicit [`RadioEnergyController`]
 /// wakelock so high-energy radio state can be dropped before blocking display
 /// refreshes without coupling radio power policy into [`DisplaySink`].
@@ -260,165 +668,43 @@ where
     }
 
     let mut staged = SealedReplyStaging::new();
-    let flush_staged = async |sec: &mut ConnectionSecurity,
-                              control: &C,
-                              staged: &mut SealedReplyStaging,
-                              send_reply: &mut SendFn|
-           -> Result<(), TcpSessionError<IoErr, D::Error>> {
-        if protection.is_protected() {
-            let res = staged
-                .flush_protected(
-                    sec,
-                    od_device::control::BoardCrypto::aes_engine(control.board_crypto()),
-                    protection,
-                    t_rx,
-                    send_reply,
-                )
-                .await;
-            *staged = SealedReplyStaging::new();
-            res.map_err(|err| match err {
-                EncryptedConfigReadError::CapacityOrSeal => {
-                    TcpSessionError::Device(DeviceError::FrameTooLarge)
-                }
-                EncryptedConfigReadError::Send(io) => TcpSessionError::Frame(io),
-            })?;
-        }
-        Ok(())
-    };
-    let stage_reply = async |reply: &[u8],
-                             staged: &mut SealedReplyStaging,
-                             send_reply: &mut SendFn|
-           -> Result<(), TcpSessionError<IoErr, D::Error>> {
-        if protection.is_protected() {
-            if !staged.push(reply) {
-                // Never fall back to unprotected plaintext on overflow (A8).
-                return Err(TcpSessionError::Device(DeviceError::FrameTooLarge));
-            }
-            return Ok(());
-        }
-        send_reply(reply).await.map_err(TcpSessionError::Frame)
-    };
-
-    let mut ota_reply = [0u8; 32];
-    if let Some(action) = od_device::ota::dispatch_ota_frame(
+    if let Some(outcome) = try_dispatch_ota_phase::<CAPACITY, D, C, O, IoErr, SendFn>(
         frame,
+        t_rx,
+        protection,
         device,
-        ota_rx,
+        control,
         ota_sink,
         config_writer,
+        ota_rx,
+        sec,
+        cadence,
         config_scratch,
-        control.allow_write(),
-        &mut ota_reply,
+        &mut staged,
+        &mut send_reply,
     )
-    .await
+    .await?
     {
-        cadence.on_activity(t_rx, ota_rx.is_active());
-        let send_res = match action {
-            OtaAction::None => Ok(()),
-            OtaAction::Reply(n) | OtaAction::RebootAfterReply(n) => {
-                match stage_reply(&ota_reply[..n], &mut staged, &mut send_reply).await {
-                    Ok(()) => flush_staged(sec, control, &mut staged, &mut send_reply).await,
-                    Err(e) => Err(e),
-                }
-            }
-        };
-        return match finalize_ota_action(action, send_res)? {
-            CommandOutcome::Silence
-            | CommandOutcome::SingleReply { .. }
-            | CommandOutcome::StreamedConfigRead { .. }
-            | CommandOutcome::Unhandled => Ok(FrameOutcome::Continue),
-            CommandOutcome::Close => Ok(FrameOutcome::Close),
-            CommandOutcome::CommittedReboot(ob) => {
-                let _ = ob.into_reason();
-                Ok(FrameOutcome::Reboot)
-            }
-        };
+        return Ok(outcome);
     }
 
-    struct SinkValidatedControl<'a, C, D> {
-        control: &'a mut C,
-        sink: &'a mut D,
-    }
-    impl<C: DeviceControl, D: DisplaySink> DeviceControl for SinkValidatedControl<'_, C, D> {
-        type Crypto = C::Crypto;
-
-        fn board_crypto(&self) -> &Self::Crypto {
-            self.control.board_crypto()
-        }
-
-        fn board_crypto_mut(&mut self) -> &mut Self::Crypto {
-            self.control.board_crypto_mut()
-        }
-
-        fn ident(&self) -> od_device::control::DeviceIdentConfig {
-            self.control.ident()
-        }
-        fn current_config(&self) -> &[u8] {
-            self.control.current_config()
-        }
-        async fn commit_config(
-            &mut self,
-            blob: &[u8],
-        ) -> Result<(), od_device::control::ControlCommitError> {
-            if !self.sink.validate_config_commit(blob) {
-                return Err(od_device::control::ControlCommitError::Failed);
-            }
-            self.control.commit_config(blob).await
-        }
-        fn allow_write(&self) -> bool {
-            self.control.allow_write()
-        }
-        fn clear_reboot_flag(&mut self) {
-            self.control.clear_reboot_flag();
-        }
-        fn msd_payload(&self) -> Option<[u8; 14]> {
-            self.control.msd_payload()
-        }
-        fn temperature_c(&self) -> i8 {
-            self.control.temperature_c()
-        }
-        fn power_off(&mut self) -> bool {
-            self.control.power_off()
-        }
-        fn reboot(&mut self) -> ! {
-            self.control.reboot()
-        }
-    }
-    let ctrl_outcome = {
-        let mut validated_control = SinkValidatedControl { control, sink };
-        let mut scratch = TransferScratch::new(config_scratch);
-        dispatch_control_frame(
-            frame,
-            device.is_upload_active() || ota_rx.is_active(),
-            &mut validated_control,
-            config_writer,
-            &mut scratch,
-            async |reply| stage_reply(reply, &mut staged, &mut send_reply).await,
-        )
-        .await?
-    };
-    let flush_res = flush_staged(sec, control, &mut staged, &mut send_reply).await;
-    match ctrl_outcome {
-        CommandOutcome::CommittedReboot(ob) => {
-            // Preserve committed reboot obligation even if flushing the final reply failed.
-            let _ = flush_res;
-            let _ = ob.into_reason();
-            return Ok(FrameOutcome::Reboot);
-        }
-        CommandOutcome::Silence
-        | CommandOutcome::SingleReply { .. }
-        | CommandOutcome::StreamedConfigRead { .. } => {
-            flush_res?;
-            cadence.on_activity(t_rx, false);
-            return Ok(FrameOutcome::Continue);
-        }
-        CommandOutcome::Close => {
-            flush_res?;
-            return Ok(FrameOutcome::Close);
-        }
-        CommandOutcome::Unhandled => {
-            flush_res?;
-        }
+    if let Some(outcome) = try_dispatch_control_phase(
+        frame,
+        t_rx,
+        device.is_upload_active() || ota_rx.is_active(),
+        protection,
+        sink,
+        control,
+        config_writer,
+        sec,
+        cadence,
+        config_scratch,
+        &mut staged,
+        &mut send_reply,
+    )
+    .await?
+    {
+        return Ok(outcome);
     }
 
     let mut busy_nack = [0u8; 4];
@@ -428,86 +714,60 @@ where
         control.allow_write(),
         &mut busy_nack,
     ) {
-        stage_reply(&busy_nack[..n], &mut staged, &mut send_reply).await?;
-        flush_staged(sec, control, &mut staged, &mut send_reply).await?;
-        return Ok(FrameOutcome::Continue);
-    }
-
-    if let Some(outcome) = device
-        .dispatch_upload_start_with_sink(
-            generation,
-            frame,
-            control.current_config(),
-            control.temperature_c(),
-            control.ident().display,
-            false,
-            config_scratch,
-            chunk_buf,
-            sink,
+        send_staged_reply(
+            &busy_nack[..n],
+            sec,
+            control,
+            protection,
+            t_rx,
+            &mut staged,
+            &mut send_reply,
         )
-        .await
-        .map_err(TcpSessionError::Device)?
-    {
-        config_writer.reset();
-        let active = device.is_upload_active();
-        cadence.on_activity(t_rx, active);
-        if active {
-            let init_ms = now_ms().saturating_sub(t_rx);
-            tracker.on_start(t_rx, init_ms, frame.len());
-        }
-        if !outcome.reply.response().is_empty() {
-            stage_reply(outcome.reply.response(), &mut staged, &mut send_reply).await?;
-            flush_staged(sec, control, &mut staged, &mut send_reply).await?;
-        }
+        .await?;
         return Ok(FrameOutcome::Continue);
     }
 
-    let reply = device
-        .on_request_with_display_sink(generation, frame, chunk_buf, sink)
-        .await
-        .map_err(TcpSessionError::Device)?;
-
-    cadence.on_activity(t_rx, device.is_upload_active());
-
-    if reply.abort_pending {
-        sink.abort().await;
-        tracker.on_abort(now_ms(), control);
-    }
-    if reply.begin_frame_pending {
-        let display = reply.active_display.unwrap_or(control.ident().display);
-        let t_init0 = now_ms();
-        sink.select_drive_mode(reply.drive_mode);
-        sink.begin_frame(display, reply.partial_rect)
-            .await
-            .map_err(TcpSessionError::Sink)?;
-        tracker.on_start(t_rx, now_ms().saturating_sub(t_init0), frame.len());
-    } else if !reply.abort_pending {
-        tracker.on_frame(frame.len(), reply.response());
-    }
-
-    if !reply.response().is_empty() {
-        stage_reply(reply.response(), &mut staged, &mut send_reply).await?;
-        flush_staged(sec, control, &mut staged, &mut send_reply).await?;
+    if let Some(outcome) = try_dispatch_upload_start_phase(
+        generation,
+        frame,
+        t_rx,
+        protection,
+        device,
+        sink,
+        control,
+        config_writer,
+        sec,
+        cadence,
+        tracker,
+        chunk_buf,
+        config_scratch,
+        &mut staged,
+        &mut now_ms,
+        &mut send_reply,
+    )
+    .await?
+    {
+        return Ok(outcome);
     }
 
-    if reply.refresh_pending {
-        let t_before_refresh = now_ms();
-        cadence.on_refresh_start();
-        energy.set_high_energy(false);
-        let ok = sink.refresh(reply.refresh_mode).await.is_ok();
-        let t_after_refresh = now_ms();
-        let done_reply = device
-            .complete_refresh(generation, ok)
-            .map_err(TcpSessionError::Device)?;
-        if !done_reply.response().is_empty() {
-            stage_reply(done_reply.response(), &mut staged, &mut send_reply).await?;
-            flush_staged(sec, control, &mut staged, &mut send_reply).await?;
-        }
-        tracker.on_refresh(t_before_refresh, t_after_refresh, ok, control);
-        cadence.on_transfer_done(t_after_refresh);
-    }
-
-    Ok(FrameOutcome::Continue)
+    dispatch_device_request_phase(
+        generation,
+        frame,
+        t_rx,
+        protection,
+        device,
+        sink,
+        control,
+        sec,
+        cadence,
+        energy,
+        tracker,
+        chunk_buf,
+        &mut staged,
+        &mut now_ms,
+        &mut send_reply,
+    )
+    .await
 }
 
 /// Default idle frame-boundary timeout (`15 s`) for TCP sessions when no
