@@ -1060,3 +1060,233 @@ fn ble_pipe_upload_emits_byte_progress_not_frame_counts() {
         assert!(ev.bytes_acked <= ev.bytes_sent && ev.bytes_sent <= ev.total_bytes);
     }
 }
+
+#[test]
+fn od197_ble_cancelled_disconnect_returns_cancelled_report_without_invalidating_cache() {
+    let key = "od197-ble-cancel-disconnect".to_owned();
+    let target = crate::cache::PhysicalTargetId::canonicalize(&crate::cache::RouteAlias::new(&key));
+
+    // Seed cache via a clean probe so we can verify cancel-disconnect preserves it.
+    let probe_link =
+        BleLinkHandle::create(key.clone(), true, true, true, Some(247), None, None).unwrap();
+    attach_sim_device(&probe_link, 9, 3, 0);
+    let cancel_probe = Arc::new(AtomicBool::new(false));
+    let probed = futures::executor::block_on(probe_link.probe(810, cancel_probe)).unwrap();
+    assert!(probed.config_read_ok);
+    assert!(
+        device_cache()
+            .lock()
+            .unwrap()
+            .lookup_snapshot(&target)
+            .is_some(),
+        "probe must populate snapshot cache"
+    );
+
+    // Start upload and simulate TransportRunner.retireAttempt: cancel_flag set AND
+    // on_disconnected invoked synchronously on the first GATT write.
+    let upload_link =
+        BleLinkHandle::create(key.clone(), true, true, true, Some(247), None, None).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_tx = Arc::clone(&cancel);
+    let link_tx = upload_link.clone();
+    let seen_stages = Arc::new(Mutex::new(Vec::<String>::new()));
+    let stages_cb = Arc::clone(&seen_stages);
+    upload_link.set_test_progress_handler(move |ev| {
+        stages_cb.lock().unwrap().push(ev.stage);
+    });
+    upload_link.set_test_tx_handler(move |_cmd| {
+        cancel_tx.store(true, Ordering::SeqCst);
+        let _ = link_tx.on_disconnected("user_cancelled".to_owned());
+    });
+
+    let report = futures::executor::block_on(upload_link.run_upload(
+        BleUploadSessionRequest {
+            job_id: 811,
+            device_key: key,
+            simulated: true,
+            fixture_name: Some("mono_odd".to_owned()),
+            width: 9,
+            height: 3,
+            color_scheme_wire: 0,
+            drive_mode: None,
+            rgba: Vec::new(),
+            encoded_image: Vec::new(),
+            rotation_deg: 0,
+            fit_mode: "cover".to_owned(),
+            contrast: 1.0,
+            exposure: 1.0,
+            saturation: 1.0,
+            tone_map_knee: 0.0,
+            auto_contrast: false,
+            gamma: None,
+            shadow_boost: None,
+            highlight_compress: None,
+            vibrance: None,
+            sharpen: None,
+            matte_px: None,
+            algorithm: "ordered".to_owned(),
+            refresh_mode: "full".to_owned(),
+        },
+        cancel,
+    ))
+    .expect("cancelled BLE disconnect must return Ok(report), not Err");
+
+    assert_eq!(report.outcome, "cancelled");
+    assert_eq!(report.error, None);
+    assert!(
+        device_cache()
+            .lock()
+            .unwrap()
+            .lookup_snapshot(&target)
+            .is_some(),
+        "cancelled BLE disconnect must NOT invalidate cached tag config"
+    );
+    let stages = seen_stages.lock().unwrap();
+    assert_eq!(stages.last().map(String::as_str), Some("cancelled"));
+}
+
+#[test]
+fn od197_ble_monotonic_stages_cache_hit_skips_reading_config_and_late_sink_replays() {
+    let key = "od197-ble-monotonic-replay".to_owned();
+    let width: u16 = 9;
+    let height: u16 = 3;
+    let rgba = vec![128u8; usize::from(width) * usize::from(height) * 4];
+
+    // 1) Uncached upload: must emit reading_config (0.18) -> dithering (0.22) -> uploading (>=0.25)
+    //    -> refreshing (0.92) -> completed (1.0) with strictly monotonic fraction and elapsed_ms.
+    let link_uncached =
+        BleLinkHandle::create(key.clone(), true, true, true, Some(247), None, None).unwrap();
+    let uncached_events = Arc::new(Mutex::new(Vec::<TransferProgressEvent>::new()));
+    let cb1 = Arc::clone(&uncached_events);
+    link_uncached.set_test_progress_handler(move |ev| cb1.lock().unwrap().push(ev));
+    attach_sim_device(&link_uncached, width, height, 0);
+
+    let report1 = futures::executor::block_on(link_uncached.run_upload(
+        BleUploadSessionRequest {
+            job_id: 820,
+            device_key: key.clone(),
+            simulated: true,
+            fixture_name: None,
+            width,
+            height,
+            color_scheme_wire: 0,
+            drive_mode: None,
+            rgba: rgba.clone(),
+            encoded_image: Vec::new(),
+            rotation_deg: 0,
+            fit_mode: "cover".to_owned(),
+            contrast: 1.0,
+            exposure: 1.0,
+            saturation: 1.0,
+            tone_map_knee: 0.0,
+            auto_contrast: false,
+            gamma: None,
+            shadow_boost: None,
+            highlight_compress: None,
+            vibrance: None,
+            sharpen: None,
+            matte_px: None,
+            algorithm: "ordered".to_owned(),
+            refresh_mode: "full".to_owned(),
+        },
+        Arc::new(AtomicBool::new(false)),
+    ))
+    .unwrap();
+    assert_eq!(report1.outcome, "completed", "err={:?}", report1.error);
+
+    let evs1 = uncached_events.lock().unwrap();
+    let stages1: Vec<&str> = evs1.iter().map(|e| e.stage.as_str()).collect();
+    assert!(
+        stages1.contains(&"reading_config"),
+        "uncached BLE upload must emit reading_config, got {stages1:?}"
+    );
+    assert!(
+        !stages1.contains(&"probing"),
+        "legacy unconditional probing stage must not be emitted, got {stages1:?}"
+    );
+    assert!(
+        stages1.contains(&"dithering"),
+        "expected dithering in {stages1:?}"
+    );
+    assert!(
+        stages1.contains(&"uploading"),
+        "expected uploading in {stages1:?}"
+    );
+    assert_eq!(stages1.last().copied(), Some("completed"));
+    for pair in evs1.windows(2) {
+        assert!(
+            pair[1].fraction >= pair[0].fraction,
+            "BLE fraction regressed: {:?} -> {:?}",
+            pair[0],
+            pair[1]
+        );
+        assert!(
+            pair[1].elapsed_ms >= pair[0].elapsed_ms,
+            "BLE elapsed_ms regressed (start_instant reset mid-upload!): {:?} -> {:?}",
+            pair[0],
+            pair[1]
+        );
+    }
+
+    // 2) Cached upload: must NOT emit reading_config (snapshot cache hit!).
+    let link_cached =
+        BleLinkHandle::create(key.clone(), true, true, true, Some(247), None, None).unwrap();
+    let cached_events = Arc::new(Mutex::new(Vec::<TransferProgressEvent>::new()));
+    let cb2 = Arc::clone(&cached_events);
+    link_cached.set_test_progress_handler(move |ev| cb2.lock().unwrap().push(ev));
+    attach_sim_device(&link_cached, width, height, 0);
+
+    let report2 = futures::executor::block_on(link_cached.run_upload(
+        BleUploadSessionRequest {
+            job_id: 821,
+            device_key: key.clone(),
+            simulated: true,
+            fixture_name: Some("mono_odd".to_owned()),
+            width,
+            height,
+            color_scheme_wire: 0,
+            drive_mode: None,
+            rgba: Vec::new(),
+            encoded_image: Vec::new(),
+            rotation_deg: 0,
+            fit_mode: "cover".to_owned(),
+            contrast: 1.0,
+            exposure: 1.0,
+            saturation: 1.0,
+            tone_map_knee: 0.0,
+            auto_contrast: false,
+            gamma: None,
+            shadow_boost: None,
+            highlight_compress: None,
+            vibrance: None,
+            sharpen: None,
+            matte_px: None,
+            algorithm: "ordered".to_owned(),
+            refresh_mode: "full".to_owned(),
+        },
+        Arc::new(AtomicBool::new(false)),
+    ))
+    .unwrap();
+    assert_eq!(report2.outcome, "completed", "err={:?}", report2.error);
+    let stages2: Vec<String> = cached_events
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|e| e.stage.clone())
+        .collect();
+    assert!(
+        !stages2
+            .iter()
+            .any(|s| s == "reading_config" || s == "probing"),
+        "cached BLE upload must skip reading_config, got {stages2:?}"
+    );
+
+    // 3) Late progress sink attach: attaching AFTER events emitted immediately replays latest.
+    let replayed = Arc::new(Mutex::new(Vec::<TransferProgressEvent>::new()));
+    let cb_late = Arc::clone(&replayed);
+    link_cached.set_test_progress_handler(move |ev| cb_late.lock().unwrap().push(ev));
+    let late_evs = replayed.lock().unwrap();
+    assert_eq!(late_evs.len(), 1, "late attach must replay latest event");
+    assert_eq!(late_evs[0].stage, "completed");
+    assert_eq!(late_evs[0].fraction, 1.0);
+}

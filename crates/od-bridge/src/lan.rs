@@ -126,7 +126,10 @@ mod imp {
         assemble_and_cache_probe_result, cache_session_probe_result, dither_upload_source,
         prepare_upload_request, UploadImageSettings, UploadImageSource, UploadPreparationInput,
     };
-    use crate::progress::{upload_progress_phase, JobProgressGuard, UPLOAD_PROGRESS_START};
+    use crate::progress::{
+        upload_progress_phase, JobProgressGuard, STAGE_CONNECTING_FRACTION,
+        STAGE_DITHERING_FRACTION, STAGE_READING_CONFIG_FRACTION, UPLOAD_PROGRESS_START,
+    };
 
     enum Select2<A, B> {
         First(A),
@@ -421,8 +424,11 @@ mod imp {
         device_key: &str,
         panel_hint: Option<(u16, u16)>,
         cancel_flag: &AtomicBool,
+        mut on_reading_config: Option<&mut dyn FnMut()>,
     ) -> Result<ConnectedLanSession, String> {
         let mut core = init_lan_session_core(host, port, device_key, panel_hint)?;
+        let connected_observed = core.transport.inner().connected_flag();
+        let mut reading_emitted = false;
         let permissions = CallerPermissions {
             require_auth: core.auth.device_requires_auth(core.dev),
             ..CallerPermissions::default()
@@ -460,6 +466,12 @@ mod imp {
                 core.transport.inner().cancel_pending_connect();
                 return Err("cancelled".to_owned());
             }
+            if !reading_emitted && connected_observed.load(Ordering::Acquire) {
+                reading_emitted = true;
+                if let Some(cb) = on_reading_config.as_deref_mut() {
+                    cb();
+                }
+            }
             let now_ms = core.clock.now_ms();
             let turn = core
                 .coord
@@ -486,7 +498,12 @@ mod imp {
             };
             match select2(core.transport.next_event(), sleep_fut).await {
                 Select2::First(Some(ev)) => pending_event = Some(ev),
-                Select2::First(None) => return Err("LAN transport closed during probe".to_owned()),
+                Select2::First(None) => {
+                    if cancel_flag.load(Ordering::SeqCst) {
+                        return Err("cancelled".to_owned());
+                    }
+                    return Err("LAN transport closed during probe".to_owned());
+                }
                 Select2::Second(()) => {}
             }
         }
@@ -501,6 +518,9 @@ mod imp {
         let ident_read_ok = matches!(ident_done, Some(TerminalOutcome::Completed(_)));
         let config_read_ok = matches!(cfg_done, Some(TerminalOutcome::Completed(_)));
         if !ident_read_ok && !config_read_ok && snap.panel.is_none() && panel_hint.is_none() {
+            if cancel_flag.load(Ordering::SeqCst) {
+                return Err("cancelled".to_owned());
+            }
             return Err(format!(
                 "LAN probe failed: ident={ident_done:?}, config={cfg_done:?}"
             ));
@@ -527,7 +547,7 @@ mod imp {
     ) -> Result<ProbedDisplayConfig, String> {
         let _lease = check_or_acquire_route_lease(&device_key, job_id, "lan")?;
         let session = block_on_cancellable(
-            run_lan_probe_phase(&host, port, &device_key, None, &cancel_flag),
+            run_lan_probe_phase(&host, port, &device_key, None, &cancel_flag, None),
             &cancel_flag,
         )??;
         let LanProbeState::Probed {
@@ -566,7 +586,9 @@ mod imp {
     ) -> Result<ConnectedLanSession, String> {
         let panel_hint = (req.width > 0 && req.height > 0).then_some((req.width, req.height));
         let Some((panel_w, panel_h)) = panel_hint else {
-            progress.emit("probing", 0.15, 0, 0, 0);
+            let mut emit_reading = || {
+                progress.emit("reading_config", STAGE_READING_CONFIG_FRACTION, 0, 0, 0);
+            };
             return block_on_cancellable(
                 run_lan_probe_phase(
                     &req.host,
@@ -574,6 +596,7 @@ mod imp {
                     &req.device_key,
                     panel_hint,
                     cancel_flag,
+                    Some(&mut emit_reading),
                 ),
                 cancel_flag,
             )?;
@@ -696,7 +719,7 @@ mod imp {
                 progress.panel_width = pw;
                 progress.panel_height = ph;
                 progress.color_scheme_wire = scheme as u8;
-                progress.emit("dithering", 0.22, 0, 0, 0);
+                progress.emit("dithering", STAGE_DITHERING_FRACTION, 0, 0, 0);
                 dither_upload_source(pw, ph, scheme, &palette, source, settings)
             },
         )?;
@@ -904,6 +927,37 @@ mod imp {
         }
     }
 
+    fn cancelled_lan_report_early(
+        req: &LanUploadRequest,
+        started: Instant,
+    ) -> TransferSessionReport {
+        let max_payload = effective_lan_max_payload(&req.host) as u32;
+        let e2e_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        TransferSessionReport {
+            job_id: req.job_id,
+            connection_id: 0,
+            device_key: req.device_key.clone(),
+            simulated: false,
+            att_mtu: None,
+            max_write_value: max_payload,
+            max_write_nr_value: max_payload,
+            config_read_ok: false,
+            panel_width: req.width,
+            panel_height: req.height,
+            color_scheme_wire: req.color_scheme_wire,
+            compressed_upload: false,
+            outcome: "cancelled".to_owned(),
+            writes: 0,
+            retransmissions: 0,
+            raw_bytes: 0,
+            encoded_bytes: 0,
+            transfer_us: e2e_us,
+            refresh_us: 0,
+            e2e_us,
+            error: None,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn finalize_lan_upload_result(
         req: &LanUploadRequest,
@@ -915,11 +969,78 @@ mod imp {
         started: Instant,
         progress: &mut JobProgressGuard,
         transport_cancel: &LanTransport,
+        cancel_flag: &AtomicBool,
         run_res: Result<Result<od_host::update::UpdateOutcome, UpdateError>, String>,
     ) -> Result<TransferSessionReport, String> {
         let raw_bytes = send_req.prepared().raw_bytes();
         let out = match run_res {
             Ok(Ok(out)) => out,
+            Ok(Err(UpdateError::Cancelled)) => {
+                transport_cancel.cancel_pending_connect();
+                progress.emit(
+                    "cancelled",
+                    progress.last_fraction,
+                    progress.last_sent,
+                    progress.last_acked,
+                    raw_bytes,
+                );
+                return Ok(build_lan_transfer_report(
+                    req,
+                    send_req,
+                    config_read_ok,
+                    panel_w,
+                    panel_h,
+                    snap_opt,
+                    started,
+                    "cancelled",
+                    0,
+                    None,
+                ));
+            }
+            Err(ref e) if e == "cancelled" => {
+                transport_cancel.cancel_pending_connect();
+                progress.emit(
+                    "cancelled",
+                    progress.last_fraction,
+                    progress.last_sent,
+                    progress.last_acked,
+                    raw_bytes,
+                );
+                return Ok(build_lan_transfer_report(
+                    req,
+                    send_req,
+                    config_read_ok,
+                    panel_w,
+                    panel_h,
+                    snap_opt,
+                    started,
+                    "cancelled",
+                    0,
+                    None,
+                ));
+            }
+            Ok(Err(_)) | Err(_) if cancel_flag.load(Ordering::SeqCst) => {
+                transport_cancel.cancel_pending_connect();
+                progress.emit(
+                    "cancelled",
+                    progress.last_fraction,
+                    progress.last_sent,
+                    progress.last_acked,
+                    raw_bytes,
+                );
+                return Ok(build_lan_transfer_report(
+                    req,
+                    send_req,
+                    config_read_ok,
+                    panel_w,
+                    panel_h,
+                    snap_opt,
+                    started,
+                    "cancelled",
+                    0,
+                    None,
+                ));
+            }
             Ok(Err(UpdateError::UncertainOutcome(reason))) => {
                 transport_cancel.cancel_pending_connect();
                 progress.emit(
@@ -950,13 +1071,8 @@ mod imp {
                         .unwrap_or_else(|e| e.into_inner())
                         .invalidate_for_reboot(send_req.target_id());
                 }
-                let stage = if matches!(e, UpdateError::Cancelled) {
-                    "cancelled"
-                } else {
-                    "error"
-                };
                 progress.emit(
-                    stage,
+                    "error",
                     progress.last_fraction,
                     progress.last_sent,
                     progress.last_acked,
@@ -966,13 +1082,8 @@ mod imp {
             }
             Err(e) => {
                 transport_cancel.cancel_pending_connect();
-                let stage = if e == "cancelled" {
-                    "cancelled"
-                } else {
-                    "error"
-                };
                 progress.emit(
-                    stage,
+                    "error",
                     progress.last_fraction,
                     progress.last_sent,
                     progress.last_acked,
@@ -1014,9 +1125,22 @@ mod imp {
             req.height,
             req.color_scheme_wire,
         );
-        progress.emit("connecting", 0.08, 0, 0, 0);
+        progress.emit("connecting", STAGE_CONNECTING_FRACTION, 0, 0, 0);
 
-        let session = open_lan_upload_session(&req, &mut progress, &cancel_flag)?;
+        let session = match open_lan_upload_session(&req, &mut progress, &cancel_flag) {
+            Ok(s) => s,
+            Err(e) if e == "cancelled" || cancel_flag.load(Ordering::SeqCst) => {
+                progress.emit(
+                    "cancelled",
+                    progress.last_fraction,
+                    progress.last_sent,
+                    progress.last_acked,
+                    0,
+                );
+                return Ok(cancelled_lan_report_early(&req, started));
+            }
+            Err(e) => return Err(e),
+        };
         let prepared = validate_and_prepare_lan_upload(&req, session, &mut progress)?;
         let LanPreparedUpload {
             session,
@@ -1026,12 +1150,33 @@ mod imp {
             panel_w,
             panel_h,
         } = prepared;
+        let raw_bytes = send_req.prepared().raw_bytes();
+        if cancel_flag.load(Ordering::SeqCst) {
+            progress.emit(
+                "cancelled",
+                progress.last_fraction,
+                progress.last_sent,
+                progress.last_acked,
+                raw_bytes,
+            );
+            return Ok(build_lan_transfer_report(
+                &req,
+                &send_req,
+                config_read_ok,
+                panel_w,
+                panel_h,
+                snap_opt.as_ref(),
+                started,
+                "cancelled",
+                0,
+                None,
+            ));
+        }
 
         let caller = CallerId::new(format!("lan-upload-{}", req.job_id));
         let connected_observed = session.transport.inner().connected_flag();
         let transport_cancel = session.transport.inner().clone();
         let require_auth = session.auth.device_requires_auth(session.dev);
-        let raw_bytes = send_req.prepared().raw_bytes();
 
         let (display, mut driver) = Display::new(
             session.dev,
@@ -1049,12 +1194,11 @@ mod imp {
             driver.seed_verified_baseline(etag, before.clone());
         }
 
-        // Keep progress honestly in `connecting` until TCP `Connected` is observed (`OD-183`).
+        // Keep progress honestly in `connecting` (or `dithering` if already prepared)
+        // until TCP `Connected` is observed (`OD-183` / `OD-197`), never regressing fraction.
         let mut uploading_emitted = connected_observed.load(Ordering::Acquire);
         if uploading_emitted {
             progress.emit("uploading", UPLOAD_PROGRESS_START, 0, 0, raw_bytes);
-        } else {
-            progress.emit("connecting", 0.12, 0, 0, raw_bytes);
         }
         let mut refreshed_emitted = false;
         let run_res = block_on_pair(
@@ -1083,6 +1227,7 @@ mod imp {
             started,
             &mut progress,
             &transport_cancel,
+            &cancel_flag,
             run_res,
         )
     }

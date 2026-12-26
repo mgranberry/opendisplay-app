@@ -226,7 +226,10 @@ pub struct ProbedDisplayConfig {
     pub power_mode_wire: Option<u8>,
 }
 
-use crate::progress::{upload_progress_phase, UPLOAD_PROGRESS_END};
+use crate::progress::{
+    upload_progress_phase, STAGE_DITHERING_FRACTION, STAGE_READING_CONFIG_FRACTION,
+    UPLOAD_PROGRESS_END, UPLOAD_PROGRESS_START,
+};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct TransferProgressEvent {
@@ -473,6 +476,7 @@ struct BleLinkInner {
     waker: Option<Waker>,
     tx_sink: Option<TxSinkFn>,
     progress_sink: Option<ProgressSinkFn>,
+    latest_progress: Option<TransferProgressEvent>,
     job_id: u64,
     expected_total_bytes: u64,
     last_sent_bytes: u64,
@@ -513,7 +517,7 @@ impl BleLinkInner {
         total_bytes: u64,
     ) {
         let elapsed_ms = self.elapsed_us() / 1_000;
-        let clamped = fraction.clamp(0.0, 1.0);
+        let clamped = fraction.clamp(0.0, 1.0).max(self.last_progress_fraction);
         let clamped_sent = if total_bytes > 0 {
             bytes_sent.min(total_bytes)
         } else {
@@ -522,20 +526,22 @@ impl BleLinkInner {
         let clamped_acked = bytes_acked.min(clamped_sent);
         self.last_progress_emit_ms = elapsed_ms;
         self.last_progress_fraction = clamped;
+        let ev = TransferProgressEvent {
+            job_id: self.job_id,
+            stage: stage.to_owned(),
+            fraction: clamped,
+            bytes_sent: clamped_sent,
+            bytes_acked: clamped_acked,
+            total_bytes,
+            writes: self.metrics.image_writes as u64,
+            elapsed_ms,
+            panel_width: self.active_panel_width,
+            panel_height: self.active_panel_height,
+            color_scheme_wire: self.active_color_scheme_wire,
+        };
+        self.latest_progress = Some(ev.clone());
         if let Some(sink) = &self.progress_sink {
-            sink(TransferProgressEvent {
-                job_id: self.job_id,
-                stage: stage.to_owned(),
-                fraction: clamped,
-                bytes_sent: clamped_sent,
-                bytes_acked: clamped_acked,
-                total_bytes,
-                writes: self.metrics.image_writes as u64,
-                elapsed_ms,
-                panel_width: self.active_panel_width,
-                panel_height: self.active_panel_height,
-                color_scheme_wire: self.active_color_scheme_wire,
-            });
+            sink(ev);
         }
     }
 
@@ -643,6 +649,7 @@ impl BleLinkHandle {
                 waker: None,
                 tx_sink: None,
                 progress_sink: None,
+                latest_progress: None,
                 job_id: 0,
                 expected_total_bytes: 0,
                 last_sent_bytes: 0,
@@ -667,10 +674,17 @@ impl BleLinkHandle {
     }
 
     pub fn open_progress_stream(&self, sink: StreamSink<TransferProgressEvent>) {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.progress_sink = Some(Arc::new(move |ev| {
+        let sink_fn: ProgressSinkFn = Arc::new(move |ev| {
             let _ = sink.add(ev);
-        }));
+        });
+        let replay = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.progress_sink = Some(Arc::clone(&sink_fn));
+            inner.latest_progress.clone()
+        };
+        if let Some(ev) = replay {
+            sink_fn(ev);
+        }
     }
 
     /// Associates this link with `(owner_id, job_id)` so forced engine retirement
@@ -701,8 +715,15 @@ impl BleLinkHandle {
         &self,
         handler: impl Fn(TransferProgressEvent) + Send + Sync + 'static,
     ) {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.progress_sink = Some(Arc::new(handler));
+        let sink_fn: ProgressSinkFn = Arc::new(handler);
+        let replay = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.progress_sink = Some(Arc::clone(&sink_fn));
+            inner.latest_progress.clone()
+        };
+        if let Some(ev) = replay {
+            sink_fn(ev);
+        }
     }
 
     pub fn on_write_complete(&self, write_token: u64, error: Option<String>) -> bool {
@@ -822,7 +843,6 @@ impl BleLinkHandle {
     fn reset_attempt_metrics(&self) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.metrics = TransportMetrics::default();
-        inner.start_instant = Instant::now();
     }
 
     pub async fn probe(
@@ -939,13 +959,13 @@ impl BleLinkHandle {
             inner.expected_total_bytes = 0;
             inner.reset_wire_payload_for_start();
             inner.last_progress_fraction = 0.0;
+            inner.latest_progress = None;
             inner.active_panel_width = 0;
             inner.active_panel_height = 0;
             inner.active_color_scheme_wire = 0xFF;
             inner.actually_compressed = false;
             inner.metrics = TransportMetrics::default();
             inner.start_instant = Instant::now();
-            inner.emit_progress("probing", 0.15, 0, 0, 0);
         }
 
         let route_alias = crate::cache::RouteAlias::new(&req.device_key);
@@ -1023,12 +1043,27 @@ impl BleLinkHandle {
             cached_probe_output(&req.device_key, panel_hint, cached)?
         } else {
             was_fresh_probe = true;
-            match run_probe_phase(&req.device_key, panel_hint, &mut transport, &cancel_flag).await?
-            {
-                ProbeResult::Completed(out) => *out,
-                ProbeResult::Cancelled => {
+            self.inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .emit_progress("reading_config", STAGE_READING_CONFIG_FRACTION, 0, 0, 0);
+            match run_probe_phase(&req.device_key, panel_hint, &mut transport, &cancel_flag).await {
+                Ok(ProbeResult::Completed(out)) => *out,
+                Ok(ProbeResult::Cancelled) => {
+                    self.inner
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .emit_terminal_progress("cancelled", 0);
                     return Ok(cancelled_ble_report(&req, self, false, 0, 0, 0, 0));
                 }
+                Err(_) if cancel_flag.load(Ordering::SeqCst) => {
+                    self.inner
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .emit_terminal_progress("cancelled", 0);
+                    return Ok(cancelled_ble_report(&req, self, false, 0, 0, 0, 0));
+                }
+                Err(e) => return Err(e),
             }
         };
 
@@ -1047,7 +1082,6 @@ impl BleLinkHandle {
             inner.active_panel_width = panel_w;
             inner.active_panel_height = panel_h;
             inner.active_color_scheme_wire = probed_scheme as u8;
-            inner.emit_progress("probing", 0.20, 0, 0, 0);
         }
         let (att_mtu, max_write_value, max_write_nr_value) = self.limits_snapshot();
 
@@ -1098,14 +1132,14 @@ impl BleLinkHandle {
                         self.inner
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
-                            .emit_progress("dithering", 0.22, 0, 0, 0);
+                            .emit_progress("dithering", STAGE_DITHERING_FRACTION, 0, 0, 0);
                         task.wait().await
                     }
                     _ => {
                         self.inner
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
-                            .emit_progress("dithering", 0.22, 0, 0, 0);
+                            .emit_progress("dithering", STAGE_DITHERING_FRACTION, 0, 0, 0);
                         spawn_dither_task(
                             pw,
                             ph,
@@ -1157,13 +1191,29 @@ impl BleLinkHandle {
             inner.active_color_scheme_wire = frame.scheme as u8;
         }
 
+        if cancel_flag.load(Ordering::SeqCst) {
+            self.inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .emit_terminal_progress("cancelled", raw_bytes);
+            return Ok(cancelled_ble_report(
+                &req,
+                self,
+                config_read_ok,
+                frame.width,
+                frame.height,
+                frame.scheme as u8,
+                raw_bytes,
+            ));
+        }
+
         self.reset_attempt_metrics();
         {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.job_id = req.job_id;
             inner.expected_total_bytes = 0;
             inner.reset_wire_payload_for_start();
-            inner.emit_progress("uploading", 0.25, 0, 0, 0);
+            inner.emit_progress("uploading", UPLOAD_PROGRESS_START, 0, 0, 0);
         }
 
         let auth = crate::cache::build_bridge_authenticator(dev, &req.device_key);
@@ -1329,6 +1379,21 @@ impl BleLinkHandle {
                 })
             }
             Err(UpdateError::Cancelled) => {
+                self.inner
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .emit_terminal_progress("cancelled", raw_bytes);
+                Ok(cancelled_ble_report(
+                    &req,
+                    self,
+                    config_read_ok,
+                    frame.width,
+                    frame.height,
+                    frame.scheme as u8,
+                    raw_bytes,
+                ))
+            }
+            Err(_) if cancel_flag.load(Ordering::SeqCst) => {
                 self.inner
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -2194,6 +2259,9 @@ async fn run_probe_phase(
                 );
                 if connect_failed {
                     let _ = coord.cancel_job(now_ms, &caller, cfg_job);
+                    if cancel_flag.load(Ordering::SeqCst) {
+                        return Ok(ProbeResult::Cancelled);
+                    }
                     return Err(format!("BLE connect failed: {out:?}"));
                 }
                 ident_done = Some(out);
@@ -2218,7 +2286,12 @@ async fn run_probe_phase(
             Select2::First(Some(ev)) => {
                 pending_event = Some(ev);
             }
-            Select2::First(None) => return Err("BLE transport closed during probe".to_owned()),
+            Select2::First(None) => {
+                if cancel_flag.load(Ordering::SeqCst) {
+                    return Ok(ProbeResult::Cancelled);
+                }
+                return Err("BLE transport closed during probe".to_owned());
+            }
             Select2::Second(()) => {}
         }
     }
@@ -2232,6 +2305,9 @@ async fn run_probe_phase(
     let ident_read_ok = matches!(ident_done, Some(TerminalOutcome::Completed(_)));
     let config_read_ok = matches!(cfg_done, Some(TerminalOutcome::Completed(_)));
     if !ident_read_ok && !config_read_ok && snap.panel.is_none() && panel_hint.is_none() {
+        if cancel_flag.load(Ordering::SeqCst) {
+            return Ok(ProbeResult::Cancelled);
+        }
         return Err(format!(
             "BLE probe failed: ident={ident_done:?}, config={cfg_done:?}"
         ));
@@ -2348,6 +2424,9 @@ async fn await_ble_upload_job(
         {
             Select2::First(out) => {
                 drain_ble_upload_progress(link, display);
+                if out.is_err() && cancel_flag.load(Ordering::SeqCst) {
+                    return Err(UpdateError::Cancelled);
+                }
                 return out;
             }
             Select2::Second(()) => {}

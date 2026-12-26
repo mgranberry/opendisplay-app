@@ -471,7 +471,7 @@ fn lan_upload_cancel_during_blackholed_connect_returns_promptly_and_stays_in_con
     ];
 
     let started = Instant::now();
-    let err = lan_run_upload_session(
+    let report = lan_run_upload_session(
         LanUploadRequest {
             job_id,
             host: "192.0.2.1".to_owned(),
@@ -500,11 +500,12 @@ fn lan_upload_cancel_during_blackholed_connect_returns_promptly_and_stays_in_con
         },
         cancel,
     )
-    .expect_err("blackholed connect must cancel");
+    .expect("cancelled LAN upload must return Ok(cancelled report), not Err");
     let elapsed = started.elapsed();
     trigger.join().expect("cancel trigger");
 
-    assert_eq!(err, "cancelled");
+    assert_eq!(report.outcome, "cancelled");
+    assert_eq!(report.error, None);
     assert!(
         elapsed < Duration::from_millis(600),
         "blackholed LAN connect cancel took too long: {elapsed:?}"
@@ -519,4 +520,241 @@ fn lan_upload_cancel_during_blackholed_connect_returns_promptly_and_stays_in_con
         "must not emit uploading before TCP Connected, got {seen:?}"
     );
     assert_eq!(seen.last().map(String::as_str), Some("cancelled"));
+}
+
+#[test]
+fn od197_lan_progress_monotonic_no_regression_and_late_sink_replay() {
+    let caps = TransferCapabilities {
+        supports_pipe: false,
+        supports_compression: false,
+        supports_partial: true,
+        is_1bpp: true,
+    };
+    let srv = LoopbackLanServer::start(24, 8, 24, caps).unwrap();
+    let endpoint = srv.endpoint();
+    let (host, port_str) = endpoint.split_once(':').unwrap();
+    let port: u16 = port_str.parse().unwrap();
+
+    let tiny_png = vec![
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
+        0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08, 0xD7, 0x63, 0xF8,
+        0xFF, 0xFF, 0x3F, 0x00, 0x05, 0xFE, 0x02, 0xFE, 0xDC, 0xCC, 0x59, 0xE7, 0x00, 0x00, 0x00,
+        0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+
+    // 1) Fast-path LAN upload (width/height known): connecting (0.05) -> dithering (0.22)
+    //    -> uploading (0.25..0.92) -> refreshing (0.92) -> completed (1.0), ZERO 0.22->0.12 drop,
+    //    and ZERO reading_config stage.
+    let job_fast = 901;
+    let fast_evs = Arc::new(std::sync::Mutex::new(Vec::<
+        crate::ble::TransferProgressEvent,
+    >::new()));
+    let cb_fast = Arc::clone(&fast_evs);
+    crate::progress::register_test_progress_sink(job_fast, move |ev| {
+        cb_fast.lock().unwrap().push(ev);
+    });
+
+    let report = lan_run_upload_session(
+        LanUploadRequest {
+            job_id: job_fast,
+            host: host.to_owned(),
+            port,
+            device_key: "lan:OD197_FAST_MONOTONIC".to_owned(),
+            encoded_image: tiny_png.clone(),
+            width: 24,
+            height: 8,
+            color_scheme_wire: 0,
+            drive_mode: None,
+            rotation_deg: 0,
+            fit_mode: "cover".to_owned(),
+            contrast: 1.0,
+            exposure: 1.0,
+            saturation: 1.0,
+            tone_map_knee: 0.0,
+            auto_contrast: false,
+            gamma: None,
+            shadow_boost: None,
+            highlight_compress: None,
+            vibrance: None,
+            sharpen: None,
+            matte_px: None,
+            algorithm: "burkes".to_owned(),
+            refresh_mode: "full".to_owned(),
+        },
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+    assert_eq!(report.outcome, "completed");
+
+    let evs = fast_evs.lock().unwrap();
+    assert_eq!(evs.first().map(|e| e.stage.as_str()), Some("connecting"));
+    assert_eq!(evs.first().map(|e| e.fraction), Some(0.05));
+    assert!(
+        !evs.iter()
+            .any(|e| e.stage == "reading_config" || e.stage == "probing"),
+        "fast-path LAN upload must not emit reading_config/probing: {evs:?}"
+    );
+    assert_eq!(evs.last().map(|e| e.stage.as_str()), Some("completed"));
+    for pair in evs.windows(2) {
+        assert!(
+            pair[1].fraction >= pair[0].fraction,
+            "LAN progress regressed: {:?} -> {:?}",
+            pair[0],
+            pair[1]
+        );
+    }
+
+    // 2) Late sink attach on job_fast immediately replays the buffered latest event.
+    let late_evs = Arc::new(std::sync::Mutex::new(Vec::<
+        crate::ble::TransferProgressEvent,
+    >::new()));
+    let cb_late = Arc::clone(&late_evs);
+    crate::progress::register_test_progress_sink(job_fast, move |ev| {
+        cb_late.lock().unwrap().push(ev);
+    });
+    let replayed = late_evs.lock().unwrap();
+    assert_eq!(
+        replayed.len(),
+        1,
+        "late job progress sink must replay latest event"
+    );
+    assert_eq!(replayed[0].stage, "completed");
+    assert_eq!(replayed[0].fraction, 1.0);
+
+    // 3) Uncached probe-then-upload LAN session (width=0, height=0) emits reading_config (0.18).
+    let job_probe = 902;
+    let probe_evs = Arc::new(std::sync::Mutex::new(Vec::<
+        crate::ble::TransferProgressEvent,
+    >::new()));
+    let cb_probe = Arc::clone(&probe_evs);
+    crate::progress::register_test_progress_sink(job_probe, move |ev| {
+        cb_probe.lock().unwrap().push(ev);
+    });
+    let report_probe = lan_run_upload_session(
+        LanUploadRequest {
+            job_id: job_probe,
+            host: host.to_owned(),
+            port,
+            device_key: "lan:OD197_PROBE_MONOTONIC".to_owned(),
+            encoded_image: tiny_png,
+            width: 0,
+            height: 0,
+            color_scheme_wire: 0,
+            drive_mode: None,
+            rotation_deg: 0,
+            fit_mode: "cover".to_owned(),
+            contrast: 1.0,
+            exposure: 1.0,
+            saturation: 1.0,
+            tone_map_knee: 0.0,
+            auto_contrast: false,
+            gamma: None,
+            shadow_boost: None,
+            highlight_compress: None,
+            vibrance: None,
+            sharpen: None,
+            matte_px: None,
+            algorithm: "burkes".to_owned(),
+            refresh_mode: "full".to_owned(),
+        },
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+    assert_eq!(report_probe.outcome, "completed");
+    let pevs = probe_evs.lock().unwrap();
+    assert!(
+        pevs.iter()
+            .any(|e| e.stage == "reading_config" && (e.fraction - 0.18).abs() < 1e-6),
+        "uncached LAN probe-upload must emit reading_config at 0.18, got {pevs:?}"
+    );
+    for pair in pevs.windows(2) {
+        assert!(
+            pair[1].fraction >= pair[0].fraction,
+            "uncached LAN progress regressed: {:?} -> {:?}",
+            pair[0],
+            pair[1]
+        );
+    }
+}
+
+#[test]
+fn od197_lan_cancelled_upload_preserves_cached_snapshot() {
+    let key = "lan:OD197_CANCEL_PRESERVE_CACHE";
+    let target = PhysicalTargetId::canonicalize(&RouteAlias::new(key));
+    let caps = TransferCapabilities {
+        supports_pipe: false,
+        supports_compression: false,
+        supports_partial: true,
+        is_1bpp: true,
+    };
+    let srv = LoopbackLanServer::start(24, 8, 24, caps).unwrap();
+    let endpoint = srv.endpoint();
+    let (host, port_str) = endpoint.split_once(':').unwrap();
+    let port: u16 = port_str.parse().unwrap();
+
+    let probed = lan_probe_tag(
+        910,
+        host.to_owned(),
+        port,
+        key.to_owned(),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+    assert!(probed.config_read_ok);
+    assert!(device_cache()
+        .lock()
+        .unwrap()
+        .lookup_snapshot(&target)
+        .is_some());
+
+    let tiny_png = vec![
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
+        0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08, 0xD7, 0x63, 0xF8,
+        0xFF, 0xFF, 0x3F, 0x00, 0x05, 0xFE, 0x02, 0xFE, 0xDC, 0xCC, 0x59, 0xE7, 0x00, 0x00, 0x00,
+        0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+    // Pre-cancelled upload returns Ok(cancelled report) and keeps cached snapshot intact.
+    let report = lan_run_upload_session(
+        LanUploadRequest {
+            job_id: 911,
+            host: host.to_owned(),
+            port,
+            device_key: key.to_owned(),
+            encoded_image: tiny_png,
+            width: 24,
+            height: 8,
+            color_scheme_wire: 0,
+            drive_mode: None,
+            rotation_deg: 0,
+            fit_mode: "cover".to_owned(),
+            contrast: 1.0,
+            exposure: 1.0,
+            saturation: 1.0,
+            tone_map_knee: 0.0,
+            auto_contrast: false,
+            gamma: None,
+            shadow_boost: None,
+            highlight_compress: None,
+            vibrance: None,
+            sharpen: None,
+            matte_px: None,
+            algorithm: "burkes".to_owned(),
+            refresh_mode: "full".to_owned(),
+        },
+        Arc::new(AtomicBool::new(true)),
+    )
+    .expect("cancelled LAN upload must return Ok(cancelled report)");
+
+    assert_eq!(report.outcome, "cancelled");
+    assert_eq!(report.error, None);
+    assert!(
+        device_cache()
+            .lock()
+            .unwrap()
+            .lookup_snapshot(&target)
+            .is_some(),
+        "cancelled LAN upload must NOT invalidate cached tag config"
+    );
 }
