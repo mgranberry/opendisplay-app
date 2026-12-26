@@ -17,19 +17,26 @@ Follow the [Anti-Apotheosis covenant](../AGENTS.md#anti-apotheosis-covenant) and
   - **Bridge facade**: [`StudioBridge`](lib/src/bridge/studio_bridge.dart) — single Dart entry point into `od-bridge` FRB bindings.
   - **Preview slots & companion state (`OD-161`)**: [`PreviewImageSlot`](lib/src/shell/preview_image_cache.dart) + [`PreparedStudioSendRequest`](lib/src/shell/preview_image_cache.dart) + [`CompanionAssociationController`](lib/src/widgets/companion_association_controller.dart).
   - **Shared UI badges & labels**: [`display_badges.dart`](lib/src/widgets/display_badges.dart) (re-exported by [`studio_primitives.dart`](lib/src/widgets/studio_primitives.dart)) — single shared owner for panel color-scheme labels and `Thread`/`Wi-Fi`/`LAN`/`BLE` transport badges (do not duplicate badge or color-scheme formatters across screens or cards).
-- Keep widget and controller files small and single-responsibility. Never build 1,000+ LOC monoliths or parallel shadow controllers that duplicate state or policy already owned by a controller or `od-bridge`.
 
-## 3. Production reachability from `app/lib/main.dart`
+## 3. Flutter / Dart craft, state modeling & cleanup
+
+- **Zero protocol/transport/state-machine logic in widgets:** `Widget.build` methods render state and forward intents to a single-owner controller/notifier; never embed BLE/LAN retry loops, FFI orchestration, or multi-step persistence inside `State<T>` classes.
+- **Small composable widgets & focused controllers:** Keep widget and controller files under ~400–500 LOC (never build 1,000+ LOC monoliths). Split large screens into cohesive sub-widgets (`StatelessWidget` leaves with explicit `final` inputs) and split multi-concern controllers along ownership boundaries rather than adding shadow controllers.
+- **Explicit Dart 3 `sealed class` UI state over boolean flag soup:** Model mutually exclusive UI/async phases (`Idle | Loading | Ready(data) | Error(err)`) with `sealed class` + exhaustive `switch` expressions instead of parallel `bool` flags (`isLoading`, `isBusy`, `hasError`, `isEditing`, `isDirty`).
+- **Flatten widget trees & control flow:** Extract nested builder/sheet subtrees into named `StatelessWidget`s (avoid 20+ space widget pyramids and 15+ `setState` calls in one file); use early returns in event handlers.
+- **Lifecycle, async & FFI teardown fencing:** Cancel `StreamSubscription`s and `Timer`s in `dispose()`, fence every `await` continuation with `mounted` and a monotonic generation/request token so stale async completions never overwrite newer UI state, and keep native FFI engine-fencing owners registered until the last deferred lease teardown completes.
+
+## 4. Production reachability from `app/lib/main.dart`
 
 - Every new screen or user-facing feature must be mounted and reachable from [`StudioShellPage` in `app/lib/main.dart`](lib/main.dart#L107) (or from a screen already mounted in [`StudioShell`](lib/src/shell/studio_shell.dart)).
 - Wire production flows to real `od-bridge` FFI, `TransportRunner`, and durable storage (SQLite vault / persisted stores) — never ship orphaned test-only widgets or `InMemory*`-only stores in production paths.
 
-## 4. No local-only stubs for device-mutating actions
+## 5. No local-only stubs for device-mutating actions
 
 - Device-mutating operations — claiming, key rotation, unclaiming, and config writes — must execute the real transport operation first and fail closed when the device is unreachable or rejects the request.
 - Never silently mutate local SQLite or in-memory fleet state without a confirmed on-device result.
 
-## 5. Swarm sequencing & verification
+## 6. Swarm sequencing & verification
 
 - Sequence overlapping Flutter tasks rather than banning workers from `app/lib/main.dart` or `crates/od-bridge/src/api.rs`, so every feature lands wired into the real production entry point and FRB API.
 - Before finishing any Flutter change, verify:
