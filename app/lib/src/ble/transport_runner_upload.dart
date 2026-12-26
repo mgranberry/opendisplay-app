@@ -333,7 +333,9 @@ extension _TransportRunnerUpload on TransportRunner {
 
       if (_closing) return null;
       final report =
-          ((attempt.cancelled && rawReport.outcome != 'completed') ||
+          ((attempt.cancelled &&
+                  rawReport.outcome != 'completed' &&
+                  rawReport.outcome != 'uncertain') ||
               (rawReport.outcome == 'cancelled' && rawReport.error != null))
           ? syntheticReport(
               jobId: attempt.jobId ?? rawReport.jobId,
@@ -373,6 +375,22 @@ extension _TransportRunnerUpload on TransportRunner {
       }
       return report;
     } catch (err) {
+      final msg = err.toString();
+      if (msg.contains('UncertainOutcome')) {
+        final report = syntheticReport(
+          jobId: attempt.jobId ?? BigInt.zero,
+          deviceKey: deviceKey,
+          outcome: 'uncertain',
+          error: msg,
+        );
+        if (!_closing) {
+          _lastReport = report;
+          _reportByDevice[deviceKey] = report;
+          _uncertainDeviceKeys.add(deviceKey);
+          _lastError = msg;
+        }
+        return report;
+      }
       if (attempt.cancelled) {
         final report = syntheticReport(
           jobId: attempt.jobId ?? BigInt.zero,
@@ -386,7 +404,6 @@ extension _TransportRunnerUpload on TransportRunner {
         }
         return report;
       }
-      final msg = err.toString();
       debugPrint('BLE sendTestPattern error ($deviceKey): $msg');
       final report = syntheticReport(
         jobId: attempt.jobId ?? BigInt.zero,

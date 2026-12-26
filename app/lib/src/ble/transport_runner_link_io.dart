@@ -182,7 +182,9 @@ extension _TransportRunnerLinkIo on TransportRunner {
       DateTime.now().difference(startedAt).inMilliseconds,
     );
     final terminalStage =
-        (attempt.cancelled && resolvedReport.outcome != 'completed')
+        (attempt.cancelled &&
+            resolvedReport.outcome != 'completed' &&
+            resolvedReport.outcome != 'uncertain')
         ? 'cancelled'
         : switch (resolvedReport.outcome) {
             'completed' => 'completed',

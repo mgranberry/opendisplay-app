@@ -940,5 +940,85 @@ void main() {
         expect(lan.lastEncodedImage!.sublist(0, 4), [0x89, 0x50, 0x4E, 0x47]);
       },
     );
+
+    test(
+      'cancel racing post-WRITE_END uncertain outcome preserves uncertain and marks hasUncertainUpload',
+      () async {
+        expect(extLib, isNotNull, reason: 'build od-bridge before running');
+        final driver = _StageBleDriver();
+        final uploadCompleter = Completer<frb_ble.TransferSessionReport>();
+        final lan = _ControllableLanAdapter()
+          ..uploadCompleter = uploadCompleter;
+        final ctrl = BleBridgeController(
+          driver: driver,
+          simulated: true,
+          externalLibrary: extLib,
+          registryStore: SessionOnlyDeviceStore(),
+          lanAdapter: lan,
+          ownerFencingChannel: const UnsupportedPlatformTransportOwnerFencing(),
+        );
+        addTearDown(() async {
+          await ctrl.close();
+          ctrl.dispose();
+          await lan.dispose();
+          await driver.dispose();
+        });
+
+        const mac = 'AA:BB:CC:DD:97:07';
+        final ep = LanEndpoint.tryParse(
+          '192.168.1.101',
+          2446,
+          linkClass: LanLinkClass.wifi,
+        )!;
+        await ctrl.registry.execute(
+          ClaimTargetCommand(
+            deviceKey: mac,
+            hardwareId: mac,
+            manualLanEndpoint: ep,
+          ),
+        );
+
+        final uploadFuture = ctrl.sendUploadWithRoute(
+          deviceKeyOverride: mac,
+          routePreference: TransportRoutePreference.lan,
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 25));
+        final activeJobId = ctrl.progressForDevice(mac)!.jobId;
+
+        final cancelFuture = ctrl.cancelUpload(deviceKey: mac);
+        uploadCompleter.complete(
+          frb_ble.TransferSessionReport(
+            jobId: activeJobId,
+            connectionId: BigInt.one,
+            deviceKey: mac,
+            simulated: true,
+            attMtu: null,
+            maxWriteValue: 1400,
+            maxWriteNrValue: 1400,
+            configReadOk: true,
+            panelWidth: 800,
+            panelHeight: 480,
+            colorSchemeWire: 4,
+            compressedUpload: true,
+            outcome: 'uncertain',
+            writes: BigInt.from(59),
+            retransmissions: BigInt.zero,
+            rawBytes: BigInt.from(20000),
+            encodedBytes: BigInt.from(10000),
+            transferUs: BigInt.from(300000),
+            refreshUs: BigInt.zero,
+            e2EUs: BigInt.from(350000),
+            error: 'UncertainOutcome: disconnected after WRITE_END',
+          ),
+        );
+
+        final report = await uploadFuture;
+        await cancelFuture;
+
+        expect(report?.outcome, 'uncertain');
+        expect(ctrl.hasUncertainUpload(mac), isTrue);
+        expect(ctrl.reportForDevice(mac)?.outcome, 'uncertain');
+      },
+    );
   });
 }
