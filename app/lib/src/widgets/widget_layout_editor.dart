@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 
 import '../android/widget_layout_composer.dart';
 import '../theme/studio_theme.dart';
+import 'widget_layout_stage.dart';
 
 /// Home-screen-style e-paper widget canvas where users arrange, drag, resize
 /// from any edge or corner, and tune live native Android widget scale using
@@ -184,7 +185,7 @@ class _WidgetLayoutEditorCardState extends State<WidgetLayoutEditorCard> {
     Navigator.of(context).push(
       MaterialPageRoute<void>(
         fullscreenDialog: true,
-        builder: (ctx) => _FullScreenLayoutStage(
+        builder: (ctx) => FullScreenLayoutStage(
           parentWidget: widget,
         ),
       ),
@@ -231,7 +232,7 @@ class _WidgetLayoutEditorCardState extends State<WidgetLayoutEditorCard> {
                       if (_snapToGrid)
                         Positioned.fill(
                           child: CustomPaint(
-                            painter: _LauncherGridPainter(
+                            painter: LauncherGridPainter(
                               columns: m.gridColumns,
                               rows: m.gridRows,
                             ),
@@ -888,187 +889,4 @@ class _WidgetLayoutEditorCardState extends State<WidgetLayoutEditorCard> {
       ),
     );
   }
-}
-
-class _FullScreenLayoutStage extends StatefulWidget {
-  const _FullScreenLayoutStage({required this.parentWidget});
-
-  final WidgetLayoutEditorCard parentWidget;
-
-  @override
-  State<_FullScreenLayoutStage> createState() => _FullScreenLayoutStageState();
-}
-
-class _FullScreenLayoutStageState extends State<_FullScreenLayoutStage> {
-  late WidgetLayoutBoard _board = widget.parentWidget.board;
-  Future<void> _commitChain = Future<void>.value();
-  int _committedGen = 0;
-  bool _lastCommitFailed = false;
-
-  @override
-  void initState() {
-    super.initState();
-    _committedGen = _board.generation;
-  }
-
-  void _showConflictBanner() {
-    if (!mounted) return;
-    ScaffoldMessenger.of(context)
-      ..hideCurrentSnackBar()
-      ..showSnackBar(
-        const SnackBar(
-          content: Text('Layout changed elsewhere — review latest version before sending'),
-        ),
-      );
-  }
-
-  Future<WidgetLayoutBoard?> _commitDraft(WidgetLayoutBoard draft) {
-    setState(() => _board = draft);
-    final prev = _commitChain;
-    final completer = Completer<WidgetLayoutBoard?>();
-    _commitChain = completer.future.then((_) {}, onError: (_) {});
-
-    prev.then((_) async {
-      try {
-        // Carry forward the latest generation acknowledged by this editor's own
-        // prior successful commit (never blindly adopting an external conflict!).
-        final toSave = draft.copyWith(generation: _committedGen);
-        final commitFn = widget.parentWidget.onCommitBoard;
-        if (commitFn != null) {
-          final res = await commitFn(toSave);
-          if (res != null) {
-            _committedGen = res.generation;
-            _lastCommitFailed = false;
-            if (mounted) {
-              setState(() {
-                _board = _board.copyWith(generation: res.generation);
-              });
-            }
-          } else {
-            _lastCommitFailed = true;
-            _showConflictBanner();
-          }
-          if (!completer.isCompleted) completer.complete(res);
-        } else {
-          _lastCommitFailed = false;
-          widget.parentWidget.onBoardChanged(toSave);
-          if (!completer.isCompleted) completer.complete(toSave);
-        }
-      } catch (_) {
-        _lastCommitFailed = true;
-        _showConflictBanner();
-        if (!completer.isCompleted) completer.complete(null);
-      }
-    });
-    return completer.future;
-  }
-
-  bool _sending = false;
-
-  Future<void> _send() async {
-    if (_sending) return;
-    _sending = true;
-    try {
-      // An edit can join the queue while the previous commit is in flight.
-      while (mounted) {
-        final pending = _commitChain;
-        await pending;
-        if (!mounted) return;
-        if (pending != _commitChain) continue;
-        if (_lastCommitFailed) {
-          _showConflictBanner();
-          return;
-        }
-        if (_board.items.isEmpty || ModalRoute.of(context)?.isCurrent != true) return;
-        widget.parentWidget.onSendLayout();
-        if (mounted && ModalRoute.of(context)?.isCurrent == true) {
-          Navigator.of(context).pop();
-        }
-        return;
-      }
-    } finally {
-      _sending = false;
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final p = widget.parentWidget;
-    return Scaffold(
-      backgroundColor: StudioColors.canvas,
-      appBar: AppBar(
-        title: const Text('Layout Stage'),
-        actions: [
-          IconButton(
-            tooltip: 'Refresh previews',
-            icon: const Icon(Icons.refresh),
-            onPressed: p.onRefreshPreviews,
-          ),
-          TextButton.icon(
-            onPressed: _board.items.isEmpty ? null : _send,
-            icon: const Icon(Icons.send_outlined, size: 18),
-            label: const Text('Send'),
-          ),
-        ],
-      ),
-      body: SafeArea(
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.all(16),
-          child: WidgetLayoutEditorCard(
-            board: _board,
-            panelWidth: p.panelWidth,
-            panelHeight: p.panelHeight,
-            metrics: p.metrics,
-            itemPreviews: p.itemPreviews,
-            isRefreshing: p.isRefreshing,
-            onBoardChanged: _commitDraft,
-            onItemResized: p.onItemResized,
-            onAddWidget: p.onAddWidget,
-            onAddNotification: p.onAddNotification,
-            onRefreshPreviews: p.onRefreshPreviews,
-            onSendLayout: _send,
-            autoRuleEnabled: p.autoRuleEnabled,
-            onToggleAutoRule: p.onToggleAutoRule,
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _LauncherGridPainter extends CustomPainter {
-  const _LauncherGridPainter({required this.columns, required this.rows});
-
-  final int columns;
-  final int rows;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final linePaint = Paint()
-      ..color = const Color(0x16000000)
-      ..strokeWidth = 0.75;
-    final dotPaint = Paint()..color = const Color(0x28000000);
-
-    for (int i = 1; i < columns; i++) {
-      final dx = size.width * (i / columns);
-      canvas.drawLine(Offset(dx, 0), Offset(dx, size.height), linePaint);
-    }
-    for (int j = 1; j < rows; j++) {
-      final dy = size.height * (j / rows);
-      canvas.drawLine(Offset(0, dy), Offset(size.width, dy), linePaint);
-    }
-    for (int i = 1; i < columns; i++) {
-      for (int j = 1; j < rows; j++) {
-        canvas.drawCircle(
-          Offset(size.width * (i / columns), size.height * (j / rows)),
-          1.6,
-          dotPaint,
-        );
-      }
-    }
-  }
-
-  @override
-  bool shouldRepaint(covariant _LauncherGridPainter oldDelegate) =>
-      oldDelegate.columns != columns || oldDelegate.rows != rows;
 }
