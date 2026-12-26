@@ -196,8 +196,8 @@ pub(crate) fn resolve_power_and_latch(
 ) -> (
     Option<PowerRailConfig>,
     ChargerConfig,
-    Option<u8>,
-    Option<u8>,
+    Option<miser::pins::PinNumber>,
+    Option<miser::pins::PinNumber>,
 ) {
     let rail_cfg = power_cfg
         .power_rail(ESP32C3_MAX_PIN)
@@ -221,8 +221,13 @@ pub(crate) fn resolve_power_and_latch(
             enable_pin,
             button_pin,
         } => {
-            let latch = reserved_pins.try_claim(enable_pin).then_some(enable_pin);
-            let btn = button_pin.filter(|&p| reserved_pins.try_claim(p));
+            let latch = reserved_pins
+                .try_claim(enable_pin)
+                .then_some(enable_pin)
+                .and_then(miser::pins::PinNumber::new);
+            let btn = button_pin
+                .filter(|&p| reserved_pins.try_claim(p))
+                .and_then(miser::pins::PinNumber::new);
             (latch, btn)
         }
         PowerLatchMode::Dff {
@@ -555,7 +560,7 @@ pub(crate) fn wire_board_hardware(
     pin_pool[21] = Some(gpios.gpio21.degrade());
 
     let pwr_latch = pwr_latch_pin_num
-        .and_then(|p| pin_pool[p as usize].take())
+        .and_then(|p| pin_pool[p.raw() as usize].take())
         .map(od_esp32::power::hold_power_latch);
     let sd_cs = (!reserved_pins.contains(12))
         .then(|| pin_pool[12].take())
@@ -570,7 +575,7 @@ pub(crate) fn wire_board_hardware(
     let mut usb_wake_lock = UsbWakeLock::new();
     usb_wake_lock.sync(usb_sense.as_ref().is_some_and(Input::is_high));
     let pwr_btn = pwr_btn_pin_num
-        .and_then(|p| pin_pool[p as usize].take())
+        .and_then(|p| pin_pool[p.raw() as usize].take())
         .map(|p| Input::new(p, InputConfig::default().with_pull(Pull::Up)));
     let batt_en = batt_en_pin_num
         .and_then(|p| pin_pool[p.raw() as usize].take())
