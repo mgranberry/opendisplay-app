@@ -265,6 +265,11 @@ class BleBridgeController extends ChangeNotifier {
       _registry.reachableLanEndpointFor(deviceKey);
   TransportRouteAvailability routeAvailabilityFor(String deviceKey) =>
       _runner.routeAvailabilityFor(deviceKey);
+  bool canSendDirectRgba(
+    String deviceKey, {
+    required int width,
+    required int height,
+  }) => _runner.canSendDirectRgba(deviceKey, width: width, height: height);
   TransportRoutePreference routePreferenceFor(String deviceKey) =>
       _runner.routePreferenceFor(deviceKey);
   void toggleRoutePreference(String deviceKey, String routeKind) {
@@ -615,6 +620,7 @@ class BleBridgeController extends ChangeNotifier {
     String algorithm = 'burkes',
     int colorSchemeWire = 0xFF,
     int? driveMode,
+    Uint8List? rgba,
     Uint8List? encodedImage,
     int rotationDeg = 0,
     String fitMode = 'cover',
@@ -637,6 +643,7 @@ class BleBridgeController extends ChangeNotifier {
     algorithm: algorithm,
     colorSchemeWire: colorSchemeWire,
     driveMode: driveMode,
+    rgba: rgba,
     encodedImage: encodedImage,
     rotationDeg: rotationDeg,
     fitMode: fitMode,

@@ -46,43 +46,76 @@ extension _PhotoEditorSend on PhotoEditorController {
     _safeNotify();
 
     try {
-      Uint8List? sendBytes = _encodedBytes;
-      var sendRotation = _rotationDeg;
-      var sendFitMode = _fitMode;
-      if (useCustomGeometryPng) {
-        final png = await _encodeRgbaToPng(
-          _latestSourceRgba!,
-          capturedPreviewWidth,
-          capturedPreviewHeight,
+      final frb_ble.TransferSessionReport? report;
+      if (useCustomGeometryPng &&
+          _ble.canSendDirectRgba(
+            deviceKey,
+            width: capturedPreviewWidth,
+            height: capturedPreviewHeight,
+          )) {
+        // Bypass synchronous `encodeRgbaToPng` on BLE sends (`OD-197`) by
+        // passing exact-panel RGBA directly into Rust `BleUploadSessionRequest`.
+        report = await _ble.sendUploadWithRoute(
+          deviceKeyOverride: deviceKey,
+          refreshMode: effectiveRefreshMode,
+          algorithm: capturedAlgorithm,
+          colorSchemeWire: effectiveScheme,
+          driveMode: _selectedDriveMode,
+          rgba: _latestSourceRgba,
+          rotationDeg: 0,
+          fitMode: 'stretch',
+          contrast: _contrast,
+          exposure: _exposure,
+          saturation: _saturation,
+          toneMapKnee: 0.0,
+          autoContrast: _autoContrast,
+          gamma: _gamma,
+          shadowBoost: _shadowBoost,
+          highlightCompress: _highlightCompress,
+          vibrance: effectiveVibrance,
+          sharpen: _sharpen,
+          mattePx: _mattePx,
+          trigger: 'photo_editor',
         );
-        if (png != null && png.isNotEmpty) {
-          sendBytes = png;
-          sendRotation = 0;
-          sendFitMode = 'stretch';
+      } else {
+        Uint8List? sendBytes = _encodedBytes;
+        var sendRotation = _rotationDeg;
+        var sendFitMode = _fitMode;
+        if (useCustomGeometryPng) {
+          final png = await _encodeRgbaToPng(
+            _latestSourceRgba!,
+            capturedPreviewWidth,
+            capturedPreviewHeight,
+          );
+          if (png != null && png.isNotEmpty) {
+            sendBytes = png;
+            sendRotation = 0;
+            sendFitMode = 'stretch';
+          }
         }
+        report = await _ble.sendTestPattern(
+          deviceKeyOverride: deviceKey,
+          refreshMode: effectiveRefreshMode,
+          algorithm: capturedAlgorithm,
+          colorSchemeWire: effectiveScheme,
+          driveMode: _selectedDriveMode,
+          encodedImage: sendBytes,
+          rotationDeg: sendRotation,
+          fitMode: sendFitMode,
+          contrast: _contrast,
+          exposure: _exposure,
+          saturation: _saturation,
+          toneMapKnee: 0.0,
+          autoContrast: _autoContrast,
+          gamma: _gamma,
+          shadowBoost: _shadowBoost,
+          highlightCompress: _highlightCompress,
+          vibrance: effectiveVibrance,
+          sharpen: _sharpen,
+          mattePx: _mattePx,
+          trigger: 'photo_editor',
+        );
       }
-      final report = await _ble.sendTestPattern(
-        deviceKeyOverride: deviceKey,
-        refreshMode: effectiveRefreshMode,
-        algorithm: capturedAlgorithm,
-        colorSchemeWire: effectiveScheme,
-        driveMode: _selectedDriveMode,
-        encodedImage: sendBytes,
-        rotationDeg: sendRotation,
-        fitMode: sendFitMode,
-        contrast: _contrast,
-        exposure: _exposure,
-        saturation: _saturation,
-        toneMapKnee: 0.0,
-        autoContrast: _autoContrast,
-        gamma: _gamma,
-        shadowBoost: _shadowBoost,
-        highlightCompress: _highlightCompress,
-        vibrance: effectiveVibrance,
-        sharpen: _sharpen,
-        mattePx: _mattePx,
-        trigger: 'photo_editor',
-      );
       if (_disposed) return false;
       _lastSendReport = report;
       final ok = report != null && report.outcome == 'completed';
@@ -98,6 +131,9 @@ extension _PhotoEditorSend on PhotoEditorController {
           fingerprintHex: capturedFingerprintHex,
           previewRgba: capturedPreviewRgba,
         );
+      } else if (report != null && report.outcome == 'cancelled') {
+        _sendError = null;
+        _sendStatusMessage = null;
       } else {
         _sendError = report?.error ?? 'Send ${report?.outcome ?? "failed"}';
         _sendStatusMessage = null;
@@ -131,9 +167,15 @@ extension _PhotoEditorSend on PhotoEditorController {
     if (deviceKey == null) {
       throw StateError('Select a discovered display before sending.');
     }
-    final png = await _encodeRgbaToPng(croppedRgba, width, height);
-    if (png == null || png.isEmpty) {
-      throw StateError('Failed to encode cropped panel frame.');
+    final useDirectRgba =
+        croppedRgba.length == width * height * 4 &&
+        _ble.canSendDirectRgba(deviceKey, width: width, height: height);
+    Uint8List? png;
+    if (!useDirectRgba) {
+      png = await _encodeRgbaToPng(croppedRgba, width, height);
+      if (png == null || png.isEmpty) {
+        throw StateError('Failed to encode cropped panel frame.');
+      }
     }
     final capturedAlgorithm = _ditherMethodId;
     final effectiveScheme = effectiveColorSchemeWire;
@@ -145,28 +187,51 @@ extension _PhotoEditorSend on PhotoEditorController {
     _sendStatusMessage = 'Sending to ${panelSnapshot.name}…';
     _safeNotify();
     try {
-      final report = await _ble.sendTestPattern(
-        deviceKeyOverride: deviceKey,
-        refreshMode: refreshModeOverride ?? effectiveRefreshMode,
-        algorithm: capturedAlgorithm,
-        colorSchemeWire: effectiveScheme,
-        driveMode: _selectedDriveMode,
-        encodedImage: png,
-        rotationDeg: 0,
-        fitMode: 'stretch',
-        contrast: _contrast,
-        exposure: _exposure,
-        saturation: _saturation,
-        toneMapKnee: 0.0,
-        autoContrast: _autoContrast,
-        gamma: _gamma,
-        shadowBoost: _shadowBoost,
-        highlightCompress: _highlightCompress,
-        vibrance: effectiveVibrance,
-        sharpen: _sharpen,
-        mattePx: _mattePx,
-        trigger: 'flick_send',
-      );
+      final report = useDirectRgba
+          ? await _ble.sendUploadWithRoute(
+              deviceKeyOverride: deviceKey,
+              refreshMode: refreshModeOverride ?? effectiveRefreshMode,
+              algorithm: capturedAlgorithm,
+              colorSchemeWire: effectiveScheme,
+              driveMode: _selectedDriveMode,
+              rgba: croppedRgba,
+              rotationDeg: 0,
+              fitMode: 'stretch',
+              contrast: _contrast,
+              exposure: _exposure,
+              saturation: _saturation,
+              toneMapKnee: 0.0,
+              autoContrast: _autoContrast,
+              gamma: _gamma,
+              shadowBoost: _shadowBoost,
+              highlightCompress: _highlightCompress,
+              vibrance: effectiveVibrance,
+              sharpen: _sharpen,
+              mattePx: _mattePx,
+              trigger: 'flick_send',
+            )
+          : await _ble.sendTestPattern(
+              deviceKeyOverride: deviceKey,
+              refreshMode: refreshModeOverride ?? effectiveRefreshMode,
+              algorithm: capturedAlgorithm,
+              colorSchemeWire: effectiveScheme,
+              driveMode: _selectedDriveMode,
+              encodedImage: png,
+              rotationDeg: 0,
+              fitMode: 'stretch',
+              contrast: _contrast,
+              exposure: _exposure,
+              saturation: _saturation,
+              toneMapKnee: 0.0,
+              autoContrast: _autoContrast,
+              gamma: _gamma,
+              shadowBoost: _shadowBoost,
+              highlightCompress: _highlightCompress,
+              vibrance: effectiveVibrance,
+              sharpen: _sharpen,
+              mattePx: _mattePx,
+              trigger: 'flick_send',
+            );
       if (_disposed) return report;
       _lastSendReport = report;
       if (report != null && report.outcome == 'completed') {
@@ -181,6 +246,9 @@ extension _PhotoEditorSend on PhotoEditorController {
           fingerprintHex: fingerprintHex,
           previewRgba: previewRgba,
         );
+      } else if (report != null && report.outcome == 'cancelled') {
+        _sendError = null;
+        _sendStatusMessage = null;
       } else {
         _sendError = report?.error ?? 'Send ${report?.outcome ?? "failed"}';
         _sendStatusMessage = null;

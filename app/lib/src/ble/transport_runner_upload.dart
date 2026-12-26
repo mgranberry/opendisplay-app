@@ -7,6 +7,7 @@ extension _TransportRunnerUpload on TransportRunner {
     String algorithm = 'burkes',
     int colorSchemeWire = 0xFF,
     int? driveMode,
+    Uint8List? rgba,
     Uint8List? encodedImage,
     int rotationDeg = 0,
     String fitMode = 'cover',
@@ -167,7 +168,7 @@ extension _TransportRunnerUpload on TransportRunner {
           height: knownHeight,
           colorSchemeWire: effectiveWire,
           driveMode: driveMode,
-          rgba: Uint8List(0),
+          rgba: rgba ?? Uint8List(0),
           encodedImage: encodedImage ?? Uint8List(0),
           rotationDeg: rotationDeg,
           fitMode: fitMode,
@@ -200,10 +201,13 @@ extension _TransportRunnerUpload on TransportRunner {
           jobId,
           binding,
           (link) => link.runUpload(req: bleReq),
+          panelWidth: knownWidth,
+          panelHeight: knownHeight,
+          colorSchemeWire: effectiveWire,
         );
       }
 
-      final frb_ble.TransferSessionReport report;
+      final frb_ble.TransferSessionReport rawReport;
       if (routeKind == 'lan') {
         final allowFallback = _canAutoFallbackFromLan(
           attempt,
@@ -211,6 +215,19 @@ extension _TransportRunnerUpload on TransportRunner {
           routePreference,
           lanTransferStarted: false,
         );
+        var lanEncoded = encodedImage ?? Uint8List(0);
+        if (lanEncoded.isEmpty &&
+            rgba != null &&
+            rgba.isNotEmpty &&
+            knownWidth > 0 &&
+            knownHeight > 0 &&
+            rgba.length == knownWidth * knownHeight * 4) {
+          lanEncoded = frb.encodeRgbaToPng(
+            width: knownWidth,
+            height: knownHeight,
+            rgba: rgba,
+          );
+        }
         final lanOutcome = await _runLanUpload(
           attempt,
           binding,
@@ -219,7 +236,7 @@ extension _TransportRunnerUpload on TransportRunner {
             host: binding.lanEndpoint!.host,
             port: binding.lanEndpoint!.port,
             deviceKey: binding.canonicalTargetId,
-            encodedImage: encodedImage ?? Uint8List(0),
+            encodedImage: lanEncoded,
             width: knownWidth,
             height: knownHeight,
             colorSchemeWire: effectiveWire,
@@ -267,24 +284,42 @@ extension _TransportRunnerUpload on TransportRunner {
             binding,
             jobId: jobId,
             stage: 'connecting',
-            fraction: 0.08,
+            fraction: 0.05,
             panelWidth: knownWidth,
             panelHeight: knownHeight,
             colorSchemeWire: effectiveWire,
           );
           await _stopScanBeforeBle();
           _checkAttemptAlive(attempt);
-          report = await runBleUploadFallbackOrPrimary();
+          rawReport = await runBleUploadFallbackOrPrimary();
         } else if (lanOutcome.error != null) {
           throw lanOutcome.error!;
         } else {
-          report = lanOutcome.report!;
+          rawReport = lanOutcome.report!;
         }
       } else {
-        report = await runBleUploadFallbackOrPrimary();
+        rawReport = await runBleUploadFallbackOrPrimary();
       }
 
       if (_closing) return null;
+      final report =
+          (attempt.cancelled && rawReport.outcome != 'completed')
+          ? syntheticReport(
+              jobId: attempt.jobId ?? rawReport.jobId,
+              deviceKey: deviceKey,
+              outcome: 'cancelled',
+              panelWidth: rawReport.panelWidth > 0
+                  ? rawReport.panelWidth
+                  : knownWidth,
+              panelHeight: rawReport.panelHeight > 0
+                  ? rawReport.panelHeight
+                  : knownHeight,
+              colorSchemeWire: rawReport.colorSchemeWire != 0xFF
+                  ? rawReport.colorSchemeWire
+                  : effectiveWire,
+              error: null,
+            )
+          : rawReport;
       _recordUploadTerminalReport(attempt, binding, deviceKey, report);
       return report;
     } on _BusyTransportException catch (busy) {
@@ -303,9 +338,23 @@ extension _TransportRunnerUpload on TransportRunner {
       if (!_closing) {
         _lastReport = report;
         _reportByDevice[deviceKey] = report;
+        _lastError = null;
       }
       return report;
     } catch (err) {
+      if (attempt.cancelled) {
+        final report = syntheticReport(
+          jobId: attempt.jobId ?? BigInt.zero,
+          deviceKey: deviceKey,
+          outcome: 'cancelled',
+        );
+        if (!_closing) {
+          _lastReport = report;
+          _reportByDevice[deviceKey] = report;
+          _lastError = null;
+        }
+        return report;
+      }
       final msg = err.toString();
       debugPrint('BLE sendTestPattern error ($deviceKey): $msg');
       final report = syntheticReport(
@@ -327,6 +376,11 @@ extension _TransportRunnerUpload on TransportRunner {
       );
       _uploadingDeviceKeys.remove(deviceKey);
       _progressByDevice.remove(deviceKey);
+      if (_uploadingDeviceKeys.isEmpty) {
+        _latestProgress = null;
+      } else if (_latestProgress?.jobId == attempt.jobId) {
+        _latestProgress = _progressByDevice.values.lastOrNull;
+      }
       if (_activeUploadDeviceKey == deviceKey) {
         _activeUploadDeviceKey = _uploadingDeviceKeys.isEmpty
             ? null
@@ -356,6 +410,14 @@ extension _TransportRunnerUpload on TransportRunner {
       _uncertainDeviceKeys.add(deviceKey);
     } else {
       _uncertainDeviceKeys.remove(deviceKey);
+    }
+
+    if (report.outcome == 'cancelled') {
+      _lastError = null;
+      debugPrint(
+        '${attempt.routeKind.toUpperCase()} upload cancelled ($deviceKey)',
+      );
+      return;
     }
 
     if (report.panelWidth > 0 && report.panelHeight > 0) {

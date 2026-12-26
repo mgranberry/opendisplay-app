@@ -274,6 +274,15 @@ class TransportRunner {
   TransportRouteAvailability routeAvailabilityFor(String keyOrTargetId) =>
       _routeAvailabilityForImpl(keyOrTargetId);
 
+  /// Returns `true` when [keyOrTargetId] resolves to BLE and its cached panel
+  /// dimensions match [width]x[height], allowing direct RGBA pass-through
+  /// without synchronous UI-thread PNG encoding (`OD-197`).
+  bool canSendDirectRgba(
+    String keyOrTargetId, {
+    required int width,
+    required int height,
+  }) => _canSendDirectRgbaImpl(keyOrTargetId, width: width, height: height);
+
   frb_ble.TransferSessionReport syntheticReport({
     required BigInt jobId,
     required String deviceKey,
@@ -390,6 +399,7 @@ class TransportRunner {
     String algorithm = 'burkes',
     int colorSchemeWire = 0xFF,
     int? driveMode,
+    Uint8List? rgba,
     Uint8List? encodedImage,
     int rotationDeg = 0,
     String fitMode = 'cover',
@@ -412,6 +422,7 @@ class TransportRunner {
     algorithm: algorithm,
     colorSchemeWire: colorSchemeWire,
     driveMode: driveMode,
+    rgba: rgba,
     encodedImage: encodedImage,
     rotationDeg: rotationDeg,
     fitMode: fitMode,

@@ -79,11 +79,13 @@ class BleAttemptLink {
     required void Function() checkAttemptAlive,
     required void Function() onTransferring,
     required void Function(frb_ble.TransferProgressEvent ev) onProgress,
+    void Function(String stage, double fraction)? onLinkStage,
   }) : _driver = driver,
        _isAttemptAlive = isAttemptAlive,
        _checkAttemptAlive = checkAttemptAlive,
        _onTransferring = onTransferring,
-       _onProgress = onProgress;
+       _onProgress = onProgress,
+       _onLinkStage = onLinkStage;
 
   final BlePlatformDriver _driver;
   final String bleAddress;
@@ -95,6 +97,7 @@ class BleAttemptLink {
   final void Function() _checkAttemptAlive;
   final void Function() _onTransferring;
   final void Function(frb_ble.TransferProgressEvent ev) _onProgress;
+  final void Function(String stage, double fraction)? _onLinkStage;
 
   final BleCloseTracker _closeTracker = BleCloseTracker();
   bool _connectAttempted = false;
@@ -143,6 +146,7 @@ class BleAttemptLink {
 
     _connectAttempted = true;
     _closeTracker.onConnectStarted();
+    _onLinkStage?.call('connecting', 0.05);
     final connectFuture = _driver.connect(bleAddress);
     _connectFuture = connectFuture;
     connectFuture.then(
@@ -152,6 +156,7 @@ class BleAttemptLink {
     await connectFuture.timeout(timeouts.connect);
     established = true;
     checkAliveOrDisconnected();
+    _onLinkStage?.call('negotiating', 0.12);
 
     final charInfo = await _driver
         .discoverOpenDisplayChar(bleAddress)

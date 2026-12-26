@@ -6,12 +6,37 @@ extension _TransportRunnerLinkIo on TransportRunner {
     TransportTargetBinding binding,
     frb_ble.TransferProgressEvent ev,
   ) {
-    _progressByDevice[attempt.requestedKey] = ev;
-    _latestProgress = ev;
+    final prev = _progressByDevice[attempt.requestedKey];
+    final safeFraction = ev.fraction.isFinite
+        ? ev.fraction.clamp(0.0, 1.0)
+        : (prev?.fraction ?? 0.0);
+    final monotonicFraction =
+        (prev != null && prev.jobId == ev.jobId && safeFraction < prev.fraction)
+        ? prev.fraction
+        : safeFraction;
+    final clampedEvent = (monotonicFraction != ev.fraction)
+        ? frb_ble.TransferProgressEvent(
+            jobId: ev.jobId,
+            stage: ev.stage,
+            fraction: monotonicFraction,
+            bytesSent: ev.bytesSent,
+            bytesAcked: ev.bytesAcked,
+            totalBytes: ev.totalBytes,
+            writes: ev.writes,
+            elapsedMs: ev.elapsedMs,
+            panelWidth: ev.panelWidth,
+            panelHeight: ev.panelHeight,
+            colorSchemeWire: ev.colorSchemeWire,
+          )
+        : ev;
+    _progressByDevice[attempt.requestedKey] = clampedEvent;
+    _latestProgress = clampedEvent;
     final shouldSyncConfig =
-        ev.stage != 'uploading' ||
+        clampedEvent.stage != 'uploading' ||
         _cachedConfigFor(attempt.requestedKey) == null;
-    if (shouldSyncConfig && ev.panelWidth > 0 && ev.panelHeight > 0) {
+    if (shouldSyncConfig &&
+        clampedEvent.panelWidth > 0 &&
+        clampedEvent.panelHeight > 0) {
       final rustCached = frb.bleGetCachedTagConfig(
         deviceKey: attempt.requestedKey,
       );
@@ -86,7 +111,7 @@ extension _TransportRunnerLinkIo on TransportRunner {
       binding,
       jobId: req.jobId,
       stage: 'connecting',
-      fraction: 0.08,
+      fraction: 0.05,
       panelWidth: req.width,
       panelHeight: req.height,
       colorSchemeWire: req.colorSchemeWire,
@@ -150,15 +175,18 @@ extension _TransportRunnerLinkIo on TransportRunner {
     final elapsedMs = BigInt.from(
       DateTime.now().difference(startedAt).inMilliseconds,
     );
-    final terminalStage = switch (resolvedReport.outcome) {
-      'completed' => 'completed',
-      'cancelled' => 'cancelled',
-      'uncertain' => 'uncertain',
-      _ => 'error',
-    };
+    final terminalStage =
+        (attempt.cancelled && resolvedReport.outcome != 'completed')
+        ? 'cancelled'
+        : switch (resolvedReport.outcome) {
+            'completed' => 'completed',
+            'cancelled' => 'cancelled',
+            'uncertain' => 'uncertain',
+            _ => 'error',
+          };
     final prevFraction =
+        _progressByDevice[attempt.requestedKey]?.fraction ??
         _progressByDevice[binding.canonicalTargetId]?.fraction ??
-        _progressByDevice[binding.requestedKey]?.fraction ??
         0.0;
     if (!(suppressPreTransferErrorProgress &&
         !transferStarted &&
@@ -198,8 +226,11 @@ extension _TransportRunnerLinkIo on TransportRunner {
     TransportAttempt attempt,
     BigInt jobId,
     TransportTargetBinding binding,
-    Future<T> Function(frb.BleLink link) run,
-  ) {
+    Future<T> Function(frb.BleLink link) run, {
+    int panelWidth = 0,
+    int panelHeight = 0,
+    int colorSchemeWire = 0xFF,
+  }) {
     final expectedGen = attempt.connectionGeneration;
     attempt.state = TransportAttemptState.connecting;
     final bleLink = BleAttemptLink(
@@ -227,6 +258,25 @@ extension _TransportRunnerLinkIo on TransportRunner {
         attempt.state = TransportAttemptState.transferring;
       },
       onProgress: (ev) => _recordProgress(attempt, binding, ev),
+      onLinkStage: attempt.isProbe
+          ? null
+          : (stage, fraction) {
+              if (_closing ||
+                  attempt.cancelled ||
+                  attempt.isRetiringOrRetired) {
+                return;
+              }
+              _emitSyntheticProgress(
+                attempt,
+                binding,
+                jobId: jobId,
+                stage: stage,
+                fraction: fraction,
+                panelWidth: panelWidth,
+                panelHeight: panelHeight,
+                colorSchemeWire: colorSchemeWire,
+              );
+            },
     );
     attempt.bleLink = bleLink;
     return bleLink.execute(run);

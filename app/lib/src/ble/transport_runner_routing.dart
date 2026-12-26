@@ -250,6 +250,22 @@ extension _TransportRunnerRouting on TransportRunner {
     };
   }
 
+  bool _canSendDirectRgbaImpl(
+    String keyOrTargetId, {
+    required int width,
+    required int height,
+  }) {
+    if (width <= 0 || height <= 0) return false;
+    final binding = resolveBinding(keyOrTargetId);
+    if (binding.isBlockedByIdentity) return false;
+    final choice = _selectRoute(binding, TransportRoutePreference.auto);
+    if (choice.routeKind != 'ble') return false;
+    final cached = _cachedConfigFor(keyOrTargetId);
+    return cached != null &&
+        cached.panelWidth == width &&
+        cached.panelHeight == height;
+  }
+
   bool _canAutoFallbackFromLan(
     TransportAttempt attempt,
     TransportTargetBinding binding,
