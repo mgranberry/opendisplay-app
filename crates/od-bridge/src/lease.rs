@@ -326,6 +326,7 @@ pub fn transport_is_target_leased(canonical_target_id: String) -> bool {
 
 /// RAII lease guard used by direct Rust route entrypoints when no outer caller
 /// lease is already held for `(canonical_target_id, job_id)`.
+#[must_use = "dropping ScopedTargetLease releases the target lease immediately"]
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) struct ScopedTargetLease<'a> {
     registry: &'a TargetLeaseRegistry,
