@@ -404,219 +404,196 @@ impl OtaReceiver {
         reply_buf: &mut [u8],
     ) -> OtaAction {
         let op_lo = frame.get(1).copied().unwrap_or(0);
-        let Ok(cmd) = decode_command(frame) else {
-            return Self::err_reply(op_lo, OtaErrorCode::BadState, reply_buf);
+        let cmd = match decode_command(frame) {
+            Ok(c) => c,
+            Err(_) => {
+                return Self::err_reply(op_lo, OtaErrorCode::BadState, reply_buf);
+            }
         };
 
         match cmd {
             OtaCommand::Start(req) => {
-                self.handle_start(req, sink, inflater, allow_write, reply_buf)
-                    .await
+                if self.active {
+                    self.active = false;
+                    inflater.reset();
+                    sink.abort().await;
+                }
+                if !allow_write {
+                    return Self::err_reply(
+                        CMD_OTA_START as u8,
+                        OtaErrorCode::LowBattery,
+                        reply_buf,
+                    );
+                }
+                let Some(sink_target) = sink.target() else {
+                    return Self::err_reply(
+                        CMD_OTA_START as u8,
+                        OtaErrorCode::Unsupported,
+                        reply_buf,
+                    );
+                };
+                if sink.slot_size() == 0 {
+                    return Self::err_reply(
+                        CMD_OTA_START as u8,
+                        OtaErrorCode::Unsupported,
+                        reply_buf,
+                    );
+                }
+                if req.target != sink_target {
+                    return Self::err_reply(
+                        CMD_OTA_START as u8,
+                        OtaErrorCode::TargetMismatch,
+                        reply_buf,
+                    );
+                }
+                if req.total_len == 0 || req.total_len > sink.slot_size() {
+                    return Self::err_reply(
+                        CMD_OTA_START as u8,
+                        OtaErrorCode::ImageTooLarge,
+                        reply_buf,
+                    );
+                }
+                if let Err(code) = sink.begin(req.total_len).await {
+                    return Self::err_reply(CMD_OTA_START as u8, code, reply_buf);
+                }
+                let compressed = (req.flags & OTA_FLAG_ZLIB) != 0;
+                if compressed && inflater.begin(req.total_len).is_err() {
+                    sink.abort().await;
+                    return Self::err_reply(
+                        CMD_OTA_START as u8,
+                        OtaErrorCode::DecompressError,
+                        reply_buf,
+                    );
+                }
+
+                self.active = true;
+                self.compressed = compressed;
+                self.total_len = req.total_len;
+                self.written_len = 0;
+                self.expected_sha256 = req.sha256;
+                sink.ota_hasher().reset();
+                self.next_seq = 0;
+                self.unacked = 0;
+
+                let ready = OtaReadyReply {
+                    version: OTA_WIRE_VERSION,
+                    max_window: OTA_DEFAULT_WINDOW,
+                    max_ack_every: self.ack_every,
+                    max_frame: self.max_frame,
+                    slot_size: sink.slot_size(),
+                    flags: OTA_FLAG_ZLIB,
+                };
+                match encode_ready_reply(&ready, reply_buf) {
+                    Ok(n) => OtaAction::Reply(n),
+                    Err(_) => OtaAction::None,
+                }
             }
+
             OtaCommand::Data { seq, payload } => {
-                self.handle_data(seq, payload, sink, inflater, stage, reply_buf)
-                    .await
+                if !self.active {
+                    return Self::err_reply(CMD_OTA_DATA as u8, OtaErrorCode::BadState, reply_buf);
+                }
+                if seq != self.next_seq {
+                    // Out-of-order or duplicate frame: emit an immediate SACK for the
+                    // last contiguous frame so the host retransmits from `next_seq`.
+                    let ack = OtaDataAck {
+                        highest_seq: self.next_seq.wrapping_sub(1),
+                        ack_mask: 0,
+                    };
+                    self.unacked = 0;
+                    return match encode_data_ack(&ack, reply_buf) {
+                        Ok(n) => OtaAction::Reply(n),
+                        Err(_) => OtaAction::None,
+                    };
+                }
+
+                let write_res = if self.compressed {
+                    self.push_compressed(payload, sink, inflater, stage).await
+                } else {
+                    self.write_decompressed(payload, sink, stage).await
+                };
+                if let Err(code) = write_res {
+                    self.active = false;
+                    inflater.reset();
+                    sink.abort().await;
+                    return Self::err_reply(CMD_OTA_DATA as u8, code, reply_buf);
+                }
+
+                self.next_seq = self.next_seq.wrapping_add(1);
+                self.unacked = self.unacked.saturating_add(1);
+                if self.unacked >= self.ack_every {
+                    self.unacked = 0;
+                    let ack = OtaDataAck {
+                        highest_seq: seq,
+                        ack_mask: 0,
+                    };
+                    match encode_data_ack(&ack, reply_buf) {
+                        Ok(n) => OtaAction::Reply(n),
+                        Err(_) => OtaAction::None,
+                    }
+                } else {
+                    OtaAction::None
+                }
             }
-            OtaCommand::Finish => self.handle_finish(sink, inflater, stage, reply_buf).await,
-            OtaCommand::Abort => self.handle_abort(sink, inflater, reply_buf).await,
-        }
-    }
 
-    async fn abort_and_err<S: OtaSink, I: DirectInflater>(
-        &mut self,
-        op_lo: u8,
-        code: OtaErrorCode,
-        sink: &mut S,
-        inflater: &mut I,
-        reply_buf: &mut [u8],
-    ) -> OtaAction {
-        self.active = false;
-        inflater.reset();
-        sink.abort().await;
-        Self::err_reply(op_lo, code, reply_buf)
-    }
-
-    async fn handle_start<S: OtaSink, I: DirectInflater>(
-        &mut self,
-        req: od_ota::wire::OtaStartRequest,
-        sink: &mut S,
-        inflater: &mut I,
-        allow_write: bool,
-        reply_buf: &mut [u8],
-    ) -> OtaAction {
-        if self.active {
-            self.active = false;
-            inflater.reset();
-            sink.abort().await;
-        }
-        if !allow_write {
-            return Self::err_reply(CMD_OTA_START as u8, OtaErrorCode::LowBattery, reply_buf);
-        }
-        let Some(sink_target) = sink.target() else {
-            return Self::err_reply(CMD_OTA_START as u8, OtaErrorCode::Unsupported, reply_buf);
-        };
-        if sink.slot_size() == 0 {
-            return Self::err_reply(CMD_OTA_START as u8, OtaErrorCode::Unsupported, reply_buf);
-        }
-        if req.target != sink_target {
-            return Self::err_reply(CMD_OTA_START as u8, OtaErrorCode::TargetMismatch, reply_buf);
-        }
-        if req.total_len == 0 || req.total_len > sink.slot_size() {
-            return Self::err_reply(CMD_OTA_START as u8, OtaErrorCode::ImageTooLarge, reply_buf);
-        }
-        if let Err(code) = sink.begin(req.total_len).await {
-            return Self::err_reply(CMD_OTA_START as u8, code, reply_buf);
-        }
-        let compressed = (req.flags & OTA_FLAG_ZLIB) != 0;
-        if compressed && inflater.begin(req.total_len).is_err() {
-            sink.abort().await;
-            return Self::err_reply(
-                CMD_OTA_START as u8,
-                OtaErrorCode::DecompressError,
-                reply_buf,
-            );
-        }
-
-        self.active = true;
-        self.compressed = compressed;
-        self.total_len = req.total_len;
-        self.written_len = 0;
-        self.expected_sha256 = req.sha256;
-        sink.ota_hasher().reset();
-        self.next_seq = 0;
-        self.unacked = 0;
-
-        let ready = OtaReadyReply {
-            version: OTA_WIRE_VERSION,
-            max_window: OTA_DEFAULT_WINDOW,
-            max_ack_every: self.ack_every,
-            max_frame: self.max_frame,
-            slot_size: sink.slot_size(),
-            flags: OTA_FLAG_ZLIB,
-        };
-        match encode_ready_reply(&ready, reply_buf) {
-            Ok(n) => OtaAction::Reply(n),
-            Err(_) => OtaAction::None,
-        }
-    }
-
-    async fn handle_data<S: OtaSink, I: DirectInflater>(
-        &mut self,
-        seq: u8,
-        payload: &[u8],
-        sink: &mut S,
-        inflater: &mut I,
-        stage: &mut [u8],
-        reply_buf: &mut [u8],
-    ) -> OtaAction {
-        if !self.active {
-            return Self::err_reply(CMD_OTA_DATA as u8, OtaErrorCode::BadState, reply_buf);
-        }
-        if seq != self.next_seq {
-            // Out-of-order or duplicate frame: emit an immediate SACK for the
-            // last contiguous frame so the host retransmits from `next_seq`.
-            let ack = OtaDataAck {
-                highest_seq: self.next_seq.wrapping_sub(1),
-                ack_mask: 0,
-            };
-            self.unacked = 0;
-            return match encode_data_ack(&ack, reply_buf) {
-                Ok(n) => OtaAction::Reply(n),
-                Err(_) => OtaAction::None,
-            };
-        }
-
-        let write_res = if self.compressed {
-            self.push_compressed(payload, sink, inflater, stage).await
-        } else {
-            self.write_decompressed(payload, sink, stage).await
-        };
-        if let Err(code) = write_res {
-            return self
-                .abort_and_err(CMD_OTA_DATA as u8, code, sink, inflater, reply_buf)
-                .await;
-        }
-
-        self.next_seq = self.next_seq.wrapping_add(1);
-        self.unacked = self.unacked.saturating_add(1);
-        if self.unacked < self.ack_every {
-            return OtaAction::None;
-        }
-        self.unacked = 0;
-        let ack = OtaDataAck {
-            highest_seq: seq,
-            ack_mask: 0,
-        };
-        match encode_data_ack(&ack, reply_buf) {
-            Ok(n) => OtaAction::Reply(n),
-            Err(_) => OtaAction::None,
-        }
-    }
-
-    async fn handle_finish<S: OtaSink, I: DirectInflater>(
-        &mut self,
-        sink: &mut S,
-        inflater: &mut I,
-        stage: &mut [u8],
-        reply_buf: &mut [u8],
-    ) -> OtaAction {
-        if !self.active {
-            return Self::err_reply(CMD_OTA_FINISH as u8, OtaErrorCode::BadState, reply_buf);
-        }
-        if self.compressed {
-            if let Err(code) = self.flush_compressed(sink, inflater, stage).await {
-                return self
-                    .abort_and_err(CMD_OTA_FINISH as u8, code, sink, inflater, reply_buf)
-                    .await;
+            OtaCommand::Finish => {
+                if !self.active {
+                    return Self::err_reply(
+                        CMD_OTA_FINISH as u8,
+                        OtaErrorCode::BadState,
+                        reply_buf,
+                    );
+                }
+                if self.compressed {
+                    if let Err(code) = self.flush_compressed(sink, inflater, stage).await {
+                        self.active = false;
+                        inflater.reset();
+                        sink.abort().await;
+                        return Self::err_reply(CMD_OTA_FINISH as u8, code, reply_buf);
+                    }
+                }
+                if self.written_len != self.total_len {
+                    self.active = false;
+                    inflater.reset();
+                    sink.abort().await;
+                    return Self::err_reply(
+                        CMD_OTA_FINISH as u8,
+                        OtaErrorCode::LengthMismatch,
+                        reply_buf,
+                    );
+                }
+                let digest = sink.ota_hasher().finalize();
+                if digest != self.expected_sha256 {
+                    self.active = false;
+                    inflater.reset();
+                    sink.abort().await;
+                    return Self::err_reply(
+                        CMD_OTA_FINISH as u8,
+                        OtaErrorCode::HashMismatch,
+                        reply_buf,
+                    );
+                }
+                self.active = false;
+                inflater.reset();
+                if let Err(code) = sink.finish(stage).await {
+                    sink.abort().await;
+                    return Self::err_reply(CMD_OTA_FINISH as u8, code, reply_buf);
+                }
+                match encode_finish_ok(reply_buf) {
+                    Ok(n) => OtaAction::RebootAfterReply(n),
+                    Err(_) => OtaAction::None,
+                }
             }
-        }
-        if self.written_len != self.total_len {
-            return self
-                .abort_and_err(
-                    CMD_OTA_FINISH as u8,
-                    OtaErrorCode::LengthMismatch,
-                    sink,
-                    inflater,
-                    reply_buf,
-                )
-                .await;
-        }
-        let digest = sink.ota_hasher().finalize();
-        if digest != self.expected_sha256 {
-            return self
-                .abort_and_err(
-                    CMD_OTA_FINISH as u8,
-                    OtaErrorCode::HashMismatch,
-                    sink,
-                    inflater,
-                    reply_buf,
-                )
-                .await;
-        }
-        self.active = false;
-        inflater.reset();
-        if let Err(code) = sink.finish(stage).await {
-            sink.abort().await;
-            return Self::err_reply(CMD_OTA_FINISH as u8, code, reply_buf);
-        }
-        match encode_finish_ok(reply_buf) {
-            Ok(n) => OtaAction::RebootAfterReply(n),
-            Err(_) => OtaAction::None,
-        }
-    }
 
-    async fn handle_abort<S: OtaSink, I: DirectInflater>(
-        &mut self,
-        sink: &mut S,
-        inflater: &mut I,
-        reply_buf: &mut [u8],
-    ) -> OtaAction {
-        self.active = false;
-        inflater.reset();
-        sink.abort().await;
-        match encode_abort_ok(reply_buf) {
-            Ok(n) => OtaAction::Reply(n),
-            Err(_) => OtaAction::None,
+            OtaCommand::Abort => {
+                self.active = false;
+                inflater.reset();
+                sink.abort().await;
+                match encode_abort_ok(reply_buf) {
+                    Ok(n) => OtaAction::Reply(n),
+                    Err(_) => OtaAction::None,
+                }
+            }
         }
     }
 
