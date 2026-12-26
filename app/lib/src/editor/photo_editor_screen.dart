@@ -50,7 +50,7 @@ class PhotoEditorScreen extends StatefulWidget {
 
 class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
   PhotoEditorController? _ownedController;
-  BigInt? _dismissedReportJobId;
+  (String, BigInt)? _dismissedReport;
 
   PhotoEditorController get _controller =>
       widget.controller ?? _ownedController!;
@@ -217,7 +217,8 @@ class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
         final progress = widget.ble.progressForDevice(deviceKey);
         final rawReport = widget.ble.reportForDevice(deviceKey);
         final report =
-            (rawReport != null && rawReport.jobId == _dismissedReportJobId)
+            (rawReport != null &&
+                _dismissedReport == (deviceKey, rawReport.jobId))
             ? null
             : rawReport;
         final snapshot = TransferStatusSnapshot.fromBle(
@@ -239,7 +240,9 @@ class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
                     if (report.outcome == 'uncertain') {
                       widget.ble.acknowledgeUncertainUpload(deviceKey);
                     }
-                    setState(() => _dismissedReportJobId = report.jobId);
+                    setState(
+                      () => _dismissedReport = (deviceKey, report.jobId),
+                    );
                   }
                 : null,
           ),

@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import '../rust/ble.dart' as frb_ble;
 
 /// Visual tone for a transfer status presentation.
@@ -86,9 +88,10 @@ class TransferStatusSnapshot {
     required bool isUploading,
     required frb_ble.TransferSessionReport? report,
     String? displayName,
+    TransferStatusSnapshot? previous,
   }) {
     if (isUploading) {
-      return _fromActiveProgress(progress);
+      return _fromActiveProgress(progress, previous: previous);
     }
     if (report != null) {
       return _fromReport(report, displayName: displayName);
@@ -97,28 +100,42 @@ class TransferStatusSnapshot {
   }
 
   static TransferStatusSnapshot _fromActiveProgress(
-    frb_ble.TransferProgressEvent? prog,
-  ) {
+    frb_ble.TransferProgressEvent? prog, {
+    TransferStatusSnapshot? previous,
+  }) {
     final stage = prog?.stage ?? 'connecting';
-    final defaultFraction = _defaultFractionForStage(stage);
-    final rawAcked = prog?.fraction ?? defaultFraction;
-    final ackedFraction = rawAcked.clamp(0.0, 1.0);
-    final totalBytes = prog?.totalBytes.toInt() ?? 0;
-    final bytesSent = prog?.bytesSent.toInt() ?? 0;
-    final bytesAcked = (prog?.bytesAcked.toInt() ?? 0).clamp(
+    final stageFloor = _defaultFractionForStage(stage);
+    final rawAcked = (prog != null && prog.fraction.isFinite)
+        ? prog.fraction.clamp(0.0, 1.0)
+        : stageFloor;
+    final prevFloor = switch (previous?.phase) {
+      TransferActive(ackedFraction: final p) when p.isFinite => p.clamp(
+        0.0,
+        1.0,
+      ),
+      _ => 0.0,
+    };
+    final ackedFraction = math
+        .max(rawAcked, math.max(stageFloor, prevFloor))
+        .clamp(0.0, 1.0);
+    final totalBytes = math.max(0, prog?.totalBytes.toInt() ?? 0);
+    final bytesSent = math.max(0, prog?.bytesSent.toInt() ?? 0);
+    final ackCap = totalBytes > 0 ? totalBytes : bytesSent;
+    final bytesAcked = math.max(0, prog?.bytesAcked.toInt() ?? 0).clamp(
       0,
-      totalBytes > 0 ? totalBytes : bytesSent,
+      ackCap,
     );
 
     final double sentFraction;
     if (stage == 'uploading' && totalBytes > 0) {
       final rawSent = 0.25 + (bytesSent / totalBytes).clamp(0.0, 1.0) * 0.67;
-      sentFraction = rawSent.clamp(ackedFraction, 0.92);
+      final upper = math.max(ackedFraction, 0.92).clamp(0.0, 1.0);
+      sentFraction = rawSent.clamp(ackedFraction, upper);
     } else {
       sentFraction = ackedFraction;
     }
 
-    final label = _labelForStage(stage);
+    final label = labelForStage(stage);
     // Show byte counts ONLY during active uploading; keep refreshing/setup
     // stages clean so "48.0 / 48.0 KB acked" never gets stuck at 92%.
     final String detail;
@@ -197,7 +214,7 @@ class TransferStatusSnapshot {
     };
   }
 
-  static String _labelForStage(String stage) {
+  static String labelForStage(String stage) {
     return switch (stage) {
       'connecting' => 'Connecting…',
       'negotiating' => 'Negotiating…',

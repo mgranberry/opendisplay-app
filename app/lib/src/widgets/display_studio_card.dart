@@ -218,6 +218,8 @@ class _DisplayStudioCardState extends State<DisplayStudioCard> {
   String _humanPhase(String? stage) {
     return switch (stage) {
       'connecting' => 'Connecting to display…',
+      'negotiating' => 'Negotiating…',
+      'reading_config' => 'Reading display config…',
       'probing' => 'Preparing display…',
       'dithering' => 'Optimizing for e-paper…',
       'uploading' => 'Transferring image…',
