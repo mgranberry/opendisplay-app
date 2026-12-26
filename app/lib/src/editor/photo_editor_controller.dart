@@ -28,6 +28,40 @@ part 'photo_editor_render.dart';
 /// duplicating state, timers, or BLE sessions. Zero Dart image math: all tone
 /// curves, OKLab mapping, cropping, rotation, saliency framing, dithering, and
 /// live mini-dithered algorithm explorer thumbnails execute inside Rust via FRB.
+sealed class _EditorLifecycle {
+  const _EditorLifecycle();
+}
+
+final class _EditorUninitialized extends _EditorLifecycle {
+  const _EditorUninitialized();
+}
+
+final class _EditorReady extends _EditorLifecycle {
+  const _EditorReady();
+}
+
+final class _EditorDisposed extends _EditorLifecycle {
+  const _EditorDisposed({required this.wasInitialized});
+  final bool wasInitialized;
+}
+
+sealed class _ThumbsPhase {
+  const _ThumbsPhase();
+}
+
+final class _ThumbsIdle extends _ThumbsPhase {
+  const _ThumbsIdle();
+}
+
+final class _ThumbsPending extends _ThumbsPhase {
+  const _ThumbsPending();
+}
+
+final class _ThumbsInFlight extends _ThumbsPhase {
+  const _ThumbsInFlight({required this.hasPending});
+  final bool hasPending;
+}
+
 class PhotoEditorController extends ChangeNotifier {
   PhotoEditorController({
     required BleBridgeController ble,
@@ -164,8 +198,13 @@ class PhotoEditorController extends ChangeNotifier {
   int _previewTextureHeight = 0;
   bool _hasTextureFrame = false;
 
-  bool _disposed = false;
-  bool _initialized = false;
+  _EditorLifecycle _lifecycle = const _EditorUninitialized();
+  bool get _disposed => _lifecycle is _EditorDisposed;
+  bool get _initialized => switch (_lifecycle) {
+    _EditorUninitialized() => false,
+    _EditorReady() => true,
+    _EditorDisposed(:final wasInitialized) => wasInitialized,
+  };
   PhotoEditorMobileStep _mobileStep;
   List<frb.StudioTonePresetInfo> _presets = const [];
   List<EditorPanelTarget> _panels = kOfflineReferencePanels;
@@ -215,8 +254,20 @@ class PhotoEditorController extends ChangeNotifier {
   BigInt _generation = BigInt.zero;
   BigInt _sourceDecodeGen = BigInt.zero;
   BigInt _thumbGeneration = BigInt.zero;
-  bool _thumbsInFlight = false;
-  bool _thumbsPending = false;
+  _ThumbsPhase _thumbsPhase = const _ThumbsIdle();
+  bool get _thumbsInFlight => _thumbsPhase is _ThumbsInFlight;
+  bool get _thumbsPending => switch (_thumbsPhase) {
+    _ThumbsIdle() => false,
+    _ThumbsPending() => true,
+    _ThumbsInFlight(:final hasPending) => hasPending,
+  };
+  void _setThumbsPending(bool pending) {
+    _thumbsPhase = switch (_thumbsPhase) {
+      _ThumbsInFlight() => _ThumbsInFlight(hasPending: pending),
+      _ThumbsIdle() || _ThumbsPending() =>
+        pending ? const _ThumbsPending() : const _ThumbsIdle(),
+    };
+  }
   Completer<void>? _thumbDrainCompleter;
   bool _isRendering = false;
   String? _renderError;
@@ -383,7 +434,7 @@ class PhotoEditorController extends ChangeNotifier {
     if (_disposed || _desktopLayoutActive == active) return;
     _desktopLayoutActive = active;
     if (!active) {
-      _thumbsPending = false;
+      _setThumbsPending(false);
       final drain = _thumbDrainCompleter;
       _thumbDrainCompleter = null;
       if (drain != null && !drain.isCompleted) {
@@ -396,7 +447,7 @@ class PhotoEditorController extends ChangeNotifier {
         !_thumbsInFlight &&
         _latestThumbRgba.isEmpty) {
       _thumbGeneration = _thumbGeneration + BigInt.one;
-      _thumbsPending = true;
+      _setThumbsPending(true);
       _thumbDrainCompleter ??= Completer<void>();
       unawaited(_pumpThumbnailRenders());
     }
@@ -457,7 +508,7 @@ class PhotoEditorController extends ChangeNotifier {
       if (_disposed) return;
       _renderError = 'Failed to load Rust presets: $err';
     }
-    _initialized = true;
+    _lifecycle = const _EditorReady();
     _syncPanels(triggerRender: false);
 
     final existing = _intake.selectedBytes;
@@ -822,7 +873,7 @@ class PhotoEditorController extends ChangeNotifier {
         _enableAlgorithmThumbnails &&
         _desktopLayoutActive) {
       _thumbGeneration = _thumbGeneration + BigInt.one;
-      _thumbsPending = true;
+      _setThumbsPending(true);
       _thumbDrainCompleter ??= Completer<void>();
     }
     _isRendering = true;
@@ -934,9 +985,9 @@ class PhotoEditorController extends ChangeNotifier {
 
   @override
   void dispose() {
-    _disposed = true;
+    _lifecycle = _EditorDisposed(wasInitialized: _initialized);
     _pendingRender = false;
-    _thumbsPending = false;
+    _setThumbsPending(false);
     _cancelRenderTimers();
     _disposePreviewSurface();
     final drain = _renderDrainCompleter;

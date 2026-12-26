@@ -40,11 +40,11 @@ extension _PhotoEditorRenderAndSend on PhotoEditorController {
 
   Future<void> _pumpThumbnailRenders() async {
     if (_disposed || _thumbsInFlight || !_thumbsPending) return;
-    _thumbsInFlight = true;
+    _thumbsPhase = const _ThumbsInFlight(hasPending: true);
     try {
       while (!_disposed && _thumbsPending) {
         final batchGen = _thumbGeneration;
-        _thumbsPending = false;
+        _setThumbsPending(false);
         final bytes = _encodedBytes;
         if (bytes == null || bytes.isEmpty) break;
         final effectiveScheme = effectiveColorSchemeWire;
@@ -107,7 +107,9 @@ extension _PhotoEditorRenderAndSend on PhotoEditorController {
         }
       }
     } finally {
-      _thumbsInFlight = false;
+      _thumbsPhase = _thumbsPending
+          ? const _ThumbsPending()
+          : const _ThumbsIdle();
       if (!_thumbsPending) {
         final drain = _thumbDrainCompleter;
         _thumbDrainCompleter = null;
