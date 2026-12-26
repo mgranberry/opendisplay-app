@@ -21,6 +21,23 @@ enum TransportAttemptState {
   retired,
 }
 
+/// Sealed target-lease lifecycle for a single [TransportAttempt] (`OD-196`).
+sealed class TransportLeaseState {
+  const TransportLeaseState();
+}
+
+final class TransportLeaseNotAcquired extends TransportLeaseState {
+  const TransportLeaseNotAcquired();
+}
+
+final class TransportLeaseHeld extends TransportLeaseState {
+  const TransportLeaseHeld();
+}
+
+final class TransportLeaseReleased extends TransportLeaseState {
+  const TransportLeaseReleased();
+}
+
 /// Engine-independent platform owner registration channel (`OD-149`).
 ///
 /// Registers this controller's Rust `ownerId` with Android's
@@ -161,9 +178,20 @@ class TransportAttempt {
 
   BigInt? jobId;
   BigInt connectionGeneration = BigInt.zero;
-  bool leaseAcquired = false;
-  bool leaseReleased = false;
+  TransportLeaseState leaseState = const TransportLeaseNotAcquired();
   bool jobIdReleased = false;
+
+  /// Compatibility getters over [leaseState].
+  bool get leaseAcquired => leaseState is! TransportLeaseNotAcquired;
+  bool get leaseReleased => leaseState is TransportLeaseReleased;
+
+  void markLeaseAcquired() {
+    leaseState = const TransportLeaseHeld();
+  }
+
+  void markLeaseReleased() {
+    leaseState = const TransportLeaseReleased();
+  }
 
   BleAttemptLink? bleLink;
 
@@ -188,4 +216,21 @@ class _BusyTransportException implements Exception {
   String toString() => recovering ? 'target_recovering' : 'device busy';
 }
 
-/// Owns active transport execution, per-attempt cancellation, generation fencing,
+sealed class _ProbeSlot {
+  const _ProbeSlot();
+}
+
+final class _ProbeIdle extends _ProbeSlot {
+  const _ProbeIdle();
+}
+
+final class _ProbeActive extends _ProbeSlot {
+  const _ProbeActive({
+    required this.deviceKey,
+    required this.attempt,
+    required this.future,
+  });
+  final String deviceKey;
+  final TransportAttempt attempt;
+  final Future<void> future;
+}
