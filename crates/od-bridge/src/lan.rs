@@ -327,15 +327,22 @@ mod imp {
         }
     }
 
-    async fn run_lan_probe_phase(
+    struct LanSessionCore {
+        coord: Coordinator<MemoryStorage>,
+        dev: DeviceId,
+        auth: VaultAuthenticator,
+        transport: VaultAuthTransport<LanTransport>,
+        clock: SystemAsyncClock,
+    }
+
+    fn init_lan_session_core(
         host: &str,
         port: u16,
         device_key: &str,
         panel_hint: Option<(u16, u16)>,
-        cancel_flag: &AtomicBool,
-    ) -> Result<ConnectedLanSession, String> {
-        let endpoint = format!("{host}:{port}");
-        let mut clock = SystemAsyncClock::new();
+    ) -> Result<LanSessionCore, String> {
+        let clock = SystemAsyncClock::new();
+        let max_payload = effective_lan_max_payload(host);
         let cfg = BLE_TIMEOUT_BUDGET.coordinator_config();
         let mut coord = Coordinator::new(cfg, MemoryStorage::default());
         let dev = coord
@@ -347,7 +354,7 @@ mod imp {
                         port,
                     },
                     route_caps: RouteCapabilities {
-                        max_payload: effective_lan_max_payload(host),
+                        max_payload,
                         supports_encryption: false,
                         ..RouteCapabilities::default()
                     },
@@ -359,101 +366,137 @@ mod imp {
                 },
             )
             .map_err(|e| format!("LAN discovery failed: {e:?}"))?;
+        let auth = crate::cache::build_bridge_authenticator(dev, device_key);
+        let endpoint = format!("{host}:{port}");
+        let raw_transport = LanTransport::new(&endpoint, clock.clone());
+        let transport = VaultAuthTransport::new(raw_transport, auth.auth_handle(), max_payload);
+        Ok(LanSessionCore {
+            coord,
+            dev,
+            auth,
+            transport,
+            clock,
+        })
+    }
 
-        let mut auth = crate::cache::build_bridge_authenticator(dev, device_key);
+    fn check_lan_probe_completions(
+        coord: &mut Coordinator<MemoryStorage>,
+        now_ms: u64,
+        caller: &CallerId,
+        ident_job: od_host::coordinator::types::JobId,
+        cfg_job: od_host::coordinator::types::JobId,
+        ident_done: &mut Option<TerminalOutcome>,
+        cfg_done: &mut Option<TerminalOutcome>,
+    ) -> Result<bool, String> {
+        if ident_done.is_none() {
+            if let ResultLookup::Completed(out) = coord.lookup_result(now_ms, caller, ident_job) {
+                let connect_failed = matches!(
+                    out,
+                    TerminalOutcome::TimedOut {
+                        phase: TimeoutPhase::Connect,
+                        ..
+                    } | TerminalOutcome::Failed {
+                        reason: FailureReason::Transport(_),
+                        ..
+                    }
+                );
+                if connect_failed {
+                    let _ = coord.cancel_job(now_ms, caller, cfg_job);
+                    return Err(format!("LAN connect failed: {out:?}"));
+                }
+                *ident_done = Some(out);
+            }
+        }
+        if cfg_done.is_none() {
+            if let ResultLookup::Completed(out) = coord.lookup_result(now_ms, caller, cfg_job) {
+                *cfg_done = Some(out);
+            }
+        }
+        Ok(ident_done.is_some() && cfg_done.is_some())
+    }
+
+    async fn run_lan_probe_phase(
+        host: &str,
+        port: u16,
+        device_key: &str,
+        panel_hint: Option<(u16, u16)>,
+        cancel_flag: &AtomicBool,
+    ) -> Result<ConnectedLanSession, String> {
+        let mut core = init_lan_session_core(host, port, device_key, panel_hint)?;
         let permissions = CallerPermissions {
-            require_auth: auth.device_requires_auth(dev),
+            require_auth: core.auth.device_requires_auth(core.dev),
             ..CallerPermissions::default()
         };
         let caller = CallerId::new("od-bridge-lan");
-        let ident_job = coord
+        let now_ms = core.clock.now_ms();
+        let ident_job = core
+            .coord
             .submit_job(
-                clock.now_ms(),
+                now_ms,
                 caller.clone(),
                 permissions,
-                dev,
+                core.dev,
                 RouteSelection::Automatic,
                 JobSpec::ReadIdent,
             )
             .map_err(|e| format!("ReadIdent submit failed: {e:?}"))?;
-        let cfg_job = coord
+        let cfg_job = core
+            .coord
             .submit_job(
-                clock.now_ms(),
+                now_ms,
                 caller.clone(),
                 permissions,
-                dev,
+                core.dev,
                 RouteSelection::Automatic,
                 JobSpec::ReadConfig,
             )
             .map_err(|e| format!("ReadConfig submit failed: {e:?}"))?;
 
-        let raw_transport = LanTransport::new(&endpoint, clock.clone());
-        let max_payload = effective_lan_max_payload(host);
-        let mut transport = VaultAuthTransport::new(raw_transport, auth.auth_handle(), max_payload);
         let mut ident_done: Option<TerminalOutcome> = None;
         let mut cfg_done: Option<TerminalOutcome> = None;
-
         let mut pending_event: Option<od_host::coordinator::CoordinatorEvent> = None;
         loop {
             if cancel_flag.load(Ordering::SeqCst) {
-                transport.inner().cancel_pending_connect();
+                core.transport.inner().cancel_pending_connect();
                 return Err("cancelled".to_owned());
             }
-            let now_ms = clock.now_ms();
-            let turn = coord.step_turn(now_ms, pending_event.take(), &mut auth);
+            let now_ms = core.clock.now_ms();
+            let turn = core
+                .coord
+                .step_turn(now_ms, pending_event.take(), &mut core.auth);
             let eff = turn.effects.into_vec();
             if !eff.is_empty() {
-                transport.dispatch(eff, now_ms).await;
+                core.transport.dispatch(eff, now_ms).await;
             }
-            if ident_done.is_none() {
-                if let ResultLookup::Completed(out) =
-                    coord.lookup_result(now_ms, &caller, ident_job)
-                {
-                    let connect_failed = matches!(
-                        out,
-                        TerminalOutcome::TimedOut {
-                            phase: TimeoutPhase::Connect,
-                            ..
-                        } | TerminalOutcome::Failed {
-                            reason: FailureReason::Transport(_),
-                            ..
-                        }
-                    );
-                    if connect_failed {
-                        let _ = coord.cancel_job(now_ms, &caller, cfg_job);
-                        return Err(format!("LAN connect failed: {out:?}"));
-                    }
-                    ident_done = Some(out);
-                }
-            }
-            if cfg_done.is_none() {
-                if let ResultLookup::Completed(out) = coord.lookup_result(now_ms, &caller, cfg_job)
-                {
-                    cfg_done = Some(out);
-                }
-            }
-            if ident_done.is_some() && cfg_done.is_some() {
+            if check_lan_probe_completions(
+                &mut core.coord,
+                now_ms,
+                &caller,
+                ident_job,
+                cfg_job,
+                &mut ident_done,
+                &mut cfg_done,
+            )? {
                 break;
             }
             let sleep_fut = match turn.next_wake {
                 od_host::coordinator::WakePlan::Ready => continue,
-                od_host::coordinator::WakePlan::WaitUntil(d) => Some(clock.sleep_until(d)),
+                od_host::coordinator::WakePlan::WaitUntil(d) => Some(core.clock.sleep_until(d)),
                 od_host::coordinator::WakePlan::Parked => None,
             };
-            match select2(transport.next_event(), sleep_fut).await {
-                Select2::First(Some(ev)) => {
-                    pending_event = Some(ev);
-                }
+            match select2(core.transport.next_event(), sleep_fut).await {
+                Select2::First(Some(ev)) => pending_event = Some(ev),
                 Select2::First(None) => return Err("LAN transport closed during probe".to_owned()),
                 Select2::Second(()) => {}
             }
         }
 
-        let snap = coord
+        let snap = core
+            .coord
             .snapshot()
             .devices
             .into_iter()
-            .find(|d| d.device_id == dev)
+            .find(|d| d.device_id == core.dev)
             .ok_or_else(|| "probed LAN device missing from coordinator".to_owned())?;
         let ident_read_ok = matches!(ident_done, Some(TerminalOutcome::Completed(_)));
         let config_read_ok = matches!(cfg_done, Some(TerminalOutcome::Completed(_)));
@@ -463,11 +506,11 @@ mod imp {
             ));
         }
         Ok(ConnectedLanSession {
-            coord,
-            dev,
-            auth,
-            transport,
-            clock,
+            coord: core.coord,
+            dev: core.dev,
+            auth: core.auth,
+            transport: core.transport,
+            clock: core.clock,
             probe_state: LanProbeState::Probed {
                 snap: Box::new(snap),
                 config_read_ok,
@@ -505,89 +548,105 @@ mod imp {
         Ok(probed)
     }
 
-    pub fn lan_run_upload_session(
-        req: LanUploadRequest,
-        cancel_flag: Arc<AtomicBool>,
-    ) -> Result<TransferSessionReport, String> {
-        let _lease = check_or_acquire_route_lease(&req.device_key, req.job_id, "lan")?;
-        let started = Instant::now();
-        let mut progress = JobProgressGuard::new(
-            req.job_id,
-            started,
-            req.width,
-            req.height,
-            req.color_scheme_wire,
-        );
-        progress.emit("connecting", 0.08, 0, 0, 0);
+    type LanSendRequest = SendRequest<crate::prepare::PreparedUploadRequest>;
 
+    struct LanPreparedUpload {
+        session: ConnectedLanSession,
+        send_req: LanSendRequest,
+        snap_opt: Option<DeviceSnapshot>,
+        config_read_ok: bool,
+        panel_w: u16,
+        panel_h: u16,
+    }
+
+    fn open_lan_upload_session(
+        req: &LanUploadRequest,
+        progress: &mut JobProgressGuard,
+        cancel_flag: &AtomicBool,
+    ) -> Result<ConnectedLanSession, String> {
         let panel_hint = (req.width > 0 && req.height > 0).then_some((req.width, req.height));
-        let mut session = if let Some((panel_w, panel_h)) = panel_hint {
-            let clock = SystemAsyncClock::new();
-            let cfg = BLE_TIMEOUT_BUDGET.coordinator_config();
-            let mut coord = Coordinator::new(cfg, MemoryStorage::default());
-            let dev = coord
-                .ingest_discovery_at(
-                    clock.now_ms(),
-                    DiscoveryObservation {
-                        route_kind: RouteKind::Lan {
-                            host: req.host.clone(),
-                            port: req.port,
-                        },
-                        route_caps: RouteCapabilities {
-                            max_payload: effective_lan_max_payload(&req.host),
-                            supports_encryption: false,
-                            ..RouteCapabilities::default()
-                        },
-                        display_name: Some(req.device_key.clone()),
-                        hardware_key: Some(HardwareKey::Serial(req.device_key.clone())),
-                        target_hint: None,
-                        panel_hint: Some((panel_w, panel_h)),
-                        payload: DiscoveryPayload::None,
-                    },
-                )
-                .map_err(|e| format!("LAN discovery failed: {e:?}"))?;
-            let endpoint = format!("{}:{}", req.host, req.port);
-            let auth = crate::cache::build_bridge_authenticator(dev, &req.device_key);
-            let max_payload = effective_lan_max_payload(&req.host);
-            let raw_transport = LanTransport::new(&endpoint, clock.clone());
-            let transport = VaultAuthTransport::new(raw_transport, auth.auth_handle(), max_payload);
-            let route_alias = RouteAlias::new(&req.device_key);
-            let target_id = PhysicalTargetId::canonicalize(&route_alias);
-            let cached_snap = device_cache()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .lookup_snapshot(&target_id);
-            let probe_state = if let Some(snap) = cached_snap {
-                coord.seed_cached_snapshot(dev, &snap);
-                LanProbeState::Probed {
-                    snap: Box::new(snap),
-                    config_read_ok: true,
-                }
-            } else {
-                LanProbeState::FastPath { panel_w, panel_h }
-            };
-            ConnectedLanSession {
-                coord,
-                dev,
-                auth,
-                transport,
-                clock,
-                probe_state,
-            }
-        } else {
+        let Some((panel_w, panel_h)) = panel_hint else {
             progress.emit("probing", 0.15, 0, 0, 0);
-            block_on_cancellable(
+            return block_on_cancellable(
                 run_lan_probe_phase(
                     &req.host,
                     req.port,
                     &req.device_key,
                     panel_hint,
-                    &cancel_flag,
+                    cancel_flag,
                 ),
-                &cancel_flag,
-            )??
+                cancel_flag,
+            )?;
         };
 
+        let mut core = init_lan_session_core(
+            &req.host,
+            req.port,
+            &req.device_key,
+            Some((panel_w, panel_h)),
+        )?;
+        let route_alias = RouteAlias::new(&req.device_key);
+        let target_id = PhysicalTargetId::canonicalize(&route_alias);
+        let cached_snap = device_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .lookup_snapshot(&target_id);
+        let probe_state = if let Some(snap) = cached_snap {
+            core.coord.seed_cached_snapshot(core.dev, &snap);
+            LanProbeState::Probed {
+                snap: Box::new(snap),
+                config_read_ok: true,
+            }
+        } else {
+            LanProbeState::FastPath { panel_w, panel_h }
+        };
+        Ok(ConnectedLanSession {
+            coord: core.coord,
+            dev: core.dev,
+            auth: core.auth,
+            transport: core.transport,
+            clock: core.clock,
+            probe_state,
+        })
+    }
+
+    fn build_lan_prep_input(
+        req: &LanUploadRequest,
+        route_alias: RouteAlias,
+    ) -> UploadPreparationInput {
+        UploadPreparationInput {
+            job_id: req.job_id,
+            route_alias,
+            width_hint: req.width,
+            height_hint: req.height,
+            color_scheme_wire: req.color_scheme_wire,
+            drive_mode: req.drive_mode,
+            source: UploadImageSource::from_parts(None, Vec::new(), req.encoded_image.clone()),
+            settings: UploadImageSettings {
+                rotation_deg: req.rotation_deg,
+                fit_mode: req.fit_mode.clone(),
+                contrast: req.contrast,
+                exposure: req.exposure,
+                saturation: req.saturation,
+                tone_map_knee: req.tone_map_knee,
+                auto_contrast: req.auto_contrast,
+                gamma: req.gamma,
+                shadow_boost: req.shadow_boost,
+                highlight_compress: req.highlight_compress,
+                vibrance: req.vibrance,
+                sharpen: req.sharpen,
+                matte_px: req.matte_px,
+                algorithm: req.algorithm.clone(),
+                refresh_mode: req.refresh_mode.clone(),
+            },
+        }
+    }
+
+    fn validate_and_prepare_lan_upload(
+        req: &LanUploadRequest,
+        mut session: ConnectedLanSession,
+        progress: &mut JobProgressGuard,
+    ) -> Result<LanPreparedUpload, String> {
         let (panel_w, panel_h, snap_opt, config_read_ok) = match &session.probe_state {
             LanProbeState::Probed {
                 snap,
@@ -626,32 +685,7 @@ mod imp {
             crate::fleet::record_telemetry_from_lan_probe(&req.device_key, &req.host, snap);
         }
 
-        let prep_input = UploadPreparationInput {
-            job_id: req.job_id,
-            route_alias,
-            width_hint: req.width,
-            height_hint: req.height,
-            color_scheme_wire: req.color_scheme_wire,
-            drive_mode: req.drive_mode,
-            source: UploadImageSource::from_parts(None, Vec::new(), req.encoded_image.clone()),
-            settings: UploadImageSettings {
-                rotation_deg: req.rotation_deg,
-                fit_mode: req.fit_mode.clone(),
-                contrast: req.contrast,
-                exposure: req.exposure,
-                saturation: req.saturation,
-                tone_map_knee: req.tone_map_knee,
-                auto_contrast: req.auto_contrast,
-                gamma: req.gamma,
-                shadow_boost: req.shadow_boost,
-                highlight_compress: req.highlight_compress,
-                vibrance: req.vibrance,
-                sharpen: req.sharpen,
-                matte_px: req.matte_px,
-                algorithm: req.algorithm.clone(),
-                refresh_mode: req.refresh_mode.clone(),
-            },
-        };
+        let prep_input = build_lan_prep_input(req, route_alias);
         let prepared = prepare_upload_request(
             &prep_input,
             snap_opt.as_ref(),
@@ -672,13 +706,9 @@ mod imp {
             RouteBudget::resolve(RouteKindTag::LanTcp, effective_lan_max_payload(&req.host))?;
         let send_req = SendRequest::bind_route(prepared.target_id().clone(), prepared, live_budget);
         let frame = send_req.prepared().frame();
-        let scheme = frame.scheme;
-        let raw_bytes = send_req.prepared().raw_bytes();
-        let upload_plan = send_req.prepared().upload_plan();
-
         progress.panel_width = frame.width;
         progress.panel_height = frame.height;
-        progress.color_scheme_wire = scheme as u8;
+        progress.color_scheme_wire = frame.scheme as u8;
 
         if !config_read_ok {
             session.coord.set_transfer_capabilities(
@@ -687,157 +717,208 @@ mod imp {
                     supports_pipe: false,
                     supports_compression: false,
                     supports_partial: false,
-                    is_1bpp: scheme == ColorScheme::Mono1Bpp,
+                    is_1bpp: frame.scheme == ColorScheme::Mono1Bpp,
                 },
             );
         }
 
-        let caller = CallerId::new(format!("lan-upload-{}", req.job_id));
-        let connected_observed = session.transport.inner().connected_flag();
-        let transport_cancel = session.transport.inner().clone();
-        let require_auth = session.auth.device_requires_auth(session.dev);
+        Ok(LanPreparedUpload {
+            session,
+            send_req,
+            snap_opt,
+            config_read_ok,
+            panel_w,
+            panel_h,
+        })
+    }
 
-        let (display, mut driver) = Display::new(
-            session.dev,
-            caller,
-            session.coord,
-            session.auth,
-            session.transport,
-            session.clock,
-        );
-        driver.set_require_auth(require_auth);
-        if let BridgeUploadPlan::PartialWithFallback {
-            etag, ref before, ..
-        } = *upload_plan
-        {
-            driver.seed_verified_baseline(etag, before.clone());
+    async fn execute_partial_with_fallback(
+        display: &Display,
+        send_req: &LanSendRequest,
+        before: &od_host::update::IndexedFrame,
+        drive_mode: Option<u8>,
+        fallback_drive_mode: Option<u8>,
+        supports_partial: bool,
+    ) -> Result<od_host::update::UpdateOutcome, UpdateError> {
+        let frame = send_req.prepared().frame();
+        let partial_res = match Diff::between(before, frame) {
+            Ok(diff) => {
+                display
+                    .update_with_options(
+                        UpdateKind::Partial,
+                        diff,
+                        UpdateOptions {
+                            drive_mode,
+                            ..UpdateOptions::default()
+                        },
+                    )
+                    .await
+            }
+            Err(e) => Err(e),
+        };
+        match partial_res {
+            Ok(out) => Ok(out),
+            Err(UpdateError::Cancelled) => Err(UpdateError::Cancelled),
+            Err(_) => {
+                device_cache()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .invalidate_baseline(send_req.target_id());
+                display
+                    .update_with_options(
+                        UpdateKind::Full,
+                        frame,
+                        UpdateOptions {
+                            drive_mode: fallback_drive_mode,
+                            establish_baseline: supports_partial,
+                            ..UpdateOptions::default()
+                        },
+                    )
+                    .await
+            }
         }
+    }
 
-        // Keep progress honestly in `connecting` until TCP `Connected` is observed (`OD-183`).
-        let mut uploading_emitted = connected_observed.load(Ordering::Acquire);
-        if uploading_emitted {
+    async fn execute_lan_upload_plan(
+        display: &Display,
+        send_req: &LanSendRequest,
+    ) -> Result<od_host::update::UpdateOutcome, UpdateError> {
+        let frame = send_req.prepared().frame();
+        match *send_req.prepared().upload_plan() {
+            BridgeUploadPlan::PartialWithFallback {
+                ref before,
+                drive_mode,
+                fallback_drive_mode,
+                supports_partial,
+                ..
+            } => {
+                execute_partial_with_fallback(
+                    display,
+                    send_req,
+                    before,
+                    drive_mode,
+                    fallback_drive_mode,
+                    supports_partial,
+                )
+                .await
+            }
+            BridgeUploadPlan::Single {
+                kind,
+                drive_mode,
+                establish_baseline,
+            } => {
+                let options = UpdateOptions {
+                    drive_mode,
+                    establish_baseline,
+                    ..UpdateOptions::default()
+                };
+                if let Some(encoding) = send_req.prepared().multipass().cloned() {
+                    let multipass = od_host::update::MultipassFrame {
+                        frame: frame.clone(),
+                        encoding,
+                    };
+                    display.update_with_options(kind, multipass, options).await
+                } else {
+                    display.update_with_options(kind, frame, options).await
+                }
+            }
+        }
+    }
+
+    fn drain_lan_upload_progress(
+        display: &Display,
+        connected_observed: &AtomicBool,
+        uploading_emitted: &mut bool,
+        refreshed_emitted: &mut bool,
+        progress: &mut JobProgressGuard,
+        raw_bytes: u64,
+    ) {
+        if !*uploading_emitted && connected_observed.load(Ordering::Acquire) {
+            *uploading_emitted = true;
             progress.emit("uploading", UPLOAD_PROGRESS_START, 0, 0, raw_bytes);
-        } else {
-            progress.emit("connecting", 0.12, 0, 0, raw_bytes);
         }
-        let mut refreshed_emitted = false;
-        let out = match block_on_pair(
-            driver.run(),
-            async {
-                match *upload_plan {
-                    BridgeUploadPlan::PartialWithFallback {
-                        ref before,
-                        drive_mode,
-                        fallback_drive_mode,
-                        supports_partial,
-                        ..
-                    } => {
-                        let partial_res = match Diff::between(before, frame) {
-                            Ok(diff) => {
-                                display
-                                    .update_with_options(
-                                        UpdateKind::Partial,
-                                        diff,
-                                        UpdateOptions {
-                                            drive_mode,
-                                            ..UpdateOptions::default()
-                                        },
-                                    )
-                                    .await
-                            }
-                            Err(e) => Err(e),
-                        };
-                        match partial_res {
-                            Ok(out) => Ok(out),
-                            Err(UpdateError::Cancelled) => Err(UpdateError::Cancelled),
-                            Err(_) => {
-                                device_cache()
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .invalidate_baseline(send_req.target_id());
-                                display
-                                    .update_with_options(
-                                        UpdateKind::Full,
-                                        frame,
-                                        UpdateOptions {
-                                            drive_mode: fallback_drive_mode,
-                                            establish_baseline: supports_partial,
-                                            ..UpdateOptions::default()
-                                        },
-                                    )
-                                    .await
-                            }
-                        }
-                    }
-                    BridgeUploadPlan::Single {
-                        kind,
-                        drive_mode,
-                        establish_baseline,
-                    } => {
-                        if let Some(encoding) = send_req.prepared().multipass().cloned() {
-                            display
-                                .update_with_options(
-                                    kind,
-                                    od_host::update::MultipassFrame {
-                                        frame: frame.clone(),
-                                        encoding,
-                                    },
-                                    UpdateOptions {
-                                        drive_mode,
-                                        establish_baseline,
-                                        ..UpdateOptions::default()
-                                    },
-                                )
-                                .await
-                        } else {
-                            display
-                                .update_with_options(
-                                    kind,
-                                    frame,
-                                    UpdateOptions {
-                                        drive_mode,
-                                        establish_baseline,
-                                        ..UpdateOptions::default()
-                                    },
-                                )
-                                .await
-                        }
-                    }
-                }
-            },
-            &cancel_flag,
-            || {
-                if !uploading_emitted && connected_observed.load(Ordering::Acquire) {
-                    uploading_emitted = true;
-                    progress.emit("uploading", UPLOAD_PROGRESS_START, 0, 0, raw_bytes);
-                }
-                for ev in display.drain_events() {
-                    if let UpdateEventKind::Progress {
-                        units: od_host::update::UpdateProgressUnits::Bytes,
-                        sent,
-                        completed,
-                        total,
-                    } = ev.kind
-                    {
-                        if !connected_observed.load(Ordering::Acquire)
-                            && sent == 0
-                            && completed == 0
-                        {
-                            continue;
-                        }
-                        uploading_emitted = true;
-                        let (stage, frac, s, a, denom) =
-                            upload_progress_phase(sent, completed, total.unwrap_or(raw_bytes));
-                        if stage == "refreshing" && !refreshed_emitted {
-                            refreshed_emitted = true;
-                            progress.emit(stage, frac, s, a, denom);
-                        } else if !refreshed_emitted {
-                            progress.emit(stage, frac, s, a, denom);
-                        }
-                    }
-                }
-            },
-        ) {
+        for ev in display.drain_events() {
+            let UpdateEventKind::Progress {
+                units: od_host::update::UpdateProgressUnits::Bytes,
+                sent,
+                completed,
+                total,
+            } = ev.kind
+            else {
+                continue;
+            };
+            if !connected_observed.load(Ordering::Acquire) && sent == 0 && completed == 0 {
+                continue;
+            }
+            *uploading_emitted = true;
+            let (stage, frac, s, a, denom) =
+                upload_progress_phase(sent, completed, total.unwrap_or(raw_bytes));
+            if stage == "refreshing" && !*refreshed_emitted {
+                *refreshed_emitted = true;
+                progress.emit(stage, frac, s, a, denom);
+            } else if !*refreshed_emitted {
+                progress.emit(stage, frac, s, a, denom);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_lan_transfer_report(
+        req: &LanUploadRequest,
+        send_req: &LanSendRequest,
+        config_read_ok: bool,
+        panel_w: u16,
+        panel_h: u16,
+        snap_opt: Option<&DeviceSnapshot>,
+        started: Instant,
+        outcome: &str,
+        retransmissions: u64,
+        error: Option<String>,
+    ) -> TransferSessionReport {
+        let raw_bytes = send_req.prepared().raw_bytes();
+        let max_payload = send_req.route_budget().max_payload_bytes() as u32;
+        let e2e_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        TransferSessionReport {
+            job_id: req.job_id,
+            connection_id: 0,
+            device_key: req.device_key.clone(),
+            simulated: false,
+            att_mtu: None,
+            max_write_value: max_payload,
+            max_write_nr_value: max_payload,
+            config_read_ok,
+            panel_width: panel_w,
+            panel_height: panel_h,
+            color_scheme_wire: send_req.prepared().frame().scheme as u8,
+            compressed_upload: snap_opt
+                .is_some_and(|s| s.transfer_capabilities.supports_compression),
+            outcome: outcome.to_owned(),
+            writes: 0,
+            retransmissions,
+            raw_bytes,
+            encoded_bytes: raw_bytes,
+            transfer_us: e2e_us,
+            refresh_us: 0,
+            e2e_us,
+            error,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finalize_lan_upload_result(
+        req: &LanUploadRequest,
+        send_req: &LanSendRequest,
+        config_read_ok: bool,
+        panel_w: u16,
+        panel_h: u16,
+        snap_opt: Option<&DeviceSnapshot>,
+        started: Instant,
+        progress: &mut JobProgressGuard,
+        transport_cancel: &LanTransport,
+        run_res: Result<Result<od_host::update::UpdateOutcome, UpdateError>, String>,
+    ) -> Result<TransferSessionReport, String> {
+        let raw_bytes = send_req.prepared().raw_bytes();
+        let out = match run_res {
             Ok(Ok(out)) => out,
             Ok(Err(UpdateError::UncertainOutcome(reason))) => {
                 transport_cancel.cancel_pending_connect();
@@ -848,32 +929,18 @@ mod imp {
                     progress.last_acked,
                     raw_bytes,
                 );
-                let e2e_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-                return Ok(TransferSessionReport {
-                    job_id: req.job_id,
-                    connection_id: 0,
-                    device_key: req.device_key,
-                    simulated: false,
-                    att_mtu: None,
-                    max_write_value: send_req.route_budget().max_payload_bytes() as u32,
-                    max_write_nr_value: send_req.route_budget().max_payload_bytes() as u32,
+                return Ok(build_lan_transfer_report(
+                    req,
+                    send_req,
                     config_read_ok,
-                    panel_width: panel_w,
-                    panel_height: panel_h,
-                    color_scheme_wire: scheme as u8,
-                    compressed_upload: snap_opt
-                        .as_ref()
-                        .is_some_and(|s| s.transfer_capabilities.supports_compression),
-                    outcome: "uncertain".to_owned(),
-                    writes: 0,
-                    retransmissions: 0,
-                    raw_bytes,
-                    encoded_bytes: raw_bytes,
-                    transfer_us: e2e_us,
-                    refresh_us: 0,
-                    e2e_us,
-                    error: Some(reason),
-                });
+                    panel_w,
+                    panel_h,
+                    snap_opt,
+                    started,
+                    "uncertain",
+                    0,
+                    Some(reason),
+                ));
             }
             Ok(Err(e)) => {
                 transport_cancel.cancel_pending_connect();
@@ -919,33 +986,105 @@ mod imp {
         device_cache()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .record_upload_outcome(send_req.target_id(), frame, &out);
-        let e2e_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-        Ok(TransferSessionReport {
-            job_id: req.job_id,
-            connection_id: 0,
-            device_key: req.device_key,
-            simulated: false,
-            att_mtu: None,
-            max_write_value: send_req.route_budget().max_payload_bytes() as u32,
-            max_write_nr_value: send_req.route_budget().max_payload_bytes() as u32,
+            .record_upload_outcome(send_req.target_id(), send_req.prepared().frame(), &out);
+        Ok(build_lan_transfer_report(
+            req,
+            send_req,
             config_read_ok,
-            panel_width: panel_w,
-            panel_height: panel_h,
-            color_scheme_wire: scheme as u8,
-            compressed_upload: snap_opt
-                .as_ref()
-                .is_some_and(|s| s.transfer_capabilities.supports_compression),
-            outcome: "completed".to_owned(),
-            writes: 0,
-            retransmissions: u64::from(out.retransmissions),
-            raw_bytes,
-            encoded_bytes: raw_bytes,
-            transfer_us: e2e_us,
-            refresh_us: 0,
-            e2e_us,
-            error: None,
-        })
+            panel_w,
+            panel_h,
+            snap_opt,
+            started,
+            "completed",
+            u64::from(out.retransmissions),
+            None,
+        ))
+    }
+
+    pub fn lan_run_upload_session(
+        req: LanUploadRequest,
+        cancel_flag: Arc<AtomicBool>,
+    ) -> Result<TransferSessionReport, String> {
+        let _lease = check_or_acquire_route_lease(&req.device_key, req.job_id, "lan")?;
+        let started = Instant::now();
+        let mut progress = JobProgressGuard::new(
+            req.job_id,
+            started,
+            req.width,
+            req.height,
+            req.color_scheme_wire,
+        );
+        progress.emit("connecting", 0.08, 0, 0, 0);
+
+        let session = open_lan_upload_session(&req, &mut progress, &cancel_flag)?;
+        let prepared = validate_and_prepare_lan_upload(&req, session, &mut progress)?;
+        let LanPreparedUpload {
+            session,
+            send_req,
+            snap_opt,
+            config_read_ok,
+            panel_w,
+            panel_h,
+        } = prepared;
+
+        let caller = CallerId::new(format!("lan-upload-{}", req.job_id));
+        let connected_observed = session.transport.inner().connected_flag();
+        let transport_cancel = session.transport.inner().clone();
+        let require_auth = session.auth.device_requires_auth(session.dev);
+        let raw_bytes = send_req.prepared().raw_bytes();
+
+        let (display, mut driver) = Display::new(
+            session.dev,
+            caller,
+            session.coord,
+            session.auth,
+            session.transport,
+            session.clock,
+        );
+        driver.set_require_auth(require_auth);
+        if let BridgeUploadPlan::PartialWithFallback {
+            etag, ref before, ..
+        } = *send_req.prepared().upload_plan()
+        {
+            driver.seed_verified_baseline(etag, before.clone());
+        }
+
+        // Keep progress honestly in `connecting` until TCP `Connected` is observed (`OD-183`).
+        let mut uploading_emitted = connected_observed.load(Ordering::Acquire);
+        if uploading_emitted {
+            progress.emit("uploading", UPLOAD_PROGRESS_START, 0, 0, raw_bytes);
+        } else {
+            progress.emit("connecting", 0.12, 0, 0, raw_bytes);
+        }
+        let mut refreshed_emitted = false;
+        let run_res = block_on_pair(
+            driver.run(),
+            execute_lan_upload_plan(&display, &send_req),
+            &cancel_flag,
+            || {
+                drain_lan_upload_progress(
+                    &display,
+                    &connected_observed,
+                    &mut uploading_emitted,
+                    &mut refreshed_emitted,
+                    &mut progress,
+                    raw_bytes,
+                );
+            },
+        );
+
+        finalize_lan_upload_result(
+            &req,
+            &send_req,
+            config_read_ok,
+            panel_w,
+            panel_h,
+            snap_opt.as_ref(),
+            started,
+            &mut progress,
+            &transport_cancel,
+            run_res,
+        )
     }
 
     struct TcpSec2FrameLink {
