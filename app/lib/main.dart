@@ -30,11 +30,11 @@ import 'src/screens/studio_screen.dart';
 import 'src/screens/tags_screen.dart';
 import 'src/shell/last_sent_preview_store.dart';
 import 'src/shell/preview_image_cache.dart';
+import 'src/shell/split_loupe_route.dart';
 import 'src/shell/studio_playlist_host.dart';
 import 'src/shell/studio_shell.dart';
 import 'src/theme/studio_theme.dart';
 import 'src/widgets/dither_loupe_controller.dart';
-import 'src/widgets/split_curtain_dither_loupe.dart';
 import 'src/widgets/studio_primitives.dart';
 
 /// Top-level headless entrypoint invoked by Android's `MirrorBackgroundService`.
@@ -602,7 +602,7 @@ class _StudioShellPageState extends State<StudioShellPage>
         : _colorModeWire;
     await Navigator.of(context).push(
       MaterialPageRoute<void>(
-        builder: (_) => _SplitLoupeRoute(
+        builder: (_) => SplitLoupeRoute(
           encodedBytes: bytes,
           panelWidth: width,
           panelHeight: height,
@@ -813,90 +813,6 @@ class _StudioShellPageState extends State<StudioShellPage>
           ),
         };
       },
-    );
-  }
-}
-
-class _SplitLoupeRoute extends StatefulWidget {
-  const _SplitLoupeRoute({
-    required this.encodedBytes,
-    required this.panelWidth,
-    required this.panelHeight,
-    required this.colorSchemeWire,
-    required this.initialParams,
-    required this.onParamsChanged,
-    required this.canSend,
-    required this.onSend,
-  });
-
-  final Uint8List encodedBytes;
-  final int panelWidth;
-  final int panelHeight;
-  final int colorSchemeWire;
-  final DitherLoupeParams initialParams;
-  final ValueChanged<DitherLoupeParams> onParamsChanged;
-  final bool canSend;
-  final Future<bool> Function() onSend;
-
-  @override
-  State<_SplitLoupeRoute> createState() => _SplitLoupeRouteState();
-}
-
-class _SplitLoupeRouteState extends State<_SplitLoupeRoute> {
-  late final DitherLoupeController _loupe;
-  bool _sending = false;
-
-  @override
-  void initState() {
-    super.initState();
-    _loupe = DitherLoupeController(
-      panelWidth: widget.panelWidth,
-      panelHeight: widget.panelHeight,
-      colorSchemeWire: widget.colorSchemeWire,
-      initialParams: widget.initialParams,
-      debounce: const Duration(milliseconds: 24),
-      onParamsChanged: widget.onParamsChanged,
-    );
-    unawaited(_loupe.setEncodedSource(widget.encodedBytes));
-  }
-
-  @override
-  void dispose() {
-    _loupe.dispose();
-    super.dispose();
-  }
-
-  Future<void> _handleSend() async {
-    if (_sending || !widget.canSend) return;
-    setState(() => _sending = true);
-    try {
-      final ok = await widget.onSend();
-      if (mounted && ok) Navigator.of(context).pop();
-    } finally {
-      if (mounted) setState(() => _sending = false);
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      key: const ValueKey('split_loupe_screen'),
-      backgroundColor: StudioColors.canvas,
-      appBar: AppBar(title: const Text('Split-Curtain Dither Loupe')),
-      body: SingleChildScrollView(
-        padding: const EdgeInsets.all(16),
-        child: SplitCurtainDitherLoupe(
-          controller: _loupe,
-          footerAction: StudioPrimaryButton(
-            label: _sending ? 'Sending…' : 'Send to Display',
-            icon: Icons.send_rounded,
-            busy: _sending,
-            onPressed: (!widget.canSend || _sending)
-                ? null
-                : () => unawaited(_handleSend()),
-          ),
-        ),
-      ),
     );
   }
 }
