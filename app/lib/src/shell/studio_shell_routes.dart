@@ -1,0 +1,127 @@
+// ignore_for_file: deprecated_member_use
+import 'dart:async';
+import 'dart:typed_data';
+
+import 'package:flutter/material.dart';
+
+import '../editor/photo_editor_screen.dart';
+import '../rust/ble.dart' as frb_ble;
+import '../screens/settings_screen.dart';
+import '../widgets/dither_loupe_controller.dart';
+import 'split_loupe_route.dart';
+import 'studio_shell_controller.dart';
+
+/// Pushes the full-screen [SplitLoupeRoute] bound to [shell]'s active intake
+/// image and display target.
+Future<void> openStudioSplitLoupe(
+  BuildContext context,
+  StudioShellController shell,
+) async {
+  final bytes = shell.intake.selectedBytes;
+  if (!context.mounted || bytes == null || bytes.isEmpty) return;
+  final target = shell.resolvedBleTarget();
+  final width = target?.width ?? shell.intake.targetWidth;
+  final height = target?.height ?? shell.intake.targetHeight;
+  final scheme = shell.colorModeWire == 0xFF
+      ? (target?.colorSchemeWire ?? shell.intake.targetColorSchemeWire)
+      : shell.colorModeWire;
+
+  await Navigator.of(context).push(
+    MaterialPageRoute<void>(
+      builder: (_) => SplitLoupeRoute(
+        encodedBytes: bytes,
+        panelWidth: width,
+        panelHeight: height,
+        colorSchemeWire: scheme,
+        initialParams: DitherLoupeParams(
+          exposure: shell.intake.exposure,
+          contrast: shell.intake.contrast,
+          saturation: shell.intake.saturation,
+          toneMapKnee: shell.intake.toneMapKnee,
+          algorithm: shell.intake.algorithm,
+          autoContrast: shell.intake.autoContrast,
+          rotationDeg: shell.intake.rotationDeg,
+          fitMode: shell.intake.fitMode,
+        ),
+        onParamsChanged: (p) => unawaited(
+          shell.intake.setToneAdjustments(
+            exposure: p.exposure,
+            contrast: p.contrast,
+            saturation: p.saturation,
+            toneMapKnee: p.toneMapKnee,
+            algorithm: p.algorithm,
+            autoContrast: p.autoContrast,
+          ),
+        ),
+        canSend: shell.ble.selectedTag != null,
+        onSend: () => shell.sendToSelectedTag(),
+      ),
+    ),
+  );
+}
+
+/// Pushes [PhotoEditorScreen] wired to [shell]'s real BLE controller, intake
+/// controller, preferences, and last-sent preview store.
+Future<void> openStudioPhotoEditor(
+  BuildContext context,
+  StudioShellController shell,
+  frb_ble.DiscoveredDisplay? tag, {
+  bool autoPickOnEmpty = false,
+}) async {
+  if (!context.mounted) return;
+  await Navigator.of(context).push(
+    MaterialPageRoute<void>(
+      builder: (_) => PhotoEditorScreen(
+        ble: shell.ble,
+        intake: shell.intake,
+        initialDeviceKey: tag?.deviceKey,
+        initialPrefs: shell.prefs.prefs,
+        autoPickOnEmpty: autoPickOnEmpty,
+        onSendCompleted:
+            ({
+              required String deviceKey,
+              required int width,
+              required int height,
+              required int colorSchemeWire,
+              required String algorithm,
+              required String paletteId,
+              required String fingerprintHex,
+              required Uint8List? previewRgba,
+            }) => shell.lastSentStore.recordSent(
+              deviceKey: deviceKey,
+              width: width,
+              height: height,
+              colorSchemeWire: colorSchemeWire,
+              algorithm: algorithm,
+              paletteId: paletteId,
+              fingerprintHex: fingerprintHex,
+              previewRgba: previewRgba,
+            ),
+      ),
+    ),
+  );
+}
+
+/// Pushes the mobile [SettingsScreen] route.
+Future<void> openStudioSettingsPage(
+  BuildContext context,
+  StudioShellController shell, {
+  required void Function(String message) onShowSnack,
+}) async {
+  if (!context.mounted) return;
+  await Navigator.of(context).push(
+    MaterialPageRoute<void>(
+      builder: (routeContext) => Scaffold(
+        appBar: AppBar(title: const Text('Settings')),
+        body: SettingsScreen(
+          wide: MediaQuery.sizeOf(routeContext).width >= 820,
+          controller: shell.controller,
+          ble: shell.ble,
+          decodedPreview: shell.controllerPreviewSlot.image,
+          prefsController: shell.prefs,
+          onShowSnack: onShowSnack,
+        ),
+      ),
+    ),
+  );
+}
