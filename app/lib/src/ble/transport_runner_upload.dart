@@ -303,7 +303,8 @@ extension _TransportRunnerUpload on TransportRunner {
 
       if (_closing) return null;
       final report =
-          (attempt.cancelled && rawReport.outcome != 'completed')
+          ((attempt.cancelled && rawReport.outcome != 'completed') ||
+              (rawReport.outcome == 'cancelled' && rawReport.error != null))
           ? syntheticReport(
               jobId: attempt.jobId ?? rawReport.jobId,
               deviceKey: deviceKey,
