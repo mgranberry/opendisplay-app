@@ -151,7 +151,7 @@ class UniversalBlePlatformDriver implements BlePlatformDriver {
   @override
   Future<void> connect(String deviceKey) => uble.UniversalBle.connect(
     deviceKey,
-    timeout: const Duration(seconds: 15),
+    timeout: const Duration(seconds: 12),
     autoConnect: false,
     platformConfig: uble.ConnectionPlatformConfig(
       android: uble.AndroidConnectionOptions(closeGattOnDetach: true),

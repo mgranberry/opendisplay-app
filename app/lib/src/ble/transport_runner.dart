@@ -1574,6 +1574,10 @@ class TransportRunner {
       'uncertain' => 'uncertain',
       _ => 'error',
     };
+    final prevFraction =
+        _progressByDevice[binding.canonicalTargetId]?.fraction ??
+        _progressByDevice[binding.requestedKey]?.fraction ??
+        0.0;
     if (!(suppressPreTransferErrorProgress &&
         !transferStarted &&
         terminalStage == 'error')) {
@@ -1582,7 +1586,7 @@ class TransportRunner {
         binding,
         jobId: req.jobId,
         stage: terminalStage,
-        fraction: terminalStage == 'completed' ? 1.0 : 0.25,
+        fraction: terminalStage == 'completed' ? 1.0 : prevFraction,
         panelWidth: resolvedReport.panelWidth > 0
             ? resolvedReport.panelWidth
             : req.width,
