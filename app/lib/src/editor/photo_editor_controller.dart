@@ -19,6 +19,7 @@ import 'preview_surface_client.dart';
 
 export 'photo_editor_models.dart';
 
+part 'photo_editor_mutations.dart';
 part 'photo_editor_render.dart';
 
 /// Single authoritative controller for the unified Photo Studio & Editor (`OD-130`).
@@ -60,6 +61,28 @@ final class _ThumbsPending extends _ThumbsPhase {
 final class _ThumbsInFlight extends _ThumbsPhase {
   const _ThumbsInFlight({required this.hasPending});
   final bool hasPending;
+}
+
+sealed class _RenderPhase {
+  const _RenderPhase();
+}
+
+final class _RenderIdle extends _RenderPhase {
+  const _RenderIdle();
+}
+
+final class _RenderScheduled extends _RenderPhase {
+  const _RenderScheduled({required this.refinePass});
+  final bool refinePass;
+}
+
+final class _RenderInFlight extends _RenderPhase {
+  const _RenderInFlight();
+}
+
+final class _RenderInFlightWithPending extends _RenderPhase {
+  const _RenderInFlightWithPending({required this.pendingRefinePass});
+  final bool pendingRefinePass;
 }
 
 class PhotoEditorController extends ChangeNotifier {
@@ -268,6 +291,7 @@ class PhotoEditorController extends ChangeNotifier {
         pending ? const _ThumbsPending() : const _ThumbsIdle(),
     };
   }
+
   Completer<void>? _thumbDrainCompleter;
   bool _isRendering = false;
   String? _renderError;
@@ -287,9 +311,36 @@ class PhotoEditorController extends ChangeNotifier {
   frb_ble.TransferSessionReport? _lastSendReport;
   Timer? _debounceTimer;
   Timer? _refineTimer;
-  bool _renderInFlight = false;
-  bool _pendingRender = false;
-  bool _pendingRefinePass = false;
+
+  _RenderPhase _renderPhase = const _RenderIdle();
+  bool get _renderInFlight =>
+      _renderPhase is _RenderInFlight ||
+      _renderPhase is _RenderInFlightWithPending;
+  bool get _pendingRender =>
+      _renderPhase is _RenderScheduled ||
+      _renderPhase is _RenderInFlightWithPending;
+  bool get _pendingRefinePass => switch (_renderPhase) {
+    _RenderScheduled(:final refinePass) => refinePass,
+    _RenderInFlightWithPending(:final pendingRefinePass) => pendingRefinePass,
+    _RenderIdle() || _RenderInFlight() => false,
+  };
+  void _queuePendingRender({required bool refinePass}) {
+    _renderPhase = switch (_renderPhase) {
+      _RenderInFlight() || _RenderInFlightWithPending() =>
+        _RenderInFlightWithPending(pendingRefinePass: refinePass),
+      _RenderIdle() ||
+      _RenderScheduled() => _RenderScheduled(refinePass: refinePass),
+    };
+  }
+
+  void _clearPendingRender() {
+    _renderPhase = switch (_renderPhase) {
+      _RenderInFlightWithPending() => const _RenderInFlight(),
+      _RenderScheduled() => const _RenderIdle(),
+      final other => other,
+    };
+  }
+
   Completer<void>? _renderDrainCompleter;
 
   BleBridgeController get ble => _ble;
@@ -354,9 +405,6 @@ class PhotoEditorController extends ChangeNotifier {
   double get userRotationDeg => _userRotationDeg;
   bool get flipHorizontal => _flipHorizontal;
   bool get flipVertical => _flipVertical;
-  /// Live rotation angle delta (degrees) between the current UI controls and
-  /// the most recently Rust-rendered `sourceImage`, used by mobile Step 1 for
-  /// instant GPU rotation feedback while Rust bakes the canonical frame.
   double get pendingRotationDeltaDeg =>
       (_rotationDeg + _userRotationDeg) -
       (_renderedRotationDeg + _renderedUserRotationDeg);
@@ -430,51 +478,10 @@ class PhotoEditorController extends ChangeNotifier {
     );
   }
 
-  void setDesktopLayoutActive(bool active) {
-    if (_disposed || _desktopLayoutActive == active) return;
-    _desktopLayoutActive = active;
-    if (!active) {
-      _setThumbsPending(false);
-      final drain = _thumbDrainCompleter;
-      _thumbDrainCompleter = null;
-      if (drain != null && !drain.isCompleted) {
-        drain.complete();
-      }
-      return;
-    }
-    if (_enableAlgorithmThumbnails &&
-        hasPhoto &&
-        !_thumbsInFlight &&
-        _latestThumbRgba.isEmpty) {
-      _thumbGeneration = _thumbGeneration + BigInt.one;
-      _setThumbsPending(true);
-      _thumbDrainCompleter ??= Completer<void>();
-      unawaited(_pumpThumbnailRenders());
-    }
-  }
+  void setDesktopLayoutActive(bool active) =>
+      _setDesktopLayoutActiveImpl(active);
 
-  void setMobileStep(PhotoEditorMobileStep step) {
-    if (_disposed || _mobileStep == step) return;
-    _mobileStep = step;
-    if (step == PhotoEditorMobileStep.epaperFilter &&
-        _debounce > Duration.zero &&
-        hasPhoto &&
-        _refineDithering &&
-        _dbsPasses > 0 &&
-        !_renderInFlight &&
-        !_pendingRender) {
-      final gen = _generation;
-      _refineTimer?.cancel();
-      _refineTimer = Timer(const Duration(milliseconds: 180), () {
-        if (!_disposed && gen == _generation && !_pendingRender) {
-          _pendingRender = true;
-          _pendingRefinePass = true;
-          unawaited(_pumpRenderLoop());
-        }
-      });
-    }
-    _safeNotify();
-  }
+  void setMobileStep(PhotoEditorMobileStep step) => _setMobileStepImpl(step);
 
   void setOverlayHeaderEnabled(bool enabled) {
     if (_disposed || _overlayHeaderEnabled == enabled) return;
@@ -587,47 +594,10 @@ class PhotoEditorController extends ChangeNotifier {
     }
   }
 
-  Future<void> selectPanel(String panelId) async {
-    if (_disposed) return;
-    final next = _panels.where((p) => p.id == panelId).firstOrNull;
-    if (next == null || next.id == _selectedPanel.id) return;
-    final dimsChanged =
-        _selectedPanel.width != next.width ||
-        _selectedPanel.height != next.height;
-    _selectedPanel = next;
-    _selectedDriveMode = null;
-    _colorSchemeOverride = null;
-    _sendError = null;
-    if (next.deviceKey != null) {
-      final tag = _ble.visibleTags
-          .where((t) => t.deviceKey == next.deviceKey)
-          .firstOrNull;
-      if (tag != null) _ble.selectTag(tag);
-    }
-    if (dimsChanged) _invalidateSourceHandle();
-    if (hasPhoto) {
-      await _scheduleRender(immediate: true);
-    } else {
-      _safeNotify();
-    }
-  }
+  Future<void> selectPanel(String panelId) => _selectPanelImpl(panelId);
 
-  Future<void> selectDriveMode(int? modeIndex) async {
-    if (_disposed || _selectedDriveMode == modeIndex) return;
-    if (modeIndex != null) {
-      final supported = _selectedPanel.driveModes.any(
-        (m) => m.modeIndex == modeIndex && m.supported,
-      );
-      if (!supported) return;
-    }
-    _selectedDriveMode = modeIndex;
-    _colorSchemeOverride = null;
-    if (hasPhoto) {
-      await _scheduleRender(immediate: true);
-    } else {
-      _safeNotify();
-    }
-  }
+  Future<void> selectDriveMode(int? modeIndex) =>
+      _selectDriveModeImpl(modeIndex);
 
   Future<void> pickPhoto() async {
     if (_disposed) return;
@@ -653,34 +623,13 @@ class PhotoEditorController extends ChangeNotifier {
     if (bytes != null && bytes.isNotEmpty) await setEncodedPhoto(bytes);
   }
 
-  Future<void> setEncodedPhoto(Uint8List bytes) async {
-    if (_disposed || bytes.isEmpty) return;
-    _encodedBytes = bytes;
-    _invalidateSourceHandle();
-    _sendError = null;
-    _sendStatusMessage = null;
-    _savedPresetMessage = null;
-    await _scheduleRender(immediate: true);
-  }
+  Future<void> setEncodedPhoto(Uint8List bytes) => _setEncodedPhotoImpl(bytes);
 
   Future<void> applyPreset(frb.StudioTonePresetInfo preset) async {
     if (_disposed) return;
     _activePresetId = preset.id;
     _applyPresetFields(preset);
     await _scheduleRender(immediate: true);
-  }
-
-  void _applyPresetFields(frb.StudioTonePresetInfo p) {
-    _exposure = p.exposure;
-    _contrast = p.contrast;
-    _autoContrast = p.autoContrast;
-    _saturation = p.saturation;
-    _gamma = p.gamma;
-    _shadowBoost = p.shadowBoost;
-    _highlightCompress = p.highlightCompress;
-    _vibrance = p.vibrance;
-    _sharpen = p.sharpen;
-    _mattePx = p.mattePx;
   }
 
   Future<void> setTone({
@@ -694,20 +643,18 @@ class PhotoEditorController extends ChangeNotifier {
     double? vibrance,
     double? saturation,
     bool immediate = false,
-  }) async {
-    if (_disposed) return;
-    _activePresetId = null;
-    if (autoContrast != null) _autoContrast = autoContrast;
-    if (shadowBoost != null) _shadowBoost = shadowBoost;
-    if (highlightCompress != null) _highlightCompress = highlightCompress;
-    if (gamma != null) _gamma = gamma;
-    if (contrast != null) _contrast = contrast;
-    if (exposure != null) _exposure = exposure;
-    if (sharpen != null) _sharpen = sharpen;
-    if (vibrance != null) _vibrance = vibrance;
-    if (saturation != null) _saturation = saturation;
-    await _scheduleRender(immediate: immediate);
-  }
+  }) => _setToneImpl(
+    autoContrast: autoContrast,
+    shadowBoost: shadowBoost,
+    highlightCompress: highlightCompress,
+    gamma: gamma,
+    contrast: contrast,
+    exposure: exposure,
+    sharpen: sharpen,
+    vibrance: vibrance,
+    saturation: saturation,
+    immediate: immediate,
+  );
 
   Future<void> selectDitherMethod(String methodId) async {
     if (_disposed || _ditherMethodId == methodId) return;
@@ -715,7 +662,11 @@ class PhotoEditorController extends ChangeNotifier {
     await _scheduleRender(immediate: true, refreshThumbnails: false);
   }
 
-  Future<void> setDbs({bool? enabled, int? passes, bool immediate = false}) async {
+  Future<void> setDbs({
+    bool? enabled,
+    int? passes,
+    bool immediate = false,
+  }) async {
     if (_disposed) return;
     if (enabled != null) _refineDithering = enabled;
     if (passes != null) _dbsPasses = passes.clamp(0, 10);
@@ -739,38 +690,18 @@ class PhotoEditorController extends ChangeNotifier {
     SmartCropRect? manualCropRect,
     bool clearManualCrop = false,
     bool immediate = true,
-  }) async {
-    if (_disposed) return;
-    if (fitMode != null) _fitMode = fitMode;
-    if (rotationDeg != null) {
-      final norm = rotationDeg % 360;
-      _rotationDeg = norm < 0 ? norm + 360 : norm;
-    }
-    if (userRotationDeg != null) {
-      _userRotationDeg = userRotationDeg.clamp(-180.0, 180.0);
-    }
-    if (flipHorizontal != null) _flipHorizontal = flipHorizontal;
-    if (flipVertical != null) _flipVertical = flipVertical;
-    if (saliencyFraming != null) {
-      _saliencyFraming = saliencyFraming;
-      if (saliencyFraming) _manualCropRect = null;
-    }
-    if (aspectPreset != null) _aspectPreset = aspectPreset;
-    if (clearManualCrop) {
-      _manualCropRect = null;
-    } else if (manualCropRect != null) {
-      _manualCropRect = manualCropRect;
-    }
-    _invalidateSourceHandle();
-    await _scheduleRender(
-      immediate: immediate,
-      debounceOverride: !immediate && _debounce > Duration.zero
-          ? (_debounce > const Duration(milliseconds: 140)
-                ? _debounce
-                : const Duration(milliseconds: 140))
-          : null,
-    );
-  }
+  }) => _setGeometryImpl(
+    fitMode: fitMode,
+    rotationDeg: rotationDeg,
+    userRotationDeg: userRotationDeg,
+    flipHorizontal: flipHorizontal,
+    flipVertical: flipVertical,
+    saliencyFraming: saliencyFraming,
+    aspectPreset: aspectPreset,
+    manualCropRect: manualCropRect,
+    clearManualCrop: clearManualCrop,
+    immediate: immediate,
+  );
 
   Future<void> resetGeometry() => setGeometry(
     fitMode: 'cover',
@@ -810,30 +741,7 @@ class PhotoEditorController extends ChangeNotifier {
     _safeNotify();
   }
 
-  Future<bool> savePreset() async {
-    if (_disposed) return false;
-    try {
-      final presetId = _activePresetId ?? 'auto';
-      final passes = _refineDithering ? _dbsPasses : 0;
-      await _savePresetFn(
-        ditherMethodId: _ditherMethodId,
-        dbsPasses: passes,
-        tonePresetId: presetId,
-        fitMode: _fitMode,
-      );
-      if (_disposed) return false;
-      _savedPresetMessage =
-          "Saved default preset (${friendlyDitherMethodLabel(_ditherMethodId)})";
-      _safeNotify();
-      return true;
-    } catch (err) {
-      if (!_disposed) {
-        _sendError = 'Failed to save preset: $err';
-        _safeNotify();
-      }
-      return false;
-    }
-  }
+  Future<bool> savePreset() => _savePresetImpl();
 
   void _invalidateSourceHandle() {
     _sourceHandle = null;
@@ -853,101 +761,6 @@ class PhotoEditorController extends ChangeNotifier {
     _hasTextureFrame = false;
     if (texId != null) {
       unawaited(_surfaceClient.dispose(texId));
-    }
-  }
-
-  Future<void> _scheduleRender({
-    required bool immediate,
-    bool refreshThumbnails = true,
-    Duration? debounceOverride,
-  }) async {
-    if (_disposed) return;
-    _cancelRenderTimers();
-    if (!hasPhoto) {
-      _pendingRender = false;
-      _safeNotify();
-      return;
-    }
-    _generation = _generation + BigInt.one;
-    if (refreshThumbnails &&
-        _enableAlgorithmThumbnails &&
-        _desktopLayoutActive) {
-      _thumbGeneration = _thumbGeneration + BigInt.one;
-      _setThumbsPending(true);
-      _thumbDrainCompleter ??= Completer<void>();
-    }
-    _isRendering = true;
-    _renderError = null;
-    // Latest-wins single-slot coalescing: never queue more than 1 pending
-    // render behind at most 1 in-flight Rust render.
-    _pendingRender = true;
-    _pendingRefinePass = false;
-    _safeNotify();
-
-    final drain = _renderDrainCompleter ??= Completer<void>();
-    if (_renderInFlight) {
-      return drain.future;
-    }
-    final effectiveDebounce = debounceOverride ?? _debounce;
-    if (!immediate && effectiveDebounce > Duration.zero) {
-      _debounceTimer = Timer(
-        effectiveDebounce,
-        () => unawaited(_pumpRenderLoop()),
-      );
-      return drain.future;
-    }
-    await _pumpRenderLoop();
-  }
-
-  Future<void> _pumpRenderLoop() async {
-    if (_disposed || _renderInFlight || !_pendingRender) return;
-    _renderInFlight = true;
-    try {
-      while (!_disposed && _pendingRender) {
-        final gen = _generation;
-        final refinePass = _pendingRefinePass;
-        _pendingRender = false;
-        _pendingRefinePass = false;
-        await _dispatchRender(gen, refinePass: refinePass);
-        if (_disposed) break;
-        final onMobileStep1 =
-            !_desktopLayoutActive &&
-            _mobileStep == PhotoEditorMobileStep.selectAndRotate;
-        final wantsRefine =
-            !onMobileStep1 &&
-            !_pendingRender &&
-            !refinePass &&
-            gen == _generation &&
-            _refineDithering &&
-            _dbsPasses > 0;
-        if (wantsRefine) {
-          if (_debounce == Duration.zero) {
-            _pendingRender = true;
-            _pendingRefinePass = true;
-          } else {
-            _refineTimer = Timer(const Duration(milliseconds: 180), () {
-              if (!_disposed && gen == _generation && !_pendingRender) {
-                _pendingRender = true;
-                _pendingRefinePass = true;
-                unawaited(_pumpRenderLoop());
-              }
-            });
-          }
-        }
-      }
-      if (!_disposed &&
-          _thumbsPending &&
-          _enableAlgorithmThumbnails &&
-          _desktopLayoutActive) {
-        unawaited(_pumpThumbnailRenders());
-      }
-    } finally {
-      _renderInFlight = false;
-      final drain = _renderDrainCompleter;
-      if (!_pendingRender && drain != null) {
-        _renderDrainCompleter = null;
-        if (!drain.isCompleted) drain.complete();
-      }
     }
   }
 
@@ -986,7 +799,7 @@ class PhotoEditorController extends ChangeNotifier {
   @override
   void dispose() {
     _lifecycle = _EditorDisposed(wasInitialized: _initialized);
-    _pendingRender = false;
+    _clearPendingRender();
     _setThumbsPending(false);
     _cancelRenderTimers();
     _disposePreviewSurface();
