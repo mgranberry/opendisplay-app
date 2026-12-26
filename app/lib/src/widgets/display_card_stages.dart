@@ -164,151 +164,28 @@ extension _DisplayCardStages on _DisplayStudioCardState {
   }
 
   Widget _buildUploadStage() {
-    final prog = widget.progress;
-    final ackedFraction = (prog?.fraction ?? 0.05).clamp(0.0, 1.0);
-    final totalBytes = prog?.totalBytes.toInt() ?? 0;
-    final bytesSent = prog?.bytesSent.toInt() ?? 0;
-    final bytesAcked = (prog?.bytesAcked.toInt() ?? 0).clamp(
-      0,
-      totalBytes > 0 ? totalBytes : bytesSent,
+    final snapshot = TransferStatusSnapshot.fromBle(
+      progress: widget.progress,
+      isUploading: true,
+      report: null,
+      displayName: widget.tag.localName,
     );
-    final double sentFraction;
-    if (prog?.stage == 'uploading' && totalBytes > 0) {
-      final rawSent = 0.25 + (bytesSent / totalBytes).clamp(0.0, 1.0) * 0.67;
-      sentFraction = rawSent.clamp(ackedFraction, 0.92);
-    } else {
-      sentFraction = ackedFraction;
-    }
-    final phaseLabel = _humanPhase(prog?.stage);
-    final displayPct = (ackedFraction * 100).round();
-    final pendingBytes = (bytesSent - bytesAcked).clamp(
-      0,
-      totalBytes > 0 ? totalBytes : bytesSent,
-    );
-    final detail = totalBytes > 0
-        ? (totalBytes < 1024
-              ? '$bytesAcked / $totalBytes B acked'
-                    '${pendingBytes > 0 ? ' · $pendingBytes B pending' : ''}'
-              : '${(bytesAcked / 1024).toStringAsFixed(1)} / ${(totalBytes / 1024).toStringAsFixed(1)} KB acked'
-                    '${pendingBytes > 0 ? ' · ${(pendingBytes / 1024).toStringAsFixed(1)} KB pending' : ''}')
-        : phaseLabel;
-
-    return Padding(
-      key: const ValueKey('upload_stage'),
-      padding: const EdgeInsets.only(top: 14),
-      child: Container(
-        padding: const EdgeInsets.all(14),
-        decoration: BoxDecoration(
-          color: StudioColors.canvas,
-          borderRadius: BorderRadius.circular(14),
-          border: Border.all(color: StudioColors.hairline),
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Row(
-              children: [
-                Expanded(
-                  child: Text(
-                    detail,
-                    style: const TextStyle(
-                      fontSize: 12.5,
-                      fontWeight: FontWeight.w500,
-                      color: StudioColors.charcoal,
-                      fontFeatures: [ui.FontFeature.tabularFigures()],
-                    ),
-                  ),
-                ),
-                Text(
-                  '$displayPct%',
-                  style: const TextStyle(
-                    fontSize: 13,
-                    fontWeight: FontWeight.w700,
-                    color: StudioColors.terracotta,
-                    fontFeatures: [ui.FontFeature.tabularFigures()],
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 8),
-            TransferProgressBar(
-              ackedFraction: ackedFraction,
-              sentFraction: sentFraction,
-              active: widget.isUploadingThis,
-              refreshing: prog?.stage == 'refreshing',
-              height: 8,
-              trackColor: StudioColors.pillSurface,
-            ),
-            const SizedBox(height: 10),
-            Align(
-              alignment: Alignment.centerRight,
-              child: StudioSecondaryButton(
-                label: 'Cancel',
-                onPressed: widget.onCancelUpload,
-              ),
-            ),
-          ],
-        ),
-      ),
+    return TransferStatusPanel.cardStage(
+      snapshot: snapshot,
+      onCancel: widget.onCancelUpload,
     );
   }
 
   Widget _buildReportStage(frb_ble.TransferSessionReport report) {
-    final ok = report.outcome == 'completed';
-    final uncertain = report.outcome == 'uncertain';
-    final tone = ok
-        ? StudioColors.sageSuccess
-        : (uncertain ? Colors.amber.shade800 : StudioColors.crimsonAccent);
-    final icon = ok
-        ? Icons.check_circle_rounded
-        : (uncertain ? Icons.warning_amber_rounded : Icons.error_outline_rounded);
-    final rawErr = report.error ?? '';
-    final friendlyErr = rawErr.contains('StartRejected')
-        ? 'Display is busy with another transfer — try again in a moment'
-        : (rawErr.isNotEmpty ? rawErr : 'Transfer did not complete');
-    final message = ok
-        ? 'Sent to ${widget.tag.localName ?? "display"}'
-        : (uncertain
-              ? 'Display state uncertain — verify screen before resending'
-              : friendlyErr);
-    final actionLabel = ok ? 'Done' : (uncertain ? 'Acknowledge' : 'Dismiss');
-    return Padding(
-      key: const ValueKey('report_stage'),
-      padding: const EdgeInsets.only(top: 14),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-        decoration: BoxDecoration(
-          color: tone.withValues(alpha: ok ? 0.1 : 0.08),
-          borderRadius: BorderRadius.circular(14),
-          border: Border.all(
-            color: tone.withValues(alpha: 0.35),
-          ),
-        ),
-        child: Row(
-          children: [
-            Icon(
-              icon,
-              color: tone,
-              size: 20,
-            ),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Text(
-                message,
-                style: TextStyle(
-                  fontSize: 13,
-                  fontWeight: FontWeight.w600,
-                  color: tone,
-                ),
-              ),
-            ),
-            TextButton(
-              onPressed: widget.onDismissReport,
-              child: Text(actionLabel),
-            ),
-          ],
-        ),
-      ),
+    final snapshot = TransferStatusSnapshot.fromBle(
+      progress: widget.progress,
+      isUploading: false,
+      report: report,
+      displayName: widget.tag.localName,
+    );
+    return TransferStatusPanel.cardStage(
+      snapshot: snapshot,
+      onDismiss: widget.onDismissReport,
     );
   }
 

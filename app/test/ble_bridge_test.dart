@@ -16,7 +16,8 @@ import 'package:opendisplay_studio/src/mock/studio_mocks.dart';
 import 'package:opendisplay_studio/src/rust/api.dart' as frb;
 import 'package:opendisplay_studio/src/rust/ble.dart' as frb_ble;
 import 'package:opendisplay_studio/src/shell/studio_capabilities.dart';
-import 'package:opendisplay_studio/src/widgets/transfer_progress_card.dart';
+import 'package:opendisplay_studio/src/widgets/transfer_status_panel.dart';
+import 'package:opendisplay_studio/src/widgets/transfer_status_view.dart';
 
 String? _locateDebugBridgeLib() {
   final candidates = [
@@ -300,7 +301,7 @@ void main() {
         : false,
   );
 
-  testWidgets('TransferProgressCard stays at 100% when completed report lands', (
+  testWidgets('TransferStatusPanel stays at 100% when completed report lands', (
     tester,
   ) async {
     final report = frb_ble.TransferSessionReport(
@@ -340,21 +341,24 @@ void main() {
       colorSchemeWire: 4,
     );
 
+    final snapshot = TransferStatusSnapshot.fromBle(
+      progress: staleRefreshing,
+      isUploading: false,
+      report: report,
+      displayName: 'Kitchen Display',
+    );
+    expect(snapshot.percent, 100);
+
     await tester.pumpWidget(
       MaterialApp(
         home: Scaffold(
-          body: TransferProgressCard(
-            progress: staleRefreshing,
-            isUploading: false,
-            report: report,
-          ),
+          body: TransferStatusPanel.cardStage(snapshot: snapshot),
         ),
       ),
     );
     await tester.pumpAndSettle();
 
-    expect(find.text('100%'), findsOneWidget);
-    expect(find.text('Frame committed'), findsOneWidget);
+    expect(find.text('Sent to Kitchen Display'), findsOneWidget);
   });
 
   test(

@@ -8,7 +8,8 @@ import 'package:opendisplay_studio/main.dart';
 import 'package:opendisplay_studio/src/bridge/studio_bridge.dart';
 import 'package:opendisplay_studio/src/rust/api.dart' as frb;
 import 'package:opendisplay_studio/src/rust/ble.dart' as frb_ble;
-import 'package:opendisplay_studio/src/widgets/transfer_progress_card.dart';
+import 'package:opendisplay_studio/src/widgets/transfer_status_panel.dart';
+import 'package:opendisplay_studio/src/widgets/transfer_status_view.dart';
 
 class _FakeStudioBridge implements StudioBridge {
   int _nextJob = 1;
@@ -221,7 +222,7 @@ void main() {
     await tester.pump();
   });
 
-  testWidgets('TransferProgressCard animates stages and disposes cleanly', (
+  testWidgets('TransferStatusPanel animates stages and disposes cleanly', (
     WidgetTester tester,
   ) async {
     Future<void> pumpStage(
@@ -230,26 +231,28 @@ void main() {
       bool uploading = true,
       frb_ble.TransferSessionReport? report,
     }) async {
+      final snapshot = TransferStatusSnapshot.fromBle(
+        isUploading: uploading,
+        report: report,
+        displayName: 'X4',
+        progress: frb_ble.TransferProgressEvent(
+          jobId: BigInt.one,
+          stage: stage,
+          fraction: fraction,
+          bytesSent: BigInt.from(2400),
+          bytesAcked: BigInt.from(2400),
+          totalBytes: BigInt.from(4800),
+          writes: BigInt.from(12),
+          elapsedMs: BigInt.from(500),
+          panelWidth: 800,
+          panelHeight: 480,
+          colorSchemeWire: 4,
+        ),
+      );
       await tester.pumpWidget(
         MaterialApp(
           home: Scaffold(
-            body: TransferProgressCard(
-              isUploading: uploading,
-              report: report,
-              progress: frb_ble.TransferProgressEvent(
-                jobId: BigInt.one,
-                stage: stage,
-                fraction: fraction,
-                bytesSent: BigInt.from(2400),
-                bytesAcked: BigInt.from(2400),
-                totalBytes: BigInt.from(4800),
-                writes: BigInt.from(12),
-                elapsedMs: BigInt.from(500),
-                panelWidth: 800,
-                panelHeight: 480,
-                colorSchemeWire: 4,
-              ),
-            ),
+            body: TransferStatusPanel.cardStage(snapshot: snapshot),
           ),
         ),
       );
@@ -257,14 +260,14 @@ void main() {
     }
 
     await pumpStage('connecting', 0.05);
-    expect(find.text('Connecting...'), findsOneWidget);
+    expect(find.text('Connecting…'), findsOneWidget);
 
     await pumpStage('uploading', 0.55);
-    expect(find.text('Streaming image data...'), findsOneWidget);
+    expect(find.textContaining('2.3 / 4.7 KB acked'), findsOneWidget);
     expect(find.text('55%'), findsOneWidget);
 
     await pumpStage('refreshing', 0.92);
-    expect(find.text('Refreshing e-paper panel...'), findsOneWidget);
+    expect(find.text('Refreshing e-paper…'), findsOneWidget);
 
     await pumpStage(
       'completed',
@@ -295,8 +298,7 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    expect(find.text('Frame committed'), findsOneWidget);
-    expect(find.textContaining('Physical • COMPLETED'), findsOneWidget);
+    expect(find.text('Sent to X4'), findsOneWidget);
 
     // Dispose cleanly with zero active ticker leaks.
     await tester.pumpWidget(const SizedBox.shrink());

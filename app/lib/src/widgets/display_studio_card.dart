@@ -12,7 +12,8 @@ import '../theme/studio_theme.dart';
 import 'companion_association_controller.dart';
 import 'physical_epaper_preview.dart';
 import 'studio_primitives.dart';
-import 'transfer_progress_card.dart';
+import 'transfer_status_panel.dart';
+import 'transfer_status_view.dart';
 
 part 'display_card_header.dart';
 part 'display_card_stages.dart';
