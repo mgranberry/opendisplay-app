@@ -9,10 +9,21 @@ use embedded_hal::digital::{InputPin, OutputPin};
 use embedded_hal_async::digital::Wait;
 use embedded_hal_async::spi::SpiDevice;
 use od_proto::config::FlexEnvelope;
+mod types;
+#[cfg(any(test, kani))]
+use types::MIN_DMA_STAGE_WITH_COMPRESSED_SEQ;
+use types::{
+    compressed_stage_partition, plane_bytes_for_mode, ModeSpan, ModeTarget, PanelInfo,
+    PanelPowerState, PreparedMode,
+};
+pub use types::{
+    AlwaysOnPowerGate, FlexEpdError, NoSecondarySpi, OptionalSecondSpi, PanelPowerGate, SecondSpi,
+    SecondarySpi,
+};
+
 use od_proto::drive_modes::sequence::{
-    compute_plane_bytes, is_differential_two_plane, stored_mode_sequence, FlexSeqCursor,
-    FlexSeqError, FlexSeqStep, SequenceSummary, SetPinState, SubstItem, DRIVE_SEQ_MAX_PAIRS,
-    DRIVE_SEQ_SCRATCH_LEN,
+    stored_mode_sequence, FlexSeqCursor, FlexSeqStep, SequenceSummary, SetPinState, SubstItem,
+    DRIVE_SEQ_MAX_PAIRS, DRIVE_SEQ_SCRATCH_LEN,
 };
 pub use od_proto::drive_modes::MODE_SEQUENCE_OUTPUT_MAX;
 use od_proto::generated::tlv_schema::{DisplayConfigRef, DisplayLut, DisplayMode, DisplayPanel};
@@ -31,8 +42,6 @@ pub const PANEL_RAIL_WAKE_SETTLE_MS: u64 = 100;
 /// Settle delay (ms) after pre-driving idle `CS`/`DC`/`RST` levels before the first `RST` toggle
 /// (matches `Firmware_Unified` `OD_PANEL_PIN_SETTLE_MS`).
 pub const PANEL_PIN_SETTLE_MS: u64 = 100;
-/// Minimum DMA staging bytes left at the front of `stage` when its tail holds a decompressed mode.
-const MIN_DMA_STAGE_WITH_COMPRESSED_SEQ: usize = 512;
 const COLOR_SCHEME_INHERIT: u8 = 0xFF;
 const LUT_SLOT_NONE: u8 = 0xFF;
 const LUT_SLOT_ID_MASK: u8 = 0x0F;
@@ -44,217 +53,6 @@ const LUT_VSN1_PATCH_OFFSET: usize = 3;
 const LUT_SLOT_RESERVED_MASK: u8 = 0x70;
 /// Default ambient temperature (°C) used by `Subst` when caller has not supplied one.
 const DEFAULT_SUBST_TEMP_C: i8 = 25;
-
-/// Partition `stage_len` into `[0..seq_start)` for DMA staging and `[seq_start..stage_len)`
-/// for a decompressed `DisplayMode` sequence, returning `None` if insufficient headroom remains.
-const fn compressed_stage_partition(stage_len: usize) -> Option<usize> {
-    if stage_len < MODE_SEQUENCE_OUTPUT_MAX + MIN_DMA_STAGE_WITH_COMPRESSED_SEQ {
-        None
-    } else {
-        Some(stage_len - MODE_SEQUENCE_OUTPUT_MAX)
-    }
-}
-
-#[derive(Clone, Copy)]
-struct PanelInfo {
-    busy_usable: bool,
-    busy_idle_high: bool,
-    busy_timeout_ms: u64,
-    busy_fixed_delay_ms: u64,
-    sleep_offset: usize,
-    sleep_len: usize,
-}
-
-#[derive(Clone, Copy)]
-struct ModeSpan {
-    offset: usize,
-    len: usize,
-    lut_slots: [u8; 8],
-    vsn1: [u8; 8],
-    passes: u8,
-    is_fast_ext: bool,
-    compressed: bool,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ModeTarget {
-    Full,
-    Fast,
-    Partial,
-}
-
-/// Config acceptance, transfer preflight and execution must agree on how
-/// many bytes can be streamed into each image escape.
-fn plane_bytes_for_mode(
-    summary: SequenceSummary,
-    display: DisplayConfiguration,
-    partial_rect: Option<PartialRect>,
-    mode: ModeSpan,
-) -> Option<usize> {
-    let region = match partial_rect {
-        Some(rect) => DisplayConfiguration {
-            width: rect.w,
-            height: rect.h,
-            ..display
-        },
-        None => display,
-    };
-    let differential = is_differential_two_plane(
-        display.color_scheme,
-        summary.image_count,
-        partial_rect.is_some() || summary.has_window,
-        mode.is_fast_ext,
-    );
-    compute_plane_bytes(region.frame_len()?, summary.image_count, differential)
-}
-
-#[derive(Clone, Copy)]
-struct PreparedMode {
-    summary: SequenceSummary,
-    staged_seq: Option<(usize, usize)>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FlexEpdError<S, P> {
-    Epd(EpdError<S, P>),
-    MissingMode,
-    InvalidSequence,
-    UnsupportedEscape(u8),
-}
-
-impl<S, P> From<EpdError<S, P>> for FlexEpdError<S, P> {
-    fn from(value: EpdError<S, P>) -> Self {
-        Self::Epd(value)
-    }
-}
-
-impl<S, P> From<FlexSeqError> for FlexEpdError<S, P> {
-    fn from(value: FlexSeqError) -> Self {
-        match value {
-            FlexSeqError::InvalidSequence => Self::InvalidSequence,
-            FlexSeqError::UnknownEscape(esc) => Self::UnsupportedEscape(esc),
-        }
-    }
-}
-
-/// Optional switched power-rail controller for [`FlexDisplaySink`].
-///
-/// Implementations gate the display power rail (`SystemConfig.pwr_pin`,
-/// `OD_DEVICE_FLAG_PWR_PIN`, `OD_DEVICE_FLAG_PWR_PIN_ACTIVE_LOW`) and park
-/// SPI/control pins safely before removing power so the panel cannot be
-/// phantom-powered through ESD clamp diodes.
-pub trait PanelPowerGate {
-    /// Whether this gate removes power from the panel while idle.
-    fn switches_power_rail(&self) -> bool;
-
-    /// Ensure the panel power rail is ON and bus pins are ready for SPI
-    /// communication. Must be idempotent when the rail is already ON.
-    fn power_on(&mut self) -> impl core::future::Future<Output = ()>;
-
-    /// Park SPI bus pins safely (LOW) and turn the panel power rail OFF.
-    /// For a switched rail, called after `DC` and `RST` are parked LOW.
-    fn power_off(&mut self) -> impl core::future::Future<Output = ()>;
-}
-
-/// Default no-op [`PanelPowerGate`] for boards without a switched display power rail.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct AlwaysOnPowerGate;
-
-impl PanelPowerGate for AlwaysOnPowerGate {
-    fn switches_power_rail(&self) -> bool {
-        false
-    }
-
-    async fn power_on(&mut self) {}
-    async fn power_off(&mut self) {}
-}
-
-/// Optional secondary SPI bus (`cs_pin_2`) for dual-CS split panels
-/// (`DriveSeqEscape::CsSelect(1)`, e.g. `EP81_SPECTRA_1024x576`, `EP133_SPECTRA_1200x1600`).
-pub trait SecondarySpi<E> {
-    /// Returns `true` when a physical secondary SPI CS bus is wired.
-    fn is_present(&self) -> bool;
-
-    /// Write bytes on the secondary CS bus.
-    fn write_secondary(&mut self, data: &[u8])
-        -> impl core::future::Future<Output = Result<(), E>>;
-
-    /// Read bytes on the secondary CS bus.
-    fn read_secondary(
-        &mut self,
-        data: &mut [u8],
-    ) -> impl core::future::Future<Output = Result<(), E>>;
-}
-
-/// Zero-sized default [`SecondarySpi`] for single-CS boards.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct NoSecondarySpi;
-
-impl<E> SecondarySpi<E> for NoSecondarySpi {
-    fn is_present(&self) -> bool {
-        false
-    }
-
-    async fn write_secondary(&mut self, _data: &[u8]) -> Result<(), E> {
-        Ok(())
-    }
-
-    async fn read_secondary(&mut self, _data: &mut [u8]) -> Result<(), E> {
-        Ok(())
-    }
-}
-
-/// Adapter exposing any `embedded_hal_async::spi::SpiDevice` as a secondary CS bus.
-pub struct SecondSpi<S>(pub S);
-
-impl<S: SpiDevice> SecondarySpi<S::Error> for SecondSpi<S> {
-    fn is_present(&self) -> bool {
-        true
-    }
-
-    async fn write_secondary(&mut self, data: &[u8]) -> Result<(), S::Error> {
-        self.0.write(data).await
-    }
-
-    async fn read_secondary(&mut self, data: &mut [u8]) -> Result<(), S::Error> {
-        self.0.read(data).await
-    }
-}
-
-/// Runtime-optional secondary SPI CS bus (`cs_pin_2`) for boards that resolve
-/// single-CS vs dual-CS panels from FlexTLV at boot without duplicating
-/// [`FlexDisplaySink`] monomorphizations.
-pub struct OptionalSecondSpi<S>(pub Option<S>);
-
-impl<S: SpiDevice> SecondarySpi<S::Error> for OptionalSecondSpi<S> {
-    fn is_present(&self) -> bool {
-        self.0.is_some()
-    }
-
-    async fn write_secondary(&mut self, data: &[u8]) -> Result<(), S::Error> {
-        if let Some(spi) = self.0.as_mut() {
-            spi.write(data).await
-        } else {
-            Ok(())
-        }
-    }
-
-    async fn read_secondary(&mut self, data: &mut [u8]) -> Result<(), S::Error> {
-        if let Some(spi) = self.0.as_mut() {
-            spi.read(data).await
-        } else {
-            Ok(())
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-enum PanelPowerState {
-    #[default]
-    Off,
-    On,
-    ShuttingDown,
-}
 
 /// Hardware-agnostic Flex-sequence display sink over `embedded-hal-async`.
 ///
