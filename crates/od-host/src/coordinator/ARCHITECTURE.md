@@ -20,7 +20,11 @@ The multiplexer is split into two layers:
 
 | File | Responsibility |
 | :--- | :--- |
-| `mod.rs` | `Coordinator<S>` entrypoints (`seed_verified_etag`, `seed_cached_snapshot`, `update_device_max_payload`), queue scheduling, step progression (`apply_completed_step_state` / `advance_completed_step`), and `finish_active_job`. |
+| `mod.rs` | `Coordinator<S>` struct, constructors, capability/metadata queries & setters (`seed_verified_etag`, `seed_cached_snapshot`, `update_device_max_payload`), progress/result lookup, `snapshot`, and `next_deadline`. |
+| `submit.rs` | Job admission validation (`validate_submit_request`), `submit_job`, `resume_compound_step`, `cancel_job`, and `dequeue_next_job` with `EffectBatch` sinks. |
+| `link_events.rs` | Deterministic polling (`poll`, `poll_timers`, `poll_timers_internal`), queue sweeps, `advance_device`, `ensure_eligible_connection`, `ensure_auth`, and `apply_auth_outcome`. |
+| `step_exec.rs` | Protocol step startup (`start_current_step`), driver polling (`poll_active_driver`), Pipe->Direct fallback (`perform_direct_fallback`), and completed-step state/advancement (`apply_completed_step_state`, `advance_completed_step`). |
+| `recovery.rs` | Link retirement/terminalization (`retire_link_and_finish`, `finish_active_job`, `record_job_terminal`), recovery-obligation persistence, and FlexConfig metadata parsers (`parse_drive_mode_summaries`, `parse_calibration_summaries`, `parse_gray4_code_map`, `parse_config_device_metadata`). |
 | `types.rs` | Public IDs (`DeviceId`, `RouteId`, `JobId`, `DrainToken`, `CallerId`), `CoordinatorConfig`, `JobSpec`, `CompoundStep`, `CoordinatorEffect`, `CoordinatorEvent`, `TerminalOutcome`. |
 | `ports.rs` | Portable traits & test doubles: `Clock` (`FakeClock`, `SharedFakeClock`, `SystemClock`), `Storage` (`MemoryStorage`, `RecoveryObligation`), and `Authenticator` (`FakeAuthenticator`). |
 | `identity.rs` | `HardwareKey`, `IdentityRegistry` (1:1 hardware key ↔ `DeviceId`, `RouteKind` ↔ `DeviceId`), and MSD/READ_IDENT discovery payload parsing. |

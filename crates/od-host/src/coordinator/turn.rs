@@ -59,6 +59,14 @@ impl EffectBatch {
         Self(effects)
     }
 
+    pub(crate) fn empty() -> Self {
+        Self(Vec::new())
+    }
+
+    pub(crate) fn as_mut_vec(&mut self) -> &mut Vec<CoordinatorEffect> {
+        &mut self.0
+    }
+
     /// Returns `true` when this turn emitted no effects.
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
