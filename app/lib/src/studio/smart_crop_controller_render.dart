@@ -350,27 +350,35 @@ extension _SmartCropControllerRender on SmartCropController {
     if (_draftRotationDeg != null) {
       await commitDraftRotationDeg();
     }
-    if (_isProxyDownscaled) {
-      final needsFullResExport =
-          _renderedFrame == null ||
-          !_renderedFrameIsFullRes ||
-          _renderedFrame!.generation != _generation ||
-          _renderedFrame!.deviceId != _device.deviceId ||
-          _renderedFrame!.width != _device.panelWidth ||
-          _renderedFrame!.height != _device.panelHeight;
-      if (needsFullResExport) {
-        await _renderFullResExportFrame();
-      }
-    } else if (_renderPhase is! _CropRenderIdle ||
+    // Always drain any in-flight interactive proxy render before exporting so
+    // it cannot race against _renderFullResExportFrame or overwrite _generation.
+    if (_renderPhase is! _CropRenderIdle) {
+      await _renderDrainCompleter?.future;
+      if (_disposed) return null;
+    }
+
+    final frameStale =
+        _previewError != null ||
         _renderedFrame == null ||
+        _renderedFrame!.generation != _generation ||
         _renderedFrame!.deviceId != _device.deviceId ||
         _renderedFrame!.width != _device.panelWidth ||
-        _renderedFrame!.height != _device.panelHeight) {
+        _renderedFrame!.height != _device.panelHeight;
+
+    if (_isProxyDownscaled) {
+      if (frameStale || !_renderedFrameIsFullRes) {
+        await _renderFullResExportFrame();
+      }
+    } else if (frameStale) {
       await _renderExactPanelPreview();
     }
 
+    if (_disposed) return null;
     final frame = _renderedFrame;
-    if (frame == null) {
+    if (_previewError != null ||
+        frame == null ||
+        frame.generation != _generation ||
+        (_isProxyDownscaled && !_renderedFrameIsFullRes)) {
       _failSend(_previewError ?? 'Preview frame not ready.');
       return null;
     }

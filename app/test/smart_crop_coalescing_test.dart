@@ -451,6 +451,79 @@ void main() {
   );
 
   test(
+    'flickSend drains in-flight proxy render before full-res export and fails closed on export error',
+    () async {
+      final bridge = _ControllableCropBridge();
+      final sentPayloads = <SmartCropUploadPayload>[];
+      final ctrl = SmartCropController(
+        initialDevice: _testDevice,
+        cropBridge: bridge,
+        imageDecoder: _noopDecoder,
+        editingProxyMaxEdge: 120,
+        renderRgba: (req) async => frb.PreviewResponse(
+          generation: req.generation,
+          width: req.width,
+          height: req.height,
+          colorSchemeWire: req.colorSchemeWire,
+          paletteId: 'test',
+          previewRgba: Uint8List(req.width * req.height * 4),
+          canonicalPixels: Uint8List(req.width * req.height),
+          fingerprintHex: 'gen-${req.generation}',
+        ),
+        onSend: (payload, _) async {
+          sentPayloads.add(payload);
+          return const SmartCropUploadOutcome(usedPipe: true);
+        },
+      );
+      addTearDown(ctrl.dispose);
+
+      // Load 400x200 source -> proxy is 120x60.
+      await ctrl.loadSourceRgba(
+        width: 400,
+        height: 200,
+        rgba: Uint8List(400 * 200 * 4),
+      );
+
+      // (a) Start an in-flight proxy crop, then immediately call flickSend().
+      bridge.holdCrops = true;
+      bridge.prepareRequests.clear();
+      bridge.cropRequests.clear();
+      unawaited(
+        ctrl.setManualCropRect(
+          const SmartCropRect(x: 0.1, y: 0.1, width: 0.5, height: 0.5),
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(bridge.pendingCrops.length, 1);
+
+      final sendFuture = ctrl.flickSend();
+      await Future<void>.delayed(Duration.zero);
+
+      // Complete the in-flight proxy crop -> flickSend drains it, then runs full-res export.
+      bridge.holdCrops = false;
+      bridge.pendingCrops.removeAt(0).complete(Uint8List(80 * 48 * 4));
+      final outcome = await sendFuture;
+      expect(outcome, isNotNull);
+      expect(sentPayloads.length, 1);
+      expect(bridge.prepareRequests.last.srcW, 400);
+      expect(bridge.prepareRequests.last.srcH, 200);
+      expect(bridge.cropRequests.last.srcW, 400);
+      expect(bridge.cropRequests.last.srcH, 200);
+
+      // (b) If full-res export fails when an older _renderedFrame exists, flickSend
+      // must fail closed instead of uploading the stale frame.
+      await ctrl.setManualCropRect(
+        const SmartCropRect(x: 0.2, y: 0.1, width: 0.5, height: 0.5),
+      );
+      bridge.throwOnNextCrop = true;
+      final failedOutcome = await ctrl.flickSend();
+      expect(failedOutcome, isNull);
+      expect(sentPayloads.length, 1);
+      expect(ctrl.sendError, contains('simulated crop failure'));
+    },
+  );
+
+  test(
     'high-aspect portrait screenshot targeting wide tag remains resizable without freezing',
     () {
       // 1080x2400 screenshot (srcAspect=0.45) targeting 296x128 (targetAspect=2.3125, normAspect=5.14)
