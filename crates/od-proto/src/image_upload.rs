@@ -1101,133 +1101,163 @@ impl ImageUpload {
 
         self.bind_source_before_first_send(source)?;
 
-        match &mut self.engine {
-            Engine::Direct(d) => match d.poll_transmit(source, out) {
-                Ok(DirectPollResult::Transmit {
-                    tx_id,
-                    len,
-                    progress,
-                }) => Ok(UploadPoll::Transmit {
+        match &self.engine {
+            Engine::Direct(_) => self.poll_direct_transmit(source, out),
+            Engine::Pipe(_) => self.poll_pipe_transmit(source, out),
+        }
+    }
+
+    fn poll_direct_transmit<S: UploadSource>(
+        &mut self,
+        source: &mut S,
+        out: &mut [u8],
+    ) -> Result<UploadPoll, ImageUploadFailure<S::Error>> {
+        let Engine::Direct(d) = &mut self.engine else {
+            unreachable!()
+        };
+        match d.poll_transmit(source, out) {
+            Ok(DirectPollResult::Transmit {
+                tx_id,
+                len,
+                progress,
+            }) => Ok(UploadPoll::Transmit {
+                token: UploadWriteToken(tx_id),
+                len,
+                timers: UploadTimers::UNCHANGED,
+                progress,
+            }),
+            Ok(DirectPollResult::Wait(w)) => Ok(UploadPoll::Wait(w)),
+            Ok(DirectPollResult::Complete { etag }) => {
+                let completion = self.finish_operation(etag, true);
+                Ok(UploadPoll::Complete(completion))
+            }
+            Err(ImageUploadError::OutputTooSmall) => Err(ImageUploadFailure {
+                error: ImageUploadError::OutputTooSmall,
+                outcome_uncertain: d.is_outcome_uncertain(),
+                timers: UploadTimers::UNCHANGED,
+            }),
+            Err(err) => Err(self.fail_now(err)),
+        }
+    }
+
+    fn poll_pipe_transmit<S: UploadSource>(
+        &mut self,
+        source: &mut S,
+        out: &mut [u8],
+    ) -> Result<UploadPoll, ImageUploadFailure<S::Error>> {
+        let poll = {
+            let Engine::Pipe(p) = &mut self.engine else {
+                unreachable!()
+            };
+            let mut pipe_src = SourceAsPipe(source);
+            p.poll_tx(&mut pipe_src, out)
+        };
+        let res = match poll {
+            Ok(res) => res,
+            Err(PipeSenderError::OutputTooSmall) => {
+                return Err(ImageUploadFailure {
+                    error: ImageUploadError::OutputTooSmall,
+                    outcome_uncertain: self.raw_engine_uncertain(),
+                    timers: UploadTimers::UNCHANGED,
+                });
+            }
+            Err(PipeSenderError::ReplayFull) => {
+                return Ok(UploadPoll::Wait(UploadWait::WindowFull));
+            }
+            Err(other) => return Err(self.fail_now(Self::map_pipe_error(other))),
+        };
+        match res.step {
+            PipeSendStep::TransmitStart { tx_id, len, .. }
+            | PipeSendStep::TransmitEnd { tx_id, len } => Ok(UploadPoll::Transmit {
+                token: UploadWriteToken(tx_id),
+                len,
+                timers: UploadTimers {
+                    ack: res.timer,
+                    phase: PhaseTimerEffect::Unchanged,
+                },
+                progress: None,
+            }),
+            PipeSendStep::TransmitData {
+                tx_id,
+                len,
+                is_retry,
+                ..
+            } => {
+                if !is_retry {
+                    let payload_len = u32::try_from(len.saturating_sub(PIPE_DATA_HEADER_WIRE_LEN))
+                        .unwrap_or(u32::MAX);
+                    self.pipe_bytes_sent = self.pipe_bytes_sent.saturating_add(payload_len);
+                    self.check_uncompressed_pipe_bytes(false)?;
+                }
+                let Engine::Pipe(p_ref) = &self.engine else {
+                    unreachable!()
+                };
+                let snap = self.pipe_progress_snapshot(p_ref, source, false);
+                Ok(UploadPoll::Transmit {
                     token: UploadWriteToken(tx_id),
                     len,
-                    timers: UploadTimers::UNCHANGED,
-                    progress,
-                }),
-                Ok(DirectPollResult::Wait(w)) => Ok(UploadPoll::Wait(w)),
-                Ok(DirectPollResult::Complete { etag }) => {
-                    let completion = self.finish_operation(etag, true);
-                    Ok(UploadPoll::Complete(completion))
-                }
-                Err(ImageUploadError::OutputTooSmall) => Err(ImageUploadFailure {
-                    error: ImageUploadError::OutputTooSmall,
-                    outcome_uncertain: d.is_outcome_uncertain(),
-                    timers: UploadTimers::UNCHANGED,
-                }),
-                Err(err) => Err(self.fail_now(err)),
-            },
-            Engine::Pipe(p) => {
-                let poll = {
-                    let mut pipe_src = SourceAsPipe(source);
-                    p.poll_tx(&mut pipe_src, out)
-                };
-                match poll {
-                    Ok(res) => match res.step {
-                        PipeSendStep::TransmitStart { tx_id, len, .. }
-                        | PipeSendStep::TransmitEnd { tx_id, len } => Ok(UploadPoll::Transmit {
-                            token: UploadWriteToken(tx_id),
-                            len,
-                            timers: UploadTimers {
-                                ack: res.timer,
-                                phase: PhaseTimerEffect::Unchanged,
-                            },
-                            progress: None,
-                        }),
-                        PipeSendStep::TransmitData {
-                            tx_id,
-                            len,
-                            is_retry,
-                            ..
-                        } => {
-                            if !is_retry {
-                                let payload_len =
-                                    u32::try_from(len.saturating_sub(PIPE_DATA_HEADER_WIRE_LEN))
-                                        .unwrap_or(u32::MAX);
-                                self.pipe_bytes_sent =
-                                    self.pipe_bytes_sent.saturating_add(payload_len);
-                                if self.active_encoding == UploadEncoding::Uncompressed {
-                                    if let Some(op) = self.plan_seq.current() {
-                                        let actual = p.transfer().uncompressed_bytes_queued();
-                                        if actual > op.uncompressed_size {
-                                            return Err(self.fail_now(
-                                                ImageUploadError::RawSizeMismatch {
-                                                    expected: op.uncompressed_size,
-                                                    actual,
-                                                },
-                                            ));
-                                        }
-                                    }
-                                }
-                            }
-                            let Engine::Pipe(p_ref) = &self.engine else {
-                                unreachable!()
-                            };
-                            let snap = self.pipe_progress_snapshot(p_ref, source, false);
-                            Ok(UploadPoll::Transmit {
-                                token: UploadWriteToken(tx_id),
-                                len,
-                                timers: UploadTimers {
-                                    ack: res.timer,
-                                    phase: PhaseTimerEffect::Unchanged,
-                                },
-                                progress: Some(snap),
-                            })
-                        }
-                        PipeSendStep::Wait(reason) => {
-                            if self.active_encoding == UploadEncoding::Uncompressed
-                                && p.input_finished()
-                            {
-                                if let Some(op) = self.plan_seq.current() {
-                                    let queued = p.transfer().uncompressed_bytes_queued();
-                                    if queued != op.uncompressed_size {
-                                        return Err(self.fail_now(
-                                            ImageUploadError::RawSizeMismatch {
-                                                expected: op.uncompressed_size,
-                                                actual: queued,
-                                            },
-                                        ));
-                                    }
-                                }
-                            }
-                            let wait = match reason {
-                                PipeWaitReason::AwaitingControlWrite
-                                | PipeWaitReason::WriteCreditsFull => UploadWait::WriteCreditsFull,
-                                PipeWaitReason::WindowFull => UploadWait::WindowFull,
-                                PipeWaitReason::AwaitingInput => UploadWait::AwaitingInput,
-                                PipeWaitReason::AwaitingStartAck => UploadWait::AwaitingStartAck,
-                                PipeWaitReason::AwaitingAcks => UploadWait::AwaitingDataAck,
-                                PipeWaitReason::AwaitingRefresh => UploadWait::AwaitingRefresh,
-                                PipeWaitReason::AwaitingLocalDrain => {
-                                    UploadWait::AwaitingWriteDrain
-                                }
-                            };
-                            Ok(UploadPoll::Wait(wait))
-                        }
-                        PipeSendStep::Complete { etag } => {
-                            let completion = self.finish_operation(etag, true);
-                            Ok(UploadPoll::Complete(completion))
-                        }
+                    timers: UploadTimers {
+                        ack: res.timer,
+                        phase: PhaseTimerEffect::Unchanged,
                     },
-                    Err(PipeSenderError::OutputTooSmall) => Err(ImageUploadFailure {
-                        error: ImageUploadError::OutputTooSmall,
-                        outcome_uncertain: self.raw_engine_uncertain(),
-                        timers: UploadTimers::UNCHANGED,
-                    }),
-                    Err(PipeSenderError::ReplayFull) => {
-                        Ok(UploadPoll::Wait(UploadWait::WindowFull))
-                    }
-                    Err(other) => Err(self.fail_now(Self::map_pipe_error(other))),
-                }
+                    progress: Some(snap),
+                })
             }
+            PipeSendStep::Wait(reason) => {
+                let Engine::Pipe(p_ref) = &self.engine else {
+                    unreachable!()
+                };
+                if p_ref.input_finished() {
+                    self.check_uncompressed_pipe_bytes(true)?;
+                }
+                Ok(UploadPoll::Wait(Self::map_pipe_wait(reason)))
+            }
+            PipeSendStep::Complete { etag } => {
+                let completion = self.finish_operation(etag, true);
+                Ok(UploadPoll::Complete(completion))
+            }
+        }
+    }
+
+    fn check_uncompressed_pipe_bytes<E>(
+        &mut self,
+        exact: bool,
+    ) -> Result<(), ImageUploadFailure<E>> {
+        if self.active_encoding != UploadEncoding::Uncompressed {
+            return Ok(());
+        }
+        let Some(op) = self.plan_seq.current() else {
+            return Ok(());
+        };
+        let Engine::Pipe(p) = &self.engine else {
+            return Ok(());
+        };
+        let actual = p.transfer().uncompressed_bytes_queued();
+        let mismatch = if exact {
+            actual != op.uncompressed_size
+        } else {
+            actual > op.uncompressed_size
+        };
+        if !mismatch {
+            return Ok(());
+        }
+        Err(self.fail_now(ImageUploadError::RawSizeMismatch {
+            expected: op.uncompressed_size,
+            actual,
+        }))
+    }
+
+    const fn map_pipe_wait(reason: PipeWaitReason) -> UploadWait {
+        match reason {
+            PipeWaitReason::AwaitingControlWrite | PipeWaitReason::WriteCreditsFull => {
+                UploadWait::WriteCreditsFull
+            }
+            PipeWaitReason::WindowFull => UploadWait::WindowFull,
+            PipeWaitReason::AwaitingInput => UploadWait::AwaitingInput,
+            PipeWaitReason::AwaitingStartAck => UploadWait::AwaitingStartAck,
+            PipeWaitReason::AwaitingAcks => UploadWait::AwaitingDataAck,
+            PipeWaitReason::AwaitingRefresh => UploadWait::AwaitingRefresh,
+            PipeWaitReason::AwaitingLocalDrain => UploadWait::AwaitingWriteDrain,
         }
     }
 
@@ -1363,133 +1393,152 @@ impl ImageUpload {
             });
         }
 
-        match &mut self.engine {
-            Engine::Direct(d) => match d.on_notification(frame, source, &mut self.control_epoch) {
-                Ok(DirectNotifyResult::Progress { phase, progress }) => Ok(UploadEventOutcome {
+        match &self.engine {
+            Engine::Direct(_) => self.handle_direct_notification(frame, source),
+            Engine::Pipe(_) => self.handle_pipe_notification(frame, source),
+        }
+    }
+
+    fn handle_direct_notification<S: UploadSource>(
+        &mut self,
+        frame: &[u8],
+        source: &mut S,
+    ) -> Result<UploadEventOutcome, ImageUploadFailure<S::Error>> {
+        let Engine::Direct(d) = &mut self.engine else {
+            unreachable!()
+        };
+        match d.on_notification(frame, source, &mut self.control_epoch) {
+            Ok(DirectNotifyResult::Progress { phase, progress }) => Ok(UploadEventOutcome {
+                matched: true,
+                timers: UploadTimers {
+                    ack: AckTimerEffect::Unchanged,
+                    phase,
+                },
+                progress: Some(progress),
+                completed: None,
+            }),
+            Ok(DirectNotifyResult::Completed { etag }) => {
+                let completion = self.finish_operation(etag, false);
+                Ok(UploadEventOutcome {
+                    matched: true,
+                    timers: UploadTimers::CANCEL_ALL,
+                    progress: None,
+                    completed: Some(completion),
+                })
+            }
+            Err(err) => Err(self.fail_now(err)),
+        }
+    }
+
+    fn handle_pipe_notification<S: UploadSource>(
+        &mut self,
+        frame: &[u8],
+        source: &mut S,
+    ) -> Result<UploadEventOutcome, ImageUploadFailure<S::Error>> {
+        let is_drive = self
+            .plan_seq
+            .current()
+            .is_some_and(|op| op.drive_mode.is_some());
+        let (was_negotiating, res) = {
+            let Engine::Pipe(p) = &mut self.engine else {
+                unreachable!()
+            };
+            let was_negotiating = p.negotiated().is_none();
+            let mut pipe_src = SourceAsPipe(source);
+            (was_negotiating, p.on_frame(frame, &mut pipe_src))
+        };
+        let (ev, ack_timer) = match res {
+            Ok(pair) => pair,
+            Err(PipeSenderError::Pipe(PipeError::StartRejected(
+                PipeStartNack::Other(_),
+                PipeDisposition::Replan,
+            ))) if was_negotiating && is_drive => {
+                return Err(self.fail_now(ImageUploadError::DrivePipeUnsupported));
+            }
+            Err(err) => return Err(self.fail_now(Self::map_pipe_error(err))),
+        };
+        match ev {
+            PipeEvent::Negotiated(_) => {
+                let Engine::Pipe(p_ref) = &self.engine else {
+                    unreachable!()
+                };
+                let snap = self.pipe_progress_snapshot(p_ref, source, false);
+                Ok(UploadEventOutcome {
                     matched: true,
                     timers: UploadTimers {
-                        ack: AckTimerEffect::Unchanged,
+                        ack: ack_timer,
+                        phase: PhaseTimerEffect::RenewInactivity,
+                    },
+                    progress: Some(snap),
+                    completed: None,
+                })
+            }
+            PipeEvent::Acked(update) => {
+                self.pipe_frames_acked = self
+                    .pipe_frames_acked
+                    .saturating_add(u32::from(update.newly_acked));
+                let made_progress = update.newly_acked > 0 || update.base_advanced > 0;
+                let phase = if made_progress {
+                    PhaseTimerEffect::RenewInactivity
+                } else {
+                    PhaseTimerEffect::Unchanged
+                };
+                let progress = if made_progress {
+                    let Engine::Pipe(p_ref) = &self.engine else {
+                        unreachable!()
+                    };
+                    Some(self.pipe_progress_snapshot(p_ref, source, false))
+                } else {
+                    None
+                };
+                Ok(UploadEventOutcome {
+                    matched: true,
+                    timers: UploadTimers {
+                        ack: ack_timer,
                         phase,
                     },
-                    progress: Some(progress),
+                    progress,
                     completed: None,
-                }),
-                Ok(DirectNotifyResult::Completed { etag }) => {
-                    let completion = self.finish_operation(etag, false);
-                    Ok(UploadEventOutcome {
+                })
+            }
+            PipeEvent::EndAcked => {
+                let Engine::Pipe(p_ref) = &self.engine else {
+                    unreachable!()
+                };
+                let snap = self.pipe_progress_snapshot(p_ref, source, true);
+                Ok(UploadEventOutcome {
+                    matched: true,
+                    timers: UploadTimers {
+                        ack: ack_timer,
+                        phase: PhaseTimerEffect::EnterRefresh,
+                    },
+                    progress: Some(snap),
+                    completed: None,
+                })
+            }
+            PipeEvent::Complete { new_etag } => {
+                let Engine::Pipe(p_ref) = &self.engine else {
+                    unreachable!()
+                };
+                if p_ref.is_terminal() {
+                    let completion = self.finish_operation(new_etag, false);
+                    return Ok(UploadEventOutcome {
                         matched: true,
                         timers: UploadTimers::CANCEL_ALL,
                         progress: None,
                         completed: Some(completion),
-                    })
+                    });
                 }
-                Err(err) => Err(self.fail_now(err)),
-            },
-            Engine::Pipe(p) => {
-                let was_negotiating = p.negotiated().is_none();
-                let is_drive = self
-                    .plan_seq
-                    .current()
-                    .is_some_and(|op| op.drive_mode.is_some());
-                let res = {
-                    let mut pipe_src = SourceAsPipe(source);
-                    p.on_frame(frame, &mut pipe_src)
-                };
-                let (ev, ack_timer) = match res {
-                    Ok(pair) => pair,
-                    Err(PipeSenderError::Pipe(PipeError::StartRejected(
-                        PipeStartNack::Other(_),
-                        PipeDisposition::Replan,
-                    ))) if was_negotiating && is_drive => {
-                        return Err(self.fail_now(ImageUploadError::DrivePipeUnsupported));
-                    }
-                    Err(err) => return Err(self.fail_now(Self::map_pipe_error(err))),
-                };
-                match ev {
-                    PipeEvent::Negotiated(_) => {
-                        let Engine::Pipe(p_ref) = &self.engine else {
-                            unreachable!()
-                        };
-                        let snap = self.pipe_progress_snapshot(p_ref, source, false);
-                        Ok(UploadEventOutcome {
-                            matched: true,
-                            timers: UploadTimers {
-                                ack: ack_timer,
-                                phase: PhaseTimerEffect::RenewInactivity,
-                            },
-                            progress: Some(snap),
-                            completed: None,
-                        })
-                    }
-                    PipeEvent::Acked(update) => {
-                        self.pipe_frames_acked = self
-                            .pipe_frames_acked
-                            .saturating_add(u32::from(update.newly_acked));
-                        let made_progress = update.newly_acked > 0 || update.base_advanced > 0;
-                        let phase = if made_progress {
-                            PhaseTimerEffect::RenewInactivity
-                        } else {
-                            PhaseTimerEffect::Unchanged
-                        };
-                        let progress = if made_progress {
-                            let Engine::Pipe(p_ref) = &self.engine else {
-                                unreachable!()
-                            };
-                            Some(self.pipe_progress_snapshot(p_ref, source, false))
-                        } else {
-                            None
-                        };
-                        Ok(UploadEventOutcome {
-                            matched: true,
-                            timers: UploadTimers {
-                                ack: ack_timer,
-                                phase,
-                            },
-                            progress,
-                            completed: None,
-                        })
-                    }
-                    PipeEvent::EndAcked => {
-                        let Engine::Pipe(p_ref) = &self.engine else {
-                            unreachable!()
-                        };
-                        let snap = self.pipe_progress_snapshot(p_ref, source, true);
-                        Ok(UploadEventOutcome {
-                            matched: true,
-                            timers: UploadTimers {
-                                ack: ack_timer,
-                                phase: PhaseTimerEffect::EnterRefresh,
-                            },
-                            progress: Some(snap),
-                            completed: None,
-                        })
-                    }
-                    PipeEvent::Complete { new_etag } => {
-                        if p.is_terminal() {
-                            let completion = self.finish_operation(new_etag, false);
-                            Ok(UploadEventOutcome {
-                                matched: true,
-                                timers: UploadTimers::CANCEL_ALL,
-                                progress: None,
-                                completed: Some(completion),
-                            })
-                        } else {
-                            let Engine::Pipe(p_ref) = &self.engine else {
-                                unreachable!()
-                            };
-                            let snap = self.pipe_progress_snapshot(p_ref, source, true);
-                            Ok(UploadEventOutcome {
-                                matched: true,
-                                timers: UploadTimers {
-                                    ack: ack_timer,
-                                    phase: PhaseTimerEffect::Unchanged,
-                                },
-                                progress: Some(snap),
-                                completed: None,
-                            })
-                        }
-                    }
-                }
+                let snap = self.pipe_progress_snapshot(p_ref, source, true);
+                Ok(UploadEventOutcome {
+                    matched: true,
+                    timers: UploadTimers {
+                        ack: ack_timer,
+                        phase: PhaseTimerEffect::Unchanged,
+                    },
+                    progress: Some(snap),
+                    completed: None,
+                })
             }
         }
     }
