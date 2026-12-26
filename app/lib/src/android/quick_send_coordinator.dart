@@ -179,6 +179,7 @@ class QuickSendCoordinator {
         return;
       }
 
+      onNavigateToStudio();
       await onSendToSelectedTag(trigger: 'quick_send');
     } finally {
       _busy = false;
