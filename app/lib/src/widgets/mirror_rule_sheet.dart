@@ -77,6 +77,16 @@ class _MirrorRuleConfigSheetState extends State<MirrorRuleConfigSheet> {
   }
 
   @override
+  void didUpdateWidget(covariant MirrorRuleConfigSheet oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _controller.syncWidget(
+      rule: widget.rule,
+      previewPng: widget.previewPng,
+      loadPreview: widget.loadPreview,
+    );
+  }
+
+  @override
   void dispose() {
     _controller.dispose();
     super.dispose();

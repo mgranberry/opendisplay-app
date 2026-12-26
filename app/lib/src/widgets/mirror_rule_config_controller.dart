@@ -79,10 +79,11 @@ final class MirrorRulePreviewFailed extends MirrorRulePreviewState {
 /// monotonic generation token plus `_disposed` guard.
 class MirrorRuleConfigController extends ChangeNotifier {
   MirrorRuleConfigController({
-    required this.initialRule,
+    required MirrorRule initialRule,
     Uint8List? initialPreviewPng,
     Future<Uint8List?> Function()? loadPreview,
-  }) : _selectedTargets = Set<String>.of(initialRule.targetDeviceKeys),
+  }) : _baseRule = initialRule,
+       _selectedTargets = Set<String>.of(initialRule.targetDeviceKeys),
        _minIntervalSeconds = initialRule.minIntervalSeconds,
        _maxIntervalSeconds = initialRule.maxIntervalSeconds,
        _watchRegion = initialRule.watchRegion,
@@ -97,8 +98,8 @@ class MirrorRuleConfigController extends ChangeNotifier {
     }
   }
 
-  final MirrorRule initialRule;
-  final Future<Uint8List?> Function()? _previewLoader;
+  MirrorRule _baseRule;
+  Future<Uint8List?> Function()? _previewLoader;
 
   final Set<String> _selectedTargets;
   int _minIntervalSeconds;
@@ -177,11 +178,25 @@ class MirrorRuleConfigController extends ChangeNotifier {
     _notifyIfAlive();
   }
 
-  Future<void> fetchPreview() async {
+  void syncWidget({
+    required MirrorRule rule,
+    Uint8List? previewPng,
+    Future<Uint8List?> Function()? loadPreview,
+  }) {
+    if (_disposed) return;
+    _baseRule = rule;
+    _previewLoader = loadPreview;
+    if (previewPng != null && _previewState is! MirrorRulePreviewReady) {
+      _previewGeneration++;
+      _previewState = MirrorRulePreviewReady(previewPng);
+    }
+  }
+
+  Future<void> fetchPreview({bool force = false}) async {
     final loader = _previewLoader;
     if (_disposed ||
         loader == null ||
-        _previewState is MirrorRulePreviewLoading) {
+        (!force && _previewState is MirrorRulePreviewLoading)) {
       return;
     }
     final gen = ++_previewGeneration;
@@ -208,9 +223,9 @@ class MirrorRuleConfigController extends ChangeNotifier {
             _maxIntervalSeconds! < _minIntervalSeconds)
         ? _minIntervalSeconds
         : _maxIntervalSeconds;
-    return initialRule.copyWith(
+    return _baseRule.copyWith(
       targetDeviceKeys: targetList,
-      enabled: targetList.isNotEmpty ? initialRule.enabled : false,
+      enabled: targetList.isNotEmpty ? _baseRule.enabled : false,
       minIntervalSeconds: _minIntervalSeconds,
       maxIntervalSeconds: effectiveMax,
       clearMaxInterval: effectiveMax == null,

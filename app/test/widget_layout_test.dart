@@ -524,9 +524,19 @@ void main() {
       expect(draft.x, closeTo(0.1, 1e-6));
       expect(draft.w, closeTo(0.5, 1e-6));
 
-      final snapped = ctrl.finishGesture(board, item, metrics);
+      final snapped = ctrl.finishGesture(board, item, metrics)!;
       expect(ctrl.activeItemId, isNull);
       expect(snapped.w, greaterThan(0.4));
+
+      // External board deletion clears active/selected state and finishGesture
+      // returns null without resurrecting the deleted item.
+      ctrl.beginDrag(item);
+      final emptyBoard = WidgetLayoutBoard(id: 'b', name: 'B', items: const []);
+      ctrl.syncWithBoard(emptyBoard);
+      expect(ctrl.selectedItemId, isNull);
+      expect(ctrl.activeItemId, isNull);
+      expect(ctrl.itemById(emptyBoard, 'w1'), isNull);
+      expect(ctrl.finishGesture(emptyBoard, item, metrics), isNull);
 
       // Post-dispose calls must be safe no-ops with zero notifications.
       final beforeDispose = notifyCount;

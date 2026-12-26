@@ -28,33 +28,36 @@ Future<void> openStudioSplitLoupe(
 
   await Navigator.of(context).push(
     MaterialPageRoute<void>(
-      builder: (_) => SplitLoupeRoute(
-        encodedBytes: bytes,
-        panelWidth: width,
-        panelHeight: height,
-        colorSchemeWire: scheme,
-        initialParams: DitherLoupeParams(
-          exposure: shell.intake.exposure,
-          contrast: shell.intake.contrast,
-          saturation: shell.intake.saturation,
-          toneMapKnee: shell.intake.toneMapKnee,
-          algorithm: shell.intake.algorithm,
-          autoContrast: shell.intake.autoContrast,
-          rotationDeg: shell.intake.rotationDeg,
-          fitMode: shell.intake.fitMode,
-        ),
-        onParamsChanged: (p) => unawaited(
-          shell.intake.setToneAdjustments(
-            exposure: p.exposure,
-            contrast: p.contrast,
-            saturation: p.saturation,
-            toneMapKnee: p.toneMapKnee,
-            algorithm: p.algorithm,
-            autoContrast: p.autoContrast,
+      builder: (_) => ListenableBuilder(
+        listenable: shell,
+        builder: (_, _) => SplitLoupeRoute(
+          encodedBytes: bytes,
+          panelWidth: width,
+          panelHeight: height,
+          colorSchemeWire: scheme,
+          initialParams: DitherLoupeParams(
+            exposure: shell.intake.exposure,
+            contrast: shell.intake.contrast,
+            saturation: shell.intake.saturation,
+            toneMapKnee: shell.intake.toneMapKnee,
+            algorithm: shell.intake.algorithm,
+            autoContrast: shell.intake.autoContrast,
+            rotationDeg: shell.intake.rotationDeg,
+            fitMode: shell.intake.fitMode,
           ),
+          onParamsChanged: (p) => unawaited(
+            shell.intake.setToneAdjustments(
+              exposure: p.exposure,
+              contrast: p.contrast,
+              saturation: p.saturation,
+              toneMapKnee: p.toneMapKnee,
+              algorithm: p.algorithm,
+              autoContrast: p.autoContrast,
+            ),
+          ),
+          canSend: shell.ble.selectedTag != null,
+          onSend: () => shell.sendToSelectedTag(),
         ),
-        canSend: shell.ble.selectedTag != null,
-        onSend: () => shell.sendToSelectedTag(),
       ),
     ),
   );
@@ -113,13 +116,16 @@ Future<void> openStudioSettingsPage(
     MaterialPageRoute<void>(
       builder: (routeContext) => Scaffold(
         appBar: AppBar(title: const Text('Settings')),
-        body: SettingsScreen(
-          wide: MediaQuery.sizeOf(routeContext).width >= 820,
-          controller: shell.controller,
-          ble: shell.ble,
-          decodedPreview: shell.controllerPreviewSlot.image,
-          prefsController: shell.prefs,
-          onShowSnack: onShowSnack,
+        body: ListenableBuilder(
+          listenable: shell,
+          builder: (context, _) => SettingsScreen(
+            wide: MediaQuery.sizeOf(context).width >= 820,
+            controller: shell.controller,
+            ble: shell.ble,
+            decodedPreview: shell.controllerPreviewSlot.image,
+            prefsController: shell.prefs,
+            onShowSnack: onShowSnack,
+          ),
         ),
       ),
     ),

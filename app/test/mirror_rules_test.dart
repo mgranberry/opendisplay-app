@@ -539,6 +539,33 @@ void main() {
       final updated = ctrl.buildUpdatedRule();
       expect(updated.watchRegion, WatchRegion.topHalf);
       expect(updated.maxIntervalSeconds, 600);
+
+      // 3) Overlapping fetchPreview(force: true) supersedes in-flight load and
+      //    drops stale completion; syncWidget preserves refreshed base rule.
+      final firstGate = Completer<Uint8List?>();
+      final secondGate = Completer<Uint8List?>();
+      var callCount = 0;
+      final raceCtrl = MirrorRuleConfigController(
+        initialRule: baseRule,
+        loadPreview: () => ++callCount == 1 ? firstGate.future : secondGate.future,
+      );
+      addTearDown(raceCtrl.dispose);
+      expect(raceCtrl.previewState, isA<MirrorRulePreviewLoading>());
+      final secondFuture = raceCtrl.fetchPreview(force: true);
+      secondGate.complete(Uint8List.fromList([9, 8, 7]));
+      await secondFuture;
+      firstGate.complete(Uint8List.fromList([1, 1, 1]));
+      await Future<void>.delayed(Duration.zero);
+      expect(raceCtrl.previewState, isA<MirrorRulePreviewReady>());
+      expect(
+        (raceCtrl.previewState as MirrorRulePreviewReady).pngBytes,
+        Uint8List.fromList([9, 8, 7]),
+      );
+
+      raceCtrl.syncWidget(
+        rule: baseRule.copyWith(lastSentByTargetMs: const {'TAG-A': 999_000}),
+      );
+      expect(raceCtrl.buildUpdatedRule().lastSentAtMs, 999_000);
     },
   );
 }

@@ -65,6 +65,14 @@ class _WidgetLayoutEditorCardState extends State<WidgetLayoutEditorCard> {
   }
 
   @override
+  void didUpdateWidget(covariant WidgetLayoutEditorCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.board != widget.board) {
+      _controller.syncWithBoard(widget.board);
+    }
+  }
+
+  @override
   void dispose() {
     _controller.dispose();
     super.dispose();
@@ -82,6 +90,7 @@ class _WidgetLayoutEditorCardState extends State<WidgetLayoutEditorCard> {
 
   void _finishGesture(WidgetLayoutItem item, {required bool resized}) {
     final finalItem = _controller.finishGesture(widget.board, item, _metrics);
+    if (finalItem == null) return;
     _updateItem(finalItem);
     if (resized) {
       widget.onItemResized?.call(finalItem);

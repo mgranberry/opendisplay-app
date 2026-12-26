@@ -50,13 +50,32 @@ class WidgetLayoutEditorController extends ChangeNotifier {
     return base;
   }
 
+  void syncWithBoard(WidgetLayoutBoard board) {
+    if (_disposed) return;
+    if (_selectedItemId != null &&
+        !board.items.any((i) => i.id == _selectedItemId)) {
+      _selectedItemId = null;
+    }
+    if (_activeItemId != null &&
+        !board.items.any((i) => i.id == _activeItemId)) {
+      _activeItemId = null;
+      _draftItem = null;
+      _lastHapticCellKey = null;
+    }
+  }
+
   WidgetLayoutItem? itemById(WidgetLayoutBoard board, String id) {
+    WidgetLayoutItem? boardItem;
+    for (final item in board.items) {
+      if (item.id == id) {
+        boardItem = item;
+        break;
+      }
+    }
+    if (boardItem == null) return null;
     final draft = _draftItem;
     if (draft != null && draft.id == id) return draft;
-    for (final item in board.items) {
-      if (item.id == id) return item;
-    }
-    return null;
+    return boardItem;
   }
 
   WidgetLayoutItem? selectedItem(WidgetLayoutBoard board) =>
@@ -161,19 +180,20 @@ class WidgetLayoutEditorController extends ChangeNotifier {
     _maybeTriggerCellHaptic(next, metrics);
   }
 
-  WidgetLayoutItem finishGesture(
+  WidgetLayoutItem? finishGesture(
     WidgetLayoutBoard board,
     WidgetLayoutItem fallback,
     DisplayMetricsSpec metrics,
   ) {
-    final current = itemById(board, fallback.id) ?? fallback;
-    final finalItem = _snapToGrid
-        ? current.snapToGrid(metrics.gridColumns, metrics.gridRows)
-        : current.normalized();
+    final current = itemById(board, fallback.id);
     _activeItemId = null;
     _draftItem = null;
     _lastHapticCellKey = null;
     _notifyIfAlive();
+    if (current == null) return null;
+    final finalItem = _snapToGrid
+        ? current.snapToGrid(metrics.gridColumns, metrics.gridRows)
+        : current.normalized();
     HapticFeedback.lightImpact();
     return finalItem;
   }
