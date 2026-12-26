@@ -34,6 +34,7 @@ od-device-net = { path = "../../crates/od-device-net", features = ["sec2-ecdh"],
 od-esp32 = { path = "../od-esp32", features = ["esp32c3"] }
 od-ota = { path = "../../crates/od-ota", default-features = false }
 od-proto = { path = "../../crates/od-proto" }
+miser = { git = "https://github.com/mgranberry/miser.git", branch = "main", default-features = false }
 embassy-embedded-hal = "0.6"
 embassy-executor = "0.10"
 embassy-futures = "0.1"

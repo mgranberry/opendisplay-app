@@ -1833,6 +1833,7 @@ dependencies = [
  "esp-println",
  "esp-radio",
  "esp-rtos",
+ "miser",
  "od-device",
  "od-device-ble",
  "od-device-net",

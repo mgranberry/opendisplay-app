@@ -244,7 +244,7 @@ pub(crate) fn resolve_power_and_latch(
 
 pub(crate) struct ResolvedBattAdc {
     pub(crate) batt_pin: Option<Esp32c3BattAdcPin>,
-    pub(crate) batt_en_pin_num: Option<u8>,
+    pub(crate) batt_en_pin_num: Option<miser::pins::PinNumber>,
     pub(crate) batt_inverted: bool,
     pub(crate) l1_pin: Option<AdcPin<GPIO1<'static>, ADC1<'static>>>,
     pub(crate) l2_pin: Option<AdcPin<GPIO2<'static>, ADC1<'static>>>,
@@ -339,7 +339,7 @@ pub(crate) fn resolve_batt_adc(
     };
     ResolvedBattAdc {
         batt_pin,
-        batt_en_pin_num,
+        batt_en_pin_num: batt_en_pin_num.and_then(miser::pins::PinNumber::new),
         batt_inverted,
         l1_pin,
         l2_pin,
@@ -573,7 +573,7 @@ pub(crate) fn wire_board_hardware(
         .and_then(|p| pin_pool[p as usize].take())
         .map(|p| Input::new(p, InputConfig::default().with_pull(Pull::Up)));
     let batt_en = batt_en_pin_num
-        .and_then(|p| pin_pool[p as usize].take())
+        .and_then(|p| pin_pool[p.raw() as usize].take())
         .map(|p| {
             let idle = if batt_inverted {
                 Level::High

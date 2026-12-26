@@ -117,7 +117,8 @@ pub(super) struct NrfBleHooks {
     pub(super) has_wake_source: bool,
     pub(super) crypto: NrfBoardCrypto,
     pub(super) sleep_lock: &'static od_device::power::SleepLock,
-    pub(super) ble_transfer_guard: Option<od_device::power::SleepGuard<'static>>,
+    pub(super) ble_transfer_guard:
+        od_proto::obligations::LeaseSlot<miser::sleep_lock::SleepLockToken<'static>>,
 }
 
 impl BleRuntimeHooks for NrfBleHooks {
@@ -153,18 +154,22 @@ impl BleRuntimeHooks for NrfBleHooks {
         nrf_802154::note_ble_connection(connected);
         TELEMETRY.set_ble_connected(connected);
         if !connected {
-            self.ble_transfer_guard = None;
+            if let Some(guard) = self.ble_transfer_guard.take() {
+                guard.release();
+            }
         }
     }
 
     fn on_ble_transfer_active(&mut self, active: bool) {
         TELEMETRY.set_ble_transfer_active(active);
         if active {
-            if self.ble_transfer_guard.is_none() {
-                self.ble_transfer_guard = Some(self.sleep_lock.acquire_no_deep_sleep());
+            if !self.ble_transfer_guard.is_occupied() {
+                let _ = self
+                    .ble_transfer_guard
+                    .install(self.sleep_lock.acquire_linear_no_deep_sleep());
             }
-        } else {
-            self.ble_transfer_guard = None;
+        } else if let Some(guard) = self.ble_transfer_guard.take() {
+            guard.release();
         }
     }
 
@@ -279,7 +284,7 @@ impl<'d> NrfConfigPersistence<'d> {
                 has_wake_source: false,
                 crypto: NrfBoardCrypto::new(crypto, 0xA5),
                 sleep_lock,
-                ble_transfer_guard: None,
+                ble_transfer_guard: od_proto::obligations::LeaseSlot::empty(),
             },
         }
     }
@@ -347,27 +352,33 @@ impl BleRuntimeHooks for NrfConfigPersistence<'_> {
 
 impl ConfigPersistence for NrfConfigPersistence<'_> {
     async fn commit_config(&mut self, blob: &[u8]) -> Result<(), ConfigCommitError> {
-        let _sleep_guard = self.hooks.sleep_lock.acquire_no_deep_sleep();
+        let sleep_guard = self.hooks.sleep_lock.acquire_linear_no_deep_sleep();
         let Some(flash) = self.flash.as_mut() else {
+            sleep_guard.release();
             return Err(ConfigCommitError::Failed);
         };
         if !self.config_loaded
             || blob.len() > MAX_PERSISTED_CONFIG_LEN
             || od_device::DisplayProfile::validate_for_commit(blob, FRAME_CAPACITY).is_none()
         {
+            sleep_guard.release();
             return Err(ConfigCommitError::Failed);
         }
-        self.store
+        let res = self
+            .store
             .commit_async(flash, blob)
             .await
             .map_err(|err| match err {
                 od_device::storage::StorageError::Busy => ConfigCommitError::Busy,
                 _ => ConfigCommitError::Failed,
-            })?;
-        // `CMD_CONFIG_WRITE` always reboots immediately after committing to flash,
-        // so `active_config` stays frozen for the rest of this boot.
-        TELEMETRY.apply_config(&DevicePowerConfig::from_blob(blob));
-        Ok(())
+            });
+        if res.is_ok() {
+            // `CMD_CONFIG_WRITE` always reboots immediately after committing to flash,
+            // so `active_config` stays frozen for the rest of this boot.
+            TELEMETRY.apply_config(&DevicePowerConfig::from_blob(blob));
+        }
+        sleep_guard.release();
+        res.map(|_| ())
     }
 
     async fn mark_healthy(&mut self) {
@@ -376,8 +387,9 @@ impl ConfigPersistence for NrfConfigPersistence<'_> {
     }
 
     async fn confirm_advertising_healthy(&mut self) -> bool {
-        let _sleep_guard = self.hooks.sleep_lock.acquire_no_deep_sleep();
+        let sleep_guard = self.hooks.sleep_lock.acquire_linear_no_deep_sleep();
         if !self.allow_write() {
+            sleep_guard.release();
             return false;
         }
         let mut settled = true;
@@ -398,6 +410,7 @@ impl ConfigPersistence for NrfConfigPersistence<'_> {
                 self.ota_settled = true;
             }
         }
+        sleep_guard.release();
         settled && self.ota_settled
     }
 
@@ -414,18 +427,20 @@ impl ConfigPersistence for NrfConfigPersistence<'_> {
         &mut self,
         bond: &od_device_ble::BondInformation,
     ) -> Result<(), ConfigCommitError> {
-        let _sleep_guard = self.hooks.sleep_lock.acquire_no_deep_sleep();
+        let sleep_guard = self.hooks.sleep_lock.acquire_linear_no_deep_sleep();
         let hooks = &self.hooks;
         let recency = &mut self.bond_recency;
         recency.record_used(&bond.identity);
         let Some(flash) = self.flash.as_mut() else {
+            sleep_guard.release();
             return Err(ConfigCommitError::Failed);
         };
         let res = save_bond_record(flash, bond, Some(recency), || hooks.allow_write()).await;
         if res.is_err() {
             defmt::warn!("save_bond failed");
         }
-        res
+        sleep_guard.release();
+        res.map(|_| ())
     }
 
     async fn note_bond_used(&mut self, identity: &od_device_ble::Identity) {

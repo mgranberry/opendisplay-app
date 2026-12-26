@@ -199,7 +199,7 @@ pub(super) async fn run_session_loop<
         match accept_res {
             Ok(()) => {
                 crate::usb_println!("thread: tcp accept");
-                let _sleep_guard = cfg.sleep_lock.acquire_no_deep_sleep();
+                let sleep_guard = cfg.sleep_lock.acquire_linear_no_deep_sleep();
                 let _ = device.set_pipe_limits(THREAD_TCP_PIPE_LIMITS);
                 let mut radio_energy = ThreadRadioEnergy::new(ot, cfg.active_ms, cfg.idle_ms);
                 let res = serve_tcp_connection_with_energy(
@@ -223,6 +223,7 @@ pub(super) async fn run_session_loop<
                 }
                 tcp_sock.close();
                 drop(radio_energy);
+                sleep_guard.release();
             }
             Err(err) => {
                 defmt::warn!("thread: tcp accept err={:?}", err);

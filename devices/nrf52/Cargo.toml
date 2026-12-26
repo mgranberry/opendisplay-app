@@ -27,6 +27,7 @@ od-device-net = { path = "../../crates/od-device-net", features = ["sec2-ecdh"],
 od-nrf = { path = "../od-nrf", features = ["nrf52840", "ota"] }
 od-ota = { path = "../../crates/od-ota", default-features = false }
 od-proto = { path = "../../crates/od-proto" }
+miser = { git = "https://github.com/mgranberry/miser.git", branch = "main", default-features = false }
 cortex-m = "0.7"
 # Install the linked vector table at reset, before Embassy enables interrupts.
 cortex-m-rt = { version = "0.7", features = ["set-vtor"] }

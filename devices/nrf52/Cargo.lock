@@ -1589,6 +1589,7 @@ dependencies = [
  "embedded-hal-async",
  "embedded-storage-async",
  "heapless",
+ "miser",
  "nrf-802154",
  "nrf-mpsl",
  "nrf-sdc",

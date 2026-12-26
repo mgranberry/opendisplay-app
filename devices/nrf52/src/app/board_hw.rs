@@ -482,7 +482,7 @@ pub(crate) use nrf_gpio_bank;
 
 struct ResolvedSaadcAndPool {
     saadc_input: AnyInput<'static>,
-    batt_en_pin_num: Option<u8>,
+    batt_en_pin_num: Option<miser::pins::PinNumber>,
     batt_inverted: bool,
     internal_vdd: bool,
     pin_pool: [Option<Peri<'static, AnyPin>>; (NRF52840_MAX_PIN as usize) + 1],
@@ -590,7 +590,7 @@ fn resolve_saadc_and_pin_pool(
 
     ResolvedSaadcAndPool {
         saadc_input,
-        batt_en_pin_num,
+        batt_en_pin_num: batt_en_pin_num.and_then(miser::pins::PinNumber::new),
         batt_inverted,
         internal_vdd,
         pin_pool,
@@ -749,7 +749,7 @@ pub(crate) fn wire_board_hardware(
     ch_cfg.reference = Reference::Internal;
     let saadc = od_nrf::adc::init_dormant_saadc(saadc_periph, Irqs, saadc_cfg, [ch_cfg]);
     let batt_en = batt_en_pin_num
-        .and_then(|pin| pin_pool[pin as usize].take())
+        .and_then(|pin| pin_pool[pin.raw() as usize].take())
         .map(|pin| {
             let idle_level = if batt_inverted {
                 Level::High

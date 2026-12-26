@@ -438,7 +438,7 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
                 has_wake_source,
                 crypto: NrfBoardCrypto::new(crypto, 0xA5),
                 sleep_lock,
-                ble_transfer_guard: None,
+                ble_transfer_guard: od_proto::obligations::LeaseSlot::empty(),
             },
         );
         let ble_fut = od_device_ble::run_with_device_and_ota::<FRAME_CAPACITY, _, _, _, _>(
@@ -466,7 +466,7 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
                     has_wake_source,
                     crypto: NrfBoardCrypto::new(crypto, 0x5A),
                     sleep_lock,
-                    ble_transfer_guard: None,
+                    ble_transfer_guard: od_proto::obligations::LeaseSlot::empty(),
                 },
                 ident: od_device::control::DeviceIdentConfig {
                     display: app_cfg.display,
@@ -636,7 +636,7 @@ pub async fn run_thread_only<'d, SPI, DC, RST, BUSY, PWR, P>(
             has_wake_source,
             crypto: NrfBoardCrypto::new(crypto, 0x5A),
             sleep_lock,
-            ble_transfer_guard: None,
+            ble_transfer_guard: od_proto::obligations::LeaseSlot::empty(),
         },
         ident: od_device::control::DeviceIdentConfig {
             display,
