@@ -21,6 +21,7 @@ export 'photo_editor_models.dart';
 
 part 'photo_editor_mutations.dart';
 part 'photo_editor_render.dart';
+part 'photo_editor_send.dart';
 
 /// Single authoritative controller for the unified Photo Studio & Editor (`OD-130`).
 ///
