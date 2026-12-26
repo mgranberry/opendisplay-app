@@ -483,4 +483,62 @@ void main() {
     store.dispose();
     reloaded.dispose();
   });
+
+  test(
+    'MirrorRuleConfigController fences async preview on dispose, handles error/retry, and clamps intervals',
+    () async {
+      final baseRule = MirrorRule(
+        id: MirrorRule.notificationId('com.dexcom.g7'),
+        kind: MirrorRuleKind.notification,
+        sourceId: 'com.dexcom.g7',
+        label: 'Dexcom G7',
+        targetDeviceKeys: const ['TAG-A'],
+        minIntervalSeconds: 600,
+      );
+
+      // 1) In-flight preview completion after dispose is ignored without throwing.
+      final gate1 = Completer<Uint8List?>();
+      var notifications1 = 0;
+      final disposedCtrl = MirrorRuleConfigController(
+        initialRule: baseRule,
+        loadPreview: () => gate1.future,
+      )..addListener(() => notifications1++);
+      expect(disposedCtrl.previewState, isA<MirrorRulePreviewLoading>());
+      disposedCtrl.dispose();
+      gate1.complete(Uint8List.fromList([0x89, 0x50, 0x4E, 0x47]));
+      await Future<void>.delayed(Duration.zero);
+      expect(notifications1, 0);
+
+      // 2) Error transitions to Failed, retry succeeds into Ready, and interval
+      //    clamping enforces maxInterval >= minInterval.
+      var attempt = 0;
+      final ctrl = MirrorRuleConfigController(
+        initialRule: baseRule,
+        loadPreview: () async {
+          attempt++;
+          if (attempt == 1) throw StateError('transient decode error');
+          return Uint8List.fromList([1, 2, 3, 4]);
+        },
+      );
+      addTearDown(ctrl.dispose);
+      await Future<void>.delayed(Duration.zero);
+      expect(ctrl.previewState, isA<MirrorRulePreviewFailed>());
+
+      await ctrl.fetchPreview();
+      expect(ctrl.previewState, isA<MirrorRulePreviewReady>());
+      expect(
+        (ctrl.previewState as MirrorRulePreviewReady).pngBytes,
+        Uint8List.fromList([1, 2, 3, 4]),
+      );
+
+      // Enabling watch region defaults to topHalf + 300s heartbeat, which is
+      // clamped up to minIntervalSeconds (600s) on buildUpdatedRule().
+      ctrl.enableWatchRegion();
+      expect(ctrl.watchRegion, WatchRegion.topHalf);
+      expect(ctrl.maxIntervalSeconds, 300);
+      final updated = ctrl.buildUpdatedRule();
+      expect(updated.watchRegion, WatchRegion.topHalf);
+      expect(updated.maxIntervalSeconds, 600);
+    },
+  );
 }

@@ -233,7 +233,10 @@ class _CurtainOverlay extends StatelessWidget {
             child: IgnorePointer(child: _ViewportBadge(label: 'E-Paper')),
           ),
         Positioned(
-          left: (dividerX - 1.0).clamp(0.0, viewportWidth - 2.0),
+          left: (dividerX - 1.0).clamp(
+            0.0,
+            (viewportWidth - 2.0).clamp(0.0, double.infinity),
+          ),
           top: 0,
           bottom: 0,
           width: 2,

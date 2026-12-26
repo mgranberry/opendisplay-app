@@ -124,6 +124,12 @@ class _WatchRegionPickerState extends State<WatchRegionPicker> {
     );
   }
 
+  void _clearDragState() {
+    _activeHandle = null;
+    _startPos = null;
+    _startRegion = null;
+  }
+
   @override
   Widget build(BuildContext context) {
     final r = widget.region.normalized();
@@ -151,11 +157,8 @@ class _WatchRegionPickerState extends State<WatchRegionPicker> {
                       _startRegion = r;
                     },
                     onPanUpdate: (d) => _onPointerMove(d.localPosition, size),
-                    onPanEnd: (_) {
-                      _activeHandle = null;
-                      _startPos = null;
-                      _startRegion = null;
-                    },
+                    onPanEnd: (_) => _clearDragState(),
+                    onPanCancel: _clearDragState,
                     child: Stack(
                       fit: StackFit.expand,
                       children: [

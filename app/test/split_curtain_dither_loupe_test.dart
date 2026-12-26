@@ -614,4 +614,39 @@ void main() {
       controller.dispose();
     },
   );
+
+  testWidgets(
+    'SplitCurtainViewport handles narrow <2px viewportWidth without clamp ArgumentError',
+    (tester) async {
+      final controller = DitherLoupeController(
+        panelWidth: 16,
+        panelHeight: 12,
+        colorSchemeWire: 1,
+        renderRgba: (req) async => _fakeResponse(req),
+      );
+      addTearDown(controller.dispose);
+
+      await tester.runAsync(() async {
+        await controller.setSourceRgba(_makeSolidRgba(16, 12, 180, 90, 60));
+        await Future<void>.delayed(const Duration(milliseconds: 30));
+      });
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SizedBox(
+              width: 1,
+              height: 1,
+              child: SplitCurtainViewport(
+                controller: controller,
+                viewportSize: const Size(1, 1),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+    },
+  );
 }

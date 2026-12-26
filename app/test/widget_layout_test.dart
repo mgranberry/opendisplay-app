@@ -481,4 +481,60 @@ void main() {
       expect(rgba[midIdx + 3], 255);
     },
   );
+
+  test(
+    'WidgetLayoutEditorController initializes draft on edge resize, snaps on finish, and ignores post-dispose mutations',
+    () {
+      const item = WidgetLayoutItem(
+        id: 'w1',
+        kind: LayoutItemKind.widget,
+        sourceId: '1',
+        label: 'Clock',
+        x: 0.2,
+        y: 0.2,
+        w: 0.4,
+        h: 0.4,
+      );
+      final board = WidgetLayoutBoard(id: 'b', name: 'B', items: const [item]);
+      const metrics = DisplayMetricsSpec(
+        panelWidth: 800,
+        panelHeight: 480,
+        activeWidthMm: 163,
+        activeHeightMm: 98,
+        screenDiagonalTenthsInch: 75,
+      );
+
+      final ctrl = WidgetLayoutEditorController();
+      var notifyCount = 0;
+      ctrl.addListener(() => notifyCount++);
+
+      // Edge resize initializes draft immediately on beginResize.
+      ctrl.beginResize(board, item);
+      expect(ctrl.activeItemId, 'w1');
+      expect(ctrl.selectedItemId, 'w1');
+      ctrl.updateResize(
+        board,
+        item,
+        WidgetLayoutResizeEdge.left,
+        -0.1,
+        0.0,
+        metrics,
+      );
+      final draft = ctrl.itemById(board, 'w1')!;
+      expect(draft.x, closeTo(0.1, 1e-6));
+      expect(draft.w, closeTo(0.5, 1e-6));
+
+      final snapped = ctrl.finishGesture(board, item, metrics);
+      expect(ctrl.activeItemId, isNull);
+      expect(snapped.w, greaterThan(0.4));
+
+      // Post-dispose calls must be safe no-ops with zero notifications.
+      final beforeDispose = notifyCount;
+      ctrl.dispose();
+      ctrl.cycleGridPreset();
+      ctrl.setSnapToGrid(false);
+      ctrl.beginDrag(item);
+      expect(notifyCount, beforeDispose);
+    },
+  );
 }
