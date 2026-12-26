@@ -16,6 +16,7 @@ final class TransferIdle extends TransferStatusPhase {
 
 final class TransferActive extends TransferStatusPhase {
   const TransferActive({
+    this.jobId,
     required this.stage,
     required this.label,
     required this.detail,
@@ -24,6 +25,7 @@ final class TransferActive extends TransferStatusPhase {
     required this.refreshing,
   });
 
+  final BigInt? jobId;
   final String stage;
   final String label;
   final String detail;
@@ -83,6 +85,17 @@ class TransferStatusSnapshot {
       phase is TransferUncertain ||
       phase is TransferFailed;
 
+  factory TransferStatusSnapshot.failed({required String message}) {
+    final trimmed = message.trim();
+    return TransferStatusSnapshot._(
+      phase: TransferFailed(
+        message: trimmed.isNotEmpty ? trimmed : 'Transfer did not complete',
+      ),
+      tone: TransferTone.error,
+      percent: 0,
+    );
+  }
+
   factory TransferStatusSnapshot.fromBle({
     required frb_ble.TransferProgressEvent? progress,
     required bool isUploading,
@@ -109,10 +122,12 @@ class TransferStatusSnapshot {
         ? prog.fraction.clamp(0.0, 1.0)
         : stageFloor;
     final prevFloor = switch (previous?.phase) {
-      TransferActive(ackedFraction: final p) when p.isFinite => p.clamp(
-        0.0,
-        1.0,
-      ),
+      TransferActive(jobId: final prevJobId, ackedFraction: final p)
+          when p.isFinite &&
+              prevJobId != null &&
+              prog?.jobId != null &&
+              prevJobId == prog!.jobId =>
+        p.clamp(0.0, 1.0),
       _ => 0.0,
     };
     final ackedFraction = math
@@ -148,6 +163,7 @@ class TransferStatusSnapshot {
 
     return TransferStatusSnapshot._(
       phase: TransferActive(
+        jobId: prog?.jobId,
         stage: stage,
         label: label,
         detail: detail,
@@ -186,6 +202,16 @@ class TransferStatusSnapshot {
             message: 'Display state uncertain — verify screen before resending',
           ),
           tone: TransferTone.warning,
+          percent: 0,
+        );
+      case 'busy':
+      case 'target_recovering':
+        return const TransferStatusSnapshot._(
+          phase: TransferFailed(
+            message:
+                'Display is busy with another transfer — try again in a moment',
+          ),
+          tone: TransferTone.error,
           percent: 0,
         );
       default:

@@ -12,33 +12,15 @@ import '../widgets/dither_loupe_controller.dart' show RgbaPreviewRenderer;
 import 'smart_crop_bridge.dart';
 import 'smart_crop_models.dart';
 
-/// Explicit Dart 3 sealed FSM for single-slot latest-wins render coalescing.
-sealed class _CropRenderPhase {
-  const _CropRenderPhase();
-}
-
-final class _CropRenderIdle extends _CropRenderPhase {
-  const _CropRenderIdle();
-}
-
-final class _CropRenderInFlight extends _CropRenderPhase {
-  const _CropRenderInFlight({required this.generation});
-
-  final int generation;
-}
-
-final class _CropRenderInFlightWithPending extends _CropRenderPhase {
-  const _CropRenderInFlightWithPending({required this.generation});
-
-  final int generation;
-}
+part 'smart_crop_controller_render.dart';
 
 /// Single authoritative owner for OD-56 exact-size smart crop, radial rotation,
 /// live OKLab preview synchronization, and upward flick-to-send dispatch.
 ///
-/// Guarantees that the exact same `panelWidth × panelHeight` cropped & dithered
-/// frame ([renderedFrame]) is displayed in the live preview and forwarded to
-/// the normal upload queue ([onSend]).
+/// Interactive edits run on a Rust-downscaled editing proxy (`<= 1600 px` long
+/// edge) for instant responsiveness, while [flickSend] exports once from the
+/// retained full-resolution source when proxy-downscaled so tight crops stay
+/// crisp at exact `panelWidth × panelHeight`.
 class SmartCropController extends ChangeNotifier {
   SmartCropController({
     required SmartCropTargetDevice initialDevice,
@@ -101,8 +83,6 @@ class SmartCropController extends ChangeNotifier {
   }
 
   /// Maximum long edge (px) for the Rust-downscaled interactive editing proxy.
-  /// Prevents 12 MP (~48 MB) photos from copying 48 MB across FFI on every
-  /// crop or rotation commit while retaining >= 2× resolution for 800×480 panels.
   static const int defaultEditingProxyMaxEdge = 1600;
 
   final int _editingProxyMaxEdge;
@@ -117,9 +97,10 @@ class SmartCropController extends ChangeNotifier {
   SmartCropTargetDevice _device;
   SmartCropTransformState _transform;
 
-  // Original dimensions + Rust-downscaled interactive editing proxy + EXIF.
+  // Full-resolution source (retained for crisp final export) + Rust editing proxy.
   int _rawWidth = 0;
   int _rawHeight = 0;
+  Uint8List? _rawRgba;
   int _editingWidth = 0;
   int _editingHeight = 0;
   Uint8List? _editingRgba;
@@ -150,6 +131,7 @@ class SmartCropController extends ChangeNotifier {
   bool _previewBusy = false;
   String? _previewError;
   SmartCropRenderedFrame? _renderedFrame;
+  bool _renderedFrameIsFullRes = false;
 
   // Flick-to-send queue state.
   SmartCropTransferProgress _transferProgress = const SmartCropTransferProgress(
@@ -165,6 +147,9 @@ class SmartCropController extends ChangeNotifier {
   SmartCropTransformState get transform => _transform;
   bool get hasSource =>
       _editingRgba != null && _editingWidth > 0 && _editingHeight > 0;
+  bool get _isProxyDownscaled =>
+      _rawRgba != null &&
+      (_rawWidth != _editingWidth || _rawHeight != _editingHeight);
   int get rawWidth => _rawWidth;
   int get rawHeight => _rawHeight;
   int get editingProxyWidth => _editingWidth;
@@ -204,18 +189,28 @@ class SmartCropController extends ChangeNotifier {
   String? get sendError => _sendError;
   bool get isSending => _sending;
 
+  void clearSendError() {
+    if (_disposed || _sendError == null) return;
+    _sendError = null;
+    if (_transferProgress.stage == SmartCropTransferStage.error) {
+      _transferProgress = const SmartCropTransferProgress(
+        stage: SmartCropTransferStage.idle,
+        fraction: 0.0,
+      );
+    }
+    _safeNotify();
+  }
+
   /// Effective aspect ratio locked by the current preset and active device, or
   /// `null` when unlocked (`SmartCropAspectPreset.free`).
-  double? get effectiveAspectRatio =>
-      _transform.aspectPreset.resolveRatio(
-        _device.panelWidth,
-        _device.panelHeight,
-      );
+  double? get effectiveAspectRatio => _transform.aspectPreset.resolveRatio(
+    _device.panelWidth,
+    _device.panelHeight,
+  );
 
   /// Load a new source RGBA8888 image with optional EXIF orientation (`1..=8`),
-  /// downscale oversize sources once in Rust to an interactive editing proxy,
-  /// compute smart saliency framing for the active panel, and render the live
-  /// exact-size preview.
+  /// retain full-resolution pixels for export, downscale oversize sources once
+  /// in Rust to an interactive editing proxy, and render the live preview.
   Future<void> loadSourceRgba({
     required int width,
     required int height,
@@ -224,10 +219,13 @@ class SmartCropController extends ChangeNotifier {
   }) async {
     if (_disposed || width <= 0 || height <= 0) return;
     final loadGen = ++_orientedGeneration;
+    final rawCopy = Uint8List.fromList(rgba);
     _rawWidth = width;
     _rawHeight = height;
+    _rawRgba = rawCopy;
     _exifOrientation = exifOrientation;
     _draftRotationDeg = null;
+    _renderedFrameIsFullRes = false;
     _transform = _transform.copyWith(isManualCrop: false);
 
     final effectiveMaxEdge = math.max(
@@ -242,7 +240,7 @@ class SmartCropController extends ChangeNotifier {
       final proxyRgba = await _cropBridge.cropAndResizeToExactPanel(
         srcWidth: width,
         srcHeight: height,
-        srcRgba: rgba,
+        srcRgba: rawCopy,
         targetWidth: proxyW,
         targetHeight: proxyH,
         cropRect: SmartCropRect.full,
@@ -256,7 +254,7 @@ class SmartCropController extends ChangeNotifier {
     } else {
       _editingWidth = width;
       _editingHeight = height;
-      _editingRgba = Uint8List.fromList(rgba);
+      _editingRgba = rawCopy;
     }
 
     final current = await _rebuildOrientedSource(recomputeCrop: true);
@@ -264,10 +262,7 @@ class SmartCropController extends ChangeNotifier {
     await _renderExactPanelPreview();
   }
 
-  /// Switch the active target display. Immediately updates exact panel pixel
-  /// dimensions, re-syncs the crop rectangle to the new panel's aspect ratio
-  /// (when locked to `Panel` or using automatic saliency framing), and
-  /// re-renders so crop, preview, and send stay locked in sync.
+  /// Switch the active target display and re-sync crop & preview.
   Future<void> setTargetDevice(SmartCropTargetDevice device) async {
     if (_disposed || _device == device) return;
     final rotationChanged =
@@ -301,7 +296,7 @@ class SmartCropController extends ChangeNotifier {
     _safeNotify();
   }
 
-  /// Discard an uncommitted live dial rotation drag (e.g., on pointer cancel).
+  /// Discard an uncommitted live dial rotation drag (e.g. on pointer cancel).
   void cancelDraftRotationDeg() {
     if (_disposed || _draftRotationDeg == null) return;
     _draftRotationDeg = null;
@@ -340,8 +335,7 @@ class SmartCropController extends ChangeNotifier {
     }
   }
 
-  /// Step rotation by 90 degrees clockwise or counter-clockwise, wrapping cleanly
-  /// into `-180..+180`.
+  /// Step rotation by 90 degrees clockwise or counter-clockwise.
   Future<void> rotateBy90({bool clockwise = true}) {
     final delta = clockwise ? 90.0 : -90.0;
     var next = _transform.rotationDeg + delta;
@@ -354,7 +348,6 @@ class SmartCropController extends ChangeNotifier {
     return setRotationDeg(next);
   }
 
-  /// Rotate 180 degrees.
   Future<void> rotate180() {
     var next = _transform.rotationDeg + 180.0;
     while (next > 180.0) {
@@ -363,10 +356,8 @@ class SmartCropController extends ChangeNotifier {
     return setRotationDeg(next);
   }
 
-  /// Straighten (reset radial angle back to `0°`).
   Future<void> straighten() => setRotationDeg(0.0);
 
-  /// Toggle horizontal mirror.
   Future<void> toggleFlipHorizontal() async {
     if (_disposed) return;
     _transform = _transform.copyWith(
@@ -383,7 +374,6 @@ class SmartCropController extends ChangeNotifier {
     }
   }
 
-  /// Toggle vertical mirror.
   Future<void> toggleFlipVertical() async {
     if (_disposed) return;
     _transform = _transform.copyWith(flipVertical: !_transform.flipVertical);
@@ -398,7 +388,6 @@ class SmartCropController extends ChangeNotifier {
     }
   }
 
-  /// Change framing fit policy (`cover`, `contain` / Fit to Screen, `stretch`).
   Future<void> setFitMode(SmartCropFitMode fitMode) async {
     if (_disposed || _transform.fitMode == fitMode) return;
     _autoCropGeneration++;
@@ -422,7 +411,6 @@ class SmartCropController extends ChangeNotifier {
     }
   }
 
-  /// Select an aspect-ratio preset (`Panel`, `4:3`, `16:9`, `1:1`, `Free`).
   Future<void> setAspectPreset(SmartCropAspectPreset preset) async {
     if (_disposed) return;
     _autoCropGeneration++;
@@ -440,8 +428,6 @@ class SmartCropController extends ChangeNotifier {
     }
   }
 
-  /// Apply a user-dragged normalized crop rectangle from the interactive
-  /// corner handles or pan gesture.
   Future<void> setManualCropRect(SmartCropRect rect) async {
     if (_disposed) return;
     _autoCropGeneration++;
@@ -457,7 +443,6 @@ class SmartCropController extends ChangeNotifier {
     }
   }
 
-  /// Re-run automatic visual saliency framing for the current panel & aspect.
   Future<void> applySmartSaliencyCrop() async {
     if (_disposed) return;
     _autoCropGeneration++;
@@ -475,8 +460,6 @@ class SmartCropController extends ChangeNotifier {
     }
   }
 
-  /// Update live OKLab / dithering parameters and re-render the exact cropped
-  /// pixels so preview and send remain identical.
   Future<void> setDitherParams({
     String? algorithm,
     double? exposure,
@@ -499,340 +482,12 @@ class SmartCropController extends ChangeNotifier {
     }
   }
 
-  /// Route an upward flick-to-send gesture through the normal upload queue
-  /// (`onSend`), sending the exact same cropped & dithered [renderedFrame]
-  /// currently previewed. Surfaces Pipe downgrade notices, progress, and errors.
+  /// Route an upward flick-to-send gesture through [onSend], exporting once
+  /// from the retained full-resolution source when proxy-downscaled so tight
+  /// crops upload crisp native pixels.
   Future<SmartCropUploadOutcome?> flickSend({
     String refreshIntent = 'full',
-  }) async {
-    if (_disposed) return null;
-    if (_sending) return null;
-    if (!hasSource) {
-      _sendError = 'No photo selected to send.';
-      _transferProgress = SmartCropTransferProgress(
-        stage: SmartCropTransferStage.error,
-        fraction: 0.0,
-        message: _sendError,
-      );
-      _safeNotify();
-      return null;
-    }
-
-    // Ensure any pending draft rotation is committed and the rendered frame is
-    // up-to-date and matches the active device.
-    if (_draftRotationDeg != null) {
-      await commitDraftRotationDeg();
-    }
-    if (_renderPhase is! _CropRenderIdle ||
-        _renderedFrame == null ||
-        _renderedFrame!.deviceId != _device.deviceId ||
-        _renderedFrame!.width != _device.panelWidth ||
-        _renderedFrame!.height != _device.panelHeight) {
-      await _renderExactPanelPreview();
-    }
-    final frame = _renderedFrame;
-    if (frame == null) {
-      _sendError = _previewError ?? 'Preview frame not ready.';
-      _transferProgress = SmartCropTransferProgress(
-        stage: SmartCropTransferStage.error,
-        fraction: 0.0,
-        message: _sendError,
-      );
-      _safeNotify();
-      return null;
-    }
-
-    final handler = onSend;
-    if (handler == null) {
-      _sendError = 'Upload queue is not connected.';
-      _transferProgress = SmartCropTransferProgress(
-        stage: SmartCropTransferStage.error,
-        fraction: 0.0,
-        message: _sendError,
-      );
-      _safeNotify();
-      return null;
-    }
-
-    final preferPipe = _device.supportsPipe;
-    final preflightDowngrade = preferPipe
-        ? null
-        : 'Panel does not support Pipe; downgraded to standard upload queue.';
-
-    _sending = true;
-    _sendError = null;
-    _lastOutcome = null;
-    _transferProgress = SmartCropTransferProgress(
-      stage: SmartCropTransferStage.queued,
-      fraction: 0.0,
-      message: preferPipe
-          ? 'Queued for Pipe transfer…'
-          : 'Queued for standard transfer…',
-      downgradedNotice: preflightDowngrade,
-    );
-    _safeNotify();
-
-    final payload = SmartCropUploadPayload(
-      device: _device,
-      frame: frame,
-      preferPipe: preferPipe,
-      refreshIntent: refreshIntent,
-      downgradeReason: preflightDowngrade,
-    );
-
-    try {
-      final outcome = await handler(payload, (progress) {
-        if (_disposed) return;
-        _transferProgress = SmartCropTransferProgress(
-          stage: progress.stage,
-          fraction: progress.fraction.clamp(0.0, 1.0),
-          message: progress.message,
-          downgradedNotice: progress.downgradedNotice ?? preflightDowngrade,
-        );
-        _safeNotify();
-      });
-      if (_disposed) return null;
-      final notice = outcome.downgradedNotice ?? preflightDowngrade;
-      _lastOutcome = SmartCropUploadOutcome(
-        usedPipe: outcome.usedPipe,
-        downgradedNotice: notice,
-        summaryMessage: outcome.summaryMessage,
-      );
-      _transferProgress = SmartCropTransferProgress(
-        stage: SmartCropTransferStage.completed,
-        fraction: 1.0,
-        message:
-            outcome.summaryMessage ??
-            (outcome.usedPipe
-                ? 'Sent via Pipe (${frame.width}×${frame.height})'
-                : 'Sent via standard transfer (${frame.width}×${frame.height})'),
-        downgradedNotice: notice,
-      );
-      return _lastOutcome;
-    } catch (err) {
-      if (_disposed) return null;
-      _sendError = err.toString();
-      _transferProgress = SmartCropTransferProgress(
-        stage: SmartCropTransferStage.error,
-        fraction: 0.0,
-        message: _sendError,
-        downgradedNotice: preflightDowngrade,
-      );
-      return null;
-    } finally {
-      _sending = false;
-      _safeNotify();
-    }
-  }
-
-  Future<bool> _rebuildOrientedSource({required bool recomputeCrop}) async {
-    final source = _editingRgba;
-    if (source == null || _editingWidth <= 0 || _editingHeight <= 0) {
-      return false;
-    }
-
-    final orientedGen = ++_orientedGeneration;
-    final appliedRotationDeg = _transform.rotationDeg;
-    final oriented = await _cropBridge.prepareOrientedSource(
-      srcWidth: _editingWidth,
-      srcHeight: _editingHeight,
-      srcRgba: source,
-      exifOrientation: _exifOrientation,
-      deviceRotationDeg: _device.deviceRotationDeg,
-      flipHorizontal: _transform.flipHorizontal,
-      flipVertical: _transform.flipVertical,
-      userRotationDeg: appliedRotationDeg,
-    );
-    if (_disposed || orientedGen != _orientedGeneration) return false;
-    _orientedWidth = oriented.width;
-    _orientedHeight = oriented.height;
-    _orientedRgba = oriented.rgba;
-    _orientedRotationDeg = appliedRotationDeg;
-
-    _orientedSourceSlot.update(
-      pixels: oriented.rgba,
-      width: oriented.width,
-      height: oriented.height,
-      generation: BigInt.from(orientedGen),
-      currentSourceGeneration: () => BigInt.from(_orientedGeneration),
-    );
-    _safeNotify();
-
-    if (recomputeCrop) {
-      return _recomputeAutoCropRect();
-    }
-    return true;
-  }
-
-  Future<bool> _recomputeAutoCropRect() async {
-    final oriented = _orientedRgba;
-    if (oriented == null || _orientedWidth <= 0 || _orientedHeight <= 0) {
-      return false;
-    }
-    final cropGen = ++_autoCropGeneration;
-    final orientedGen = _orientedGeneration;
-    if (_transform.fitMode != SmartCropFitMode.cover) {
-      _transform = _transform.copyWith(cropRect: SmartCropRect.full);
-      return true;
-    }
-    final ratio =
-        effectiveAspectRatio ??
-        (_device.panelWidth / math.max(1, _device.panelHeight));
-    if (_transform.saliencyEnabled) {
-      final saliency = await _cropBridge.analyzeSaliency(
-        width: _orientedWidth,
-        height: _orientedHeight,
-        rgba: oriented,
-        targetAspectRatio: ratio,
-      );
-      if (_disposed ||
-          cropGen != _autoCropGeneration ||
-          orientedGen != _orientedGeneration) {
-        return false;
-      }
-      _latestSaliency = saliency;
-      _transform = _transform.copyWith(cropRect: saliency.suggestedCrop);
-    } else {
-      final coverRect = _cropBridge.coverCropRect(
-        srcWidth: _orientedWidth,
-        srcHeight: _orientedHeight,
-        targetRatio: ratio,
-      );
-      _transform = _transform.copyWith(cropRect: coverRect);
-    }
-    return true;
-  }
-
-  Future<void> _renderExactPanelPreview() async {
-    if (_disposed || _orientedRgba == null) return;
-
-    // Increment generation synchronously BEFORE any await or coalesce decision
-    // so an in-flight render immediately recognizes it has been superseded.
-    final requestedGen = ++_generation;
-
-    switch (_renderPhase) {
-      case _CropRenderInFlight(generation: final activeGen):
-      case _CropRenderInFlightWithPending(generation: final activeGen):
-        _renderPhase = _CropRenderInFlightWithPending(generation: activeGen);
-        await _renderDrainCompleter?.future;
-        return;
-      case _CropRenderIdle():
-        break;
-    }
-
-    final drainCompleter = Completer<void>();
-    _renderDrainCompleter = drainCompleter;
-    var activeGen = requestedGen;
-
-    try {
-      while (!_disposed) {
-        final oriented = _orientedRgba;
-        if (oriented == null) break;
-
-        _renderPhase = _CropRenderInFlight(generation: activeGen);
-        final gen = activeGen;
-        final targetW = _device.panelWidth;
-        final targetH = _device.panelHeight;
-        final deviceId = _device.deviceId;
-        final schemeWire = _device.colorSchemeWire;
-        final paletteName = _device.paletteName;
-
-        _previewBusy = true;
-        _previewError = null;
-        _safeNotify();
-
-        final croppedRgba = await _cropBridge.cropAndResizeToExactPanel(
-          srcWidth: _orientedWidth,
-          srcHeight: _orientedHeight,
-          srcRgba: oriented,
-          targetWidth: targetW,
-          targetHeight: targetH,
-          cropRect: _transform.cropRect,
-          fitMode: _transform.fitMode,
-          aspectPreset: _transform.aspectPreset,
-        );
-        if (_disposed) break;
-        if (gen != _generation ||
-            _renderPhase is _CropRenderInFlightWithPending) {
-          activeGen = ++_generation;
-          continue;
-        }
-
-        try {
-          final resp = await _renderRgba(
-            frb.PreviewRequest(
-              generation: BigInt.from(gen),
-              width: targetW,
-              height: targetH,
-              rgba: croppedRgba,
-              colorSchemeWire: schemeWire,
-              paletteName: paletteName,
-              algorithm: _algorithm,
-              exposure: _exposure,
-              contrast: _contrast,
-              autoContrast: _autoContrast,
-              saturation: _saturation,
-              toneMapKnee: _toneMapKnee,
-              refineDithering: false,
-            ),
-          );
-          if (_disposed) break;
-          if (gen != _generation ||
-              _renderPhase is _CropRenderInFlightWithPending) {
-            activeGen = ++_generation;
-            continue;
-          }
-
-          _renderedFrame = SmartCropRenderedFrame(
-            generation: gen,
-            deviceId: deviceId,
-            width: resp.width,
-            height: resp.height,
-            colorSchemeWire: schemeWire,
-            croppedRgba: croppedRgba,
-            previewRgba: resp.previewRgba,
-            canonicalPixels: resp.canonicalPixels,
-            fingerprintHex: resp.fingerprintHex,
-          );
-          _previewSlot.update(
-            pixels: resp.previewRgba,
-            width: resp.width,
-            height: resp.height,
-            generation: BigInt.from(gen),
-            currentSourceGeneration: () => BigInt.from(_generation),
-          );
-          _previewBusy = false;
-          _previewError = null;
-          _safeNotify();
-        } catch (err) {
-          if (_disposed) break;
-          if (gen != _generation ||
-              _renderPhase is _CropRenderInFlightWithPending) {
-            activeGen = ++_generation;
-            continue;
-          }
-          _previewBusy = false;
-          _previewError = err.toString();
-          _safeNotify();
-        }
-
-        if (_renderPhase is _CropRenderInFlightWithPending && !_disposed) {
-          activeGen = ++_generation;
-          continue;
-        }
-        break;
-      }
-    } finally {
-      _previewBusy = false;
-      _renderPhase = const _CropRenderIdle();
-      if (identical(_renderDrainCompleter, drainCompleter)) {
-        _renderDrainCompleter = null;
-      }
-      if (!drainCompleter.isCompleted) {
-        drainCompleter.complete();
-      }
-    }
-  }
+  }) => _executeFlickSend(refreshIntent: refreshIntent);
 
   void _safeNotify() {
     if (!_disposed) {
@@ -850,6 +505,7 @@ class SmartCropController extends ChangeNotifier {
     }
     _orientedSourceSlot.dispose();
     _previewSlot.dispose();
+    _rawRgba = null;
     _editingRgba = null;
     _orientedRgba = null;
     _renderedFrame = null;

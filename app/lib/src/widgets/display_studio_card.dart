@@ -134,6 +134,7 @@ class DisplayStudioCard extends StatefulWidget {
 
 class _DisplayStudioCardState extends State<DisplayStudioCard> {
   bool _controlsExpanded = false;
+  TransferStatusSnapshot? _lastActiveSnapshot;
   late final CompanionAssociationController _companion;
 
   @override
@@ -170,10 +171,14 @@ class _DisplayStudioCardState extends State<DisplayStudioCard> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.tag.deviceKey != widget.tag.deviceKey ||
         oldWidget.isLan != widget.isLan) {
+      _lastActiveSnapshot = null;
       _companion.updateTarget(
         deviceKey: widget.tag.deviceKey,
         isLan: widget.isLan,
       );
+    }
+    if (!widget.isUploadingThis) {
+      _lastActiveSnapshot = null;
     }
     if (widget.isUploadingThis && _controlsExpanded) {
       _controlsExpanded = false;
@@ -215,19 +220,8 @@ class _DisplayStudioCardState extends State<DisplayStudioCard> {
     return mode.supported ? base : '$base (Soon)';
   }
 
-  String _humanPhase(String? stage) {
-    return switch (stage) {
-      'connecting' => 'Connecting to display…',
-      'negotiating' => 'Negotiating…',
-      'reading_config' => 'Reading display config…',
-      'probing' => 'Preparing display…',
-      'dithering' => 'Optimizing for e-paper…',
-      'uploading' => 'Transferring image…',
-      'refreshing' => 'Refreshing e-paper…',
-      'completed' => 'Display updated',
-      _ => 'Sending…',
-    };
-  }
+  String _humanPhase(String? stage) =>
+      TransferStatusSnapshot.labelForStage(stage ?? 'connecting');
 
   @override
   Widget build(BuildContext context) {

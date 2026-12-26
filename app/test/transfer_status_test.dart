@@ -12,12 +12,13 @@ import 'package:opendisplay_studio/src/widgets/transfer_status_view.dart';
 frb_ble.TransferProgressEvent _evt(
   String stage,
   double fraction, {
+  int jobId = 1,
   int bytesSent = 0,
   int bytesAcked = 0,
   int totalBytes = 0,
 }) {
   return frb_ble.TransferProgressEvent(
-    jobId: BigInt.one,
+    jobId: BigInt.from(jobId),
     stage: stage,
     fraction: fraction,
     bytesSent: BigInt.from(bytesSent),
@@ -180,14 +181,14 @@ void main() {
       expect((lowRefresh.phase as TransferActive).ackedFraction, closeTo(0.92, 1e-6));
       expect(lowRefresh.percent, 92);
 
-      // Previous snapshot prevents backwards progress jumps (e.g., LAN 0.22 -> 0.12).
+      // Previous snapshot prevents backwards progress jumps for the SAME jobId.
       final dithering = TransferStatusSnapshot.fromBle(
-        progress: _evt('dithering', 0.22),
+        progress: _evt('dithering', 0.22, jobId: 7),
         isUploading: true,
         report: null,
       );
       final regressedConnect = TransferStatusSnapshot.fromBle(
-        progress: _evt('connecting', 0.12),
+        progress: _evt('connecting', 0.12, jobId: 7),
         isUploading: true,
         report: null,
         previous: dithering,
@@ -196,6 +197,24 @@ void main() {
         (regressedConnect.phase as TransferActive).ackedFraction,
         closeTo(0.22, 1e-6),
       );
+
+      // A NEW jobId (send -> cancel at 60% -> resend) must NOT inherit the old job's floor!
+      final oldJob60 = TransferStatusSnapshot.fromBle(
+        progress: _evt('uploading', 0.60, jobId: 7),
+        isUploading: true,
+        report: null,
+      );
+      final newJobConnect = TransferStatusSnapshot.fromBle(
+        progress: _evt('connecting', 0.05, jobId: 8),
+        isUploading: true,
+        report: null,
+        previous: oldJob60,
+      );
+      expect(
+        (newJobConnect.phase as TransferActive).ackedFraction,
+        closeTo(0.05, 1e-6),
+      );
+      expect(newJobConnect.percent, 5);
 
       // NaN fraction falls back safely to stage floor without throwing.
       final nanEvt = TransferStatusSnapshot.fromBle(
@@ -274,6 +293,19 @@ void main() {
         (busy.phase as TransferFailed).message,
         'Display is busy with another transfer — try again in a moment',
       );
+
+      for (final outcome in const ['busy', 'target_recovering']) {
+        final snap = TransferStatusSnapshot.fromBle(
+          progress: null,
+          isUploading: false,
+          report: _report(outcome),
+        );
+        expect(snap.phase, isA<TransferFailed>());
+        expect(
+          (snap.phase as TransferFailed).message,
+          'Display is busy with another transfer — try again in a moment',
+        );
+      }
 
       final genericFail = TransferStatusSnapshot.fromBle(
         progress: null,

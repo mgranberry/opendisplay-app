@@ -180,7 +180,11 @@ SmartCropRect constrainAspectLockedCornerRect({
   double h;
   if (normAspect != null) {
     final fitMaxW = math.min(maxW, maxH * normAspect);
-    final minWGoal = normAspect >= 1.0 ? minExtent * normAspect : minExtent;
+    // Apply minExtent to the major normalized edge with a 0.03 minor-edge floor
+    // so tall/wide aspect ratios remain smoothly resizable instead of freezing.
+    final minWGoal = normAspect >= 1.0
+        ? math.max(minExtent, 0.03 * normAspect)
+        : math.max(0.03, minExtent * normAspect);
     final effectiveMinW = math.min(minWGoal, fitMaxW);
     if (rawW / math.max(rawH, 1e-6) > normAspect) {
       w = rawH * normAspect;
@@ -219,6 +223,42 @@ SmartCropRect constrainAspectLockedCornerRect({
     width: w.clamp(0.0, 1.0),
     height: h.clamp(0.0, 1.0),
   );
+}
+
+/// Re-fits [current] around its center to preserve [targetAspectRatio] in
+/// pixel space after [srcWidth] × [srcHeight] changes (e.g. 90°/radial
+/// rotation of an oriented source).
+SmartCropRect refitCropRectToAspect({
+  required SmartCropRect current,
+  required int srcWidth,
+  required int srcHeight,
+  required double targetAspectRatio,
+}) {
+  if (srcWidth <= 0 || srcHeight <= 0 || targetAspectRatio <= 0) {
+    return current;
+  }
+  final normAspect = targetAspectRatio / (srcWidth / srcHeight);
+  final maxW = math.min(1.0, normAspect);
+  double w;
+  double h;
+  if (current.width / math.max(current.height, 1e-6) > normAspect) {
+    h = current.height.clamp(0.03, 1.0);
+    w = h * normAspect;
+  } else {
+    w = current.width.clamp(0.03, 1.0);
+    h = w / normAspect;
+  }
+  if (w > maxW) {
+    w = maxW;
+    h = w / normAspect;
+  }
+  if (h > 1.0) {
+    h = 1.0;
+    w = h * normAspect;
+  }
+  final x = (current.centerX - w * 0.5).clamp(0.0, (1.0 - w).clamp(0.0, 1.0));
+  final y = (current.centerY - h * 0.5).clamp(0.0, (1.0 - h).clamp(0.0, 1.0));
+  return SmartCropRect(x: x, y: y, width: w, height: h);
 }
 
 /// Active target panel geometry and Pipe capability.

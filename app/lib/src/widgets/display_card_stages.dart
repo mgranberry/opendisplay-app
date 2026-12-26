@@ -168,8 +168,10 @@ extension _DisplayCardStages on _DisplayStudioCardState {
       progress: widget.progress,
       isUploading: true,
       report: null,
-      displayName: widget.tag.localName,
+      displayName: _resolvedTitle(widget.tag, widget.config),
+      previous: _lastActiveSnapshot,
     );
+    _lastActiveSnapshot = snapshot;
     return TransferStatusPanel.cardStage(
       snapshot: snapshot,
       onCancel: widget.onCancelUpload,
@@ -181,7 +183,7 @@ extension _DisplayCardStages on _DisplayStudioCardState {
       progress: widget.progress,
       isUploading: false,
       report: report,
-      displayName: widget.tag.localName,
+      displayName: _resolvedTitle(widget.tag, widget.config),
     );
     return TransferStatusPanel.cardStage(
       snapshot: snapshot,

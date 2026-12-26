@@ -184,7 +184,7 @@ void main() {
       // Start uploading -> collapses adjustments and morphs to live progress.
       outerSetState(() => isUploading = true);
       await tester.pumpAndSettle();
-      expect(find.text('Transferring image…'), findsOneWidget);
+      expect(find.text('Uploading…'), findsOneWidget);
       expect(find.text('64%'), findsOneWidget);
       expect(find.text('Cancel'), findsOneWidget);
       expect(find.text('Adjust'), findsNothing);

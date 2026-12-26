@@ -32,6 +32,7 @@ class _ControllableCropBridge implements SmartCropBridge {
   bool holdPrepares = false;
   bool holdSaliencies = false;
   bool holdCrops = false;
+  bool throwOnNextCrop = false;
 
   @override
   SmartCropRect coverCropRect({
@@ -65,10 +66,13 @@ class _ControllableCropBridge implements SmartCropBridge {
       pendingPrepares.add(c);
       return c.future;
     }
+    final swapped = (userRotationDeg.abs() - 90.0).abs() < 1e-3;
+    final outW = swapped ? srcHeight : srcWidth;
+    final outH = swapped ? srcWidth : srcHeight;
     return (
-      width: srcWidth,
-      height: srcHeight,
-      rgba: Uint8List(srcWidth * srcHeight * 4),
+      width: outW,
+      height: outH,
+      rgba: Uint8List(outW * outH * 4),
     );
   }
 
@@ -121,6 +125,10 @@ class _ControllableCropBridge implements SmartCropBridge {
       rect: cropRect,
     ));
     try {
+      if (throwOnNextCrop) {
+        throwOnNextCrop = false;
+        throw StateError('simulated crop failure');
+      }
       if (holdCrops) {
         final c = Completer<Uint8List>();
         pendingCrops.add(c);
@@ -365,6 +373,102 @@ void main() {
       expect(bridge.prepareCalls, preparesBefore + 1);
       expect(ctrl.transform.rotationDeg, closeTo(31.5, 1e-6));
       expect(ctrl.pendingRotationDeltaDeg, closeTo(0.0, 1e-6));
+      expect(bridge.prepareRequests.last.srcW, 120);
+      expect(bridge.prepareRequests.last.srcH, 90);
+    },
+  );
+
+  test(
+    'flickSend exports once from full-res source when proxy-downscaled, and rotating 90 deg after manual crop re-fits locked aspect',
+    () async {
+      final bridge = _ControllableCropBridge();
+      SmartCropUploadPayload? sentPayload;
+      final ctrl = SmartCropController(
+        initialDevice: _testDevice,
+        cropBridge: bridge,
+        imageDecoder: _noopDecoder,
+        editingProxyMaxEdge: 120,
+        renderRgba: (req) async => frb.PreviewResponse(
+          generation: req.generation,
+          width: req.width,
+          height: req.height,
+          colorSchemeWire: req.colorSchemeWire,
+          paletteId: 'test',
+          previewRgba: Uint8List(req.width * req.height * 4),
+          canonicalPixels: Uint8List(req.width * req.height),
+          fingerprintHex: 'fullres-${req.generation}',
+        ),
+        onSend: (payload, _) async {
+          sentPayload = payload;
+          return const SmartCropUploadOutcome(usedPipe: true);
+        },
+      );
+      addTearDown(ctrl.dispose);
+
+      // Load 400x200 source -> proxy is 120x60.
+      await ctrl.loadSourceRgba(
+        width: 400,
+        height: 200,
+        rgba: Uint8List(400 * 200 * 4),
+      );
+      expect(ctrl.editingProxyWidth, 120);
+      expect(ctrl.editingProxyHeight, 60);
+
+      // Manual crop + Rotate 90 deg swaps oriented dimensions to 60x120 and
+      // must re-fit cropRect so pixel aspect stays locked to 80/48.
+      await ctrl.setManualCropRect(
+        const SmartCropRect(x: 0.1, y: 0.1, width: 0.5, height: 0.6),
+      );
+      await ctrl.rotateBy90(clockwise: true);
+      expect(ctrl.orientedWidth, 60);
+      expect(ctrl.orientedHeight, 120);
+      final expectedNormAspect = (80.0 / 48.0) / (60.0 / 120.0);
+      expect(
+        ctrl.transform.cropRect.width / ctrl.transform.cropRect.height,
+        closeTo(expectedNormAspect, 1e-4),
+      );
+
+      // Interactive edits used proxy (120x60); flickSend exports once from full-res (400x200).
+      bridge.prepareRequests.clear();
+      bridge.cropRequests.clear();
+      final outcome = await ctrl.flickSend();
+      expect(outcome, isNotNull);
+      expect(sentPayload, isNotNull);
+      expect(bridge.prepareRequests.length, 1);
+      expect(bridge.prepareRequests.single.srcW, 400);
+      expect(bridge.prepareRequests.single.srcH, 200);
+      expect(bridge.cropRequests.single.srcW, 200);
+      expect(bridge.cropRequests.single.srcH, 400);
+
+      // Error in cropAndResizeToExactPanel clears previewBusy and surfaces previewError.
+      bridge.throwOnNextCrop = true;
+      await ctrl.setManualCropRect(
+        const SmartCropRect(x: 0.05, y: 0.1, width: 0.8, height: 0.24),
+      );
+      expect(ctrl.previewBusy, isFalse);
+      expect(ctrl.previewError, contains('simulated crop failure'));
+    },
+  );
+
+  test(
+    'high-aspect portrait screenshot targeting wide tag remains resizable without freezing',
+    () {
+      // 1080x2400 screenshot (srcAspect=0.45) targeting 296x128 (targetAspect=2.3125, normAspect=5.14)
+      const start = SmartCropRect(x: 0.0, y: 0.4, width: 1.0, height: 0.1945);
+      final shrunk = constrainAspectLockedCornerRect(
+        handle: SmartCropCornerHandle.bottomRight,
+        start: start,
+        dx: -0.60,
+        dy: -0.10,
+        srcWidth: 1080,
+        srcHeight: 2400,
+        targetAspectRatio: 296.0 / 128.0,
+      );
+      expect(shrunk.width, lessThan(0.50));
+      expect(
+        shrunk.width / shrunk.height,
+        closeTo((296.0 / 128.0) / (1080.0 / 2400.0), 1e-5),
+      );
     },
   );
 

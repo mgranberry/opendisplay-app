@@ -493,7 +493,9 @@ class _InteractiveSmartCropRouteState
     extends State<_InteractiveSmartCropRoute> {
   late final SmartCropController _cropController;
   bool _scrollLocked = false;
-  (String, BigInt)? _dismissedReport;
+  final Map<String, frb_ble.TransferSessionReport> _dismissedReports = {};
+  final Set<String> _seededDevices = {};
+  final Map<String, TransferStatusSnapshot> _lastActiveByDevice = {};
 
   @override
   void initState() {
@@ -603,6 +605,8 @@ class _InteractiveSmartCropRouteState
   }
 
   Future<void> _applyAndClose() async {
+    await _cropController.commitDraftRotationDeg();
+    if (!mounted) return;
     final t = _cropController.transform;
     final presetStr = switch (t.aspectPreset) {
       SmartCropAspectPreset.panel => 'panel',
@@ -637,39 +641,71 @@ class _InteractiveSmartCropRouteState
   }
 
   Widget _buildTransferStatus() {
+    final ble = widget.editorController.ble;
     return ListenableBuilder(
-      listenable: widget.editorController.ble,
+      listenable: Listenable.merge([ble, _cropController]),
       builder: (context, _) {
-        final ble = widget.editorController.ble;
         final panel = widget.editorController.selectedPanel;
         final deviceKey = panel.deviceKey;
-        if (deviceKey == null) return const SizedBox.shrink();
-        final isUploading = ble.isUploadingDevice(deviceKey);
-        final rawReport = ble.reportForDevice(deviceKey);
-        final report =
-            (rawReport != null &&
-                _dismissedReport == (deviceKey, rawReport.jobId))
-            ? null
-            : rawReport;
-        final snapshot = TransferStatusSnapshot.fromBle(
-          progress: ble.progressForDevice(deviceKey),
-          isUploading: isUploading,
-          report: report,
-          displayName: panel.name,
-        );
-        if (snapshot.isIdle) return const SizedBox.shrink();
-        return TransferStatusPanel.compactInline(
-          snapshot: snapshot,
-          onCancel: isUploading ? () => unawaited(ble.cancelUpload()) : null,
-          onDismiss: !isUploading && report != null
-              ? () {
-                  if (report.outcome == 'uncertain') {
-                    ble.acknowledgeUncertainUpload(deviceKey);
-                  }
-                  setState(() => _dismissedReport = (deviceKey, report.jobId));
-                }
-              : null,
-        );
+        if (deviceKey != null) {
+          if (_seededDevices.add(deviceKey)) {
+            final existing = ble.reportForDevice(deviceKey);
+            if (existing != null && existing.outcome != 'uncertain') {
+              _dismissedReports[deviceKey] = existing;
+            }
+          }
+          final isUploading = ble.isUploadingDevice(deviceKey);
+          final rawReport = ble.reportForDevice(deviceKey);
+          final report =
+              (rawReport != null &&
+                  identical(rawReport, _dismissedReports[deviceKey]))
+              ? null
+              : rawReport;
+          final previous = isUploading ? _lastActiveByDevice[deviceKey] : null;
+          final snapshot = TransferStatusSnapshot.fromBle(
+            progress: ble.progressForDevice(deviceKey),
+            isUploading: isUploading,
+            report: report,
+            displayName: panel.name,
+            previous: previous,
+          );
+          if (isUploading) {
+            _lastActiveByDevice[deviceKey] = snapshot;
+          } else {
+            _lastActiveByDevice.remove(deviceKey);
+          }
+          if (!snapshot.isIdle) {
+            return Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: TransferStatusPanel.compactInline(
+                snapshot: snapshot,
+                onCancel: isUploading
+                    ? () => unawaited(ble.cancelUpload(deviceKey: deviceKey))
+                    : null,
+                onDismiss: !isUploading && report != null
+                    ? () {
+                        if (report.outcome == 'uncertain') {
+                          ble.acknowledgeUncertainUpload(deviceKey);
+                        }
+                        setState(() => _dismissedReports[deviceKey] = report);
+                      }
+                    : null,
+              ),
+            );
+          }
+        }
+
+        final sendError = _cropController.sendError;
+        if (sendError != null && sendError.isNotEmpty) {
+          return Padding(
+            padding: const EdgeInsets.only(top: 8),
+            child: TransferStatusPanel.compactInline(
+              snapshot: TransferStatusSnapshot.failed(message: sendError),
+              onDismiss: _cropController.clearSendError,
+            ),
+          );
+        }
+        return const SizedBox.shrink();
       },
     );
   }

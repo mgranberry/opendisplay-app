@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 
 import '../ble/universal_ble_adapter.dart';
 import '../intake/image_intake.dart';
+import '../rust/ble.dart' as frb_ble;
 import '../rust/prefs.dart' as frb_prefs;
 import '../theme/studio_theme.dart';
 import '../widgets/studio_primitives.dart';
@@ -50,7 +51,9 @@ class PhotoEditorScreen extends StatefulWidget {
 
 class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
   PhotoEditorController? _ownedController;
-  (String, BigInt)? _dismissedReport;
+  final Map<String, frb_ble.TransferSessionReport> _dismissedReports = {};
+  final Set<String> _seededDevices = {};
+  final Map<String, TransferStatusSnapshot> _lastActiveByDevice = {};
 
   PhotoEditorController get _controller =>
       widget.controller ?? _ownedController!;
@@ -210,6 +213,12 @@ class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
 
   Widget _buildTransferStatusStrip(String? deviceKey, String panelName) {
     if (deviceKey == null) return const SizedBox.shrink();
+    if (_seededDevices.add(deviceKey)) {
+      final existing = widget.ble.reportForDevice(deviceKey);
+      if (existing != null && existing.outcome != 'uncertain') {
+        _dismissedReports[deviceKey] = existing;
+      }
+    }
     return ListenableBuilder(
       listenable: widget.ble,
       builder: (context, _) {
@@ -218,31 +227,36 @@ class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
         final rawReport = widget.ble.reportForDevice(deviceKey);
         final report =
             (rawReport != null &&
-                _dismissedReport == (deviceKey, rawReport.jobId))
+                identical(rawReport, _dismissedReports[deviceKey]))
             ? null
             : rawReport;
+        final previous = isUploading ? _lastActiveByDevice[deviceKey] : null;
         final snapshot = TransferStatusSnapshot.fromBle(
           progress: progress,
           isUploading: isUploading,
           report: report,
           displayName: panelName,
+          previous: previous,
         );
+        if (isUploading) {
+          _lastActiveByDevice[deviceKey] = snapshot;
+        } else {
+          _lastActiveByDevice.remove(deviceKey);
+        }
         if (snapshot.isIdle) return const SizedBox.shrink();
         return Padding(
           padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
           child: TransferStatusPanel.compactInline(
             snapshot: snapshot,
             onCancel: isUploading
-                ? () => unawaited(widget.ble.cancelUpload())
+                ? () => unawaited(widget.ble.cancelUpload(deviceKey: deviceKey))
                 : null,
             onDismiss: !isUploading && report != null
                 ? () {
                     if (report.outcome == 'uncertain') {
                       widget.ble.acknowledgeUncertainUpload(deviceKey);
                     }
-                    setState(
-                      () => _dismissedReport = (deviceKey, report.jobId),
-                    );
+                    setState(() => _dismissedReports[deviceKey] = report);
                   }
                 : null,
           ),
