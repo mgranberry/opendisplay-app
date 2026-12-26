@@ -1,6 +1,53 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 
 import '../android/mirror_rules.dart';
+
+@immutable
+class MirrorRuleTargetOption {
+  const MirrorRuleTargetOption({
+    required this.deviceKey,
+    required this.friendlyName,
+  });
+
+  final String deviceKey;
+  final String friendlyName;
+}
+
+String formatMirrorInterval(int seconds) {
+  if (seconds >= 3600 && seconds % 3600 == 0) {
+    return '${seconds ~/ 3600}h';
+  }
+  final mins = seconds ~/ 60;
+  return mins >= 1 ? '${mins}m' : '${seconds}s';
+}
+
+String formatMirrorLastSent(int? lastSentAtMs, {int? nowMs}) {
+  if (lastSentAtMs == null) return 'Not sent yet';
+  final now = nowMs ?? DateTime.now().millisecondsSinceEpoch;
+  final deltaSec = ((now - lastSentAtMs) / 1000).floor().clamp(0, 86400 * 30);
+  if (deltaSec < 60) return 'Sent ${deltaSec}s ago';
+  final mins = deltaSec ~/ 60;
+  if (mins < 60) return 'Sent ${mins}m ago';
+  return 'Sent ${mins ~/ 60}h ago';
+}
+
+String formatRuleStatusLine(MirrorRule rule, {int? nowMs}) {
+  final parts = <String>[
+    rule.watchRegion != null
+        ? 'Watch region'
+        : (rule.onlyOnUpdate ? 'On change' : 'Always'),
+    'Min ${formatMirrorInterval(rule.minIntervalSeconds)}',
+    if (rule.maxIntervalSeconds != null)
+      'Heartbeat ${formatMirrorInterval(rule.maxIntervalSeconds!)}',
+    rule.refreshMode != 'full' && rule.fullRefreshEvery > 0
+        ? '${rule.refreshMode} (full/${rule.fullRefreshEvery})'
+        : rule.refreshMode,
+    formatMirrorLastSent(rule.lastSentAtMs, nowMs: nowMs),
+  ];
+  return parts.join(' · ');
+}
 
 /// Explicit phase state for the optional live preview inside
 /// `MirrorRuleConfigSheet`.
@@ -46,7 +93,7 @@ class MirrorRuleConfigController extends ChangeNotifier {
            ? MirrorRulePreviewReady(initialPreviewPng)
            : const MirrorRulePreviewIdle() {
     if (initialPreviewPng == null && _previewLoader != null) {
-      fetchPreview();
+      unawaited(fetchPreview());
     }
   }
 
@@ -132,7 +179,9 @@ class MirrorRuleConfigController extends ChangeNotifier {
 
   Future<void> fetchPreview() async {
     final loader = _previewLoader;
-    if (_disposed || loader == null || _previewState is MirrorRulePreviewLoading) {
+    if (_disposed ||
+        loader == null ||
+        _previewState is MirrorRulePreviewLoading) {
       return;
     }
     final gen = ++_previewGeneration;
