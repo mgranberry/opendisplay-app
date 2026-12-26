@@ -63,7 +63,9 @@ impl NetDeviceIdentity {
     /// 6-byte advertised MAC in network (big-endian display) order.
     pub const fn from_mac(mac_be: [u8; 6]) -> Self {
         const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
-        const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+        const fn upper_hex(c: u8) -> u8 {
+            c & !((c & 0x40) >> 1)
+        }
 
         let mac = [
             HEX_LOWER[(mac_be[0] >> 4) as usize],
@@ -99,12 +101,12 @@ impl NetDeviceIdentity {
             b'O',
             b'D',
             b'-',
-            HEX_UPPER[(mac_be[3] >> 4) as usize],
-            HEX_UPPER[(mac_be[3] & 0x0f) as usize],
-            HEX_UPPER[(mac_be[4] >> 4) as usize],
-            HEX_UPPER[(mac_be[4] & 0x0f) as usize],
-            HEX_UPPER[(mac_be[5] >> 4) as usize],
-            HEX_UPPER[(mac_be[5] & 0x0f) as usize],
+            upper_hex(host[3]),
+            upper_hex(host[4]),
+            upper_hex(host[5]),
+            upper_hex(host[6]),
+            upper_hex(host[7]),
+            upper_hex(host[8]),
         ];
         Self {
             mac,
