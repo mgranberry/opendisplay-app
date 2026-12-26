@@ -1,4 +1,5 @@
 use super::*;
+use crate::obligations::TransferGen;
 use crate::pipe_sender::PullChunk;
 
 /// Compact 12-byte `UploadSource` for fast symbolic model-checking of `ImageUpload`
@@ -307,7 +308,7 @@ fn proof_direct_sender_refusal_never_sends_compressed_bytes_as_raw() {
 
     let legacy: bool = kani::any();
     let refusal: [u8; 2] = if legacy { [0xFF, 0xFF] } else { [0xFF, 0x70] };
-    let mut epoch = 0u32;
+    let mut epoch = TransferGen::new(0);
     let res = d.on_notification(&refusal, &mut src, &mut epoch);
 
     if !has_raw {
@@ -315,7 +316,7 @@ fn proof_direct_sender_refusal_never_sends_compressed_bytes_as_raw() {
         assert!(!d.is_outcome_uncertain());
     } else {
         assert!(res.is_ok());
-        assert!(epoch == 1);
+        assert!(epoch == TransferGen::new(1));
         assert!(src.enc == UploadEncoding::Uncompressed);
         let Ok(DirectPollResult::Transmit { len: bare_len, .. }) =
             d.poll_transmit(&mut src, &mut out)
@@ -358,7 +359,7 @@ fn proof_direct_sender_downgraded_data_emits_raw_and_accepts_early_ack() {
     );
     let mut d = DirectSender::kani_at_downgraded_streaming(&ctx);
     let mut out = [0u8; 16];
-    let mut epoch = 1u32;
+    let mut epoch = TransferGen::new(1);
 
     let Ok(DirectPollResult::Transmit {
         tx_id: t_data,
