@@ -80,6 +80,8 @@ const SECTOR_SLOT_A: u32 = 0;
 const SECTOR_SLOT_B: u32 = 1;
 const SECTOR_BOOT_LOG: u32 = 2;
 
+pub use miser::storage::{SectorIdx, SlotGeneration};
+
 /// Next word-aligned transfer within a previously bounds-checked NOR write.
 /// A partial word is padded with erased bits so programming it cannot
 /// clear neighboring bytes. The aligned middle borrows the original data.
@@ -89,28 +91,28 @@ const SECTOR_BOOT_LOG: u32 = 2;
 /// debug, and Kani builds, dropping an unretired transaction panics (`0 B` release overhead).
 ///
 /// ```compile_fail
-/// use od_device::storage::ConfigWriteTx;
-/// let tx = ConfigWriteTx::begin(0, 1);
+/// use od_device::storage::{ConfigWriteTx, SectorIdx, SlotGeneration};
+/// let tx = ConfigWriteTx::begin(SectorIdx::SECTOR_A, SlotGeneration::new(1).unwrap());
 /// // ERROR: ConfigWriteTx is #[must_use] and cannot be cloned/copied
 /// let _copy = tx.clone();
 /// ```
 ///
 /// ```
-/// use od_device::storage::ConfigWriteTx;
-/// let tx = ConfigWriteTx::begin(0, 1);
+/// use od_device::storage::{ConfigWriteTx, SectorIdx, SlotGeneration};
+/// let tx = ConfigWriteTx::begin(SectorIdx::SECTOR_A, SlotGeneration::new(1).unwrap());
 /// tx.commit();
 /// ```
 #[must_use = "ConfigWriteTx must be explicitly retired via commit() or abort()"]
 pub struct ConfigWriteTx {
-    target_slot: u8,
-    generation: u32,
+    target_slot: SectorIdx,
+    generation: SlotGeneration,
     #[cfg(any(test, debug_assertions, kani))]
     disarmed: bool,
 }
 
 impl ConfigWriteTx {
     /// Begin a config flash write transaction for `target_slot` at `generation`.
-    pub const fn begin(target_slot: u8, generation: u32) -> Self {
+    pub const fn begin(target_slot: SectorIdx, generation: SlotGeneration) -> Self {
         Self {
             target_slot,
             generation,
@@ -120,12 +122,12 @@ impl ConfigWriteTx {
     }
 
     /// Target slot for this write transaction.
-    pub const fn target_slot(&self) -> u8 {
+    pub const fn target_slot(&self) -> SectorIdx {
         self.target_slot
     }
 
     /// Target generation for this write transaction.
-    pub const fn generation(&self) -> u32 {
+    pub const fn generation(&self) -> SlotGeneration {
         self.generation
     }
 
@@ -485,8 +487,14 @@ impl PersistentConfigStore {
         blob: &[u8],
     ) -> Result<u32, StorageError<F::Error>> {
         let (target_slot, next_gen, header) = self.prepare_commit(blob)?;
-        let tx = ConfigWriteTx::begin(target_slot, next_gen);
-        let sector_index = u32::from(target_slot);
+        let sector = if target_slot == 0 {
+            SectorIdx::SECTOR_A
+        } else {
+            SectorIdx::SECTOR_B
+        };
+        let slot_gen = SlotGeneration::new(next_gen).ok_or(StorageError::GenerationExhausted)?;
+        let tx = ConfigWriteTx::begin(sector, slot_gen);
+        let sector_index = u32::from(sector.raw());
         let base = sector_index * (SECTOR_SIZE as u32);
 
         if let Err(e) = flash
@@ -524,8 +532,14 @@ impl PersistentConfigStore {
         blob: &[u8],
     ) -> Result<u32, StorageError<F::Error>> {
         let (target_slot, next_gen, header) = self.prepare_commit(blob)?;
-        let tx = ConfigWriteTx::begin(target_slot, next_gen);
-        let sector_index = u32::from(target_slot);
+        let sector = if target_slot == 0 {
+            SectorIdx::SECTOR_A
+        } else {
+            SectorIdx::SECTOR_B
+        };
+        let slot_gen = SlotGeneration::new(next_gen).ok_or(StorageError::GenerationExhausted)?;
+        let tx = ConfigWriteTx::begin(sector, slot_gen);
+        let sector_index = u32::from(sector.raw());
         let base = sector_index * (SECTOR_SIZE as u32);
 
         if let Err(e) = flash

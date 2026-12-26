@@ -999,6 +999,11 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
         NonZeroU32::new(generation).is_some_and(|g| self.connections.contains(&Some(g)))
     }
 
+    #[cfg(kani)]
+    fn owner_generation(&self) -> Option<TransferGen> {
+        self.owner_lease.as_ref().map(|lease| lease.generation)
+    }
+
     fn is_owner(&self, generation: u32) -> bool {
         NonZeroU32::new(generation).is_some_and(|g| {
             self.owner_lease

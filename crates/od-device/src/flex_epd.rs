@@ -92,6 +92,7 @@ pub struct FlexDisplaySink<'a, SPI, DC, RST, BUSY, PWR = AlwaysOnPowerGate, SPI2
     temperature_c: i8,
     keep_awake: bool,
     power_state: PanelPowerState,
+    power_lease: od_proto::obligations::LeaseSlot<PanelPowerLease>,
 }
 
 impl<'a, SPI, DC, RST, BUSY, P>
@@ -181,6 +182,7 @@ where
             temperature_c: DEFAULT_SUBST_TEMP_C,
             keep_awake: false,
             power_state: PanelPowerState::Off,
+            power_lease: od_proto::obligations::LeaseSlot::empty(),
         }
     }
 
@@ -244,6 +246,7 @@ where
             temperature_c: self.temperature_c,
             keep_awake: self.keep_awake,
             power_state: self.power_state,
+            power_lease: self.power_lease,
         }
     }
 }
@@ -307,6 +310,9 @@ where
         }
         self.power_gate.power_off().await;
         self.power_state = PanelPowerState::Off;
+        if let Some(lease) = self.power_lease.take() {
+            lease.park();
+        }
     }
 
     /// Update the active Flex config slice (e.g. after a runtime config commit).
@@ -927,6 +933,9 @@ where
 
         // Mark On before awaiting power_on() so cancellation during activation
         // is still cleaned up by abort() (`T13`).
+        if !self.power_lease.is_occupied() {
+            let _ = self.power_lease.install(PanelPowerLease::acquire());
+        }
         self.power_state = PanelPowerState::On;
         self.power_gate.power_on().await;
         let setup_res = async {
@@ -1054,6 +1063,9 @@ where
     }
 
     async fn preheat(&mut self) {
+        if !self.power_lease.is_occupied() {
+            let _ = self.power_lease.install(PanelPowerLease::acquire());
+        }
         self.power_state = PanelPowerState::On;
         self.power_gate.power_on().await;
     }
@@ -1093,6 +1105,57 @@ where
         plane_bytes_for_mode(summary, display, partial_rect, mode_span)
             .ok_or(FlexEpdError::InvalidSequence)?;
         Ok(())
+    }
+}
+
+/// Linear obligation token representing an energized [`PanelPowerGate`] rail.
+///
+/// Must be explicitly parked via [`Self::park`] once the panel power rail has
+/// been turned off. In test, debug, and Kani builds, dropping an unparked lease
+/// panics (`0 B` release overhead).
+///
+/// ```compile_fail
+/// use od_device::flex_epd::PanelPowerLease;
+/// let lease = PanelPowerLease::acquire();
+/// let _copy = lease.clone();
+/// ```
+///
+/// ```
+/// use od_device::flex_epd::PanelPowerLease;
+/// let lease = PanelPowerLease::acquire();
+/// lease.park();
+/// ```
+#[must_use = "PanelPowerLease must be explicitly retired via park()"]
+pub struct PanelPowerLease {
+    #[cfg(any(test, debug_assertions, kani))]
+    disarmed: bool,
+}
+
+impl PanelPowerLease {
+    /// Acquire a linear obligation token for an energized panel power rail.
+    pub const fn acquire() -> Self {
+        Self {
+            #[cfg(any(test, debug_assertions, kani))]
+            disarmed: false,
+        }
+    }
+
+    /// Explicitly retire the obligation once the panel power rail is parked off.
+    pub fn park(mut self) {
+        #[cfg(any(test, debug_assertions, kani))]
+        {
+            self.disarmed = true;
+        }
+    }
+}
+
+#[cfg(any(test, debug_assertions, kani))]
+impl Drop for PanelPowerLease {
+    fn drop(&mut self) {
+        assert!(
+            self.disarmed,
+            "PanelPowerLease dropped without calling park()"
+        );
     }
 }
 

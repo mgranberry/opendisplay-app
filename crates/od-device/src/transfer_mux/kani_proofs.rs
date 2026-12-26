@@ -155,7 +155,7 @@ fn proof_transfer_mux_direct_rejects_competing_start_and_foreign_gen() {
     let before_phase = device.core.mux.receiver.phase();
     let before_received = device.core.mux.receiver.received_bytes();
     let before_inflater = device.core.mux.inflater.kani_snapshot();
-    let before_owner = device.owner;
+    let before_owner = device.owner_generation();
     let before_committed = device.core.mux.committed_etag();
 
     let is_foreign: bool = kani::any();
@@ -174,10 +174,11 @@ fn proof_transfer_mux_direct_rejects_competing_start_and_foreign_gen() {
     assert!(device.core.mux.receiver.phase() == before_phase);
     assert!(device.core.mux.receiver.received_bytes() == before_received);
     assert!(device.core.mux.inflater.kani_snapshot() == before_inflater);
-    assert!(device.owner == before_owner);
+    assert!(device.owner_generation() == before_owner);
     assert!(ETAG_CELL.load() == initial_etag);
     assert!(device.core.mux.committed_etag() == before_committed);
     assert!(device.inflater_mut().is_none());
+    device.disconnect(owner);
 
     kani::cover!(!is_foreign);
     kani::cover!(is_foreign);
@@ -201,7 +202,7 @@ fn proof_transfer_mux_direct_rejects_competing_drive_start() {
     let before_phase = device.core.mux.receiver.phase();
     let before_received = device.core.mux.receiver.received_bytes();
     let before_inflater = device.core.mux.inflater.kani_snapshot();
-    let before_owner = device.owner;
+    let before_owner = device.owner_generation();
     let before_committed = device.core.mux.committed_etag();
 
     let is_foreign: bool = kani::any();
@@ -218,10 +219,11 @@ fn proof_transfer_mux_direct_rejects_competing_drive_start() {
     assert!(device.core.mux.receiver.phase() == before_phase);
     assert!(device.core.mux.receiver.received_bytes() == before_received);
     assert!(device.core.mux.inflater.kani_snapshot() == before_inflater);
-    assert!(device.owner == before_owner);
+    assert!(device.owner_generation() == before_owner);
     assert!(ETAG_CELL.load() == initial_etag);
     assert!(device.core.mux.committed_etag() == before_committed);
     assert!(device.inflater_mut().is_none());
+    device.disconnect(owner);
 
     kani::cover!(!is_foreign);
     kani::cover!(is_foreign);
@@ -245,7 +247,7 @@ fn proof_transfer_mux_direct_rejects_cross_protocol_pipe_start() {
     let before_phase = device.core.mux.receiver.phase();
     let before_received = device.core.mux.receiver.received_bytes();
     let before_inflater = device.core.mux.inflater.kani_snapshot();
-    let before_owner = device.owner;
+    let before_owner = device.owner_generation();
     let before_committed = device.core.mux.committed_etag();
 
     let is_foreign: bool = kani::any();
@@ -262,10 +264,11 @@ fn proof_transfer_mux_direct_rejects_cross_protocol_pipe_start() {
     assert!(device.core.mux.receiver.phase() == before_phase);
     assert!(device.core.mux.receiver.received_bytes() == before_received);
     assert!(device.core.mux.inflater.kani_snapshot() == before_inflater);
-    assert!(device.owner == before_owner);
+    assert!(device.owner_generation() == before_owner);
     assert!(ETAG_CELL.load() == initial_etag);
     assert!(device.core.mux.committed_etag() == before_committed);
     assert!(device.inflater_mut().is_none());
+    device.disconnect(owner);
 
     kani::cover!(!is_foreign);
     kani::cover!(is_foreign);
@@ -289,7 +292,7 @@ fn proof_transfer_mux_direct_rejects_invalid_cmd() {
     let before_phase = device.core.mux.receiver.phase();
     let before_received = device.core.mux.receiver.received_bytes();
     let before_inflater = device.core.mux.inflater.kani_snapshot();
-    let before_owner = device.owner;
+    let before_owner = device.owner_generation();
     let before_committed = device.core.mux.committed_etag();
 
     let is_foreign: bool = kani::any();
@@ -306,10 +309,11 @@ fn proof_transfer_mux_direct_rejects_invalid_cmd() {
     assert!(device.core.mux.receiver.phase() == before_phase);
     assert!(device.core.mux.receiver.received_bytes() == before_received);
     assert!(device.core.mux.inflater.kani_snapshot() == before_inflater);
-    assert!(device.owner == before_owner);
+    assert!(device.owner_generation() == before_owner);
     assert!(ETAG_CELL.load() == initial_etag);
     assert!(device.core.mux.committed_etag() == before_committed);
     assert!(device.inflater_mut().is_none());
+    device.disconnect(owner);
 
     kani::cover!(!is_foreign);
     kani::cover!(is_foreign);
@@ -333,7 +337,7 @@ fn proof_transfer_mux_direct_rejects_oversized_data() {
     let before_phase = device.core.mux.receiver.phase();
     let before_received = device.core.mux.receiver.received_bytes();
     let before_inflater = device.core.mux.inflater.kani_snapshot();
-    let before_owner = device.owner;
+    let before_owner = device.owner_generation();
     let before_committed = device.core.mux.committed_etag();
 
     let is_foreign: bool = kani::any();
@@ -353,10 +357,11 @@ fn proof_transfer_mux_direct_rejects_oversized_data() {
     assert!(device.core.mux.receiver.phase() == before_phase);
     assert!(device.core.mux.receiver.received_bytes() == before_received);
     assert!(device.core.mux.inflater.kani_snapshot() == before_inflater);
-    assert!(device.owner == before_owner);
+    assert!(device.owner_generation() == before_owner);
     assert!(ETAG_CELL.load() == initial_etag);
     assert!(device.core.mux.committed_etag() == before_committed);
     assert!(device.inflater_mut().is_none());
+    device.disconnect(owner);
 
     kani::cover!(!is_foreign);
     kani::cover!(is_foreign);
@@ -381,7 +386,7 @@ fn proof_transfer_mux_pipe_rejects_competing_start_and_foreign_gen() {
     let before_written = device.core.mux.pipe_receiver.written_bytes();
     let before_expected_seq = device.core.mux.pipe_receiver.expected_seq();
     let before_inflater = device.core.mux.inflater.kani_snapshot();
-    let before_owner = device.owner;
+    let before_owner = device.owner_generation();
     let before_committed = device.core.mux.committed_etag();
 
     let is_foreign: bool = kani::any();
@@ -401,10 +406,11 @@ fn proof_transfer_mux_pipe_rejects_competing_start_and_foreign_gen() {
     assert!(device.core.mux.pipe_receiver.written_bytes() == before_written);
     assert!(device.core.mux.pipe_receiver.expected_seq() == before_expected_seq);
     assert!(device.core.mux.inflater.kani_snapshot() == before_inflater);
-    assert!(device.owner == before_owner);
+    assert!(device.owner_generation() == before_owner);
     assert!(ETAG_CELL.load() == initial_etag);
     assert!(device.core.mux.committed_etag() == before_committed);
     assert!(device.inflater_mut().is_none());
+    device.disconnect(owner);
 
     kani::cover!(!is_foreign);
     kani::cover!(is_foreign);
@@ -429,7 +435,7 @@ fn proof_transfer_mux_pipe_rejects_competing_drive_start() {
     let before_written = device.core.mux.pipe_receiver.written_bytes();
     let before_expected_seq = device.core.mux.pipe_receiver.expected_seq();
     let before_inflater = device.core.mux.inflater.kani_snapshot();
-    let before_owner = device.owner;
+    let before_owner = device.owner_generation();
     let before_committed = device.core.mux.committed_etag();
 
     let is_foreign: bool = kani::any();
@@ -447,10 +453,11 @@ fn proof_transfer_mux_pipe_rejects_competing_drive_start() {
     assert!(device.core.mux.pipe_receiver.written_bytes() == before_written);
     assert!(device.core.mux.pipe_receiver.expected_seq() == before_expected_seq);
     assert!(device.core.mux.inflater.kani_snapshot() == before_inflater);
-    assert!(device.owner == before_owner);
+    assert!(device.owner_generation() == before_owner);
     assert!(ETAG_CELL.load() == initial_etag);
     assert!(device.core.mux.committed_etag() == before_committed);
     assert!(device.inflater_mut().is_none());
+    device.disconnect(owner);
 
     kani::cover!(!is_foreign);
     kani::cover!(is_foreign);
@@ -475,7 +482,7 @@ fn proof_transfer_mux_pipe_rejects_invalid_cmd() {
     let before_written = device.core.mux.pipe_receiver.written_bytes();
     let before_expected_seq = device.core.mux.pipe_receiver.expected_seq();
     let before_inflater = device.core.mux.inflater.kani_snapshot();
-    let before_owner = device.owner;
+    let before_owner = device.owner_generation();
     let before_committed = device.core.mux.committed_etag();
 
     let is_foreign: bool = kani::any();
@@ -493,10 +500,11 @@ fn proof_transfer_mux_pipe_rejects_invalid_cmd() {
     assert!(device.core.mux.pipe_receiver.written_bytes() == before_written);
     assert!(device.core.mux.pipe_receiver.expected_seq() == before_expected_seq);
     assert!(device.core.mux.inflater.kani_snapshot() == before_inflater);
-    assert!(device.owner == before_owner);
+    assert!(device.owner_generation() == before_owner);
     assert!(ETAG_CELL.load() == initial_etag);
     assert!(device.core.mux.committed_etag() == before_committed);
     assert!(device.inflater_mut().is_none());
+    device.disconnect(owner);
 
     kani::cover!(!is_foreign);
     kani::cover!(is_foreign);
@@ -521,7 +529,7 @@ fn proof_transfer_mux_pipe_rejects_competing_pipe_start() {
     let before_written = device.core.mux.pipe_receiver.written_bytes();
     let before_expected_seq = device.core.mux.pipe_receiver.expected_seq();
     let before_inflater = device.core.mux.inflater.kani_snapshot();
-    let before_owner = device.owner;
+    let before_owner = device.owner_generation();
     let before_committed = device.core.mux.committed_etag();
 
     let is_foreign: bool = kani::any();
@@ -539,10 +547,11 @@ fn proof_transfer_mux_pipe_rejects_competing_pipe_start() {
     assert!(device.core.mux.pipe_receiver.written_bytes() == before_written);
     assert!(device.core.mux.pipe_receiver.expected_seq() == before_expected_seq);
     assert!(device.core.mux.inflater.kani_snapshot() == before_inflater);
-    assert!(device.owner == before_owner);
+    assert!(device.owner_generation() == before_owner);
     assert!(ETAG_CELL.load() == initial_etag);
     assert!(device.core.mux.committed_etag() == before_committed);
     assert!(device.inflater_mut().is_none());
+    device.disconnect(owner);
 
     kani::cover!(!is_foreign);
     kani::cover!(is_foreign);
@@ -567,7 +576,7 @@ fn proof_transfer_mux_pipe_rejects_oversized_data() {
     let before_written = device.core.mux.pipe_receiver.written_bytes();
     let before_expected_seq = device.core.mux.pipe_receiver.expected_seq();
     let before_inflater = device.core.mux.inflater.kani_snapshot();
-    let before_owner = device.owner;
+    let before_owner = device.owner_generation();
     let before_committed = device.core.mux.committed_etag();
 
     let is_foreign: bool = kani::any();
@@ -592,10 +601,11 @@ fn proof_transfer_mux_pipe_rejects_oversized_data() {
     assert!(device.core.mux.pipe_receiver.written_bytes() == before_written);
     assert!(device.core.mux.pipe_receiver.expected_seq() == before_expected_seq);
     assert!(device.core.mux.inflater.kani_snapshot() == before_inflater);
-    assert!(device.owner == before_owner);
+    assert!(device.owner_generation() == before_owner);
     assert!(ETAG_CELL.load() == initial_etag);
     assert!(device.core.mux.committed_etag() == before_committed);
     assert!(device.inflater_mut().is_none());
+    device.disconnect(owner);
 
     kani::cover!(!is_foreign);
     kani::cover!(is_foreign);
@@ -616,7 +626,7 @@ fn proof_transfer_mux_direct_release_on_disconnect_abort_or_expiry_preserves_eta
     // Non-owner cannot abort or expire the owner's active transfer.
     assert!(!device.abort_upload(other));
     assert!(!device.expire_inactive_upload(other));
-    assert!(device.owner.map(NonZeroU32::get) == Some(owner));
+    assert!(device.owner_generation() == Some(TransferGen::new(owner)));
     assert!(device.core.mux.active == ActiveProtocol::Direct);
 
     let action: u8 = kani::any();
@@ -628,7 +638,7 @@ fn proof_transfer_mux_direct_release_on_disconnect_abort_or_expiry_preserves_eta
         _ => device.expire_inactive_upload(owner),
     };
     assert!(released);
-    assert!(device.owner.is_none());
+    assert!(device.owner_generation().is_none());
     assert!(device.core.mux.active == ActiveProtocol::Idle);
     assert!(device.core.mux.receiver.phase() == DirectReceivePhase::Idle);
     {
@@ -666,7 +676,7 @@ fn proof_transfer_mux_pipe_release_on_disconnect_abort_or_expiry_preserves_etag(
     // Non-owner cannot abort or expire the owner's active transfer.
     assert!(!device.abort_upload(other));
     assert!(!device.expire_inactive_upload(other));
-    assert!(device.owner.map(NonZeroU32::get) == Some(owner));
+    assert!(device.owner_generation() == Some(TransferGen::new(owner)));
     assert!(device.core.mux.active == ActiveProtocol::Pipe);
 
     let action: u8 = kani::any();
@@ -678,7 +688,7 @@ fn proof_transfer_mux_pipe_release_on_disconnect_abort_or_expiry_preserves_etag(
         _ => device.expire_inactive_upload(owner),
     };
     assert!(released);
-    assert!(device.owner.is_none());
+    assert!(device.owner_generation().is_none());
     assert!(device.core.mux.active == ActiveProtocol::Idle);
     assert!(device.core.mux.pipe_receiver.phase() == PipeReceivePhase::Idle);
     {

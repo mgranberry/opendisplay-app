@@ -363,6 +363,7 @@ fn flex_sink_handles_full_x4_config_with_fixed_tlvs_and_partial_mode() {
         supports_partial: true,
     };
     block_on_ready(sink.begin_frame(gray4_disp, None)).unwrap();
+    block_on_ready(sink.abort());
 }
 
 #[test]
@@ -1548,4 +1549,10 @@ fn set_pin_image_slice_and_fast_tail_preflight_fail_closed() {
 #[should_panic(expected = "EpdRefreshGuard dropped without calling complete()")]
 fn epd_refresh_guard_drop_bomb_panics_when_unretired() {
     let _guard = EpdRefreshGuard::begin(None);
+}
+
+#[test]
+#[should_panic(expected = "PanelPowerLease dropped without calling park()")]
+fn panel_power_lease_drop_bomb_panics_when_unretired() {
+    let _lease = PanelPowerLease::acquire();
 }
