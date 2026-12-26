@@ -410,8 +410,7 @@ where
         )
         .await?
     };
-    let flush_res =
-        flush_protected_reply(sec, control, protection, t_rx, staged, send_reply).await;
+    let flush_res = flush_protected_reply(sec, control, protection, t_rx, staged, send_reply).await;
     match ctrl_outcome {
         CommandOutcome::CommittedReboot(ob) => {
             // Preserve committed reboot obligation even if flushing the final reply failed.

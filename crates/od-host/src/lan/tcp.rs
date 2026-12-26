@@ -315,8 +315,8 @@ impl TcpTransport {
                         let Ok(frames) = decoder.push(&buf[..n]) else {
                             break;
                         };
-                        let rel_us = (clock.now_ms() * 1_000)
-                            .saturating_sub(*lock_unpoisoned(&origin_us));
+                        let rel_us =
+                            (clock.now_ms() * 1_000).saturating_sub(*lock_unpoisoned(&origin_us));
                         let mut q = lock_unpoisoned(&queue);
                         for frame in frames {
                             Self::record_rx_frame_metrics(
@@ -355,9 +355,7 @@ impl TcpTransport {
     ) -> bool {
         let mut slot = lock_unpoisoned(&self.pending_connect);
         let matches = slot.as_ref().is_some_and(|p| {
-            p.device_id == device_id
-                && p.generation == generation
-                && Arc::ptr_eq(&p.cancel, cancel)
+            p.device_id == device_id && p.generation == generation && Arc::ptr_eq(&p.cancel, cancel)
         });
         if matches {
             *slot = None;
@@ -491,8 +489,7 @@ impl TcpTransport {
     }
 
     fn record_tx_image_metrics(&self, frame: &[u8], now_ms: u64) -> bool {
-        let rel_us =
-            (now_ms * 1_000).saturating_sub(*lock_unpoisoned(&self.attempt_origin_us));
+        let rel_us = (now_ms * 1_000).saturating_sub(*lock_unpoisoned(&self.attempt_origin_us));
         let trace_us = (now_ms * 1_000).saturating_sub(self.trace_origin_us);
         let op = frame.get(1).copied().map(u32::from).unwrap_or(0);
         let is_image = matches!(
@@ -622,7 +619,9 @@ impl AsyncTransport for TcpTransport {
                     write_id,
                     frame,
                     ..
-                } => self.dispatch_transmit(device_id, handle, generation, write_id, &frame, now_ms),
+                } => {
+                    self.dispatch_transmit(device_id, handle, generation, write_id, &frame, now_ms)
+                }
                 _ => {}
             }
         }
@@ -784,7 +783,8 @@ impl LoopbackPeerState {
         }
         if !matches!(
             res.event,
-            PipeReceiveEvent::AutoCommitRefreshRequested | PipeReceiveEvent::RefreshRequested { .. }
+            PipeReceiveEvent::AutoCommitRefreshRequested
+                | PipeReceiveEvent::RefreshRequested { .. }
         ) {
             return;
         }
@@ -796,12 +796,7 @@ impl LoopbackPeerState {
         }
     }
 
-    fn handle_frame(
-        &mut self,
-        stream: &mut TcpStream,
-        frame: &[u8],
-        staging_bytes: &mut Vec<u8>,
-    ) {
+    fn handle_frame(&mut self, stream: &mut TcpStream, frame: &[u8], staging_bytes: &mut Vec<u8>) {
         if frame.len() < 2 {
             return;
         }

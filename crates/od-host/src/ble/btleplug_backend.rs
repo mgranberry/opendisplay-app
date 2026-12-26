@@ -539,8 +539,7 @@ impl BtleplugTransport {
                     BleWriteMode::WithoutResponse => WriteType::WithoutResponse,
                 };
                 let res = active.peripheral.write(&ch, &pw.frame, write_type).await;
-                let rel_us =
-                    (clock.now_ms() * 1_000).saturating_sub(*lock_unpoisoned(&origin_us));
+                let rel_us = (clock.now_ms() * 1_000).saturating_sub(*lock_unpoisoned(&origin_us));
                 let cid = BleConnectionId(handle.0);
                 match res {
                     Ok(()) => {
@@ -634,9 +633,7 @@ impl BtleplugTransport {
     ) {
         rt_handle.spawn(async move {
             if let Ok(mut stream) = peripheral.notifications().await {
-                while let Some(n) =
-                    std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await
-                {
+                while let Some(n) = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
                     if uuid_to_16(n.uuid.as_bytes()) != Some(OPENDISPLAY_CHAR_UUID_16) {
                         continue;
                     }
@@ -824,8 +821,7 @@ impl BtleplugTransport {
     }
 
     fn record_tx_image_metrics(&self, frame: &[u8], now_ms: u64) {
-        let rel_us =
-            (now_ms * 1_000).saturating_sub(*lock_unpoisoned(&self.attempt_origin_us));
+        let rel_us = (now_ms * 1_000).saturating_sub(*lock_unpoisoned(&self.attempt_origin_us));
         Self::push_trace(
             &self.metrics,
             &self.clock,
@@ -911,8 +907,8 @@ impl BtleplugTransport {
             })
             .is_err()
         {
-            let _ = lock_unpoisoned(&active.session)
-                .on_write_failed(BleConnectionId(handle.0), token);
+            let _ =
+                lock_unpoisoned(&active.session).on_write_failed(BleConnectionId(handle.0), token);
             lock_unpoisoned(&self.queue).push(CoordinatorEvent::WriteFailed {
                 device_id,
                 handle,
