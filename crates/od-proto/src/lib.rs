@@ -18,6 +18,7 @@ pub mod identity;
 pub mod image_upload;
 pub mod inflate;
 pub mod lifecycle;
+pub mod obligations;
 pub mod pipe;
 pub mod pipe_receiver;
 pub mod pipe_sender;
