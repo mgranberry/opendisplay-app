@@ -988,18 +988,7 @@ where
     }
 
     async fn refresh(&mut self, mode: RefreshMode) -> Result<(), Self::Error> {
-        struct EpdRefreshGuard<'a>(Option<&'a crate::power::BoardTelemetry>);
-        impl Drop for EpdRefreshGuard<'_> {
-            fn drop(&mut self) {
-                if let Some(tel) = self.0 {
-                    tel.set_epd_refresh_active(false);
-                }
-            }
-        }
-        if let Some(tel) = self.telemetry {
-            tel.set_epd_refresh_active(true);
-        }
-        let _refresh_guard = EpdRefreshGuard(self.telemetry);
+        let refresh_guard = EpdRefreshGuard::begin(self.telemetry);
 
         let res = async {
             self.flush_stage().await?;
@@ -1022,6 +1011,7 @@ where
         }
         .await;
         self.reset_active_frame_state();
+        refresh_guard.complete();
         if res.is_err() {
             self.keep_awake = false;
             match self.power_state {
@@ -1103,6 +1093,64 @@ where
         plane_bytes_for_mode(summary, display, partial_rect, mode_span)
             .ok_or(FlexEpdError::InvalidSequence)?;
         Ok(())
+    }
+}
+
+/// Linear obligation guard for an active EPD refresh cycle.
+///
+/// Must be explicitly retired via [`Self::complete`]. In test, debug, and Kani
+/// builds, dropping an uncompleted guard panics (`0 B` release overhead).
+///
+/// ```compile_fail
+/// use od_device::flex_epd::EpdRefreshGuard;
+/// let guard = EpdRefreshGuard::begin(None);
+/// let _copy = guard.clone();
+/// ```
+///
+/// ```
+/// use od_device::flex_epd::EpdRefreshGuard;
+/// let guard = EpdRefreshGuard::begin(None);
+/// guard.complete();
+/// ```
+#[must_use = "EpdRefreshGuard must be explicitly retired via complete()"]
+pub struct EpdRefreshGuard<'a> {
+    telemetry: Option<&'a crate::power::BoardTelemetry>,
+    #[cfg(any(test, debug_assertions, kani))]
+    disarmed: bool,
+}
+
+impl<'a> EpdRefreshGuard<'a> {
+    /// Begin an EPD refresh obligation, marking telemetry active if present.
+    pub fn begin(telemetry: Option<&'a crate::power::BoardTelemetry>) -> Self {
+        if let Some(tel) = telemetry {
+            tel.set_epd_refresh_active(true);
+        }
+        Self {
+            telemetry,
+            #[cfg(any(test, debug_assertions, kani))]
+            disarmed: false,
+        }
+    }
+
+    /// Explicitly complete the EPD refresh obligation and clear telemetry.
+    pub fn complete(mut self) {
+        if let Some(tel) = self.telemetry {
+            tel.set_epd_refresh_active(false);
+        }
+        #[cfg(any(test, debug_assertions, kani))]
+        {
+            self.disarmed = true;
+        }
+    }
+}
+
+#[cfg(any(test, debug_assertions, kani))]
+impl Drop for EpdRefreshGuard<'_> {
+    fn drop(&mut self) {
+        assert!(
+            self.disarmed,
+            "EpdRefreshGuard dropped without calling complete()"
+        );
     }
 }
 

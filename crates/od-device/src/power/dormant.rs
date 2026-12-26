@@ -1,6 +1,8 @@
 //! RAII peripheral dormancy wrapper (`DormantPeripheral`/`ActivePeripheral`) and
 //! cross-chip idle-power audit report (`IdleLeakFlags`/`IdleAuditReport`) (`OD-192`, `OD-194`).
 
+pub use miser::dormant::RailPowerGuard;
+
 /// Hardware-specific sleep/wake hooks for [`DormantPeripheral`].
 ///
 /// Implement this zero-sized marker trait for any HAL peripheral whose `Drop`

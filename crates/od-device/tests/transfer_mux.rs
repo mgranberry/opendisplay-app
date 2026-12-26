@@ -140,6 +140,7 @@ fn conflicting_and_invalid_packets_preserve_upload_progress() {
     assert!(!device.abort_upload(b));
     assert!(device.abort_upload(a));
     assert!(device.on_request(b, &start).unwrap().is_ack());
+    device.disconnect(b);
 }
 
 #[test]
@@ -522,6 +523,7 @@ fn partial_and_fast_refresh_propagate_through_device_reply() {
     let p_end_reply = device.on_request(conn, &p_end).unwrap();
     assert!(p_end_reply.refresh_pending);
     assert_eq!(p_end_reply.refresh_mode, RefreshMode::Partial);
+    device.disconnect(conn);
 }
 
 #[test]

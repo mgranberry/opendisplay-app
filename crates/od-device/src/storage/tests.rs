@@ -974,3 +974,9 @@ fn generation_u32_max_fails_closed_and_equal_generations_fall_back_to_defaults()
     assert_eq!(equal_choice.recovery, BootRecovery::FellBackToDefaults);
     assert_eq!(equal_choice.failed_sectors, FailedSectors::BOTH);
 }
+
+#[test]
+#[should_panic(expected = "ConfigWriteTx dropped without calling commit() or abort()")]
+fn config_write_tx_drop_bomb_panics_when_unretired() {
+    let _tx = ConfigWriteTx::begin(0, 1);
+}

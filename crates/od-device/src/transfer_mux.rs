@@ -77,6 +77,7 @@ use od_proto::direct_receiver::{
     DirectReceivePhase, DirectReceiver, DirectReceiverConfig,
 };
 use od_proto::generated::wire_constants as wire;
+use od_proto::obligations::{ArmedTimerGuard, LeaseSlot, TransferGen};
 use od_proto::pipe_receiver::{
     PipeLimits, PipeReceiveError, PipeReceiveEvent, PipeReceiveOutcome, PipeReceivePhase,
     PipeReceiver, PipeReceiverConfig,
@@ -940,10 +941,25 @@ impl Default for SharedCommittedEtag {
 /// Each live connection must receive a distinct generation from the transport.
 /// The owner is released explicitly on disconnect, abort, inactivity expiry, or
 /// after a complete upload.
+struct ActiveTransferLease {
+    generation: TransferGen,
+    timer: ArmedTimerGuard,
+}
+
+impl ActiveTransferLease {
+    const fn new(generation: TransferGen, timer: ArmedTimerGuard) -> Self {
+        Self { generation, timer }
+    }
+
+    fn release(self) {
+        self.timer.disarm();
+    }
+}
+
 pub struct SharedDevice<const CAPACITY: usize> {
     core: DeviceCore<CAPACITY>,
-    owner: Option<NonZeroU32>,
-    next_generation: u32,
+    owner_lease: LeaseSlot<ActiveTransferLease>,
+    next_generation: TransferGen,
     connections: [Option<NonZeroU32>; 4],
     shared_etag: Option<&'static SharedCommittedEtag>,
 }
@@ -952,8 +968,8 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
     pub fn new(display: DisplayConfiguration) -> Result<Self, DeviceError> {
         Ok(Self {
             core: DeviceCore::new(display)?,
-            owner: None,
-            next_generation: 0,
+            owner_lease: LeaseSlot::empty(),
+            next_generation: TransferGen::new(0),
             connections: [None; 4],
             shared_etag: None,
         })
@@ -984,21 +1000,32 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
     }
 
     fn is_owner(&self, generation: u32) -> bool {
-        NonZeroU32::new(generation).is_some_and(|g| self.owner == Some(g))
+        NonZeroU32::new(generation).is_some_and(|g| {
+            self.owner_lease
+                .as_ref()
+                .is_some_and(|lease| lease.generation.get() == g.get())
+        })
     }
 
     fn is_other_owner(&self, generation: u32) -> bool {
-        self.owner.is_some_and(|owner| owner.get() != generation)
+        self.owner_lease
+            .as_ref()
+            .is_some_and(|lease| lease.generation.get() != generation)
     }
 
     fn sync_owner_after_core_step(&mut self, generation: u32) {
         let Some(gen_nz) = NonZeroU32::new(generation) else {
             return;
         };
-        if self.owner == Some(gen_nz) && !self.core.is_active() {
-            self.owner = None;
-        } else if self.owner.is_none() && self.core.is_active() {
-            self.owner = Some(gen_nz);
+        if self.is_owner(gen_nz.get()) && !self.core.is_active() {
+            if let Some(lease) = self.owner_lease.take() {
+                lease.release();
+            }
+        } else if !self.owner_lease.is_occupied() && self.core.is_active() {
+            let _ = self.owner_lease.install(ActiveTransferLease::new(
+                TransferGen::new(gen_nz.get()),
+                ArmedTimerGuard::arm_backstop(0),
+            ));
         }
     }
 
@@ -1012,10 +1039,11 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
             .ok_or(DeviceError::ConnectionCapacity)?;
         let generation = self
             .next_generation
+            .get()
             .checked_add(1)
             .ok_or(DeviceError::GenerationExhausted)?;
         let gen_nz = NonZeroU32::new(generation).ok_or(DeviceError::GenerationExhausted)?;
-        self.next_generation = generation;
+        self.next_generation = TransferGen::new(generation);
         *slot = Some(gen_nz);
         Ok(generation)
     }
@@ -1025,26 +1053,26 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
     }
 
     pub fn is_upload_active(&self) -> bool {
-        self.owner.is_some()
+        self.owner_lease.is_occupied()
     }
 
     /// Borrow the shared inflater for a mutually exclusive protocol phase
     /// (such as Unified BLE OTA). Returns `None` while a display upload owns it.
     pub fn inflater_mut(&mut self) -> Option<&mut impl DirectInflater> {
-        if self.owner.is_some() {
+        if self.owner_lease.is_occupied() {
             return None;
         }
         self.core.mux.inflater_mut_when_idle()
     }
 
     pub fn is_upload_compressed(&self) -> bool {
-        self.owner.is_some() && self.core.mux.is_compressed_active()
+        self.owner_lease.is_occupied() && self.core.mux.is_compressed_active()
     }
 
     /// Negotiated pipelined `ack_every` cadence when a pipe upload is active,
     /// or `None` for non-pipelined / idle states.
     pub fn pipe_ack_every(&self) -> Option<u8> {
-        if self.owner.is_some() {
+        if self.owner_lease.is_occupied() {
             self.core.mux.pipe_ack_every()
         } else {
             None
@@ -1099,7 +1127,7 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
         if self.is_other_owner(generation) {
             return TransferMux::encode_busy_reply(request);
         }
-        if self.owner.is_none() {
+        if !self.owner_lease.is_occupied() {
             self.sync_etag_from_shared();
         }
         let result = self.core.on_request_with_fallible_sink(request, sink)?;
@@ -1144,7 +1172,7 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
         if self.is_other_owner(generation) {
             return TransferMux::encode_busy_reply(request);
         }
-        if self.owner.is_none() {
+        if !self.owner_lease.is_occupied() {
             self.sync_etag_from_shared();
         }
         let result = self
@@ -1320,7 +1348,7 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
                 request.len(),
             ));
         }
-        if self.owner.is_none() {
+        if !self.owner_lease.is_occupied() {
             self.sync_etag_from_shared();
         }
         let (reply, offset) = self.core.handle_drive_write_start_with_scratch(
@@ -1348,7 +1376,7 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
         if self.is_other_owner(generation) {
             return Ok((TransferMux::encode_busy_reply(request)?, request.len()));
         }
-        if self.owner.is_none() {
+        if !self.owner_lease.is_occupied() {
             self.sync_etag_from_shared();
         }
         let (reply, offset) = self.core.handle_direct_or_partial_start(request)?;
@@ -1375,7 +1403,9 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
             .feed_initial_drive_data_streaming(initial_data, chunk_buf, sink)
             .await;
         if res.is_err() {
-            self.owner = None;
+            if let Some(lease) = self.owner_lease.take() {
+                lease.release();
+            }
         }
         res
     }
@@ -1396,7 +1426,9 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
         if success {
             self.publish_etag_to_shared();
         }
-        self.owner = None;
+        if let Some(lease) = self.owner_lease.take() {
+            lease.release();
+        }
         Ok(reply)
     }
 
@@ -1408,7 +1440,9 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
             return false;
         }
         self.core.abort();
-        self.owner = None;
+        if let Some(lease) = self.owner_lease.take() {
+            lease.release();
+        }
         true
     }
 

@@ -31,6 +31,7 @@ pub use clocks::{
 };
 pub use dormant::{
     ActivePeripheral, DormantPeripheral, IdleAuditReport, IdleLeakFlags, PeripheralDormancy,
+    RailPowerGuard,
 };
 pub use retention::{
     checksum_init, checksum_slot, checksum_step, encode_header, BootRetentionStatus,

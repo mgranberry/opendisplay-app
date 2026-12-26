@@ -122,6 +122,14 @@ struct DisplayHarness {
     replies: Vec<(u32, Vec<u8>)>,
 }
 
+impl Drop for DisplayHarness {
+    fn drop(&mut self) {
+        if let Some(owner) = self.owner {
+            self.device.disconnect(owner);
+        }
+    }
+}
+
 impl DisplayHarness {
     fn new() -> Self {
         let mut device = SharedDevice::<6>::new(DISPLAY_6B).expect("6-byte display init");
@@ -571,6 +579,8 @@ fn case1_race_start_in_both_poll_orders_acquires_before_first_yield() {
             assert!(dev_b.is_upload_active());
             assert!(!dev_a.is_upload_active());
         }
+        dev_a.disconnect(gen_a);
+        dev_b.disconnect(gen_b);
     }
 }
 

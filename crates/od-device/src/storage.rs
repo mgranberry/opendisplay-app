@@ -83,6 +83,79 @@ const SECTOR_BOOT_LOG: u32 = 2;
 /// Next word-aligned transfer within a previously bounds-checked NOR write.
 /// A partial word is padded with erased bits so programming it cannot
 /// clear neighboring bytes. The aligned middle borrows the original data.
+/// Linear obligation token for an in-flight config flash write transaction.
+///
+/// Must be explicitly retired via [`Self::commit`] or [`Self::abort`]. In test,
+/// debug, and Kani builds, dropping an unretired transaction panics (`0 B` release overhead).
+///
+/// ```compile_fail
+/// use od_device::storage::ConfigWriteTx;
+/// let tx = ConfigWriteTx::begin(0, 1);
+/// // ERROR: ConfigWriteTx is #[must_use] and cannot be cloned/copied
+/// let _copy = tx.clone();
+/// ```
+///
+/// ```
+/// use od_device::storage::ConfigWriteTx;
+/// let tx = ConfigWriteTx::begin(0, 1);
+/// tx.commit();
+/// ```
+#[must_use = "ConfigWriteTx must be explicitly retired via commit() or abort()"]
+pub struct ConfigWriteTx {
+    target_slot: u8,
+    generation: u32,
+    #[cfg(any(test, debug_assertions, kani))]
+    disarmed: bool,
+}
+
+impl ConfigWriteTx {
+    /// Begin a config flash write transaction for `target_slot` at `generation`.
+    pub const fn begin(target_slot: u8, generation: u32) -> Self {
+        Self {
+            target_slot,
+            generation,
+            #[cfg(any(test, debug_assertions, kani))]
+            disarmed: false,
+        }
+    }
+
+    /// Target slot for this write transaction.
+    pub const fn target_slot(&self) -> u8 {
+        self.target_slot
+    }
+
+    /// Target generation for this write transaction.
+    pub const fn generation(&self) -> u32 {
+        self.generation
+    }
+
+    /// Explicitly retire the transaction after header write succeeds.
+    pub fn commit(mut self) {
+        #[cfg(any(test, debug_assertions, kani))]
+        {
+            self.disarmed = true;
+        }
+    }
+
+    /// Explicitly abort the transaction on erase/write failure.
+    pub fn abort(mut self) {
+        #[cfg(any(test, debug_assertions, kani))]
+        {
+            self.disarmed = true;
+        }
+    }
+}
+
+#[cfg(any(test, debug_assertions, kani))]
+impl Drop for ConfigWriteTx {
+    fn drop(&mut self) {
+        assert!(
+            self.disarmed,
+            "ConfigWriteTx dropped without calling commit() or abort()"
+        );
+    }
+}
+
 pub struct WordProgram<'a> {
     pub address: u32,
     pub bytes: &'a [u8],
@@ -412,17 +485,30 @@ impl PersistentConfigStore {
         blob: &[u8],
     ) -> Result<u32, StorageError<F::Error>> {
         let (target_slot, next_gen, header) = self.prepare_commit(blob)?;
+        let tx = ConfigWriteTx::begin(target_slot, next_gen);
         let sector_index = u32::from(target_slot);
         let base = sector_index * (SECTOR_SIZE as u32);
 
-        flash
+        if let Err(e) = flash
             .erase_sector(sector_index)
-            .map_err(StorageError::Flash)?;
-        flash
+            .map_err(StorageError::Flash)
+        {
+            tx.abort();
+            return Err(e);
+        }
+        if let Err(e) = flash
             .write(base + (SLOT_HEADER_LEN as u32), blob)
-            .map_err(StorageError::Flash)?;
-        flash.write(base, &header).map_err(StorageError::Flash)?;
+            .map_err(StorageError::Flash)
+        {
+            tx.abort();
+            return Err(e);
+        }
+        if let Err(e) = flash.write(base, &header).map_err(StorageError::Flash) {
+            tx.abort();
+            return Err(e);
+        }
 
+        tx.commit();
         self.failed_sectors.clear(sector_index);
         self.active_slot = Some(target_slot);
         self.active_generation = next_gen;
@@ -438,22 +524,36 @@ impl PersistentConfigStore {
         blob: &[u8],
     ) -> Result<u32, StorageError<F::Error>> {
         let (target_slot, next_gen, header) = self.prepare_commit(blob)?;
+        let tx = ConfigWriteTx::begin(target_slot, next_gen);
         let sector_index = u32::from(target_slot);
         let base = sector_index * (SECTOR_SIZE as u32);
 
-        flash
+        if let Err(e) = flash
             .erase_sector(sector_index)
             .await
-            .map_err(StorageError::Flash)?;
-        flash
+            .map_err(StorageError::Flash)
+        {
+            tx.abort();
+            return Err(e);
+        }
+        if let Err(e) = flash
             .write(base + (SLOT_HEADER_LEN as u32), blob)
             .await
-            .map_err(StorageError::Flash)?;
-        flash
+            .map_err(StorageError::Flash)
+        {
+            tx.abort();
+            return Err(e);
+        }
+        if let Err(e) = flash
             .write(base, &header)
             .await
-            .map_err(StorageError::Flash)?;
+            .map_err(StorageError::Flash)
+        {
+            tx.abort();
+            return Err(e);
+        }
 
+        tx.commit();
         self.failed_sectors.clear(sector_index);
         self.active_slot = Some(target_slot);
         self.active_generation = next_gen;

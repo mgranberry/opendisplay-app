@@ -1543,3 +1543,9 @@ fn set_pin_image_slice_and_fast_tail_preflight_fail_closed() {
     assert!(sink2.spi.writes.iter().any(|w| w == &[0x20]));
     assert!(!sink2.spi.writes.iter().any(|w| w == &[0x22]));
 }
+
+#[test]
+#[should_panic(expected = "EpdRefreshGuard dropped without calling complete()")]
+fn epd_refresh_guard_drop_bomb_panics_when_unretired() {
+    let _guard = EpdRefreshGuard::begin(None);
+}
