@@ -780,11 +780,6 @@ impl<const N: usize> RetryQueue<N> {
         self.len as usize
     }
 
-    #[cfg(kani)]
-    const fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
     fn slot_index(&self, offset: usize) -> usize {
         let sum = (self.head as usize) + offset;
         if sum >= N {
@@ -1376,22 +1371,7 @@ impl PipeSender {
             }
         };
         let new_base = self.transfer.window_base();
-
-        if let Some(base) = new_base {
-            let old_logical = prev_base.map_or(0, FrameIndex::logical);
-            if base.logical() > old_logical {
-                self.tail_probed_base = None;
-                let span = base.logical() - old_logical;
-                if span >= MAX_SACK_WINDOW as u32 {
-                    self.eligible_mask = 0;
-                } else {
-                    let clear_mask = ((1u32 << span) - 1).rotate_left(old_logical & 31);
-                    self.eligible_mask &= !clear_mask;
-                }
-                self.retries_queue.prune_below(base);
-                self.flush_release_to_source(source);
-            }
-        }
+        self.advance_window_base(prev_base, new_base, source);
 
         let timer = match ev {
             PipeEvent::Negotiated(_) => AckTimerEffect::Cancel,
@@ -1433,6 +1413,59 @@ impl PipeSender {
         Ok((ev, timer))
     }
 
+    fn advance_window_base<S: PipePayloadSource>(
+        &mut self,
+        prev_base: Option<FrameIndex>,
+        new_base: Option<FrameIndex>,
+        source: &mut S,
+    ) {
+        let Some(base) = new_base else {
+            return;
+        };
+        let old_logical = prev_base.map_or(0, FrameIndex::logical);
+        if base.logical() <= old_logical {
+            return;
+        }
+        self.tail_probed_base = None;
+        let span = base.logical() - old_logical;
+        if span >= MAX_SACK_WINDOW as u32 {
+            self.eligible_mask = 0;
+        } else {
+            let clear_mask = ((1u32 << span) - 1).rotate_left(old_logical & 31);
+            self.eligible_mask &= !clear_mask;
+        }
+        self.retries_queue.prune_below(base);
+        self.flush_release_to_source(source);
+    }
+
+    fn take_deferred_complete(&mut self) -> Option<Option<u32>> {
+        if self.in_flight_writes() != 0 {
+            return None;
+        }
+        let etag = self.deferred_complete.take()?;
+        self.lifecycle = SenderLifecycle::Completed { etag };
+        Some(etag)
+    }
+
+    fn complete_control_tx(&mut self, kind: ControlTxKind) -> TxCompletionResult {
+        self.pending_control_tx = None;
+        let completed = self.take_deferred_complete();
+        let timer = if completed.is_some() {
+            AckTimerEffect::Cancel
+        } else {
+            match kind {
+                ControlTxKind::Start => AckTimerEffect::Unchanged,
+                ControlTxKind::End => AckTimerEffect::Cancel,
+            }
+        };
+        TxCompletionResult {
+            matched: true,
+            timer,
+            release_below: None,
+            completed,
+        }
+    }
+
     /// Handle a local transport write completion matched by its unique [`TxId`].
     pub fn on_tx_completed(&mut self, tx_id: TxId) -> TxCompletionResult {
         if self.lifecycle == SenderLifecycle::Aborted {
@@ -1446,31 +1479,7 @@ impl PipeSender {
 
         if let Some((ctrl_id, kind)) = self.pending_control_tx {
             if ctrl_id == tx_id {
-                self.pending_control_tx = None;
-                let completed = if self.in_flight_writes() == 0 {
-                    if let Some(etag) = self.deferred_complete.take() {
-                        self.lifecycle = SenderLifecycle::Completed { etag };
-                        Some(etag)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-                let timer = if completed.is_some() {
-                    AckTimerEffect::Cancel
-                } else {
-                    match kind {
-                        ControlTxKind::Start => AckTimerEffect::Unchanged,
-                        ControlTxKind::End => AckTimerEffect::Cancel,
-                    }
-                };
-                return TxCompletionResult {
-                    matched: true,
-                    timer,
-                    release_below: None,
-                    completed,
-                };
+                return self.complete_control_tx(kind);
             }
         }
 
@@ -1490,17 +1499,7 @@ impl PipeSender {
             self.set_slot_eligible(frame);
         }
         let release_below = self.advance_reported_release_bound();
-
-        let completed = if self.in_flight_writes() == 0 {
-            if let Some(etag) = self.deferred_complete.take() {
-                self.lifecycle = SenderLifecycle::Completed { etag };
-                Some(etag)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        let completed = self.take_deferred_complete();
 
         let timer = if completed.is_some()
             || matches!(self.lifecycle, SenderLifecycle::Completed { .. })
@@ -1621,12 +1620,10 @@ impl PipeSender {
         self.flush_release_to_source(source);
 
         // 0. Deferred completion waiting for local writes (`DATA` and `END`) to drain.
-        if let Some(done_etag) = self.deferred_complete {
-            if self.in_flight_writes() == 0 {
-                self.deferred_complete = None;
-                self.lifecycle = SenderLifecycle::Completed { etag: done_etag };
+        if self.deferred_complete.is_some() {
+            if let Some(etag) = self.take_deferred_complete() {
                 return Ok(PipePoll {
-                    step: PipeSendStep::Complete { etag: done_etag },
+                    step: PipeSendStep::Complete { etag },
                     timer: AckTimerEffect::Cancel,
                 });
             }
@@ -1638,41 +1635,7 @@ impl PipeSender {
 
         // 1. Emit pending START control frame on first credit.
         if self.lifecycle == SenderLifecycle::PendingStart {
-            let Some(mode) = self.start_mode else {
-                return Err(PipeSenderError::WrongPhase);
-            };
-            if !self.can_reserve_control_write() {
-                return Ok(PipePoll {
-                    step: PipeSendStep::Wait(PipeWaitReason::WriteCreditsFull),
-                    timer: AckTimerEffect::Unchanged,
-                });
-            }
-            let tx_id = self.peek_next_tx_id()?;
-            let replay_cap = Self::clamp_credits(source.replay_capacity_frames());
-            let len = match mode {
-                StartMode::Pipe(mut cfg) => {
-                    let max_proto = wire::PIPE_ACK_MASK_BITS as u8;
-                    cfg.req_window = cfg.req_window.clamp(1, max_proto).min(replay_cap);
-                    cfg.req_ack_every = cfg.req_ack_every.clamp(1, cfg.req_window);
-                    self.transfer.start(cfg, out)?
-                }
-                StartMode::DrivePipelined {
-                    cfg,
-                    total_size,
-                    client_max_frame,
-                } => self
-                    .transfer
-                    .start_drive_pipelined(cfg, total_size, client_max_frame, out)?,
-            };
-            self.advance_tx_id(tx_id);
-            self.replay_window_cap = replay_cap;
-            self.start_mode = None;
-            self.pending_control_tx = Some((tx_id, ControlTxKind::Start));
-            self.lifecycle = SenderLifecycle::Active;
-            return Ok(PipePoll {
-                step: PipeSendStep::TransmitStart { tx_id, len },
-                timer: AckTimerEffect::Cancel,
-            });
+            return self.poll_pending_start(source, out);
         }
 
         // Do not stream DATA while START or END control write is still in flight locally.
@@ -1682,7 +1645,6 @@ impl PipeSender {
                 timer: AckTimerEffect::Unchanged,
             });
         }
-
         if self.transfer.negotiated().is_none() {
             return Ok(PipePoll {
                 step: PipeSendStep::Wait(PipeWaitReason::AwaitingStartAck),
@@ -1691,28 +1653,84 @@ impl PipeSender {
         }
 
         // 2. Queued retries take priority over new DATA frames.
+        if let Some(retry_poll) = self.poll_queued_retry(source, out)? {
+            return Ok(retry_poll);
+        }
+
+        // 3. New DATA frame when input remains and window/replay/write-credit bounds allow.
+        if !self.input_finished {
+            return self.poll_new_data(source, out);
+        }
+
+        self.poll_after_input_finished(out, AckTimerEffect::Unchanged)
+    }
+
+    fn poll_pending_start<S: PipePayloadSource>(
+        &mut self,
+        source: &mut S,
+        out: &mut [u8],
+    ) -> Result<PipePoll, PipeSenderError<S::Error>> {
+        let Some(mode) = self.start_mode else {
+            return Err(PipeSenderError::WrongPhase);
+        };
+        if !self.can_reserve_control_write() {
+            return Ok(PipePoll {
+                step: PipeSendStep::Wait(PipeWaitReason::WriteCreditsFull),
+                timer: AckTimerEffect::Unchanged,
+            });
+        }
+        let tx_id = self.peek_next_tx_id()?;
+        let replay_cap = Self::clamp_credits(source.replay_capacity_frames());
+        let len = match mode {
+            StartMode::Pipe(mut cfg) => {
+                let max_proto = wire::PIPE_ACK_MASK_BITS as u8;
+                cfg.req_window = cfg.req_window.clamp(1, max_proto).min(replay_cap);
+                cfg.req_ack_every = cfg.req_ack_every.clamp(1, cfg.req_window);
+                self.transfer.start(cfg, out)?
+            }
+            StartMode::DrivePipelined {
+                cfg,
+                total_size,
+                client_max_frame,
+            } => self
+                .transfer
+                .start_drive_pipelined(cfg, total_size, client_max_frame, out)?,
+        };
+        self.advance_tx_id(tx_id);
+        self.replay_window_cap = replay_cap;
+        self.start_mode = None;
+        self.pending_control_tx = Some((tx_id, ControlTxKind::Start));
+        self.lifecycle = SenderLifecycle::Active;
+        Ok(PipePoll {
+            step: PipeSendStep::TransmitStart { tx_id, len },
+            timer: AckTimerEffect::Cancel,
+        })
+    }
+
+    fn poll_queued_retry<S: PipePayloadSource>(
+        &mut self,
+        source: &mut S,
+        out: &mut [u8],
+    ) -> Result<Option<PipePoll>, PipeSenderError<S::Error>> {
         while let Some(idx) = self.retries_queue.peek() {
-            // Drop any entry retired since it was queued.
             if self.transfer.window_base().is_some_and(|base| idx < base) {
                 self.retries_queue.pop_front();
                 continue;
             }
             if !self.can_reserve_data_write() {
-                return Ok(PipePoll {
+                return Ok(Some(PipePoll {
                     step: PipeSendStep::Wait(PipeWaitReason::WriteCreditsFull),
                     timer: AckTimerEffect::Unchanged,
-                });
+                }));
             }
             let cap = self.transfer.preflight_retransmit(idx)?;
             if out.len() < PIPE_DATA_HEADER_WIRE_LEN {
                 return Err(PipeSenderError::OutputTooSmall);
             }
             let tx_id = self.peek_next_tx_id()?;
-            let payload_len = match source.read_retained(idx, &mut out[PIPE_DATA_HEADER_WIRE_LEN..])
-            {
-                Ok(len) => len,
-                Err(err) => return Err(Self::map_source_err(err)),
-            };
+            let payload_len = source
+                .read_retained(idx, &mut out[PIPE_DATA_HEADER_WIRE_LEN..])
+                .map_err(Self::map_source_err)?;
             if payload_len == 0 || payload_len > cap {
                 return Err(PipeSenderError::InvalidSourceChunk);
             }
@@ -1728,7 +1746,7 @@ impl PipeSender {
             } else {
                 AckTimerEffect::Unchanged
             };
-            return Ok(PipePoll {
+            return Ok(Some(PipePoll {
                 step: PipeSendStep::TransmitData {
                     tx_id,
                     frame: idx,
@@ -1736,80 +1754,73 @@ impl PipeSender {
                     is_retry: true,
                 },
                 timer,
+            }));
+        }
+        Ok(None)
+    }
+
+    fn poll_new_data<S: PipePayloadSource>(
+        &mut self,
+        source: &mut S,
+        out: &mut [u8],
+    ) -> Result<PipePoll, PipeSenderError<S::Error>> {
+        let replay_cap = self
+            .replay_window_cap
+            .min(Self::clamp_credits(source.replay_capacity_frames()));
+        let Some((next_idx, payload_cap)) = self.transfer.peek_next_frame_index(replay_cap)? else {
+            return Ok(PipePoll {
+                step: PipeSendStep::Wait(PipeWaitReason::WindowFull),
+                timer: AckTimerEffect::Unchanged,
+            });
+        };
+        if !self.can_reserve_data_write() {
+            return Ok(PipePoll {
+                step: PipeSendStep::Wait(PipeWaitReason::WriteCreditsFull),
+                timer: AckTimerEffect::Unchanged,
             });
         }
-
-        // 3. New DATA frame when input remains and window/replay/write-credit bounds allow.
-        if !self.input_finished {
-            let replay_cap = self
-                .replay_window_cap
-                .min(Self::clamp_credits(source.replay_capacity_frames()));
-            let Some((next_idx, payload_cap)) = self.transfer.peek_next_frame_index(replay_cap)?
-            else {
-                return Ok(PipePoll {
-                    step: PipeSendStep::Wait(PipeWaitReason::WindowFull),
-                    timer: AckTimerEffect::Unchanged,
-                });
-            };
-            if !self.can_reserve_data_write() {
-                return Ok(PipePoll {
-                    step: PipeSendStep::Wait(PipeWaitReason::WriteCreditsFull),
-                    timer: AckTimerEffect::Unchanged,
-                });
+        if out.len() < PIPE_DATA_HEADER_WIRE_LEN {
+            return Err(PipeSenderError::OutputTooSmall);
+        }
+        let tx_id = self.peek_next_tx_id()?;
+        let pulled = source
+            .pull_next(next_idx, payload_cap, &mut out[PIPE_DATA_HEADER_WIRE_LEN..])
+            .map_err(Self::map_source_err)?;
+        match pulled {
+            PullChunk::Chunk { len, final_chunk } => {
+                if len == 0 || len > payload_cap {
+                    return Err(PipeSenderError::InvalidSourceChunk);
+                }
+                let (idx, wire_len) = self.transfer.commit_next_data_in_place(len, out)?;
+                debug_assert_eq!(idx, next_idx);
+                if self.transfer.accepts_automatic_end() {
+                    self.auto_commit_reached = true;
+                }
+                self.commit_data_tx(tx_id, idx)?;
+                let timer = if final_chunk {
+                    self.finish_input()
+                } else {
+                    AckTimerEffect::Unchanged
+                };
+                Ok(PipePoll {
+                    step: PipeSendStep::TransmitData {
+                        tx_id,
+                        frame: idx,
+                        len: wire_len,
+                        is_retry: false,
+                    },
+                    timer,
+                })
             }
-            if out.len() < PIPE_DATA_HEADER_WIRE_LEN {
-                return Err(PipeSenderError::OutputTooSmall);
-            }
-            let tx_id = self.peek_next_tx_id()?;
-            let pulled = match source.pull_next(
-                next_idx,
-                payload_cap,
-                &mut out[PIPE_DATA_HEADER_WIRE_LEN..],
-            ) {
-                Ok(p) => p,
-                Err(err) => return Err(Self::map_source_err(err)),
-            };
-            match pulled {
-                PullChunk::Chunk { len, final_chunk } => {
-                    if len == 0 || len > payload_cap {
-                        return Err(PipeSenderError::InvalidSourceChunk);
-                    }
-                    let (idx, wire_len) = self.transfer.commit_next_data_in_place(len, out)?;
-                    debug_assert_eq!(idx, next_idx);
-                    if self.transfer.accepts_automatic_end() {
-                        self.auto_commit_reached = true;
-                    }
-                    self.commit_data_tx(tx_id, idx)?;
-                    let timer = if final_chunk {
-                        self.finish_input()
-                    } else {
-                        AckTimerEffect::Unchanged
-                    };
-                    return Ok(PipePoll {
-                        step: PipeSendStep::TransmitData {
-                            tx_id,
-                            frame: idx,
-                            len: wire_len,
-                            is_retry: false,
-                        },
-                        timer,
-                    });
-                }
-                PullChunk::Pending => {
-                    return Ok(PipePoll {
-                        step: PipeSendStep::Wait(PipeWaitReason::AwaitingInput),
-                        timer: AckTimerEffect::Unchanged,
-                    });
-                }
-                PullChunk::Eof => {
-                    let eof_timer = self.finish_input();
-                    // Fall through to END / AwaitingAcks check on the same poll!
-                    return self.poll_after_input_finished(out, eof_timer);
-                }
+            PullChunk::Pending => Ok(PipePoll {
+                step: PipeSendStep::Wait(PipeWaitReason::AwaitingInput),
+                timer: AckTimerEffect::Unchanged,
+            }),
+            PullChunk::Eof => {
+                let eof_timer = self.finish_input();
+                self.poll_after_input_finished(out, eof_timer)
             }
         }
-
-        self.poll_after_input_finished(out, AckTimerEffect::Unchanged)
     }
 
     fn poll_after_input_finished<E>(
@@ -1915,76 +1926,6 @@ impl PipeSender {
     #[cfg(test)]
     pub(crate) fn set_next_tx_id_for_test(&mut self, val: u32) {
         self.next_tx_id = val;
-    }
-
-    #[cfg(kani)]
-    pub(crate) fn kani_at_draining_complete(
-        pending_end_tx: Option<TxId>,
-        etag: Option<u32>,
-    ) -> Self {
-        let mut s = Self::new(2);
-        s.lifecycle = SenderLifecycle::Active;
-        s.end_sent = true;
-        s.input_finished = true;
-        if let Some(tx) = pending_end_tx {
-            s.pending_control_tx = Some((tx, ControlTxKind::End));
-            s.deferred_complete = Some(etag);
-        } else {
-            s.lifecycle = SenderLifecycle::Completed { etag };
-        }
-        s
-    }
-
-    #[cfg(kani)]
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn kani_at_rollover(
-        base: u32,
-        total_size: u32,
-        window: u8,
-        ack_every: u8,
-        payload_cap: u16,
-        retry_budget: u32,
-        old_etag: u32,
-        new_etag: u32,
-    ) -> Self {
-        let mut s = Self::base_new(
-            None,
-            PipeRefreshMode::Partial,
-            Some(new_etag),
-            window,
-            SenderLifecycle::Active,
-        );
-        s.transfer = PipeTransfer::kani_at_sending_rollover(
-            base,
-            total_size,
-            window,
-            ack_every,
-            payload_cap,
-            retry_budget,
-            old_etag,
-        );
-        s.reported_release_below = base;
-        s.source_released_below = base;
-        s.replay_window_cap = window;
-        s
-    }
-
-    #[cfg(kani)]
-    pub(crate) fn kani_at_drive_phase(
-        wait_start: bool,
-        total_size: u32,
-        new_etag: Option<u32>,
-    ) -> Self {
-        let mut s = Self::base_new(
-            None,
-            PipeRefreshMode::Full,
-            new_etag,
-            2,
-            SenderLifecycle::Active,
-        );
-        s.transfer = PipeTransfer::kani_at_drive_phase(wait_start, total_size);
-        s.replay_window_cap = 2;
-        s
     }
 }
 

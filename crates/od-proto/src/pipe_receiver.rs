@@ -97,6 +97,24 @@ enum PipeFramePlan<'a> {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PipeSessionKind {
+    Standard,
+    DrivePipelined,
+}
+
+#[derive(Clone, Copy)]
+struct SessionActivation {
+    window: u8,
+    ack_every: u8,
+    payload_cap: u16,
+    selective_repeat: bool,
+    compressed: bool,
+    kind: PipeSessionKind,
+    partial_rect: Option<PartialRect>,
+    expected_bytes: u32,
+}
+
 /// Event emitted by [`PipeReceiver::handle_frame`] or [`PipeReceiver::complete_refresh`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PipeReceiveEvent {
@@ -179,8 +197,7 @@ pub struct PipeReceiver {
     payload_cap: u16,
     selective_repeat: bool,
     compressed: bool,
-    is_partial: bool,
-    drive_pipelined: bool,
+    session_kind: PipeSessionKind,
     active_partial_rect: Option<PartialRect>,
     frames_since_ack: u8,
 
@@ -245,8 +262,7 @@ impl PipeReceiver {
             payload_cap: 0,
             selective_repeat: false,
             compressed: false,
-            is_partial: false,
-            drive_pipelined: false,
+            session_kind: PipeSessionKind::Standard,
             active_partial_rect: None,
             frames_since_ack: 0,
             logical_base: 0,
@@ -263,58 +279,8 @@ impl PipeReceiver {
         self.phase
     }
 
-    #[cfg(kani)]
-    pub(crate) const fn kani_at_receiving_rollover(
-        base: u32,
-        expected_bytes: u32,
-        window: u8,
-        ack_every: u8,
-        payload_cap: u16,
-        initial_etag: u32,
-    ) -> Self {
-        let max_frame = payload_cap + wire::PIPE_FRAME_OVERHEAD as u16;
-        Self {
-            panel_width: 64,
-            panel_height: 64,
-            expected_frame_bytes: expected_bytes,
-            max_window: window,
-            max_ack_every: ack_every,
-            max_frame,
-            supports_selective_repeat: true,
-            supports_compression: false,
-            supports_partial: true,
-            is_1bpp: true,
-            phase: PipeReceivePhase::Receiving,
-            effective_window: window,
-            effective_ack_every: ack_every,
-            payload_cap,
-            selective_repeat: true,
-            compressed: false,
-            is_partial: true,
-            drive_pipelined: false,
-            active_partial_rect: Some(PartialRect {
-                x: 0,
-                y: 0,
-                w: 8,
-                h: 1,
-            }),
-            frames_since_ack: 0,
-            logical_base: base,
-            buffered_mask: 0,
-            slot_lens: [0; MAX_SACK_WINDOW],
-            expected_bytes,
-            written_bytes: base,
-            pending_etag: None,
-            committed_etag: Some(initial_etag),
-        }
-    }
-
-    /// Marks relative slot `delta = 1` (`logical_base + 1`) as buffered in the SR ring
-    /// (matching the exact post-state of `proof_coupled_pipe_w2_rollover_ooo_buffer_and_sack`).
-    #[cfg(kani)]
-    pub(crate) fn kani_set_ooo_slot1_buffered(&mut self, slot_idx: usize, byte_len: u16) {
-        self.buffered_mask = 1u32;
-        self.slot_lens[slot_idx] = byte_len;
+    const fn is_partial_session(&self) -> bool {
+        self.active_partial_rect.is_some()
     }
 
     /// Updates transport negotiation ceilings while no Pipe transfer is active.
@@ -402,7 +368,7 @@ impl PipeReceiver {
     }
 
     pub const fn is_drive_pipelined(&self) -> bool {
-        self.drive_pipelined
+        matches!(self.session_kind, PipeSessionKind::DrivePipelined)
     }
 
     /// Resets active transfer state to [`PipeReceivePhase::Idle`], preserving `committed_etag`.
@@ -413,8 +379,7 @@ impl PipeReceiver {
         self.payload_cap = 0;
         self.selective_repeat = false;
         self.compressed = false;
-        self.is_partial = false;
-        self.drive_pipelined = false;
+        self.session_kind = PipeSessionKind::Standard;
         self.active_partial_rect = None;
         self.frames_since_ack = 0;
         self.logical_base = 0;
@@ -423,6 +388,31 @@ impl PipeReceiver {
         self.expected_bytes = 0;
         self.written_bytes = 0;
         self.pending_etag = None;
+    }
+
+    fn activate_session(&mut self, cfg: SessionActivation) {
+        self.phase = PipeReceivePhase::Receiving;
+        self.effective_window = cfg.window;
+        self.effective_ack_every = cfg.ack_every;
+        self.payload_cap = cfg.payload_cap;
+        self.selective_repeat = cfg.selective_repeat;
+        self.compressed = cfg.compressed;
+        self.session_kind = cfg.kind;
+        self.active_partial_rect = cfg.partial_rect;
+        self.frames_since_ack = 0;
+        self.logical_base = 0;
+        self.buffered_mask = 0;
+        self.slot_lens = [0; MAX_SACK_WINDOW];
+        self.expected_bytes = cfg.expected_bytes;
+        self.written_bytes = 0;
+        self.pending_etag = None;
+    }
+
+    fn fail_active_transfer(&mut self) {
+        self.phase = PipeReceivePhase::Failed;
+        self.pending_etag = None;
+        self.buffered_mask = 0;
+        self.slot_lens = [0; MAX_SACK_WINDOW];
     }
 
     /// Processes one host-to-device Pipe command frame, using caller-supplied `reorder`
@@ -544,22 +534,8 @@ impl PipeReceiver {
         if self.phase == PipeReceivePhase::Refreshing
             && u32::from(op_byte) == wire::CMD_PIPE_WRITE_DATA
         {
-            return match CommandDecoder::decode_pipe(frame) {
-                Ok(Command::PipeWriteData { .. }) => Ok(PipeFramePlan::Done(PipeReceiveOutcome {
-                    reply_len: 0,
-                    event: PipeReceiveEvent::DataAccepted {
-                        delivered_bytes: 0,
-                        buffered_ooo: false,
-                        duplicate_or_stale: true,
-                        sack_emitted: false,
-                    },
-                })),
-                _ => self
-                    .reject_nack(op, out, PipeReceiveReject::WrongPhase)
-                    .map(PipeFramePlan::Done),
-            };
+            return self.handle_refreshing_data(frame, op, out);
         }
-
         if matches!(
             self.phase,
             PipeReceivePhase::Refreshing | PipeReceivePhase::Complete | PipeReceivePhase::Failed
@@ -569,59 +545,9 @@ impl PipeReceiver {
                 .map(PipeFramePlan::Done);
         }
 
-        let cmd = if self.drive_pipelined && u32::from(op_byte) == wire::CMD_DIRECT_WRITE_END {
-            match CommandDecoder::decode_direct(frame) {
-                Ok(Command::DirectWriteEnd(end)) => {
-                    let refresh = match end.refresh {
-                        crate::direct::DirectRefreshMode::Full => PipeRefreshMode::Full,
-                        crate::direct::DirectRefreshMode::Fast => PipeRefreshMode::Fast,
-                        crate::direct::DirectRefreshMode::Partial => PipeRefreshMode::Partial,
-                    };
-                    Command::PipeWriteEnd {
-                        refresh,
-                        new_etag: end.new_etag,
-                    }
-                }
-                _ => {
-                    return self
-                        .reject_nack(op, out, PipeReceiveReject::InvalidCommand)
-                        .map(PipeFramePlan::Done);
-                }
-            }
-        } else {
-            match CommandDecoder::decode_pipe(frame) {
-                Ok(cmd) => cmd,
-                Err(CommandDecodeError::InvalidPipePartial(nack))
-                    if u32::from(op_byte) == wire::CMD_PIPE_WRITE_START =>
-                {
-                    return self.reject_start(nack, out).map(PipeFramePlan::Done);
-                }
-                Err(CommandDecodeError::InvalidConfig | CommandDecodeError::Truncated)
-                    if u32::from(op_byte) == wire::CMD_PIPE_WRITE_START =>
-                {
-                    let nack = if frame.len() >= 4
-                        && frame[2] == wire::PIPE_VERSION as u8
-                        && (frame[3]
-                            & !((wire::PIPE_FLAG_COMPRESSED | wire::PIPE_FLAG_PARTIAL) as u8))
-                            != 0
-                    {
-                        PipeStartNack::UnknownFlag
-                    } else {
-                        PipeStartNack::BadHeader
-                    };
-                    return self.reject_start(nack, out).map(PipeFramePlan::Done);
-                }
-                Err(CommandDecodeError::UnknownOpcode) => {
-                    return self
-                        .reject_nack(op, out, PipeReceiveReject::UnsupportedCommand)
-                        .map(PipeFramePlan::Done);
-                }
-                Err(_) => {
-                    return self
-                        .reject_nack(op, out, PipeReceiveReject::InvalidCommand)
-                        .map(PipeFramePlan::Done);
-                }
-            }
+        let cmd = match self.decode_active_command(frame, op_byte, op, out)? {
+            Ok(cmd) => cmd,
+            Err(rejected) => return Ok(PipeFramePlan::Done(rejected)),
         };
 
         match (self.phase, cmd) {
@@ -631,10 +557,8 @@ impl PipeReceiver {
             (
                 PipeReceivePhase::Idle,
                 Command::PipeWriteData { .. } | Command::PipeWriteEnd { .. },
-            ) => self
-                .reject_nack(op, out, PipeReceiveReject::WrongPhase)
-                .map(PipeFramePlan::Done),
-            (PipeReceivePhase::Receiving, Command::PipeWriteStart(_)) => self
+            )
+            | (PipeReceivePhase::Receiving, Command::PipeWriteStart(_)) => self
                 .reject_nack(op, out, PipeReceiveReject::WrongPhase)
                 .map(PipeFramePlan::Done),
             (PipeReceivePhase::Receiving, Command::PipeWriteData { seq, data }) => {
@@ -646,6 +570,86 @@ impl PipeReceiver {
             _ => self
                 .reject_nack(op, out, PipeReceiveReject::UnsupportedCommand)
                 .map(PipeFramePlan::Done),
+        }
+    }
+
+    fn handle_refreshing_data<'a>(
+        &self,
+        frame: &'a [u8],
+        op: CommandOpcode,
+        out: &mut [u8],
+    ) -> Result<PipeFramePlan<'a>, PipeReceiveError> {
+        let Ok(Command::PipeWriteData { .. }) = CommandDecoder::decode_pipe(frame) else {
+            return self
+                .reject_nack(op, out, PipeReceiveReject::WrongPhase)
+                .map(PipeFramePlan::Done);
+        };
+        Ok(PipeFramePlan::Done(PipeReceiveOutcome {
+            reply_len: 0,
+            event: PipeReceiveEvent::DataAccepted {
+                delivered_bytes: 0,
+                buffered_ooo: false,
+                duplicate_or_stale: true,
+                sack_emitted: false,
+            },
+        }))
+    }
+
+    fn decode_active_command<'a>(
+        &self,
+        frame: &'a [u8],
+        op_byte: u8,
+        op: CommandOpcode,
+        out: &mut [u8],
+    ) -> Result<Result<Command<'a>, PipeReceiveOutcome>, PipeReceiveError> {
+        if self.is_drive_pipelined() && u32::from(op_byte) == wire::CMD_DIRECT_WRITE_END {
+            let Ok(Command::DirectWriteEnd(end)) = CommandDecoder::decode_direct(frame) else {
+                return self
+                    .reject_nack(op, out, PipeReceiveReject::InvalidCommand)
+                    .map(Err);
+            };
+            let refresh = match end.refresh {
+                crate::direct::DirectRefreshMode::Full => PipeRefreshMode::Full,
+                crate::direct::DirectRefreshMode::Fast => PipeRefreshMode::Fast,
+                crate::direct::DirectRefreshMode::Partial => PipeRefreshMode::Partial,
+            };
+            return Ok(Ok(Command::PipeWriteEnd {
+                refresh,
+                new_etag: end.new_etag,
+            }));
+        }
+
+        match CommandDecoder::decode_pipe(frame) {
+            Ok(cmd) => Ok(Ok(cmd)),
+            Err(CommandDecodeError::InvalidPipePartial(nack))
+                if u32::from(op_byte) == wire::CMD_PIPE_WRITE_START =>
+            {
+                self.reject_start(nack, out).map(Err)
+            }
+            Err(CommandDecodeError::InvalidConfig | CommandDecodeError::Truncated)
+                if u32::from(op_byte) == wire::CMD_PIPE_WRITE_START =>
+            {
+                let nack = Self::classify_bad_start_header(frame);
+                self.reject_start(nack, out).map(Err)
+            }
+            Err(CommandDecodeError::UnknownOpcode) => self
+                .reject_nack(op, out, PipeReceiveReject::UnsupportedCommand)
+                .map(Err),
+            Err(_) => self
+                .reject_nack(op, out, PipeReceiveReject::InvalidCommand)
+                .map(Err),
+        }
+    }
+
+    const fn classify_bad_start_header(frame: &[u8]) -> PipeStartNack {
+        let known_flags = (wire::PIPE_FLAG_COMPRESSED | wire::PIPE_FLAG_PARTIAL) as u8;
+        if frame.len() >= 4
+            && frame[2] == wire::PIPE_VERSION as u8
+            && (frame[3] & !known_flags) != 0
+        {
+            PipeStartNack::UnknownFlag
+        } else {
+            PipeStartNack::BadHeader
         }
     }
 
@@ -684,43 +688,48 @@ impl PipeReceiver {
         }
     }
 
-    fn handle_start<I: DirectInflater>(
-        &mut self,
-        cfg: PipeStartConfig,
-        inflater: &mut I,
-        out: &mut [u8],
-    ) -> Result<PipeReceiveOutcome, PipeReceiveError> {
+    fn validate_pipe_start(
+        &self,
+        cfg: &PipeStartConfig,
+    ) -> Result<(bool, Option<PartialRect>), PipeStartNack> {
         let compressed = (cfg.flags & wire::PIPE_FLAG_COMPRESSED as u8) != 0;
         let is_partial = (cfg.flags & wire::PIPE_FLAG_PARTIAL as u8) != 0;
-
-        if is_partial {
+        let partial_rect = if is_partial {
             if !self.supports_partial || !self.is_1bpp {
-                return self.reject_start(PipeStartNack::PartialUnsupported, out);
+                return Err(PipeStartNack::PartialUnsupported);
             }
             let Some(p) = cfg.partial else {
-                return self.reject_start(PipeStartNack::BadHeader, out);
+                return Err(PipeStartNack::BadHeader);
             };
             if self.committed_etag != Some(p.old_etag) {
-                return self.reject_start(PipeStartNack::EtagMismatch, out);
+                return Err(PipeStartNack::EtagMismatch);
             }
-            if let Err(nack) =
-                p.validate_for_panel_reason(self.panel_width, self.panel_height, cfg.total_size)
-            {
-                return self.reject_start(nack, out);
-            }
+            p.validate_for_panel_reason(self.panel_width, self.panel_height, cfg.total_size)?;
+            Some(PartialRect {
+                x: p.x,
+                y: p.y,
+                w: p.w,
+                h: p.h,
+            })
         } else {
             if cfg.partial.is_some() {
-                return self.reject_start(PipeStartNack::BadHeader, out);
+                return Err(PipeStartNack::BadHeader);
             }
             if cfg.total_size != self.expected_frame_bytes {
-                return self.reject_start(PipeStartNack::SizeMismatch, out);
+                return Err(PipeStartNack::SizeMismatch);
             }
-        }
-
+            None
+        };
         if compressed && !self.supports_compression {
-            return self.reject_start(PipeStartNack::UnknownFlag, out);
+            return Err(PipeStartNack::UnknownFlag);
         }
+        Ok((compressed, partial_rect))
+    }
 
+    fn negotiate_pipe_start(
+        &self,
+        cfg: &PipeStartConfig,
+    ) -> Result<(u8, u8, u16, u16), PipeStartNack> {
         let effective_window = cfg
             .req_window
             .min(self.max_window)
@@ -735,8 +744,32 @@ impl PipeReceiver {
             .min(crate::pipe::PIPE_MAX_FRAME_IP);
         let payload_cap = effective_max_frame.saturating_sub(wire::PIPE_FRAME_OVERHEAD as u16);
         if payload_cap == 0 {
-            return self.reject_start(PipeStartNack::BadHeader, out);
+            return Err(PipeStartNack::BadHeader);
         }
+        Ok((
+            effective_window,
+            effective_ack_every,
+            effective_max_frame,
+            payload_cap,
+        ))
+    }
+
+    fn handle_start<I: DirectInflater>(
+        &mut self,
+        cfg: PipeStartConfig,
+        inflater: &mut I,
+        out: &mut [u8],
+    ) -> Result<PipeReceiveOutcome, PipeReceiveError> {
+        let (compressed, partial_rect) = match self.validate_pipe_start(&cfg) {
+            Ok(valid) => valid,
+            Err(nack) => return self.reject_start(nack, out),
+        };
+        let (effective_window, effective_ack_every, effective_max_frame, payload_cap) =
+            match self.negotiate_pipe_start(&cfg) {
+                Ok(neg) => neg,
+                Err(nack) => return self.reject_start(nack, out),
+            };
+        let is_partial = partial_rect.is_some();
         if out.len() < 8 {
             return Err(PipeReceiveError::BufferTooShort);
         }
@@ -754,7 +787,6 @@ impl PipeReceiver {
         if is_partial {
             resp_flags |= wire::PIPE_RESP_FLAG_PARTIAL_ACCEPTED as u8;
         }
-
         let ack = PipeStartAck {
             max_window: effective_window,
             max_ack_every: effective_ack_every,
@@ -771,30 +803,16 @@ impl PipeReceiver {
             }
         };
 
-        self.phase = PipeReceivePhase::Receiving;
-        self.effective_window = effective_window;
-        self.effective_ack_every = effective_ack_every;
-        self.payload_cap = payload_cap;
-        self.selective_repeat = selective_repeat;
-        self.compressed = compressed;
-        self.is_partial = is_partial;
-        self.active_partial_rect = if is_partial {
-            cfg.partial.map(|p| PartialRect {
-                x: p.x,
-                y: p.y,
-                w: p.w,
-                h: p.h,
-            })
-        } else {
-            None
-        };
-        self.frames_since_ack = 0;
-        self.logical_base = 0;
-        self.buffered_mask = 0;
-        self.slot_lens = [0; MAX_SACK_WINDOW];
-        self.expected_bytes = cfg.total_size;
-        self.written_bytes = 0;
-        self.pending_etag = None;
+        self.activate_session(SessionActivation {
+            window: effective_window,
+            ack_every: effective_ack_every,
+            payload_cap,
+            selective_repeat,
+            compressed,
+            kind: PipeSessionKind::Standard,
+            partial_rect,
+            expected_bytes: cfg.total_size,
+        });
 
         Ok(PipeReceiveOutcome {
             reply_len,
@@ -843,51 +861,9 @@ impl PipeReceiver {
         }
 
         if delta < self.effective_window {
-            if !self.selective_repeat {
-                let (reply_len, sack_emitted) = if self.logical_base > 0 {
-                    (self.encode_sack(out)?, true)
-                } else {
-                    (0, false)
-                };
-                return Ok(PipeFramePlan::Done(PipeReceiveOutcome {
-                    reply_len,
-                    event: PipeReceiveEvent::DataAccepted {
-                        delivered_bytes: 0,
-                        buffered_ooo: false,
-                        duplicate_or_stale: true,
-                        sack_emitted,
-                    },
-                }));
-            }
-
-            if reorder.len() < self.required_reorder_len() {
-                return Err(PipeReceiveError::ReorderBufferTooShort);
-            }
-            if out.len() < 7 {
-                return Err(PipeReceiveError::BufferTooShort);
-            }
-
-            let bit = 1u32 << (delta - 1);
-            let duplicate = (self.buffered_mask & bit) != 0;
-            if !duplicate {
-                let slot = (self.logical_base.wrapping_add(u32::from(delta))
-                    % u32::from(self.effective_window)) as usize;
-                let offset = slot * cap;
-                reorder[offset..offset + data.len()].copy_from_slice(data);
-                self.slot_lens[slot] = data.len() as u16;
-                self.buffered_mask |= bit;
-            }
-            self.frames_since_ack = 0;
-            let reply_len = self.encode_sack(out)?;
-            return Ok(PipeFramePlan::Done(PipeReceiveOutcome {
-                reply_len,
-                event: PipeReceiveEvent::DataAccepted {
-                    delivered_bytes: 0,
-                    buffered_ooo: !duplicate,
-                    duplicate_or_stale: duplicate,
-                    sack_emitted: true,
-                },
-            }));
+            return self
+                .handle_ooo_data(delta, data, reorder, out)
+                .map(PipeFramePlan::Done);
         }
 
         // Stale or out-of-window sequence: drop without modifying sink or window.
@@ -907,6 +883,61 @@ impl PipeReceiver {
         }))
     }
 
+    fn handle_ooo_data(
+        &mut self,
+        delta: u8,
+        data: &[u8],
+        reorder: &mut [u8],
+        out: &mut [u8],
+    ) -> Result<PipeReceiveOutcome, PipeReceiveError> {
+        if !self.selective_repeat {
+            let (reply_len, sack_emitted) = if self.logical_base > 0 {
+                (self.encode_sack(out)?, true)
+            } else {
+                (0, false)
+            };
+            return Ok(PipeReceiveOutcome {
+                reply_len,
+                event: PipeReceiveEvent::DataAccepted {
+                    delivered_bytes: 0,
+                    buffered_ooo: false,
+                    duplicate_or_stale: true,
+                    sack_emitted,
+                },
+            });
+        }
+
+        if reorder.len() < self.required_reorder_len() {
+            return Err(PipeReceiveError::ReorderBufferTooShort);
+        }
+        if out.len() < 7 {
+            return Err(PipeReceiveError::BufferTooShort);
+        }
+
+        let bit = 1u32 << (delta - 1);
+        let duplicate = (self.buffered_mask & bit) != 0;
+        if !duplicate {
+            let cap = usize::from(self.payload_cap);
+            let slot = (self.logical_base.wrapping_add(u32::from(delta))
+                % u32::from(self.effective_window)) as usize;
+            let offset = slot * cap;
+            reorder[offset..offset + data.len()].copy_from_slice(data);
+            self.slot_lens[slot] = data.len() as u16;
+            self.buffered_mask |= bit;
+        }
+        self.frames_since_ack = 0;
+        let reply_len = self.encode_sack(out)?;
+        Ok(PipeReceiveOutcome {
+            reply_len,
+            event: PipeReceiveEvent::DataAccepted {
+                delivered_bytes: 0,
+                buffered_ooo: !duplicate,
+                duplicate_or_stale: duplicate,
+                sack_emitted: true,
+            },
+        })
+    }
+
     fn fail_in_order_delivery<I: DirectInflater>(
         &mut self,
         is_initial: bool,
@@ -919,10 +950,7 @@ impl PipeReceiver {
             if self.compressed {
                 inflater.reset();
             }
-            self.phase = PipeReceivePhase::Failed;
-            self.pending_etag = None;
-            self.buffered_mask = 0;
-            self.slot_lens = [0; MAX_SACK_WINDOW];
+            self.fail_active_transfer();
         }
         self.reject_nack(op, out, reject)
     }
@@ -968,8 +996,8 @@ impl PipeReceiver {
         }
         let delivered_bytes = self.written_bytes - start_written;
         if !self.compressed
-            && !self.is_partial
-            && !self.drive_pipelined
+            && !self.is_partial_session()
+            && !self.is_drive_pipelined()
             && self.written_bytes == self.expected_bytes
             && self.buffered_mask == 0
         {
@@ -1003,6 +1031,68 @@ impl PipeReceiver {
         })
     }
 
+    fn reject_drive_nack(
+        err_code: u8,
+        mode: u8,
+        reason: PipeReceiveReject,
+        out: &mut [u8],
+    ) -> Result<PipeReceiveOutcome, PipeReceiveError> {
+        let reply_len = ResponseEncoder::encode_drive_start_nack(err_code, mode, out)?;
+        Ok(PipeReceiveOutcome {
+            reply_len,
+            event: PipeReceiveEvent::Rejected { reason },
+        })
+    }
+
+    fn validate_drive_pipelined_start<I: DirectInflater>(
+        &self,
+        cfg: &DriveStartConfig,
+        expected_bytes: u32,
+        inflater: &mut I,
+    ) -> Result<bool, (u8, PipeReceiveReject)> {
+        if !cfg.is_valid() || (cfg.flags & (wire::DRIVE_WRITE_FLAG_PIPELINED as u8)) == 0 {
+            return Err((
+                wire::OD_ERR_DRIVE_BAD_ARGS as u8,
+                PipeReceiveReject::InvalidCommand,
+            ));
+        }
+        if (cfg.flags & 0x04) != 0 {
+            return Err((
+                wire::OD_ERR_DRIVE_UNSUPPORTED as u8,
+                PipeReceiveReject::UnsupportedCommand,
+            ));
+        }
+        if let Some(old_etag) = cfg.old_etag {
+            if old_etag != 0 && self.committed_etag != Some(old_etag) {
+                return Err((
+                    wire::OD_ERR_DRIVE_ETAG_MISMATCH as u8,
+                    PipeReceiveReject::Start(PipeStartNack::EtagMismatch),
+                ));
+            }
+        }
+        let compressed = (cfg.flags & (wire::DRIVE_WRITE_FLAG_COMPRESSED as u8)) != 0;
+        if compressed {
+            if !self.supports_compression {
+                return Err((
+                    wire::OD_ERR_DRIVE_UNSUPPORTED as u8,
+                    PipeReceiveReject::UnsupportedCommand,
+                ));
+            }
+            if cfg.uncompressed_size != Some(expected_bytes)
+                || inflater.begin(expected_bytes).is_err()
+            {
+                inflater.reset();
+                return Err((
+                    wire::OD_ERR_DRIVE_BAD_SIZE as u8,
+                    PipeReceiveReject::InvalidCommand,
+                ));
+            }
+        } else {
+            inflater.reset();
+        }
+        Ok(compressed)
+    }
+
     /// Starts a `CMD_DRIVE_WRITE_START` (`0x0085`) pipelined (`0x0081` DATA + `0x0072` END) session.
     pub fn begin_drive_pipelined<I: DirectInflater>(
         &mut self,
@@ -1019,81 +1109,12 @@ impl PipeReceiver {
         ) {
             return Err(PipeReceiveError::WrongPhase);
         }
-        if !cfg.is_valid() || (cfg.flags & (wire::DRIVE_WRITE_FLAG_PIPELINED as u8)) == 0 {
-            let reply_len = ResponseEncoder::encode_drive_start_nack(
-                wire::OD_ERR_DRIVE_BAD_ARGS as u8,
-                cfg.mode,
-                out,
-            )?;
-            return Ok(PipeReceiveOutcome {
-                reply_len,
-                event: PipeReceiveEvent::Rejected {
-                    reason: PipeReceiveReject::InvalidCommand,
-                },
-            });
-        }
-        if (cfg.flags & 0x04) != 0 {
-            let reply_len = ResponseEncoder::encode_drive_start_nack(
-                wire::OD_ERR_DRIVE_UNSUPPORTED as u8,
-                cfg.mode,
-                out,
-            )?;
-            return Ok(PipeReceiveOutcome {
-                reply_len,
-                event: PipeReceiveEvent::Rejected {
-                    reason: PipeReceiveReject::UnsupportedCommand,
-                },
-            });
-        }
-        if let Some(old_etag) = cfg.old_etag {
-            if old_etag != 0 && self.committed_etag != Some(old_etag) {
-                let reply_len = ResponseEncoder::encode_drive_start_nack(
-                    wire::OD_ERR_DRIVE_ETAG_MISMATCH as u8,
-                    cfg.mode,
-                    out,
-                )?;
-                return Ok(PipeReceiveOutcome {
-                    reply_len,
-                    event: PipeReceiveEvent::Rejected {
-                        reason: PipeReceiveReject::Start(PipeStartNack::EtagMismatch),
-                    },
-                });
+        let compressed = match self.validate_drive_pipelined_start(&cfg, expected_bytes, inflater) {
+            Ok(compressed) => compressed,
+            Err((err_code, reason)) => {
+                return Self::reject_drive_nack(err_code, cfg.mode, reason, out);
             }
-        }
-        let compressed = (cfg.flags & (wire::DRIVE_WRITE_FLAG_COMPRESSED as u8)) != 0;
-        if compressed {
-            if !self.supports_compression {
-                let reply_len = ResponseEncoder::encode_drive_start_nack(
-                    wire::OD_ERR_DRIVE_UNSUPPORTED as u8,
-                    cfg.mode,
-                    out,
-                )?;
-                return Ok(PipeReceiveOutcome {
-                    reply_len,
-                    event: PipeReceiveEvent::Rejected {
-                        reason: PipeReceiveReject::UnsupportedCommand,
-                    },
-                });
-            }
-            if cfg.uncompressed_size != Some(expected_bytes)
-                || inflater.begin(expected_bytes).is_err()
-            {
-                inflater.reset();
-                let reply_len = ResponseEncoder::encode_drive_start_nack(
-                    wire::OD_ERR_DRIVE_BAD_SIZE as u8,
-                    cfg.mode,
-                    out,
-                )?;
-                return Ok(PipeReceiveOutcome {
-                    reply_len,
-                    event: PipeReceiveEvent::Rejected {
-                        reason: PipeReceiveReject::InvalidCommand,
-                    },
-                });
-            }
-        } else {
-            inflater.reset();
-        }
+        };
 
         let effective_window = DRIVE_PIPELINED_DEFAULT_WINDOW.min(self.max_window);
         let effective_ack_every = DRIVE_PIPELINED_DEFAULT_ACK_EVERY
@@ -1105,22 +1126,16 @@ impl PipeReceiver {
         let reply_len =
             ResponseEncoder::encode_drive_start_ack(cfg.mode, resolved_passes, temp_c, out)?;
 
-        self.phase = PipeReceivePhase::Receiving;
-        self.effective_window = effective_window;
-        self.effective_ack_every = effective_ack_every;
-        self.payload_cap = payload_cap;
-        self.selective_repeat = self.supports_selective_repeat;
-        self.compressed = compressed;
-        self.is_partial = cfg.rect.is_some();
-        self.drive_pipelined = true;
-        self.active_partial_rect = cfg.rect;
-        self.frames_since_ack = 0;
-        self.logical_base = 0;
-        self.buffered_mask = 0;
-        self.slot_lens = [0; MAX_SACK_WINDOW];
-        self.expected_bytes = expected_bytes;
-        self.written_bytes = 0;
-        self.pending_etag = None;
+        self.activate_session(SessionActivation {
+            window: effective_window,
+            ack_every: effective_ack_every,
+            payload_cap,
+            selective_repeat: self.supports_selective_repeat,
+            compressed,
+            kind: PipeSessionKind::DrivePipelined,
+            partial_rect: cfg.rect,
+            expected_bytes,
+        });
 
         Ok(PipeReceiveOutcome {
             reply_len,
@@ -1129,7 +1144,7 @@ impl PipeReceiver {
                 negotiated_ack_every: effective_ack_every,
                 payload_cap: usize::from(payload_cap),
                 selective_repeat: self.selective_repeat,
-                is_partial: self.is_partial,
+                is_partial: self.is_partial_session(),
                 compressed,
                 expected_bytes,
             },
@@ -1137,10 +1152,9 @@ impl PipeReceiver {
     }
 
     const fn end_opcode(&self) -> CommandOpcode {
-        if self.drive_pipelined {
-            CommandOpcode(wire::CMD_DIRECT_WRITE_END as u16)
-        } else {
-            CommandOpcode(wire::CMD_PIPE_WRITE_END as u16)
+        match self.session_kind {
+            PipeSessionKind::DrivePipelined => CommandOpcode(wire::CMD_DIRECT_WRITE_END as u16),
+            PipeSessionKind::Standard => CommandOpcode(wire::CMD_PIPE_WRITE_END as u16),
         }
     }
 
@@ -1152,10 +1166,7 @@ impl PipeReceiver {
     ) -> Result<PipeFramePlan<'static>, PipeReceiveError> {
         let op = self.end_opcode();
         if self.buffered_mask != 0 {
-            self.phase = PipeReceivePhase::Failed;
-            self.pending_etag = None;
-            self.buffered_mask = 0;
-            self.slot_lens = [0; MAX_SACK_WINDOW];
+            self.fail_active_transfer();
             return self
                 .reject_nack(op, out, PipeReceiveReject::Incomplete)
                 .map(PipeFramePlan::Done);
@@ -1175,10 +1186,7 @@ impl PipeReceiver {
     ) -> Result<PipeReceiveOutcome, PipeReceiveError> {
         let op = self.end_opcode();
         inflater.reset();
-        self.phase = PipeReceivePhase::Failed;
-        self.pending_etag = None;
-        self.buffered_mask = 0;
-        self.slot_lens = [0; MAX_SACK_WINDOW];
+        self.fail_active_transfer();
         self.reject_nack(op, out, reject)
     }
 
@@ -1190,17 +1198,11 @@ impl PipeReceiver {
     ) -> Result<PipeReceiveOutcome, PipeReceiveError> {
         let op = self.end_opcode();
         if self.written_bytes != self.expected_bytes {
-            self.phase = PipeReceivePhase::Failed;
-            self.pending_etag = None;
-            self.buffered_mask = 0;
-            self.slot_lens = [0; MAX_SACK_WINDOW];
+            self.fail_active_transfer();
             return self.reject_nack(op, out, PipeReceiveReject::Incomplete);
         }
-        if self.is_partial && !new_etag.is_some_and(|e| e != 0) {
-            self.phase = PipeReceivePhase::Failed;
-            self.pending_etag = None;
-            self.buffered_mask = 0;
-            self.slot_lens = [0; MAX_SACK_WINDOW];
+        if self.is_partial_session() && !new_etag.is_some_and(|e| e != 0) {
+            self.fail_active_transfer();
             return self.reject_nack(op, out, PipeReceiveReject::InvalidCommand);
         }
 

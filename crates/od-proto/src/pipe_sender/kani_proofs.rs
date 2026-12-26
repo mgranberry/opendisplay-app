@@ -1,5 +1,80 @@
 use super::*;
 
+impl<const N: usize> RetryQueue<N> {
+    const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+impl PipeSender {
+    pub(crate) fn kani_at_draining_complete(
+        pending_end_tx: Option<TxId>,
+        etag: Option<u32>,
+    ) -> Self {
+        let mut s = Self::new(2);
+        s.lifecycle = SenderLifecycle::Active;
+        s.end_sent = true;
+        s.input_finished = true;
+        if let Some(tx) = pending_end_tx {
+            s.pending_control_tx = Some((tx, ControlTxKind::End));
+            s.deferred_complete = Some(etag);
+        } else {
+            s.lifecycle = SenderLifecycle::Completed { etag };
+        }
+        s
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn kani_at_rollover(
+        base: u32,
+        total_size: u32,
+        window: u8,
+        ack_every: u8,
+        payload_cap: u16,
+        retry_budget: u32,
+        old_etag: u32,
+        new_etag: u32,
+    ) -> Self {
+        let mut s = Self::base_new(
+            None,
+            PipeRefreshMode::Partial,
+            Some(new_etag),
+            window,
+            SenderLifecycle::Active,
+        );
+        s.transfer = PipeTransfer::kani_at_sending_rollover(
+            base,
+            total_size,
+            window,
+            ack_every,
+            payload_cap,
+            retry_budget,
+            old_etag,
+        );
+        s.reported_release_below = base;
+        s.source_released_below = base;
+        s.replay_window_cap = window;
+        s
+    }
+
+    pub(crate) fn kani_at_drive_phase(
+        wait_start: bool,
+        total_size: u32,
+        new_etag: Option<u32>,
+    ) -> Self {
+        let mut s = Self::base_new(
+            None,
+            PipeRefreshMode::Full,
+            new_etag,
+            2,
+            SenderLifecycle::Active,
+        );
+        s.transfer = PipeTransfer::kani_at_drive_phase(wait_start, total_size);
+        s.replay_window_cap = 2;
+        s
+    }
+}
+
 fn frame_index(val: u32) -> FrameIndex {
     FrameIndex::from_logical(val)
 }

@@ -165,25 +165,7 @@ impl<'a> ConfigReader<'a> {
                 validate_received(&staging[..total])?;
             }
             State::Receiving => {
-                match total {
-                    Some(total) => {
-                        if total < MIN_CONFIG_ENVELOPE_LEN || received >= total {
-                            return Err(ReadError::InvalidChunk);
-                        }
-                        let Some(first) = slots.first() else {
-                            return Err(ReadError::Capacity);
-                        };
-                        if first.len == 0 {
-                            return Err(ReadError::InvalidChunk);
-                        }
-                    }
-                    None => {
-                        if slots.first().is_some_and(|first| first.len != 0) {
-                            return Err(ReadError::InvalidChunk);
-                        }
-                    }
-                }
-                validate_slots_partition(slots, received, total, false)?;
+                validate_receiving_resume(slots, received, total)?;
             }
         }
         Ok(Self {
@@ -287,33 +269,10 @@ impl<'a> ConfigReader<'a> {
         }
         let slot = *self.slots.get(index).ok_or(ReadError::Capacity)?;
         if slot.len != 0 {
-            let start = usize::from(slot.start);
-            if usize::from(slot.len) != payload.len()
-                || self.staging[start..start + payload.len()] != *payload
-                || total.is_some_and(|value| self.total != Some(value))
-            {
-                return Err(ReadError::ConflictingDuplicate);
-            }
-            return Ok(ReadProgress::Duplicate);
+            return self.check_duplicate_slot(slot, payload, total);
         }
         if let Some(total) = total {
-            if total < MIN_CONFIG_ENVELOPE_LEN {
-                return Err(ReadError::InvalidChunk);
-            }
-            if total > self.staging.len() {
-                return Err(ReadError::ExceedsDeviceBudget);
-            }
-            if self.received + payload.len() > total {
-                return Err(ReadError::InvalidChunk);
-            }
-            let mut slot_index = total;
-            while slot_index < self.slots.len() {
-                if self.slots[slot_index].len != 0 {
-                    return Err(ReadError::InvalidChunk);
-                }
-                slot_index += 1;
-            }
-            self.total = Some(total);
+            self.apply_chunk_zero_total(total, payload.len())?;
         }
         let end = self
             .received
@@ -346,6 +305,49 @@ impl<'a> ConfigReader<'a> {
         Ok(ReadProgress::Pending)
     }
 
+    #[inline(always)]
+    fn check_duplicate_slot(
+        &self,
+        slot: ChunkSlot,
+        payload: &[u8],
+        total: Option<usize>,
+    ) -> Result<ReadProgress, ReadError> {
+        let start = usize::from(slot.start);
+        if usize::from(slot.len) != payload.len()
+            || self.staging[start..start + payload.len()] != *payload
+            || total.is_some_and(|value| self.total != Some(value))
+        {
+            return Err(ReadError::ConflictingDuplicate);
+        }
+        Ok(ReadProgress::Duplicate)
+    }
+
+    #[inline(always)]
+    fn apply_chunk_zero_total(
+        &mut self,
+        total: usize,
+        payload_len: usize,
+    ) -> Result<(), ReadError> {
+        if total < MIN_CONFIG_ENVELOPE_LEN {
+            return Err(ReadError::InvalidChunk);
+        }
+        if total > self.staging.len() {
+            return Err(ReadError::ExceedsDeviceBudget);
+        }
+        if self.received + payload_len > total {
+            return Err(ReadError::InvalidChunk);
+        }
+        let mut slot_index = total;
+        while slot_index < self.slots.len() {
+            if self.slots[slot_index].len != 0 {
+                return Err(ReadError::InvalidChunk);
+            }
+            slot_index += 1;
+        }
+        self.total = Some(total);
+        Ok(())
+    }
+
     /// Insertion-sort variable-size chunk ranges into wire order in place via
     /// three linear reversals. No second config-sized buffer is needed.
     fn order_chunks_in_place(&mut self) -> Result<(), ReadError> {
@@ -376,24 +378,12 @@ impl<'a> ConfigReader<'a> {
                 return Err(ReadError::InvalidChunk);
             }
             if current_start > target_start {
-                // Rotate `staging[target_start..current_end]` right by `target_len` in place
-                // via three linear reversals: O(n) moves and O(1) extra space.
-                reverse_range(self.staging, target_start, current_start);
-                reverse_range(self.staging, current_start, current_end);
-                reverse_range(self.staging, target_start, current_end);
-                let mut index = chunk_index + 1;
-                while index < self.slots.len() {
-                    if self.slots[index].len != 0 {
-                        let start = usize::from(self.slots[index].start);
-                        if start >= target_start && start < current_start {
-                            self.slots[index].start = u16::try_from(start + target_len)
-                                .map_err(|_| ReadError::InvalidChunk)?;
-                        }
-                    }
-                    index += 1;
-                }
-                self.slots[chunk_index].start =
-                    u16::try_from(target_start).map_err(|_| ReadError::InvalidChunk)?;
+                self.rotate_chunk_into_place(
+                    chunk_index,
+                    target_start,
+                    current_start,
+                    current_end,
+                )?;
             }
             target_start = target_start
                 .checked_add(target_len)
@@ -403,6 +393,35 @@ impl<'a> ConfigReader<'a> {
         if target_start < total {
             return Err(ReadError::InvalidChunk);
         }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn rotate_chunk_into_place(
+        &mut self,
+        chunk_index: usize,
+        target_start: usize,
+        current_start: usize,
+        current_end: usize,
+    ) -> Result<(), ReadError> {
+        // Rotate `staging[target_start..current_end]` right by `target_len` in place
+        // via three linear reversals: O(n) moves and O(1) extra space.
+        let target_len = current_end - current_start;
+        reverse_range(self.staging, target_start, current_start);
+        reverse_range(self.staging, current_start, current_end);
+        reverse_range(self.staging, target_start, current_end);
+        let mut index = chunk_index + 1;
+        while index < self.slots.len() {
+            let slot = self.slots[index];
+            let start = usize::from(slot.start);
+            if slot.len != 0 && start >= target_start && start < current_start {
+                self.slots[index].start =
+                    u16::try_from(start + target_len).map_err(|_| ReadError::InvalidChunk)?;
+            }
+            index += 1;
+        }
+        self.slots[chunk_index].start =
+            u16::try_from(target_start).map_err(|_| ReadError::InvalidChunk)?;
         Ok(())
     }
 }
@@ -418,6 +437,28 @@ fn reverse_range(bytes: &mut [u8], mut left: usize, mut right: usize) {
         bytes[right] = tmp;
         left += 1;
     }
+}
+
+#[inline(always)]
+fn validate_receiving_resume(
+    slots: &[ChunkSlot],
+    received: usize,
+    total: Option<usize>,
+) -> Result<(), ReadError> {
+    if let Some(total) = total {
+        if total < MIN_CONFIG_ENVELOPE_LEN || received >= total {
+            return Err(ReadError::InvalidChunk);
+        }
+        let Some(first) = slots.first() else {
+            return Err(ReadError::Capacity);
+        };
+        if first.len == 0 {
+            return Err(ReadError::InvalidChunk);
+        }
+    } else if slots.first().is_some_and(|first| first.len != 0) {
+        return Err(ReadError::InvalidChunk);
+    }
+    validate_slots_partition(slots, received, total, false)
 }
 
 fn validate_slots_partition(
@@ -449,10 +490,8 @@ fn validate_slots_partition(
         if length > capacity {
             return Err(ReadError::InvalidChunk);
         }
-        if let Some(total) = total {
-            if slot_index >= total {
-                return Err(ReadError::InvalidChunk);
-            }
+        if total.is_some_and(|t| slot_index >= t) {
+            return Err(ReadError::InvalidChunk);
         }
         if require_ordered && start != range_sum {
             return Err(ReadError::InvalidChunk);
@@ -464,22 +503,29 @@ fn validate_slots_partition(
         range_sum = range_sum
             .checked_add(length)
             .ok_or(ReadError::InvalidChunk)?;
-        if !require_ordered {
-            for earlier in &slots[..slot_index] {
-                if earlier.len != 0 {
-                    let earlier_start = usize::from(earlier.start);
-                    let earlier_end = earlier_start + usize::from(earlier.len);
-                    if start < earlier_end && earlier_start < end {
-                        return Err(ReadError::InvalidChunk);
-                    }
-                }
-            }
+        if !require_ordered && has_overlapping_slot(&slots[..slot_index], start, end) {
+            return Err(ReadError::InvalidChunk);
         }
     }
     if range_sum != received {
         return Err(ReadError::InvalidChunk);
     }
     Ok(())
+}
+
+#[inline(always)]
+fn has_overlapping_slot(earlier_slots: &[ChunkSlot], start: usize, end: usize) -> bool {
+    for earlier in earlier_slots {
+        if earlier.len == 0 {
+            continue;
+        }
+        let earlier_start = usize::from(earlier.start);
+        let earlier_end = earlier_start + usize::from(earlier.len);
+        if start < earlier_end && earlier_start < end {
+            return true;
+        }
+    }
+    false
 }
 
 fn validate_received(bytes: &[u8]) -> Result<(), ReadError> {

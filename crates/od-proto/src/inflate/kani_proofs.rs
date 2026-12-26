@@ -1,5 +1,19 @@
 use super::*;
 
+pub(super) fn adler32_update_bytewise(mut s1: u32, mut s2: u32, data: &[u8]) -> (u16, u16) {
+    for &b in data {
+        s1 += u32::from(b);
+        if s1 >= ADLER_MOD {
+            s1 -= ADLER_MOD;
+        }
+        s2 += s1;
+        if s2 >= ADLER_MOD {
+            s2 -= ADLER_MOD;
+        }
+    }
+    (s1 as u16, s2 as u16)
+}
+
 /// Prove that [`copy_in_out`] (including `dist == 1` RLE, non-overlapping `dist >= len`,
 /// and doubling overlapping copies `1 < dist < len`) matches byte-by-byte LZ77 semantics
 /// and never modifies bytes outside `pos..pos + len`.

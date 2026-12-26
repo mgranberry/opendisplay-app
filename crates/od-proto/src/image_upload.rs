@@ -636,97 +636,116 @@ impl ImageUpload {
 
     fn build_engine(op: PlannedOperation, ctx: &ImageUploadContext) -> Engine {
         match op.plan.path {
-            UploadPath::Pipe => {
-                let pipe_refresh = match op.plan.refresh_mode {
-                    UpdateKind::Full => PipeRefreshMode::Full,
-                    UpdateKind::Fast => PipeRefreshMode::Fast,
-                    UpdateKind::Partial => PipeRefreshMode::Partial,
-                };
-                let new_etag = if op.plan.can_commit_etag {
-                    op.proposed_etag
-                } else {
-                    None
-                };
-                let client_max_frame =
-                    u16::try_from(ctx.max_payload.min(wire::PIPE_MAX_FRAME as usize))
-                        .unwrap_or(wire::PIPE_MAX_FRAME as u16);
-                if let Some(mode) = op.drive_mode {
-                    let direct_refresh = match op.plan.refresh_mode {
-                        UpdateKind::Full => DirectRefreshMode::Full,
-                        UpdateKind::Fast => DirectRefreshMode::Fast,
-                        UpdateKind::Partial => DirectRefreshMode::Partial,
-                    };
-                    let mut flags = wire::DRIVE_WRITE_FLAG_PIPELINED as u8;
-                    let uncompressed_size = if op.plan.encoding == UploadEncoding::Compressed {
-                        flags |= wire::DRIVE_WRITE_FLAG_COMPRESSED as u8;
-                        Some(op.uncompressed_size)
-                    } else {
-                        None
-                    };
-                    let old_etag = op.plan.old_etag;
-                    if old_etag.is_some() {
-                        flags |= wire::DRIVE_WRITE_FLAG_ETAG as u8;
-                    }
-                    let wire_rect = if ctx.drive_mode_supports_rect {
-                        op.plan.partial_rect
-                    } else {
-                        None
-                    };
-                    if wire_rect.is_some() {
-                        flags |= wire::DRIVE_WRITE_FLAG_RECT as u8;
-                    }
-                    let cfg = DriveStartConfig {
-                        mode,
-                        refresh: direct_refresh,
-                        flags,
-                        reserved: 0,
-                        old_etag,
-                        rect: wire_rect,
-                        uncompressed_size,
-                    };
-                    return Engine::Pipe(PipeSender::new_drive_pipelined(
-                        cfg,
-                        op.uncompressed_size,
-                        client_max_frame,
-                        pipe_refresh,
-                        new_etag,
-                        ctx.max_in_flight_writes.max(1),
-                    ));
-                }
-                let mut flags = if op.plan.encoding == UploadEncoding::Compressed {
-                    wire::PIPE_FLAG_COMPRESSED as u8
-                } else {
-                    0
-                };
-                let partial = if let Some(rect) = op.plan.partial_rect {
-                    flags |= wire::PIPE_FLAG_PARTIAL as u8;
-                    Some(PipePartial {
-                        old_etag: op.plan.old_etag.unwrap_or(0),
-                        x: rect.x,
-                        y: rect.y,
-                        w: rect.w,
-                        h: rect.h,
-                    })
-                } else {
-                    None
-                };
-                let start_cfg = PipeStartConfig {
-                    flags,
-                    req_window: ctx.pipe_req_window.max(1),
-                    req_ack_every: ctx.pipe_req_ack_every.max(1),
-                    client_max_frame,
-                    total_size: op.uncompressed_size,
-                    partial,
-                };
-                Engine::Pipe(PipeSender::new_pipe(
-                    start_cfg,
-                    pipe_refresh,
-                    new_etag,
-                    ctx.max_in_flight_writes.max(1),
-                ))
-            }
+            UploadPath::Pipe => Self::build_pipe_engine(op, ctx),
             UploadPath::Direct => Engine::Direct(DirectSender::new(op, ctx)),
         }
+    }
+
+    fn build_pipe_engine(op: PlannedOperation, ctx: &ImageUploadContext) -> Engine {
+        let pipe_refresh = match op.plan.refresh_mode {
+            UpdateKind::Full => PipeRefreshMode::Full,
+            UpdateKind::Fast => PipeRefreshMode::Fast,
+            UpdateKind::Partial => PipeRefreshMode::Partial,
+        };
+        let new_etag = if op.plan.can_commit_etag {
+            op.proposed_etag
+        } else {
+            None
+        };
+        let client_max_frame = u16::try_from(ctx.max_payload.min(wire::PIPE_MAX_FRAME as usize))
+            .unwrap_or(wire::PIPE_MAX_FRAME as u16);
+
+        if let Some(mode) = op.drive_mode {
+            return Self::build_drive_pipe_engine(
+                op,
+                ctx,
+                mode,
+                client_max_frame,
+                pipe_refresh,
+                new_etag,
+            );
+        }
+
+        let mut flags = if op.plan.encoding == UploadEncoding::Compressed {
+            wire::PIPE_FLAG_COMPRESSED as u8
+        } else {
+            0
+        };
+        let partial = op.plan.partial_rect.map(|rect| {
+            flags |= wire::PIPE_FLAG_PARTIAL as u8;
+            PipePartial {
+                old_etag: op.plan.old_etag.unwrap_or(0),
+                x: rect.x,
+                y: rect.y,
+                w: rect.w,
+                h: rect.h,
+            }
+        });
+        let start_cfg = PipeStartConfig {
+            flags,
+            req_window: ctx.pipe_req_window.max(1),
+            req_ack_every: ctx.pipe_req_ack_every.max(1),
+            client_max_frame,
+            total_size: op.uncompressed_size,
+            partial,
+        };
+        Engine::Pipe(PipeSender::new_pipe(
+            start_cfg,
+            pipe_refresh,
+            new_etag,
+            ctx.max_in_flight_writes.max(1),
+        ))
+    }
+
+    fn build_drive_pipe_engine(
+        op: PlannedOperation,
+        ctx: &ImageUploadContext,
+        mode: u8,
+        client_max_frame: u16,
+        pipe_refresh: PipeRefreshMode,
+        new_etag: Option<u32>,
+    ) -> Engine {
+        let direct_refresh = match op.plan.refresh_mode {
+            UpdateKind::Full => DirectRefreshMode::Full,
+            UpdateKind::Fast => DirectRefreshMode::Fast,
+            UpdateKind::Partial => DirectRefreshMode::Partial,
+        };
+        let mut flags = wire::DRIVE_WRITE_FLAG_PIPELINED as u8;
+        let uncompressed_size = if op.plan.encoding == UploadEncoding::Compressed {
+            flags |= wire::DRIVE_WRITE_FLAG_COMPRESSED as u8;
+            Some(op.uncompressed_size)
+        } else {
+            None
+        };
+        let old_etag = op.plan.old_etag;
+        if old_etag.is_some() {
+            flags |= wire::DRIVE_WRITE_FLAG_ETAG as u8;
+        }
+        let wire_rect = if ctx.drive_mode_supports_rect {
+            op.plan.partial_rect
+        } else {
+            None
+        };
+        if wire_rect.is_some() {
+            flags |= wire::DRIVE_WRITE_FLAG_RECT as u8;
+        }
+        let cfg = DriveStartConfig {
+            mode,
+            refresh: direct_refresh,
+            flags,
+            reserved: 0,
+            old_etag,
+            rect: wire_rect,
+            uncompressed_size,
+        };
+        Engine::Pipe(PipeSender::new_drive_pipelined(
+            cfg,
+            op.uncompressed_size,
+            client_max_frame,
+            pipe_refresh,
+            new_etag,
+            ctx.max_in_flight_writes.max(1),
+        ))
     }
 
     /// Read-only diagnostic route classification for telemetry/results (never required by callers).
@@ -861,7 +880,9 @@ impl ImageUpload {
     pub const fn committed_etag(&self) -> Option<u32> {
         match self.terminal {
             TerminalState::Completed { completion, .. } => completion.committed_etag,
-            _ => None,
+            TerminalState::Active
+            | TerminalState::Failed { .. }
+            | TerminalState::Cancelled { .. } => None,
         }
     }
 
@@ -869,7 +890,9 @@ impl ImageUpload {
     pub const fn completion(&self) -> Option<UploadCompletion> {
         match self.terminal {
             TerminalState::Completed { completion, .. } => Some(completion),
-            _ => None,
+            TerminalState::Active
+            | TerminalState::Failed { .. }
+            | TerminalState::Cancelled { .. } => None,
         }
     }
 
@@ -909,37 +932,7 @@ impl ImageUpload {
             if !source.has_encoding(UploadEncoding::Uncompressed) {
                 return Err(self.fail_init(ImageUploadInitError::RawPayloadUnavailable));
             }
-            let need_committed_etag =
-                op.proposed_etag.is_some() || op.plan.refresh_mode == UpdateKind::Partial;
-            let fallback_req = UploadPolicyRequest {
-                kind: op.plan.refresh_mode,
-                width: op
-                    .plan
-                    .partial_rect
-                    .map_or(1, |r| r.x.saturating_add(r.w).max(1)),
-                height: op
-                    .plan
-                    .partial_rect
-                    .map_or(1, |r| r.y.saturating_add(r.h).max(1)),
-                partial_rect: op.plan.partial_rect,
-                baseline: op.plan.old_etag.map_or(UploadBaseline::None, |etag| {
-                    UploadBaseline::Verified { etag }
-                }),
-                need_committed_etag,
-                supports_fast_refresh: self.context.supports_fast_refresh,
-                partial_requires_full_frame: self.context.partial_requires_full_frame,
-                compression: CompressionPolicy::ForceUncompressed,
-                max_payload: self.context.max_payload,
-                security: self.context.security,
-                require_auth: self.context.require_auth,
-            };
-            let new_plan = match plan_upload(&self.context.capabilities, &fallback_req) {
-                Ok(p) => p,
-                Err(e) => return Err(self.fail_init(ImageUploadInitError::Policy(e))),
-            };
-            op.plan = new_plan;
-            self.plan_seq = OperationSequence::single(op);
-            self.engine = Self::build_engine(op, &self.context);
+            op = self.replan_uncompressed_fallback(op)?;
         }
 
         self.active_encoding = op.plan.encoding;
@@ -948,6 +941,44 @@ impl ImageUpload {
         }
         self.source_configured = true;
         Ok(())
+    }
+
+    fn replan_uncompressed_fallback<E>(
+        &mut self,
+        mut op: PlannedOperation,
+    ) -> Result<PlannedOperation, ImageUploadFailure<E>> {
+        let need_committed_etag =
+            op.proposed_etag.is_some() || op.plan.refresh_mode == UpdateKind::Partial;
+        let fallback_req = UploadPolicyRequest {
+            kind: op.plan.refresh_mode,
+            width: op
+                .plan
+                .partial_rect
+                .map_or(1, |r| r.x.saturating_add(r.w).max(1)),
+            height: op
+                .plan
+                .partial_rect
+                .map_or(1, |r| r.y.saturating_add(r.h).max(1)),
+            partial_rect: op.plan.partial_rect,
+            baseline: op.plan.old_etag.map_or(UploadBaseline::None, |etag| {
+                UploadBaseline::Verified { etag }
+            }),
+            need_committed_etag,
+            supports_fast_refresh: self.context.supports_fast_refresh,
+            partial_requires_full_frame: self.context.partial_requires_full_frame,
+            compression: CompressionPolicy::ForceUncompressed,
+            max_payload: self.context.max_payload,
+            security: self.context.security,
+            require_auth: self.context.require_auth,
+        };
+        let new_plan = match plan_upload(&self.context.capabilities, &fallback_req) {
+            Ok(p) => p,
+            Err(e) => return Err(self.fail_init(ImageUploadInitError::Policy(e))),
+        };
+        op.plan = new_plan;
+        self.plan_seq = OperationSequence::single(op);
+        self.engine = Self::build_engine(op, &self.context);
+        Ok(op)
     }
 
     fn fail_init<E>(&mut self, err: ImageUploadInitError) -> ImageUploadFailure<E> {
@@ -1182,27 +1213,7 @@ impl ImageUpload {
                 len,
                 is_retry,
                 ..
-            } => {
-                if !is_retry {
-                    let payload_len = u32::try_from(len.saturating_sub(PIPE_DATA_HEADER_WIRE_LEN))
-                        .unwrap_or(u32::MAX);
-                    self.pipe_bytes_sent = self.pipe_bytes_sent.saturating_add(payload_len);
-                    self.check_uncompressed_pipe_bytes(false)?;
-                }
-                let Engine::Pipe(p_ref) = &self.engine else {
-                    unreachable!()
-                };
-                let snap = self.pipe_progress_snapshot(p_ref, source, false);
-                Ok(UploadPoll::Transmit {
-                    token: UploadWriteToken(tx_id),
-                    len,
-                    timers: UploadTimers {
-                        ack: res.timer,
-                        phase: PhaseTimerEffect::Unchanged,
-                    },
-                    progress: Some(snap),
-                })
-            }
+            } => self.handle_pipe_data_tx(tx_id, len, is_retry, res.timer, source),
             PipeSendStep::Wait(reason) => {
                 let Engine::Pipe(p_ref) = &self.engine else {
                     unreachable!()
@@ -1217,6 +1228,35 @@ impl ImageUpload {
                 Ok(UploadPoll::Complete(completion))
             }
         }
+    }
+
+    fn handle_pipe_data_tx<S: UploadSource>(
+        &mut self,
+        tx_id: TxId,
+        len: usize,
+        is_retry: bool,
+        ack_timer: AckTimerEffect,
+        source: &S,
+    ) -> Result<UploadPoll, ImageUploadFailure<S::Error>> {
+        if !is_retry {
+            let payload_len =
+                u32::try_from(len.saturating_sub(PIPE_DATA_HEADER_WIRE_LEN)).unwrap_or(u32::MAX);
+            self.pipe_bytes_sent = self.pipe_bytes_sent.saturating_add(payload_len);
+            self.check_uncompressed_pipe_bytes(false)?;
+        }
+        let Engine::Pipe(p_ref) = &self.engine else {
+            unreachable!()
+        };
+        let snap = self.pipe_progress_snapshot(p_ref, source, false);
+        Ok(UploadPoll::Transmit {
+            token: UploadWriteToken(tx_id),
+            len,
+            timers: UploadTimers {
+                ack: ack_timer,
+                phase: PhaseTimerEffect::Unchanged,
+            },
+            progress: Some(snap),
+        })
     }
 
     fn check_uncompressed_pipe_bytes<E>(
@@ -1458,89 +1498,86 @@ impl ImageUpload {
             Err(err) => return Err(self.fail_now(Self::map_pipe_error(err))),
         };
         match ev {
-            PipeEvent::Negotiated(_) => {
-                let Engine::Pipe(p_ref) = &self.engine else {
-                    unreachable!()
-                };
-                let snap = self.pipe_progress_snapshot(p_ref, source, false);
-                Ok(UploadEventOutcome {
-                    matched: true,
-                    timers: UploadTimers {
-                        ack: ack_timer,
-                        phase: PhaseTimerEffect::RenewInactivity,
-                    },
-                    progress: Some(snap),
-                    completed: None,
-                })
-            }
-            PipeEvent::Acked(update) => {
-                self.pipe_frames_acked = self
-                    .pipe_frames_acked
-                    .saturating_add(u32::from(update.newly_acked));
-                let made_progress = update.newly_acked > 0 || update.base_advanced > 0;
-                let phase = if made_progress {
-                    PhaseTimerEffect::RenewInactivity
-                } else {
-                    PhaseTimerEffect::Unchanged
-                };
-                let progress = if made_progress {
-                    let Engine::Pipe(p_ref) = &self.engine else {
-                        unreachable!()
-                    };
-                    Some(self.pipe_progress_snapshot(p_ref, source, false))
-                } else {
-                    None
-                };
-                Ok(UploadEventOutcome {
-                    matched: true,
-                    timers: UploadTimers {
-                        ack: ack_timer,
-                        phase,
-                    },
-                    progress,
-                    completed: None,
-                })
-            }
-            PipeEvent::EndAcked => {
-                let Engine::Pipe(p_ref) = &self.engine else {
-                    unreachable!()
-                };
-                let snap = self.pipe_progress_snapshot(p_ref, source, true);
-                Ok(UploadEventOutcome {
-                    matched: true,
-                    timers: UploadTimers {
-                        ack: ack_timer,
-                        phase: PhaseTimerEffect::EnterRefresh,
-                    },
-                    progress: Some(snap),
-                    completed: None,
-                })
-            }
+            PipeEvent::Negotiated(_) => Ok(self.pipe_event_outcome(
+                ack_timer,
+                PhaseTimerEffect::RenewInactivity,
+                source,
+                false,
+            )),
+            PipeEvent::Acked(update) => Ok(self.handle_pipe_acked(update, ack_timer, source)),
+            PipeEvent::EndAcked => Ok(self.pipe_event_outcome(
+                ack_timer,
+                PhaseTimerEffect::EnterRefresh,
+                source,
+                true,
+            )),
             PipeEvent::Complete { new_etag } => {
-                let Engine::Pipe(p_ref) = &self.engine else {
-                    unreachable!()
-                };
-                if p_ref.is_terminal() {
-                    let completion = self.finish_operation(new_etag, false);
-                    return Ok(UploadEventOutcome {
-                        matched: true,
-                        timers: UploadTimers::CANCEL_ALL,
-                        progress: None,
-                        completed: Some(completion),
-                    });
-                }
-                let snap = self.pipe_progress_snapshot(p_ref, source, true);
-                Ok(UploadEventOutcome {
-                    matched: true,
-                    timers: UploadTimers {
-                        ack: ack_timer,
-                        phase: PhaseTimerEffect::Unchanged,
-                    },
-                    progress: Some(snap),
-                    completed: None,
-                })
+                Ok(self.handle_pipe_complete(new_etag, ack_timer, source))
             }
         }
+    }
+
+    fn pipe_event_outcome<S: UploadSource>(
+        &self,
+        ack: AckTimerEffect,
+        phase: PhaseTimerEffect,
+        source: &S,
+        awaiting_refresh: bool,
+    ) -> UploadEventOutcome {
+        let Engine::Pipe(p_ref) = &self.engine else {
+            unreachable!()
+        };
+        let snap = self.pipe_progress_snapshot(p_ref, source, awaiting_refresh);
+        UploadEventOutcome {
+            matched: true,
+            timers: UploadTimers { ack, phase },
+            progress: Some(snap),
+            completed: None,
+        }
+    }
+
+    fn handle_pipe_acked<S: UploadSource>(
+        &mut self,
+        update: crate::sack::SackUpdate,
+        ack: AckTimerEffect,
+        source: &S,
+    ) -> UploadEventOutcome {
+        self.pipe_frames_acked = self
+            .pipe_frames_acked
+            .saturating_add(u32::from(update.newly_acked));
+        if update.newly_acked > 0 || update.base_advanced > 0 {
+            return self.pipe_event_outcome(ack, PhaseTimerEffect::RenewInactivity, source, false);
+        }
+        UploadEventOutcome {
+            matched: true,
+            timers: UploadTimers {
+                ack,
+                phase: PhaseTimerEffect::Unchanged,
+            },
+            progress: None,
+            completed: None,
+        }
+    }
+
+    fn handle_pipe_complete<S: UploadSource>(
+        &mut self,
+        new_etag: Option<u32>,
+        ack: AckTimerEffect,
+        source: &S,
+    ) -> UploadEventOutcome {
+        let Engine::Pipe(p_ref) = &self.engine else {
+            unreachable!()
+        };
+        if p_ref.is_terminal() {
+            let completion = self.finish_operation(new_etag, false);
+            return UploadEventOutcome {
+                matched: true,
+                timers: UploadTimers::CANCEL_ALL,
+                progress: None,
+                completed: Some(completion),
+            };
+        }
+        self.pipe_event_outcome(ack, PhaseTimerEffect::Unchanged, source, true)
     }
 
     /// Feed an incoming notification through a bounded [`EarlyNotificationBuffer`], automatically

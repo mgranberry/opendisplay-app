@@ -1114,21 +1114,6 @@ fn adler32_update_chunked(mut s1: u32, mut s2: u32, data: &[u8]) -> (u16, u16) {
     (s1 as u16, s2 as u16)
 }
 
-#[cfg(kani)]
-fn adler32_update_bytewise(mut s1: u32, mut s2: u32, data: &[u8]) -> (u16, u16) {
-    for &b in data {
-        s1 += u32::from(b);
-        if s1 >= ADLER_MOD {
-            s1 -= ADLER_MOD;
-        }
-        s2 += s1;
-        if s2 >= ADLER_MOD {
-            s2 -= ADLER_MOD;
-        }
-    }
-    (s1 as u16, s2 as u16)
-}
-
 /// Bounded, allocation-free streaming 512-byte-window zlib inflater (`OD-103`).
 pub struct BoundedZlibInflater {
     phase: Phase,
@@ -1225,7 +1210,9 @@ impl BoundedZlibInflater {
         let table: &LitLenTable = match &self.tables {
             BlockTables::Fixed => &FIXED_LITLEN,
             BlockTables::Dynamic { litlen, .. } => litlen,
-            _ => return Err(InflateError::CorruptStream),
+            BlockTables::None | BlockTables::DynamicHeader { .. } => {
+                return Err(InflateError::CorruptStream);
+            }
         };
         decode_litlen_from_table(table, &mut self.bits, input)
     }
@@ -1235,7 +1222,9 @@ impl BoundedZlibInflater {
         let table: &DistTable = match &self.tables {
             BlockTables::Fixed => &FIXED_DIST,
             BlockTables::Dynamic { dist, .. } => dist,
-            _ => return Err(InflateError::CorruptStream),
+            BlockTables::None | BlockTables::DynamicHeader { .. } => {
+                return Err(InflateError::CorruptStream);
+            }
         };
         decode_dist_from_table(table, &mut self.bits, input)
     }
@@ -1245,8 +1234,11 @@ impl BoundedZlibInflater {
         let (s1, s2) =
             adler32_update_chunked(u32::from(self.adler_s1), u32::from(self.adler_s2), data);
         #[cfg(kani)]
-        let (s1, s2) =
-            adler32_update_bytewise(u32::from(self.adler_s1), u32::from(self.adler_s2), data);
+        let (s1, s2) = kani_proofs::adler32_update_bytewise(
+            u32::from(self.adler_s1),
+            u32::from(self.adler_s2),
+            data,
+        );
         self.adler_s1 = s1;
         self.adler_s2 = s2;
     }
