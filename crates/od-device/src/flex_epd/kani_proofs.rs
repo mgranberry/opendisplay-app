@@ -1,6 +1,7 @@
 use super::*;
 use embedded_hal::digital::ErrorType as DigitalErrorType;
 use embedded_hal_async::spi::{ErrorType as SpiErrorType, Operation};
+use od_proto::drive_modes::sequence::FlexSeqError;
 
 struct DummySpi;
 impl SpiErrorType for DummySpi {
@@ -161,8 +162,7 @@ fn flex_fill_bytes_checks_flags_and_bounds() {
 #[kani::unwind(4)]
 fn prove_find_post_image_offset_bounds() {
     let raw: [u8; 4] = kani::any();
-    let res =
-        FlexDisplaySink::<DummySpi, DummyPin, DummyPin, DummyPin>::find_post_image_offset(&raw);
+    let res = super::sequence::find_post_image_offset(&raw);
     if let Some(pos) = res {
         assert!(pos >= 2);
         assert!(pos <= raw.len());
