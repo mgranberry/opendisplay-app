@@ -32,24 +32,21 @@ use embassy_nrf::saadc::{
     AnyInput, ChannelConfig, Config as SaadcConfig, Gain, Input as SaadcInput, Reference,
     Resolution, VddInput,
 };
-use embassy_nrf::spim::{self, Frequency, Spim};
+use embassy_nrf::spim::{self, Spim};
 use embassy_nrf::usb::{self, vbus_detect::SoftwareVbusDetect, Driver as UsbDriver};
-use embassy_nrf::wdt::{Config as WdtConfig, HaltConfig, SleepConfig, Watchdog, WatchdogHandle};
+use embassy_nrf::wdt::{Config as WdtConfig, HaltConfig, SleepConfig, Watchdog};
 use embassy_nrf::{bind_interrupts, rng, saadc, Peri};
-use embassy_sync::blocking_mutex::raw::{CriticalSectionRawMutex, NoopRawMutex};
+use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_sync::mutex::Mutex;
-use embassy_sync::signal::Signal;
-use embassy_sync::watch::Watch;
-use embassy_time::{Instant, Timer};
+use embassy_time::Timer;
 #[cfg(feature = "ble")]
 use nrf_sdc as sdc;
 use nrf_sdc::mpsl;
 use od_device::config::{
-    BatterySenseSource, ChargerConfig, DevicePowerConfig, InputPull, PinReservationSet,
-    PowerLatchMode, ResolvedDisplayBus,
+    BatterySenseSource, DevicePowerConfig, PinReservationSet, ResolvedDisplayBus,
 };
 use od_device::epd::WRITE_STAGE_LEN;
-use od_device::power::{telemetry_sample_interval_ms, SleepPinPlan, SleepPinPlanConfigExt};
+use od_device::power::{SleepPinPlan, SleepPinPlanConfigExt};
 #[cfg(feature = "ble")]
 use od_nrf::ble::SDC_MEM_SIZE;
 use od_nrf::hfclk::SharedHfclk;
@@ -118,63 +115,20 @@ mod reset_log;
 mod thread;
 mod usb_serial;
 
+pub(crate) use app::monitor::POWER_OFF_WAKE;
+use app::monitor::{
+    board_monitor_task, button_task, enable_vbus_interrupts, mpsl_task, report_startup_failure,
+    usb_console_task, watchdog_task, VbusInterruptHandler, WDT_TIMEOUT_SECS,
+};
+
 // Linker symbols are addresses, never dereferenced.
 extern "C" {
     static _od_storage_start: u8;
     static _od_storage_end: u8;
 }
 
-/// Latest USB VBUS state, published from the shared `CLOCK_POWER` IRQ on `USBDETECTED`/`USBREMOVED`
-/// so the board monitor and USB console never poll VBUS.
-static VBUS_PRESENT: Watch<CriticalSectionRawMutex, bool, 2> = Watch::new();
-
-static USB_READY: Signal<CriticalSectionRawMutex, ()> = Signal::new();
-
-/// Wakes the board monitor for an accepted `CMD_POWER_OFF` instead of waiting out the slow
-/// battery sampling interval.
-pub(crate) static POWER_OFF_WAKE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
-
-/// Runs alongside MPSL's clock handler; only consumes USB power events.
-struct VbusInterruptHandler;
-
-impl interrupt::typelevel::Handler<interrupt::typelevel::CLOCK_POWER> for VbusInterruptHandler {
-    unsafe fn on_interrupt() {
-        let pwr = embassy_nrf::pac::POWER;
-        let detected = pwr.events_usbdetected().read() != 0;
-        let removed = pwr.events_usbremoved().read() != 0;
-        if detected {
-            pwr.events_usbdetected().write_value(0);
-        }
-        if removed {
-            pwr.events_usbremoved().write_value(0);
-        }
-        if pwr.events_usbpwrrdy().read() != 0 {
-            pwr.events_usbpwrrdy().write_value(0);
-            USB_READY.signal(());
-        }
-        if detected || removed {
-            VBUS_PRESENT
-                .sender()
-                .send(od_nrf::power::usb_vbus_present());
-        }
-    }
-}
-
-/// Enable USB VBUS and regulator-ready interrupts (call after MPSL owns `CLOCK_POWER`).
-fn enable_vbus_interrupts() {
-    let pwr = embassy_nrf::pac::POWER;
-    pwr.events_usbdetected().write_value(0);
-    pwr.events_usbremoved().write_value(0);
-    pwr.events_usbpwrrdy().write_value(0);
-    pwr.intenset().write(|w| {
-        w.set_usbdetected(true);
-        w.set_usbremoved(true);
-        w.set_usbpwrrdy(true);
-    });
-}
-
 #[cfg(all(not(feature = "thread"), not(od_board_qspi_dfu)))]
-bind_interrupts!(struct Irqs {
+bind_interrupts!(pub(crate) struct Irqs {
     RNG => rng::InterruptHandler<RNG>;
     SAADC => saadc::InterruptHandler;
     SPI2 => spim::InterruptHandler<SPI2>;
@@ -187,7 +141,7 @@ bind_interrupts!(struct Irqs {
 });
 
 #[cfg(all(not(feature = "thread"), od_board_qspi_dfu))]
-bind_interrupts!(struct Irqs {
+bind_interrupts!(pub(crate) struct Irqs {
     QSPI => qspi::InterruptHandler<QSPI>;
     RNG => rng::InterruptHandler<RNG>;
     SAADC => saadc::InterruptHandler;
@@ -201,7 +155,7 @@ bind_interrupts!(struct Irqs {
 });
 
 #[cfg(all(feature = "thread", not(od_board_qspi_dfu)))]
-bind_interrupts!(struct Irqs {
+bind_interrupts!(pub(crate) struct Irqs {
     RNG => rng::InterruptHandler<RNG>;
     SAADC => saadc::InterruptHandler;
     SPI2 => spim::InterruptHandler<SPI2>;
@@ -215,7 +169,7 @@ bind_interrupts!(struct Irqs {
 });
 
 #[cfg(all(feature = "thread", od_board_qspi_dfu))]
-bind_interrupts!(struct Irqs {
+bind_interrupts!(pub(crate) struct Irqs {
     QSPI => qspi::InterruptHandler<QSPI>;
     RNG => rng::InterruptHandler<RNG>;
     SAADC => saadc::InterruptHandler;
@@ -229,217 +183,8 @@ bind_interrupts!(struct Irqs {
     RTC2 => nrf_802154::LpTimerInterruptHandler;
 });
 
-/// Hardware WDT timeout (120 s covers long Spectra 6 refreshes and UF2 bootloader handoff).
-const WDT_TIMEOUT_SECS: u32 = 120;
-/// Watchdog pet cadence (30 s wakes the CPU for ~5 us, <0.01 uA average).
-const WDT_PET_INTERVAL_SECS: u64 = 30;
-
-#[embassy_executor::task]
-async fn watchdog_task(mut handle: WatchdogHandle) -> ! {
-    loop {
-        handle.pet();
-        Timer::after_secs(WDT_PET_INTERVAL_SECS).await;
-    }
-}
-
-/// Allow up to ten seconds for USB diagnostics before resetting a failed
-/// trial image. On battery, reset without waiting for a host.
-async fn report_startup_failure(stage: &str, err: &impl core::fmt::Debug) {
-    for _ in 0..5 {
-        if !od_nrf::power::usb_vbus_present() {
-            break;
-        }
-        usb_println!("{} failed: {:?}, rebooting", stage, err);
-        Timer::after_secs(2).await;
-    }
-}
-
-#[embassy_executor::task]
-async fn usb_console_task(mut usbd: Peri<'static, USBD>, clock: &'static SharedHfclk) -> ! {
-    use embassy_futures::select::{select, Either};
-    let mut edges = VBUS_PRESENT.receiver().unwrap();
-    loop {
-        // Consume any old edge before sampling the physical level. Even a fast
-        // unplug/replug that coalesces to "present" starts a fresh session.
-        edges.try_get();
-        if !od_nrf::power::usb_vbus_present() {
-            edges.changed().await;
-            continue;
-        }
-        let _lease = match select(edges.changed(), clock.acquire()).await {
-            Either::First(_) => continue,
-            Either::Second(Ok(lease)) => lease,
-            Either::Second(Err(_)) => {
-                // Never enumerate on an unconfirmed crystal.
-                select(edges.changed(), Timer::after_millis(100)).await;
-                continue;
-            }
-        };
-        let vbus = SoftwareVbusDetect::new(true, false);
-        let driver = UsbDriver::new(usbd.reborrow(), Irqs, &vbus);
-        let detached = async {
-            while !embassy_nrf::pac::POWER.usbregstatus().read().outputrdy() {
-                if matches!(
-                    select(edges.changed(), USB_READY.wait()).await,
-                    Either::First(_)
-                ) {
-                    vbus.detected(false);
-                    return;
-                }
-            }
-            vbus.ready();
-            edges.changed().await;
-            vbus.detected(false);
-        };
-        usb_serial::run_usb_serial(driver, detached).await;
-    }
-}
-
-#[embassy_executor::task]
-async fn mpsl_task(mpsl: &'static mpsl::MultiprotocolServiceLayer<'static>) -> ! {
-    mpsl.run().await
-}
-
-#[embassy_executor::task(pool_size = 8)]
-async fn button_task(mut pin: Input<'static>, id: u8, inverted: bool) {
-    use embassy_futures::select::{select, Either};
-    use od_device::power::{encode_msd_button_byte, MSD_BUTTON_PRESS_COUNT_MASK};
-    let mut pressed = false;
-    let mut count = 0u8;
-    loop {
-        if pressed && id == 0 {
-            let wait_release = async {
-                if inverted {
-                    pin.wait_for_high().await;
-                } else {
-                    pin.wait_for_low().await;
-                }
-            };
-            if matches!(
-                select(wait_release, Timer::after_secs(3)).await,
-                Either::Second(())
-            ) {
-                app::CLAIM_WINDOW.open();
-                crate::usb_println!(
-                    "sec2: claim mode opened ({}s) via button 0 hold",
-                    app::CLAIM_WINDOW.remaining_s()
-                );
-                if inverted {
-                    pin.wait_for_high().await;
-                } else {
-                    pin.wait_for_low().await;
-                }
-            }
-        } else if pressed == inverted {
-            pin.wait_for_high().await;
-        } else {
-            pin.wait_for_low().await;
-        }
-        Timer::after_millis(20).await;
-        let active = pin.is_high() ^ inverted;
-        if active != pressed {
-            pressed = active;
-            if pressed {
-                count = count.wrapping_add(1u8) & MSD_BUTTON_PRESS_COUNT_MASK;
-            }
-            app::TELEMETRY.update_buttons(encode_msd_button_byte(id, count, pressed), pressed);
-            app::notify_msd_changed();
-        }
-    }
-}
-
-#[embassy_executor::task]
-async fn board_monitor_task(
-    mpsl: &'static mpsl::MultiprotocolServiceLayer<'static>,
-    mut saadc: od_nrf::adc::DormantSaadc<'static>,
-    mut batt_en: Option<Output<'static>>,
-    batt_inverted: bool,
-    internal_vdd: bool,
-    charger_cfg: ChargerConfig,
-    sleep_plan: SleepPinPlan,
-    preserve_xiao_qspi_csn: bool,
-) {
-    let mut vbus_rx = VBUS_PRESENT.receiver().unwrap();
-    let mut last_temperature = Instant::now();
-    let mut battery_policy = od_device::power::BatterySamplerPolicy::default();
-    app::TELEMETRY.seed_battery_policy(&mut battery_policy);
-    loop {
-        let interval_ms = telemetry_sample_interval_ms(od_nrf::power::usb_vbus_present());
-        // Sample on the slow battery cadence, but immediately on a VBUS plug/unplug or power-off.
-        embassy_futures::select::select3(
-            Timer::after_millis(u64::from(interval_ms)),
-            vbus_rx.changed(),
-            POWER_OFF_WAKE.wait(),
-        )
-        .await;
-
-        let usb_vbus = od_nrf::power::usb_vbus_present();
-        if let Some(charging) = od_nrf::power::read_charge_state(charger_cfg, usb_vbus) {
-            app::TELEMETRY.update_charging(charging);
-        }
-        let prev_msd = od_device::control::build_msd_payload_from(app::current_msd_telemetry());
-        let now_ms = Instant::now().as_millis();
-        if app::TELEMETRY.can_sample_battery_now(&mut battery_policy, now_ms) {
-            let measured_mv = od_nrf::adc::read_pin_mv_with_optional_enable(
-                &mut saadc,
-                batt_en.as_mut(),
-                batt_inverted,
-            )
-            .await;
-            let scaled_mv = if internal_vdd {
-                measured_mv
-            } else {
-                app::TELEMETRY.scale_nordic_adc_mv(measured_mv)
-            };
-            let _ = app::TELEMETRY.record_battery_sample(
-                &mut battery_policy,
-                scaled_mv,
-                now_ms,
-                usb_vbus,
-            );
-        } else {
-            app::TELEMETRY.update_usb_powered(usb_vbus);
-        }
-        if last_temperature.elapsed().as_secs() >= od_device::power::TEMPERATURE_INTERVAL_SECS {
-            app::TELEMETRY.update_temperature_half_c(od_nrf::temp::read_half_c(mpsl));
-            last_temperature = Instant::now();
-        }
-        if od_device::control::build_msd_payload_from(app::current_msd_telemetry()) != prev_msd {
-            app::notify_ble_msd_changed();
-        }
-
-        // Idle System OFF is disabled (no RTC timer wake on nRF52840), but explicit
-        // CMD_POWER_OFF is still honored when off USB and a button/analog wake exists.
-        if app::TELEMETRY.take_power_off_requested() {
-            let extra: &[u8] = if preserve_xiao_qspi_csn { &[25] } else { &[] };
-            od_nrf::power::enter_system_off_with_plan(&sleep_plan, extra);
-        }
-    }
-}
-
-fn to_embassy_pull(pull: InputPull) -> Pull {
-    match pull {
-        InputPull::None => Pull::None,
-        InputPull::Up => Pull::Up,
-        InputPull::Down => Pull::Down,
-    }
-}
-
-fn select_spim_frequency(hz: u32) -> Frequency {
-    // SPIM2 supports up to 8 MHz EasyDMA cleanly (avoids nRF52840 SPIM3 Errata 195/198).
-    if hz >= 8_000_000 {
-        Frequency::M8
-    } else if hz >= 4_000_000 {
-        Frequency::M4
-    } else if hz >= 2_000_000 {
-        Frequency::M2
-    } else {
-        Frequency::M1
-    }
-}
-
 // nRF52840 / Seeed XIAO nRF52840 Plus has an external 32.768 kHz crystal (20 ppm) on P0.00/P0.01;
-// falls back to LFRC (500 ppm) if the crystal is absent or fails to start.
+// falls back to LFRC (500 ppm) if the crystal absent or fails to start.
 const BOARD_CLOCKS: od_device::power::BoardClocks = od_device::power::BoardClocks {
     lfclk: od_device::power::LowFreqClockDiscovery::ProbeExternalXtal32k {
         xtal_accuracy_ppm: 20,
@@ -457,16 +202,11 @@ async fn main(spawner: Spawner) {
     let boot_usb = od_nrf::power::usb_vbus_present();
     let p = embassy_nrf::init(nrf_cfg);
     reset_log::report_and_arm();
-    // Arm the 32.768 kHz hardware WDT (120 s timeout, runs in System ON sleep, pauses under debugger).
     let mut wdt_cfg = WdtConfig::default();
     wdt_cfg.timeout_ticks = WDT_TIMEOUT_SECS * 32_768;
     wdt_cfg.action_during_sleep = SleepConfig::Run;
     wdt_cfg.action_during_debug_halt = HaltConfig::Pause;
-    // Arm now, but start feeding only after both MPSL and SDC have initialized.
-    // The watchdog remains armed if startup or the diagnostic console stalls.
     let watchdog = Watchdog::try_new(p.WDT, wdt_cfg);
-    // Keep all application/peripheral IRQs strictly below MPSL & nrf-802154
-    // low-priority IRQs (`EGU0_SWI0`, `CLOCK_POWER`, `NRF_802154_SWI_PRIORITY` = P4).
     for irq in [
         #[cfg(od_board_qspi_dfu)]
         interrupt::QSPI,
@@ -477,16 +217,11 @@ async fn main(spawner: Spawner) {
     ] {
         irq.set_priority(Priority::P5);
     }
-    // `nrf-802154` unmasks `RTC2` without setting its NVIC priority, which would
-    // leave it at reset-default P0 (same as MPSL RADIO/TIMER0/RTC0). Place it
-    // at P4 alongside `EGU0_SWI0` (below MPSL P0, above P5 app peripherals).
     #[cfg(feature = "thread")]
     interrupt::RTC2.set_priority(Priority::P4);
 
     #[cfg(od_board_qspi_dfu)]
     let (jedec, qspi_present, qspi_dfu) = {
-        // Initialize XIAO nRF52840 Plus onboard 2 MiB P25Q16H QSPI NOR flash for DFU staging
-        // with hardware Deep Power-Down (<1 uA idle).
         let mut qspi_cfg = QspiConfig::default();
         qspi_cfg.read_opcode = ReadOpcode::Fastread;
         qspi_cfg.write_opcode = WriteOpcode::Pp;
@@ -505,40 +240,14 @@ async fn main(spawner: Spawner) {
         (jedec, qspi_present, ota::init_qspi_dfu(dormant_qspi))
     };
 
-    // XIAO nRF52840 Plus RGB LEDs (active-low: Red=P0.26, Green=P0.30, Blue=P0.06).
-    // Only drive status LEDs while USB-powered so battery current stays minimal.
     if boot_usb {
-        od_nrf::power::drive_pin_level(26, true); // Red off
-        od_nrf::power::drive_pin_level(30, true); // Green off
-        od_nrf::power::drive_pin_level(6, false); // Blue on: entered main()
+        od_nrf::power::drive_pin_level(26, true);
+        od_nrf::power::drive_pin_level(30, true);
+        od_nrf::power::drive_pin_level(6, false);
     }
-
-    {
-        let pwr = embassy_nrf::pac::POWER;
-        let clk = embassy_nrf::pac::CLOCK;
-        usb_println!(
-            "stage 1: mpsl vddh={} usb={} pwr_int={:#x} clk_int={:#x} lf={:#x} hf={:#x}",
-            od_nrf::power::is_high_voltage_vddh(),
-            boot_usb,
-            pwr.intenset().read().0,
-            clk.intenset().read().0,
-            clk.lfclkstat().read().0,
-            clk.hfclkstat().read().0
-        );
-        // Clear any stale POWER/CLOCK interrupts left enabled by the UF2 bootloader
-        // before MPSL enables the shared CLOCK_POWER IRQ.
-        pwr.intenclr().write(|w| w.0 = u32::MAX);
-        pwr.events_usbdetected().write_value(0);
-        pwr.events_usbremoved().write_value(0);
-        pwr.events_usbpwrrdy().write_value(0);
-        clk.intenclr().write(|w| w.0 = u32::MAX);
-    }
+    app::board_hw::clear_bootloader_power_irqs();
     Timer::after_millis(100).await;
 
-    // Start MPSL with 1 timeslot session before flash boot so nrf_mpsl::Flash
-    // can safely schedule erases and writes without stalling BLE radio events.
-    // `init_low_power_config_with_clocks` already probed LFCLK with a bounded timeout and
-    // `embassy_nrf::init` started it, so skip waiting for a fresh LFCLKSTARTED event (`OD-195`).
     let mpsl_p =
         mpsl::Peripherals::new(p.RTC0, p.TIMER0, p.TEMP, p.PPI_CH19, p.PPI_CH30, p.PPI_CH31);
     let clock = od_nrf::power::mpsl_lfclk_config(active_clock_plan, true);
@@ -552,8 +261,6 @@ async fn main(spawner: Spawner) {
                 if boot_usb {
                     od_nrf::power::drive_pin_level(6, true);
                     od_nrf::power::drive_pin_level(26, false);
-
-                    // Preserve diagnostics on the initial Embassy crystal if MPSL fails.
                     let vbus = SoftwareVbusDetect::new(true, true);
                     let driver = UsbDriver::new(p.USBD, Irqs, &vbus);
                     usb_serial::run_usb_serial(driver, report_startup_failure("MPSL init", &err))
@@ -568,7 +275,6 @@ async fn main(spawner: Spawner) {
     let clock = HFXO.init(SharedHfclk::new(mpsl));
     spawner.spawn(usb_console_task(p.USBD, clock).unwrap());
     if boot_usb {
-        // Let the host attach for the queued boot log before display startup.
         Timer::after_millis(2500).await;
     }
     #[cfg(not(od_board_qspi_dfu))]
@@ -609,39 +315,25 @@ async fn main(spawner: Spawner) {
         core::ptr::addr_of!(_od_storage_start) as u32..core::ptr::addr_of!(_od_storage_end) as u32,
     )
     .ok();
-    // Reuse `epd_stage` as boot-only scratch to encode the default EN04 config before panel init.
     let mut boot_cfg = app::boot_config_async(flash_region, epd_stage, crypto).await;
     usb_println!("stage 4: gpio+rail");
     Timer::after_millis(20).await;
     let power_cfg = DevicePowerConfig::from_blob(boot_cfg.current_config());
     app::TELEMETRY.apply_config(&power_cfg);
 
-    // Non-GPIO hardware pins (XL1=0, XL2=1, NFC=9/10, nRESET=18) that cannot be assigned
-    // to EPD/SPI, battery sense, charger, sleep-hold, or user inputs.
-    // Under `od_board_qspi_dfu`, XIAO QSPI NOR pins (P0.20..P0.25) are also hardware-fixed.
-    #[cfg(not(od_board_qspi_dfu))]
-    const HW_RESERVED_PINS: &[u8] = &[0, 1, 9, 10, 18];
-    #[cfg(od_board_qspi_dfu)]
-    const HW_RESERVED_PINS: &[u8] = &[0, 1, 9, 10, 18, 20, 21, 22, 23, 24, 25];
-
-    // Resolve SPI (SCK/MOSI/MISO/speed) and EPD (CS/CS2/DC/RST/BUSY) dynamically from FlexTLV
-    // (`DisplayConfig` 0x20 + `DataBus` 0x24), falling back to EN04 defaults when unconfigured.
     let display_bus = ResolvedDisplayBus::from_blob_or_default(
         boot_cfg.current_config(),
-        HW_RESERVED_PINS,
+        app::board_hw::HW_RESERVED_PINS,
         NRF52840_MAX_PIN,
         en04::DEFAULT_DISPLAY_BUS,
     );
     let spi_speed_hz = display_bus.speed_hz;
 
     let mut reserved_pins = PinReservationSet::<32>::new();
-    reserved_pins.reserve_all(HW_RESERVED_PINS);
+    reserved_pins.reserve_all(app::board_hw::HW_RESERVED_PINS);
     let (bus_pins, bus_pin_len) = display_bus.used_pins();
     reserved_pins.reserve_all(&bus_pins[..bus_pin_len]);
 
-    // On generic internal-NVMC builds, only put the XIAO onboard QSPI NOR flash (P0.20..P0.25)
-    // into Deep Power-Down when `OD_DEVICE_FLAG_XIAO_INIT` is set and none of those pins are
-    // claimed by the configured display/SPI bus.
     #[cfg(not(od_board_qspi_dfu))]
     let preserve_xiao_qspi_csn = {
         const XIAO_QSPI_PINS: [u8; 6] = [20, 21, 22, 23, 24, 25];
@@ -656,53 +348,9 @@ async fn main(spawner: Spawner) {
     #[cfg(od_board_qspi_dfu)]
     let preserve_xiao_qspi_csn = qspi_present;
 
-    // Reserve configured power rail, charger, and power latch pins before resolving battery/inputs,
-    // and drive switched `pwr_pin` rails immediately to their inactive level so the rail never
-    // floats before `FlexDisplaySink::power_off_idle()` runs.
-    let rail_cfg = power_cfg
-        .power_rail(NRF52840_MAX_PIN)
-        .filter(|r| !reserved_pins.contains(r.pin));
-    if let Some(rail) = rail_cfg {
-        od_nrf::power::drive_pin_level(rail.pin, rail.active_low);
-        reserved_pins.reserve(rail.pin);
-    }
-    let charger_cfg = power_cfg.charger_config(reserved_pins.as_slice(), NRF52840_MAX_PIN);
-    if let Some(en) = charger_cfg.enable {
-        reserved_pins.reserve(en.pin);
-    }
-    if let Some(st) = charger_cfg.state {
-        reserved_pins.reserve(st.pin);
-    }
-    od_nrf::power::apply_charger_enable(charger_cfg);
+    let (rail_cfg, charger_cfg) =
+        app::board_hw::resolve_power_and_latch(&power_cfg, &mut reserved_pins);
 
-    match power_cfg.power_latch_mode(NRF52840_MAX_PIN) {
-        PowerLatchMode::None => {}
-        PowerLatchMode::HoldPin {
-            enable_pin,
-            button_pin,
-        } => {
-            if reserved_pins.try_claim(enable_pin) {
-                od_nrf::power::drive_pin_level(enable_pin, true);
-            }
-            if let Some(btn) = button_pin {
-                reserved_pins.try_claim(btn);
-            }
-        }
-        PowerLatchMode::Dff {
-            data_pin,
-            clock_pin,
-        } => {
-            if !reserved_pins.contains(data_pin) && !reserved_pins.contains(clock_pin) {
-                od_nrf::power::drive_pin_level(data_pin, true);
-                od_nrf::power::drive_pin_level(clock_pin, false);
-                reserved_pins.reserve(data_pin);
-                reserved_pins.reserve(clock_pin);
-            }
-        }
-    }
-
-    // Resolve battery sense source: any unreserved nRF52840 AIN0..AIN7 pin (with optional enable)
-    // or internal VDD fallback.
     let batt_source = power_cfg.battery_sense_source(reserved_pins.as_slice(), NRF52840_MAX_PIN);
     let mut p0_02 = Some(p.P0_02);
     let mut p0_03 = Some(p.P0_03);
@@ -736,8 +384,6 @@ async fn main(spawner: Spawner) {
                 _ => None,
             };
             if let Some(input) = ext {
-                // Ensure the analog pin is high-Z `Input/Disconnect` (clearing any
-                // early-boot USB status LED output drive on `P0.30` / `AIN6`).
                 od_nrf::power::disconnect_pin_input(pin);
                 reserved_pins.reserve(pin);
                 if let Some(en) = enable_pin {
@@ -751,8 +397,6 @@ async fn main(spawner: Spawner) {
         BatterySenseSource::InternalVdd => (VddInput.degrade_saadc(), None, false, true),
     };
 
-    // Build dynamic AnyPin pool from all remaining GPIOs for SPI/EPD, battery divider enable,
-    // and configurable digital inputs.
     let mut pin_pool: [Option<Peri<'static, AnyPin>>; (NRF52840_MAX_PIN as usize) + 1] =
         [const { None }; (NRF52840_MAX_PIN as usize) + 1];
     pin_pool[2] = p0_02.map(Peri::into);
@@ -802,8 +446,6 @@ async fn main(spawner: Spawner) {
     pin_pool[46] = Some(p.P1_14.into());
     pin_pool[47] = Some(p.P1_15.into());
 
-    // Compute `SleepPinPlan` from non-input `reserved_pins` before claiming digital inputs,
-    // then mark each spawned button pin reserved so post-boot USB LED cleanup cannot touch it.
     let sleep_plan = SleepPinPlan::from_config(
         &power_cfg,
         reserved_pins.as_slice(),
@@ -812,7 +454,6 @@ async fn main(spawner: Spawner) {
     );
     boot_cfg.set_has_wake_source(sleep_plan.can_enter_deep_sleep());
 
-    // Resolve all 8 logical digital inputs with conflict/duplicate avoidance.
     let (resolved_inputs, input_count) =
         power_cfg.resolve_digital_inputs(reserved_pins.as_slice(), NRF52840_MAX_PIN);
     for input in resolved_inputs[..input_count].iter().flatten() {
@@ -820,7 +461,7 @@ async fn main(spawner: Spawner) {
             reserved_pins.reserve(input.pin);
             spawner.spawn(
                 button_task(
-                    Input::new(pin, to_embassy_pull(input.pull)),
+                    Input::new(pin, app::board_hw::to_embassy_pull(input.pull)),
                     input.id,
                     input.inverted,
                 )
@@ -829,9 +470,6 @@ async fn main(spawner: Spawner) {
         }
     }
 
-    // Config-driven switched display power rail (starts OFF when configured; FlexDisplaySink
-    // powers it ON for each refresh and parks CS/CS2/DC/RST/SCK/MOSI LOW + disconnects BUSY
-    // before cutting the rail).
     let power_gate = od_nrf::power::NrfPanelPowerGate::new(
         rail_cfg,
         display_bus.cs,
@@ -844,22 +482,20 @@ async fn main(spawner: Spawner) {
     .with_miso(display_bus.miso)
     .with_hfclk(clock);
 
-    // Park EPD control pins safely: LOW when a switched rail starts OFF (no phantom powering),
-    // or standard idle levels (CS/CS2/RST HIGH, DC LOW) when the panel rail is always on.
-    let park_epd_cs_or_rst = |pin: Peri<'static, AnyPin>| {
-        if rail_cfg.is_some() {
-            od_nrf::power::park_pin_low(pin)
-        } else {
-            od_nrf::power::park_pin_high(pin)
-        }
-    };
-    let epd_cs = park_epd_cs_or_rst(pin_pool[display_bus.cs as usize].take().unwrap());
+    let has_rail = rail_cfg.is_some();
+    let epd_cs = app::board_hw::park_epd_cs_or_rst(
+        pin_pool[display_bus.cs as usize].take().unwrap(),
+        has_rail,
+    );
     let epd_cs2 = display_bus
         .cs2
         .and_then(|pin| pin_pool[pin as usize].take())
-        .map(park_epd_cs_or_rst);
+        .map(|pin| app::board_hw::park_epd_cs_or_rst(pin, has_rail));
     let epd_dc = od_nrf::power::park_pin_low(pin_pool[display_bus.dc as usize].take().unwrap());
-    let epd_rst = park_epd_cs_or_rst(pin_pool[display_bus.rst as usize].take().unwrap());
+    let epd_rst = app::board_hw::park_epd_cs_or_rst(
+        pin_pool[display_bus.rst as usize].take().unwrap(),
+        has_rail,
+    );
     let epd_busy = Input::new(
         pin_pool[display_bus.busy as usize].take().unwrap(),
         Pull::None,
@@ -870,10 +506,8 @@ async fn main(spawner: Spawner) {
         .miso
         .and_then(|pin| pin_pool[pin as usize].take());
 
-    // EasyDMA SPIM2 for EPD (TX-only unless `DataBus` configures MISO).
-    // Uses SPIM2 (8 MHz max) rather than SPIM3 to avoid nRF52840 Errata 195 (leakage) & 198 (TX corruption).
     let mut spim_cfg = spim::Config::default();
-    spim_cfg.frequency = select_spim_frequency(spi_speed_hz);
+    spim_cfg.frequency = app::board_hw::select_spim_frequency(spi_speed_hz);
     let spim = if let Some(miso) = spi_miso {
         Spim::new(p.SPI2, Irqs, spi_sck, miso, spi_mosi, spim_cfg)
     } else {
@@ -883,9 +517,6 @@ async fn main(spawner: Spawner) {
     let epd_spi = SpiDevice::new(&spi_bus, epd_cs);
     let epd_spi2 = epd_cs2.map(|cs2| SpiDevice::new(&spi_bus, cs2));
 
-    // SAADC battery measurement (external divider or internal VDD fallback).
-    // Take the first battery and temperature reading before starting BLE so
-    // TELEMETRY.is_safe_for_write() guards any flash/display write from the very first connection.
     let mut saadc_cfg = SaadcConfig::default();
     saadc_cfg.resolution = Resolution::_12bit;
     let mut ch_cfg = ChannelConfig::single_ended(saadc_input);
@@ -950,7 +581,7 @@ async fn main(spawner: Spawner) {
             Err(err) => {
                 if boot_usb {
                     od_nrf::power::drive_pin_level(6, true);
-                    od_nrf::power::drive_pin_level(26, false); // Red on
+                    od_nrf::power::drive_pin_level(26, false);
                 }
                 report_startup_failure("SDC build", &err).await;
                 od_nrf::power::reboot();
@@ -963,12 +594,9 @@ async fn main(spawner: Spawner) {
 
     if boot_usb {
         if power_cfg.has_xiao_init() && !reserved_pins.contains(30) {
-            od_nrf::power::drive_pin_level(30, false); // Brief Green blink: BLE started
+            od_nrf::power::drive_pin_level(30, false);
             Timer::after_millis(100).await;
         }
-        // Unconditionally turn off and return all unreserved early-boot XIAO RGB LED pins
-        // (`P0.06` Blue, `P0.26` Red, `P0.30` Green) to high-Z `Input/Disconnect` regardless
-        // of `OD_DEVICE_FLAG_XIAO_INIT` so `P0.06` cannot stay lit if USB is unplugged.
         for led_pin in [6u8, 26, 30] {
             if !reserved_pins.contains(led_pin) {
                 od_nrf::power::drive_pin_level(led_pin, true);

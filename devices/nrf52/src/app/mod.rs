@@ -1,4 +1,6 @@
+pub(crate) mod board_hw;
 mod control;
+pub(crate) mod monitor;
 
 use embassy_time::Instant;
 use embedded_hal::digital::{InputPin, OutputPin};
