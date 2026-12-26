@@ -980,3 +980,44 @@ fn generation_u32_max_fails_closed_and_equal_generations_fall_back_to_defaults()
 fn config_write_tx_drop_bomb_panics_when_unretired() {
     let _tx = ConfigWriteTx::begin(SectorIdx::SECTOR_A, SlotGeneration::new(1).unwrap());
 }
+
+#[test]
+fn commit_async_cancellation_mid_await_does_not_panic() {
+    use core::future::Future;
+    use core::pin::pin;
+    use core::task::{Context, Poll, Waker};
+
+    struct PendingFlash;
+    impl AsyncNorFlashRegion for PendingFlash {
+        type Error = ();
+        fn read(&mut self, _offset: u32, buf: &mut [u8]) -> Result<(), Self::Error> {
+            buf.fill(0xFF);
+            Ok(())
+        }
+        async fn erase_sector(&mut self, _sector_index: u32) -> Result<(), Self::Error> {
+            core::future::pending().await
+        }
+        async fn write(&mut self, _offset: u32, _data: &[u8]) -> Result<(), Self::Error> {
+            core::future::pending().await
+        }
+    }
+
+    let mut default_blob = [0u8; 64];
+    let default_len = encode_config(&[], &mut default_blob).unwrap();
+    let default_slice = &default_blob[..default_len];
+
+    let mut store = PersistentConfigStore::new();
+    let mut mem = MockFlash::new();
+    let mut cfg = [0u8; 64];
+    let _ = store
+        .boot_and_load(&mut mem, default_slice, &mut cfg)
+        .unwrap();
+    store.mark_boot_healthy(&mut mem).unwrap();
+
+    let mut pending = PendingFlash;
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    let mut fut = pin!(store.commit_async(&mut pending, default_slice));
+    assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+    // Dropping `fut` mid-await cleanly aborts `ConfigWriteTx` without panicking.
+}

@@ -1556,3 +1556,84 @@ fn epd_refresh_guard_drop_bomb_panics_when_unretired() {
 fn panel_power_lease_drop_bomb_panics_when_unretired() {
     let _lease = PanelPowerLease::acquire();
 }
+
+#[test]
+fn cancelled_refresh_future_followed_by_abort_clears_telemetry_and_retires_leases() {
+    use core::pin::pin;
+    use core::task::{Context, Poll, Waker};
+
+    struct PendingBusyPin;
+    impl embedded_hal::digital::ErrorType for PendingBusyPin {
+        type Error = core::convert::Infallible;
+    }
+    impl embedded_hal::digital::InputPin for PendingBusyPin {
+        fn is_high(&mut self) -> Result<bool, Self::Error> {
+            Ok(false)
+        }
+        fn is_low(&mut self) -> Result<bool, Self::Error> {
+            Ok(true)
+        }
+    }
+    impl embedded_hal_async::digital::Wait for PendingBusyPin {
+        async fn wait_for_high(&mut self) -> Result<(), Self::Error> {
+            core::future::pending().await
+        }
+        async fn wait_for_low(&mut self) -> Result<(), Self::Error> {
+            core::future::pending().await
+        }
+        async fn wait_for_rising_edge(&mut self) -> Result<(), Self::Error> {
+            core::future::pending().await
+        }
+        async fn wait_for_falling_edge(&mut self) -> Result<(), Self::Error> {
+            core::future::pending().await
+        }
+        async fn wait_for_any_edge(&mut self) -> Result<(), Self::Error> {
+            core::future::pending().await
+        }
+    }
+
+    let mut pkts = Vec::new();
+    for pkt in crate::generated::drive_presets::EP426_800X480.packets {
+        pkts.push(pkt.number);
+        pkts.push(pkt.id);
+        pkts.extend_from_slice(&(pkt.body.len() as u16).to_le_bytes());
+        pkts.extend_from_slice(pkt.body);
+    }
+    let mut out = [0u8; 1024];
+    let len = encode_config(&pkts, &mut out).unwrap();
+    let blob = &out[..len];
+
+    let telemetry = crate::power::BoardTelemetry::new();
+    let mut stage = [0u8; crate::epd::WRITE_STAGE_LEN];
+    let mut sink = FlexDisplaySink::new(
+        MockSpi::default(),
+        MockPin,
+        MockPin,
+        PendingBusyPin,
+        &mut stage,
+        blob,
+    )
+    .with_telemetry(&telemetry);
+
+    let disp = DisplayConfiguration {
+        width: 8,
+        height: 8,
+        color_scheme: wire::ColorScheme::Mono as u8,
+        supports_partial: false,
+    };
+    block_on_ready(sink.begin_frame(disp, None)).unwrap();
+    block_on_ready(sink.write_chunk(0, &[0xAA; 8])).unwrap();
+
+    // Poll refresh() once so it enters wait_busy and returns Pending, then drop it.
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    {
+        let mut fut = pin!(sink.refresh(RefreshMode::Full));
+        assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+    }
+    assert!(telemetry.is_epd_refresh_active());
+
+    // Aborting retires both refresh_lease and power_lease and clears telemetry.
+    block_on_ready(sink.abort());
+    assert!(!telemetry.is_epd_refresh_active());
+}

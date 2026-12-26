@@ -1653,6 +1653,7 @@ async fn render_ping_pong_animated<S: DisplaySink>(
     }
     if let Err(err) = sink.write_chunk(0, buf_a).await {
         sink.set_keep_awake(false);
+        sink.abort().await;
         return Err(err);
     }
 
@@ -1753,6 +1754,7 @@ async fn render_single_plane_animated<S: DisplaySink>(
     }
     if let Err(err) = sink.write_chunk(0, buf).await {
         sink.set_keep_awake(false);
+        sink.abort().await;
         return Err(err);
     }
 
@@ -1862,6 +1864,7 @@ async fn render_strip_streaming<S: DisplaySink>(
         }
         if let Err(err) = sink.write_chunk(0, strip).await {
             sink.set_keep_awake(false);
+            sink.abort().await;
             return Err(err);
         }
     } else if let Err(err) = sink.begin_frame(display, None).await {
@@ -1886,6 +1889,7 @@ async fn render_strip_streaming<S: DisplaySink>(
         .await
         {
             sink.set_keep_awake(false);
+            sink.abort().await;
             return Err(err);
         }
     }

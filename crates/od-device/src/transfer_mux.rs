@@ -964,6 +964,14 @@ pub struct SharedDevice<const CAPACITY: usize> {
     shared_etag: Option<&'static SharedCommittedEtag>,
 }
 
+impl<const CAPACITY: usize> Drop for SharedDevice<CAPACITY> {
+    fn drop(&mut self) {
+        if let Some(lease) = self.owner_lease.take() {
+            lease.release();
+        }
+    }
+}
+
 impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
     pub fn new(display: DisplayConfiguration) -> Result<Self, DeviceError> {
         Ok(Self {

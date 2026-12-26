@@ -97,6 +97,13 @@ pub use miser::storage::{SectorIdx, SlotGeneration};
 /// let _copy = tx.clone();
 /// ```
 ///
+/// ```compile_fail
+/// use od_device::storage::{ConfigWriteTx, SectorIdx, SlotGeneration};
+/// let tx = ConfigWriteTx::begin(SectorIdx::SECTOR_A, SlotGeneration::new(1).unwrap());
+/// tx.commit();
+/// tx.abort();
+/// ```
+///
 /// ```
 /// use od_device::storage::{ConfigWriteTx, SectorIdx, SlotGeneration};
 /// let tx = ConfigWriteTx::begin(SectorIdx::SECTOR_A, SlotGeneration::new(1).unwrap());
@@ -104,31 +111,19 @@ pub use miser::storage::{SectorIdx, SlotGeneration};
 /// ```
 #[must_use = "ConfigWriteTx must be explicitly retired via commit() or abort()"]
 pub struct ConfigWriteTx {
-    target_slot: SectorIdx,
-    generation: SlotGeneration,
+    _priv: (),
     #[cfg(any(test, debug_assertions, kani))]
     disarmed: bool,
 }
 
 impl ConfigWriteTx {
     /// Begin a config flash write transaction for `target_slot` at `generation`.
-    pub const fn begin(target_slot: SectorIdx, generation: SlotGeneration) -> Self {
+    pub const fn begin(_target_slot: SectorIdx, _generation: SlotGeneration) -> Self {
         Self {
-            target_slot,
-            generation,
+            _priv: (),
             #[cfg(any(test, debug_assertions, kani))]
             disarmed: false,
         }
-    }
-
-    /// Target slot for this write transaction.
-    pub const fn target_slot(&self) -> SectorIdx {
-        self.target_slot
-    }
-
-    /// Target generation for this write transaction.
-    pub const fn generation(&self) -> SlotGeneration {
-        self.generation
     }
 
     /// Explicitly retire the transaction after header write succeeds.
@@ -538,7 +533,17 @@ impl PersistentConfigStore {
             SectorIdx::SECTOR_B
         };
         let slot_gen = SlotGeneration::new(next_gen).ok_or(StorageError::GenerationExhausted)?;
-        let tx = ConfigWriteTx::begin(sector, slot_gen);
+        // Wrap in a cancellation-safe guard so dropping the `commit_async` future
+        // mid-await cleanly aborts the transaction instead of firing the drop-bomb.
+        struct AsyncTxCancelGuard(Option<ConfigWriteTx>);
+        impl Drop for AsyncTxCancelGuard {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    tx.abort();
+                }
+            }
+        }
+        let mut tx_guard = AsyncTxCancelGuard(Some(ConfigWriteTx::begin(sector, slot_gen)));
         let sector_index = u32::from(sector.raw());
         let base = sector_index * (SECTOR_SIZE as u32);
 
@@ -547,7 +552,9 @@ impl PersistentConfigStore {
             .await
             .map_err(StorageError::Flash)
         {
-            tx.abort();
+            if let Some(tx) = tx_guard.0.take() {
+                tx.abort();
+            }
             return Err(e);
         }
         if let Err(e) = flash
@@ -555,7 +562,9 @@ impl PersistentConfigStore {
             .await
             .map_err(StorageError::Flash)
         {
-            tx.abort();
+            if let Some(tx) = tx_guard.0.take() {
+                tx.abort();
+            }
             return Err(e);
         }
         if let Err(e) = flash
@@ -563,11 +572,15 @@ impl PersistentConfigStore {
             .await
             .map_err(StorageError::Flash)
         {
-            tx.abort();
+            if let Some(tx) = tx_guard.0.take() {
+                tx.abort();
+            }
             return Err(e);
         }
 
-        tx.commit();
+        if let Some(tx) = tx_guard.0.take() {
+            tx.commit();
+        }
         self.failed_sectors.clear(sector_index);
         self.active_slot = Some(target_slot);
         self.active_generation = next_gen;

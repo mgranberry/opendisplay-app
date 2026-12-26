@@ -93,6 +93,7 @@ pub struct FlexDisplaySink<'a, SPI, DC, RST, BUSY, PWR = AlwaysOnPowerGate, SPI2
     keep_awake: bool,
     power_state: PanelPowerState,
     power_lease: od_proto::obligations::LeaseSlot<PanelPowerLease>,
+    refresh_lease: od_proto::obligations::LeaseSlot<EpdRefreshGuard>,
 }
 
 impl<'a, SPI, DC, RST, BUSY, P>
@@ -183,6 +184,7 @@ where
             keep_awake: false,
             power_state: PanelPowerState::Off,
             power_lease: od_proto::obligations::LeaseSlot::empty(),
+            refresh_lease: od_proto::obligations::LeaseSlot::empty(),
         }
     }
 
@@ -247,6 +249,7 @@ where
             keep_awake: self.keep_awake,
             power_state: self.power_state,
             power_lease: self.power_lease,
+            refresh_lease: self.refresh_lease,
         }
     }
 }
@@ -997,7 +1000,11 @@ where
     }
 
     async fn refresh(&mut self, mode: RefreshMode) -> Result<(), Self::Error> {
-        let refresh_guard = EpdRefreshGuard::begin(self.telemetry);
+        if !self.refresh_lease.is_occupied() {
+            let _ = self
+                .refresh_lease
+                .install(EpdRefreshGuard::begin(self.telemetry));
+        }
 
         let res = async {
             self.flush_stage().await?;
@@ -1020,7 +1027,9 @@ where
         }
         .await;
         self.reset_active_frame_state();
-        refresh_guard.complete();
+        if let Some(guard) = self.refresh_lease.take() {
+            guard.complete(self.telemetry);
+        }
         if res.is_err() {
             self.keep_awake = false;
             match self.power_state {
@@ -1039,6 +1048,9 @@ where
 
     async fn abort(&mut self) {
         self.reset_active_frame_state();
+        if let Some(guard) = self.refresh_lease.take() {
+            guard.complete(self.telemetry);
+        }
         self.keep_awake = false;
         // Cancellation-safe idempotent cleanup (`T13`): never issue sleep SPI
         // or reset toggles after pins are parked or power_off_idle() finished.
@@ -1120,6 +1132,13 @@ where
 /// let _copy = lease.clone();
 /// ```
 ///
+/// ```compile_fail
+/// use od_device::flex_epd::PanelPowerLease;
+/// let lease = PanelPowerLease::acquire();
+/// lease.park();
+/// lease.park();
+/// ```
+///
 /// ```
 /// use od_device::flex_epd::PanelPowerLease;
 /// let lease = PanelPowerLease::acquire();
@@ -1127,6 +1146,7 @@ where
 /// ```
 #[must_use = "PanelPowerLease must be explicitly retired via park()"]
 pub struct PanelPowerLease {
+    _priv: (),
     #[cfg(any(test, debug_assertions, kani))]
     disarmed: bool,
 }
@@ -1135,6 +1155,7 @@ impl PanelPowerLease {
     /// Acquire a linear obligation token for an energized panel power rail.
     pub const fn acquire() -> Self {
         Self {
+            _priv: (),
             #[cfg(any(test, debug_assertions, kani))]
             disarmed: false,
         }
@@ -1170,34 +1191,41 @@ impl Drop for PanelPowerLease {
 /// let _copy = guard.clone();
 /// ```
 ///
+/// ```compile_fail
+/// use od_device::flex_epd::EpdRefreshGuard;
+/// let guard = EpdRefreshGuard::begin(None);
+/// guard.complete(None);
+/// guard.complete(None);
+/// ```
+///
 /// ```
 /// use od_device::flex_epd::EpdRefreshGuard;
 /// let guard = EpdRefreshGuard::begin(None);
-/// guard.complete();
+/// guard.complete(None);
 /// ```
 #[must_use = "EpdRefreshGuard must be explicitly retired via complete()"]
-pub struct EpdRefreshGuard<'a> {
-    telemetry: Option<&'a crate::power::BoardTelemetry>,
+pub struct EpdRefreshGuard {
+    _priv: (),
     #[cfg(any(test, debug_assertions, kani))]
     disarmed: bool,
 }
 
-impl<'a> EpdRefreshGuard<'a> {
+impl EpdRefreshGuard {
     /// Begin an EPD refresh obligation, marking telemetry active if present.
-    pub fn begin(telemetry: Option<&'a crate::power::BoardTelemetry>) -> Self {
+    pub fn begin(telemetry: Option<&crate::power::BoardTelemetry>) -> Self {
         if let Some(tel) = telemetry {
             tel.set_epd_refresh_active(true);
         }
         Self {
-            telemetry,
+            _priv: (),
             #[cfg(any(test, debug_assertions, kani))]
             disarmed: false,
         }
     }
 
     /// Explicitly complete the EPD refresh obligation and clear telemetry.
-    pub fn complete(mut self) {
-        if let Some(tel) = self.telemetry {
+    pub fn complete(mut self, telemetry: Option<&crate::power::BoardTelemetry>) {
+        if let Some(tel) = telemetry {
             tel.set_epd_refresh_active(false);
         }
         #[cfg(any(test, debug_assertions, kani))]
@@ -1208,7 +1236,7 @@ impl<'a> EpdRefreshGuard<'a> {
 }
 
 #[cfg(any(test, debug_assertions, kani))]
-impl Drop for EpdRefreshGuard<'_> {
+impl Drop for EpdRefreshGuard {
     fn drop(&mut self) {
         assert!(
             self.disarmed,
