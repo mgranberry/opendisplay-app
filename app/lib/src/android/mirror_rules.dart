@@ -14,11 +14,11 @@ import 'mirror_store_document.dart';
 
 export 'mirror_store_document.dart';
 
-
+part 'mirror_frame_inspection.dart';
 part 'mirror_rule_models.dart';
 part 'mirror_rule_persistence.dart';
-/// Stores and debounces persistent multi-target notification and AppWidget
-/// auto-mirror rules. When backed by a Rust `mirror_state_v1.json` store path
+part 'mirror_rule_mutations.dart';
+
 /// Closed engine lifecycle algebra for [MirrorRuleStore] (`OD-161` item 4).
 ///
 /// Exhaustive `switch` checks enforce at compile time that fail-closed and
@@ -375,110 +375,44 @@ class MirrorRuleStore extends ChangeNotifier
   Future<void> savePolicy(
     MirrorPolicy policy, {
     int? expectedPolicyGeneration,
-  }) {
-    // Capture the expected base generation at call time (BEFORE entering the
-    // persistence queue) and prefer the policy snapshot's own immutable
-    // generation so a subsequent load()/refresh cannot silently authorize a
-    // stale policy object (`OD-145` #1a).
-    final capturedExpGen =
-        expectedPolicyGeneration ??
-        (policy.generation > 0
-            ? policy.generation
-            : (_policyGeneration > 0 ? _policyGeneration : null));
-    return _mutate({
-      'op': 'setPolicy',
-      'notifications_enabled': policy.notificationsEnabled,
-      'widgets_enabled': policy.widgetsEnabled,
-      'privacy_filter': policy.privacyFilter.name,
-      'expected_policy_generation': ?capturedExpGen,
-    });
-  }
+  }) => _savePolicyImpl(
+    policy,
+    expectedPolicyGeneration: expectedPolicyGeneration,
+  );
 
   Future<void> saveBoard(
     String boardId,
     Map<String, Object?> boardJson, {
     int? expectedBoardGeneration,
-  }) => _withPersistenceLock(() async {
-    if (_isPermanentlyFailedClosed) return;
-    if (await _ensureRustReady()) {
-      await _runRustOp({
-        'op': 'saveBoard',
-        'board_id': boardId,
-        'board_json': boardJson,
-        'expected_board_generation': ?expectedBoardGeneration,
-      });
-    }
-  });
+  }) => _saveBoardImpl(
+    boardId,
+    boardJson,
+    expectedBoardGeneration: expectedBoardGeneration,
+  );
 
-  Future<void> removeBoard(
-    String boardId, {
-    int? expectedBoardGeneration,
-  }) => _withPersistenceLock(() async {
-    if (_isPermanentlyFailedClosed) return;
-    if (await _ensureRustReady()) {
-      await _runRustOp({
-        'op': 'removeBoard',
-        'board_id': boardId,
-        'expected_board_generation': ?expectedBoardGeneration,
-      });
-    }
-  });
+  Future<void> removeBoard(String boardId, {int? expectedBoardGeneration}) =>
+      _removeBoardImpl(
+        boardId,
+        expectedBoardGeneration: expectedBoardGeneration,
+      );
 
   Future<void> updateBoardMetadata(
     String boardId,
     List<String> notificationPackages, {
     int? expectedBoardGeneration,
-  }) => _withPersistenceLock(() async {
-    if (_isPermanentlyFailedClosed) return;
-    if (await _ensureRustReady()) {
-      await _runRustOp({
-        'op': 'updateBoardMetadata',
-        'board_id': boardId,
-        'notification_packages': notificationPackages,
-        'expected_board_generation': ?expectedBoardGeneration,
-      });
-    }
-  });
+  }) => _updateBoardMetadataImpl(
+    boardId,
+    notificationPackages,
+    expectedBoardGeneration: expectedBoardGeneration,
+  );
 
   Future<void> recordPackageEvent(String packageName) =>
-      _withPersistenceLock(() async {
-        if (_isPermanentlyFailedClosed) return;
-        if (await _ensureRustReady()) {
-          await _runRustOp({
-            'op': 'recordPackageEvent',
-            'package_name': packageName,
-          });
-        }
-      });
+      _recordPackageEventImpl(packageName);
 
   /// Atomically imports any unacknowledged native demand inbox entries into
   /// Rust's single-writer store, and ONLY acknowledges the native inbox AFTER
-  /// Rust commits (`OD-146`). Idempotent across duplicate readers or crash
-  /// between Rust commit and native ack.
-  Future<int> importNativeDemandInbox() => _withPersistenceLock(() async {
-    if (_isPermanentlyFailedClosed) return 0;
-    if (!await _ensureRustReady()) return 0;
-    final inbox = await _persistence.readDemandInbox();
-    if (_disposed || inbox == null || inbox.isEmpty) return 0;
-    final res = await _runRustOp({
-      'op': 'importDemandInbox',
-      'epoch': inbox.epoch,
-      'rescan_required': inbox.rescanRequired,
-      'rescan_event_number': inbox.rescanEventNumber,
-      'entries': [for (final e in inbox.entries) e.toRustEntryJson()],
-    });
-    if (_disposed || res == null) return 0;
-    await _persistence.ackDemandInbox(
-      epoch: inbox.epoch,
-      ackedEntries: {
-        for (final e in inbox.entries) e.packageName: e.eventNumber,
-      },
-      ackedRescanEventNumber: inbox.rescanRequired
-          ? inbox.rescanEventNumber
-          : 0,
-    );
-    return inbox.entries.length + (inbox.rescanRequired ? 1 : 0);
-  });
+  /// Rust commits (`OD-146`).
+  Future<int> importNativeDemandInbox() => _importNativeDemandInboxImpl();
 
   /// Requests native OS schedule reconciliation from the latest committed
   /// `mirror_state_v1.json` and any unimported native demand inbox entries.
@@ -494,161 +428,57 @@ class MirrorRuleStore extends ChangeNotifier
     int? claimTtlMs,
     bool force = false,
     int? expectedCheckpointVersion,
-  }) async {
-    if (!usesRustEngine || !RustLib.instance.initialized) {
-      return const MirrorClaimOutcome();
-    }
-    try {
-      final res = await _runRustOp({
-        'op': 'claimAttempt',
-        'rule_id': ruleId,
-        'target_key': targetKey,
-        'claim_ttl_ms': ?claimTtlMs,
-        'force': force,
-        'expected_checkpoint_version': ?expectedCheckpointVersion,
-      });
-      final claimJson = res?['claim'];
-      final deferredUntil = (res?['deferredUntilMs'] as num?)?.toInt();
-      final reason = res?['rejectionReason'] as String?;
-      return MirrorClaimOutcome(
-        claim: claimJson is Map<String, Object?>
-            ? MirrorAttemptClaim.fromJson(claimJson)
-            : null,
-        deferredUntilMs: deferredUntil,
-        rejectionReason: reason,
-      );
-    } catch (err) {
-      return MirrorClaimOutcome(rejectionReason: err.toString());
-    }
-  }
+  }) => _claimAttemptImpl(
+    ruleId,
+    targetKey,
+    claimTtlMs: claimTtlMs,
+    force: force,
+    expectedCheckpointVersion: expectedCheckpointVersion,
+  );
 
   @override
-  Future<bool> validateClaim(int attemptId) async {
-    if (!usesRustEngine || !RustLib.instance.initialized) return false;
-    try {
-      await _runRustOp({'op': 'validateClaim', 'attempt_id': attemptId});
-      return true;
-    } catch (_) {
-      return false;
-    }
-  }
+  Future<bool> validateClaim(int attemptId) => _validateClaimImpl(attemptId);
 
   @override
   Future<bool> completeClaimSent(
     int attemptId, {
     String? contentKey,
     bool usedFullRefresh = true,
-  }) async {
-    if (!usesRustEngine || !RustLib.instance.initialized) return false;
-    try {
-      await _runRustOp({
-        'op': 'completeClaimSent',
-        'attempt_id': attemptId,
-        'content_key': ?contentKey,
-        'used_full_refresh': usedFullRefresh,
-      });
-      return true;
-    } catch (_) {
-      return false;
-    }
-  }
+  }) => _completeClaimSentImpl(
+    attemptId,
+    contentKey: contentKey,
+    usedFullRefresh: usedFullRefresh,
+  );
 
   @override
-  Future<bool> completeClaimUnchanged(int attemptId) async {
-    if (!usesRustEngine || !RustLib.instance.initialized) return false;
-    try {
-      await _runRustOp({
-        'op': 'completeClaimUnchanged',
-        'attempt_id': attemptId,
-      });
-      return true;
-    } catch (_) {
-      return false;
-    }
-  }
+  Future<bool> completeClaimUnchanged(int attemptId) =>
+      _completeClaimUnchangedImpl(attemptId);
 
   @override
-  Future<void> completeClaimFailed(int attemptId) async {
-    if (!usesRustEngine || !RustLib.instance.initialized) return;
-    try {
-      await _runRustOp({'op': 'completeClaimFailed', 'attempt_id': attemptId});
-    } catch (_) {}
-  }
+  Future<void> completeClaimFailed(int attemptId) =>
+      _completeClaimFailedImpl(attemptId);
 
   @override
   Future<void> completeClaimDeferred(
     int attemptId, {
     int retryDelayMs = 5000,
-  }) async {
-    if (!usesRustEngine || !RustLib.instance.initialized) return;
-    try {
-      await _runRustOp({
-        'op': 'completeClaimDeferred',
-        'attempt_id': attemptId,
-        'retry_delay_ms': retryDelayMs,
-      });
-    } catch (_) {}
-  }
+  }) => _completeClaimDeferredImpl(attemptId, retryDelayMs: retryDelayMs);
 
   @override
-  Future<void> releaseClaim(int attemptId) async {
-    if (!usesRustEngine || !RustLib.instance.initialized) return;
-    try {
-      await _runRustOp({'op': 'releaseClaim', 'attempt_id': attemptId});
-    } catch (_) {}
-  }
-
-  Future<void> _mutate(Map<String, Object?> rustOp) =>
-      _withPersistenceLock(() async {
-        if (_isPermanentlyFailedClosed) return;
-        if (await _ensureRustReady()) {
-          await _runRustOp(rustOp);
-        }
-      });
+  Future<void> releaseClaim(int attemptId) => _releaseClaimImpl(attemptId);
 
   /// Merges configuration fields from [rule] into any existing rule via the
   /// authoritative Rust store while preserving live runtime checkpoints.
   @override
-  Future<void> upsert(MirrorRule rule) => _mutate({
-    'op': 'upsertRule',
-    'rule': {
-      'id': rule.id,
-      'kind': rule.kind.name,
-      'sourceId': rule.sourceId,
-      'label': rule.label,
-      'targetDeviceKeys': rule.targetDeviceKeys,
-      'enabled': rule.enabled,
-      'minIntervalSeconds': rule.minIntervalSeconds,
-      'maxIntervalSeconds': rule.maxIntervalSeconds,
-      'watchRegion': rule.watchRegion?.toJson(),
-      'privacyFilter': rule.privacyFilter.name,
-      'autoContrast': rule.autoContrast,
-      'algorithm': rule.algorithm,
-      'refreshMode': rule.refreshMode,
-      'fullRefreshEvery': rule.fullRefreshEvery,
-      'onlyOnUpdate': rule.onlyOnUpdate,
-      'baseRevision': rule.revision > 0 ? rule.revision : null,
-    },
-  });
+  Future<void> upsert(MirrorRule rule) => _upsertImpl(rule);
 
   @override
-  Future<void> remove(String id, {int? expectedRevision}) => _mutate({
-    'op': 'removeRule',
-    'id': id,
-    'expected_revision': ?(expectedRevision ?? _rules[id]?.revision),
-  });
+  Future<void> remove(String id, {int? expectedRevision}) =>
+      _removeImpl(id, expectedRevision: expectedRevision);
 
   @override
-  Future<void> setEnabled(
-    String id,
-    bool enabled, {
-    int? expectedRevision,
-  }) => _mutate({
-    'op': 'setRuleEnabled',
-    'id': id,
-    'enabled': enabled,
-    'expected_revision': ?(expectedRevision ?? _rules[id]?.revision),
-  });
+  Future<void> setEnabled(String id, bool enabled, {int? expectedRevision}) =>
+      _setEnabledImpl(id, enabled, expectedRevision: expectedRevision);
 
   /// Records a completed send against the authoritative Rust store without
   /// resurrecting a removed rule or overwriting a newer revision/timestamp.
@@ -660,14 +490,13 @@ class MirrorRuleStore extends ChangeNotifier
     bool usedFullRefresh = true,
     int? expectedRevision,
     int? expectedSourceSeq,
-  }) => _mutate({
-    'op': 'recordSentDirect',
-    'id': id,
-    'target_key': targetKey,
-    'content_key': ?contentKey,
-    'used_full_refresh': usedFullRefresh,
-    'expected_revision': ?expectedRevision,
-  });
+  }) => _recordSentImpl(
+    id,
+    targetKey,
+    contentKey: contentKey,
+    usedFullRefresh: usedFullRefresh,
+    expectedRevision: expectedRevision,
+  );
 
   /// Records a failed upload for [targetKey] so out-of-range devices back off
   /// (`2m -> 5m -> 15m`) instead of hammering BLE connects on every trigger.
@@ -676,19 +505,11 @@ class MirrorRuleStore extends ChangeNotifier
     String targetKey,
     int nowMs, {
     int? expectedRevision,
-  }) => _mutate({
-    'op': 'recordFailedDirect',
-    'id': id,
-    'target_key': targetKey,
-    'expected_revision': ?expectedRevision,
-  });
+  }) => _recordFailedImpl(id, targetKey, expectedRevision: expectedRevision);
 
   /// Marks [targetKeys] as having queued updates waiting for cooldown expiry.
-  Future<void> markPending(String id, Iterable<String> targetKeys) => _mutate({
-    'op': 'markPending',
-    'id': id,
-    'target_keys': targetKeys.toList(growable: false),
-  });
+  Future<void> markPending(String id, Iterable<String> targetKeys) =>
+      _markPendingImpl(id, targetKeys);
 
   /// Removes [targetKey] from pendingTargets (e.g., when skipped as unchanged).
   Future<void> clearPending(
@@ -696,13 +517,11 @@ class MirrorRuleStore extends ChangeNotifier
     String targetKey, {
     int? expectedRevision,
     int? expectedSourceSeq,
-  }) => _mutate({
-    'op': 'clearPending',
-    'id': id,
-    'target_key': targetKey,
-      'expected_revision': ?expectedRevision,
-      'expected_source_seq': ?expectedSourceSeq,
-    },
+  }) => _clearPendingImpl(
+    id,
+    targetKey,
+    expectedRevision: expectedRevision,
+    expectedSourceSeq: expectedSourceSeq,
   );
 
   @override
