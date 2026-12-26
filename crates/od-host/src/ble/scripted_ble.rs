@@ -15,10 +15,9 @@ use od_proto::crypto::{
     is_always_plaintext_opcode, open_sec2_h2d_with, seal_sec2_d2h_with, CRYPTO_KEY_LEN,
 };
 use od_proto::direct::TransferCapabilities;
-use od_proto::direct_receiver::{
-    DirectReceiveEvent, DirectReceiver, DirectReceiverConfig, NoInflater,
-};
+use od_proto::direct_receiver::{DirectReceiveEvent, DirectReceiver, DirectReceiverConfig};
 use od_proto::generated::wire_constants as wire;
+use od_proto::inflate::BoundedZlibInflater;
 use od_proto::pipe_receiver::{PipeReceiveEvent, PipeReceiver, PipeReceiverConfig};
 
 use crate::coordinator::types::{
@@ -40,6 +39,9 @@ pub enum BleFaultScript {
     NotifyBeforeWriteComplete,
     /// Drops the connection cleanly at the Nth image write.
     DisconnectOnWrite(usize),
+    /// Completes the local GATT write at/after the Nth image write while withholding
+    /// remote protocol ACKs/notifications (simulating a stalled tag mid-upload).
+    StallAfterImageWrites(usize),
     /// Rejects subscription on connect.
     FailSubscribe,
 }
@@ -84,6 +86,7 @@ struct ScriptedBleState {
     supports_ordered_drain: bool,
     fault: BleFaultScript,
     total_writes: usize,
+    image_writes: usize,
     max_observed_write_len: usize,
     sec2_cfg: Option<ScriptedBleSec2Config>,
     sec2_reasm: Sec2Reassembler,
@@ -97,9 +100,11 @@ struct ScriptedBleState {
         ConnectionGeneration,
         BleAdapterSession,
     )>,
+    inflater: Option<Box<BoundedZlibInflater>>,
     direct_rx: DirectReceiver,
     pipe_rx: PipeReceiver,
     pipe_reorder: Vec<u8>,
+    staging_bytes: Vec<u8>,
     delivered_bytes: Vec<u8>,
     events: VecDeque<CoordinatorEvent>,
     waker: Option<Waker>,
@@ -161,6 +166,7 @@ impl ScriptedBleTransport {
                 supports_ordered_drain: false,
                 fault,
                 total_writes: 0,
+                image_writes: 0,
                 max_observed_write_len: 0,
                 sec2_cfg: None,
                 sec2_reasm: Sec2Reassembler::new(),
@@ -168,9 +174,11 @@ impl ScriptedBleTransport {
                 sec2_live: None,
                 rng: ScriptedBleRng(0x9E37_79B9_7F4A_7C15),
                 session: None,
+                inflater: Some(Box::new(BoundedZlibInflater::new())),
                 direct_rx,
                 pipe_rx,
                 pipe_reorder: vec![0u8; 8 * 512],
+                staging_bytes: Vec::new(),
                 delivered_bytes: Vec::new(),
                 events: VecDeque::new(),
                 waker: None,
@@ -227,7 +235,23 @@ impl ScriptedBleTransport {
     pub fn reset_observed_writes(&self) {
         let mut st = self.state.lock().unwrap();
         st.max_observed_write_len = 0;
+        st.image_writes = 0;
+        st.staging_bytes.clear();
         st.delivered_bytes.clear();
+    }
+
+    pub fn observed_image_writes(&self) -> usize {
+        self.state.lock().unwrap().image_writes
+    }
+
+    /// Injects an unsolicited or delayed [`CoordinatorEvent`] (e.g. a stale reply
+    /// from a retired connection generation) to verify adapter/coordinator isolation.
+    pub fn inject_event(&self, event: CoordinatorEvent) {
+        let mut st = self.state.lock().unwrap();
+        st.events.push_back(event);
+        if let Some(w) = st.waker.take() {
+            w.wake();
+        }
     }
 
     pub fn delivered_bytes(&self) -> Vec<u8> {
@@ -315,6 +339,10 @@ impl AsyncTransport for ScriptedBleTransport {
                             let _ = sess.retire("disconnected");
                             st.direct_rx.reset();
                             st.pipe_rx.reset();
+                            if let Some(inf) = st.inflater.as_mut() {
+                                **inf = BoundedZlibInflater::new();
+                            }
+                            st.staging_bytes.clear();
                             st.sec2_reasm.reset();
                             st.sec2_auth_dev = None;
                             st.sec2_live = None;
@@ -351,6 +379,12 @@ impl AsyncTransport for ScriptedBleTransport {
                             if let Some((_, _, _, _, mut sess)) = st.session.take() {
                                 let _ = sess.retire("injected disconnect");
                             }
+                            st.direct_rx.reset();
+                            st.pipe_rx.reset();
+                            if let Some(inf) = st.inflater.as_mut() {
+                                **inf = BoundedZlibInflater::new();
+                            }
+                            st.staging_bytes.clear();
                             st.events.push_back(CoordinatorEvent::WriteFailed {
                                 device_id,
                                 handle,
@@ -515,10 +549,114 @@ impl AsyncTransport for ScriptedBleTransport {
                         };
 
                     let op = plain_frame.get(1).copied().map(u32::from).unwrap_or(0);
-                    let mut inf = NoInflater;
+                    let is_image_op = matches!(
+                        op,
+                        wire::CMD_DIRECT_WRITE_START
+                            | wire::CMD_DRIVE_WRITE_START
+                            | wire::CMD_PARTIAL_WRITE_START
+                            | wire::CMD_DIRECT_WRITE_DATA
+                            | wire::CMD_DIRECT_WRITE_END
+                            | wire::CMD_PIPE_WRITE_START
+                            | wire::CMD_PIPE_WRITE_DATA
+                            | wire::CMD_PIPE_WRITE_END
+                    );
+                    if is_image_op {
+                        st.image_writes += 1;
+                        if let BleFaultScript::StallAfterImageWrites(limit) = st.fault {
+                            if st.image_writes >= limit {
+                                if notify_first {
+                                    if let Some((_, _, _, _, sess)) = st.session.as_mut() {
+                                        let _ = sess.on_write_completed(cid, tok);
+                                    }
+                                    st.events.push_back(CoordinatorEvent::WriteCompleted {
+                                        device_id,
+                                        handle,
+                                        generation,
+                                        write_id,
+                                    });
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    if matches!(
+                        op,
+                        wire::CMD_DIRECT_WRITE_START
+                            | wire::CMD_DRIVE_WRITE_START
+                            | wire::CMD_PARTIAL_WRITE_START
+                            | wire::CMD_PIPE_WRITE_START
+                    ) {
+                        st.staging_bytes.clear();
+                    }
                     let mut reply = [0u8; 64];
                     let mut sink = Vec::new();
-                    if op == wire::CMD_SEC_STATUS {
+                    if op == wire::CMD_READ_IDENT {
+                        let displays = [od_proto::identity::DisplayIdentity {
+                            panel_ic_type: 0,
+                            pixel_width: st.panel_width,
+                            pixel_height: st.panel_height,
+                            color_scheme: if st.caps.is_1bpp {
+                                wire::OD_COLOR_SCHEME_MONO as u8
+                            } else {
+                                wire::OD_COLOR_SCHEME_BWR as u8
+                            },
+                        }];
+                        if let Ok(ident) = od_proto::identity::DeviceIdentity::new(
+                            1,
+                            od_proto::identity::FirmwareTarget::Nrf52840,
+                            &displays,
+                            None,
+                        ) {
+                            let mut id_buf = [0u8; 64];
+                            if let Ok(n) = od_proto::response::ResponseEncoder::encode_read_ident(
+                                &ident,
+                                &mut id_buf,
+                            ) {
+                                emit_ble_reply(&mut st, &id_buf[..n], true);
+                            }
+                        }
+                    } else if op == wire::CMD_CONFIG_READ {
+                        let mut flex_buf = [0u8; 128];
+                        let panel_width = st.panel_width;
+                        let panel_height = st.panel_height;
+                        let caps = st.caps;
+                        if let Ok(mut builder) = od_proto::config::FlexBuilder::new(&mut flex_buf) {
+                            let mut d = od_proto::generated::tlv_schema::DisplayConfig::zeroed();
+                            d.set_instance_number(0);
+                            d.set_pixel_width(panel_width);
+                            d.set_pixel_height(panel_height);
+                            d.set_color_scheme(if caps.is_1bpp {
+                                wire::OD_COLOR_SCHEME_MONO as u8
+                            } else {
+                                wire::OD_COLOR_SCHEME_BWR as u8
+                            });
+                            d.set_partial_update_support(u8::from(caps.supports_partial));
+                            let mut tx_modes = 0u8;
+                            if caps.supports_pipe {
+                                tx_modes |= wire::OD_TRANSMISSION_MODE_PIPE_WRITE as u8;
+                            }
+                            if caps.supports_compression {
+                                tx_modes |=
+                                    wire::OD_TRANSMISSION_MODE_STREAMING_DECOMPRESSION as u8;
+                            }
+                            d.set_transmission_modes(tx_modes);
+                            if builder.push(&d).is_ok() {
+                                if let Ok(flex_bytes) = builder.finish() {
+                                    let mut chunk0 = vec![
+                                        wire::RESP_ACK as u8,
+                                        wire::CMD_CONFIG_READ as u8,
+                                        0,
+                                        0,
+                                    ];
+                                    chunk0.extend_from_slice(
+                                        &(flex_bytes.len() as u16).to_le_bytes(),
+                                    );
+                                    chunk0.extend_from_slice(flex_bytes);
+                                    emit_ble_reply(&mut st, &chunk0, true);
+                                }
+                            }
+                        }
+                    } else if op == wire::CMD_SEC_STATUS {
                         if let Some(cfg) = st.sec2_cfg.as_ref() {
                             let mut status = [0u8; wire::OD_SEC2_STATUS_LEN as usize];
                             status[0] = wire::RESP_ACK as u8;
@@ -644,14 +782,19 @@ impl AsyncTransport for ScriptedBleTransport {
                         }) = CommandDecoder::decode_direct(&plain_frame)
                         {
                             let expected_bytes = st.expected_frame_bytes;
-                            if let Ok(res) = st.direct_rx.begin_drive_write(
+                            let mut inf = st
+                                .inflater
+                                .take()
+                                .unwrap_or_else(|| Box::new(BoundedZlibInflater::new()));
+                            let start_res = st.direct_rx.begin_drive_write(
                                 config,
                                 1,
                                 expected_bytes,
                                 22,
-                                &mut inf,
+                                &mut *inf,
                                 &mut reply,
-                            ) {
+                            );
+                            if let Ok(res) = start_res {
                                 if !initial_data.is_empty()
                                     && matches!(res.event, DirectReceiveEvent::Started { .. })
                                 {
@@ -659,7 +802,7 @@ impl AsyncTransport for ScriptedBleTransport {
                                     let mut cx = Context::from_waker(Waker::noop());
                                     let fut = st.direct_rx.feed_initial_drive_data_async(
                                         initial_data,
-                                        &mut inf,
+                                        &mut *inf,
                                         &mut chunk_buf,
                                         async |_, d| {
                                             sink.extend_from_slice(d);
@@ -671,12 +814,15 @@ impl AsyncTransport for ScriptedBleTransport {
                                         Poll::Ready(Ok(()))
                                     ) && !sink.is_empty()
                                     {
-                                        st.delivered_bytes.extend_from_slice(&sink);
+                                        st.staging_bytes.extend_from_slice(&sink);
                                     }
                                 }
+                                st.inflater = Some(inf);
                                 if res.reply_len > 0 {
                                     emit_ble_reply(&mut st, &reply[..res.reply_len], true);
                                 }
+                            } else {
+                                st.inflater = Some(inf);
                             }
                         }
                     } else if matches!(
@@ -686,20 +832,30 @@ impl AsyncTransport for ScriptedBleTransport {
                             | wire::CMD_DIRECT_WRITE_DATA
                             | wire::CMD_DIRECT_WRITE_END
                     ) {
-                        if let Ok(res) =
-                            st.direct_rx
-                                .handle_frame(&plain_frame, &mut inf, &mut reply, |_, d| {
-                                    sink.extend_from_slice(d);
-                                    Ok::<(), ()>(())
-                                })
-                        {
+                        let mut inf = st
+                            .inflater
+                            .take()
+                            .unwrap_or_else(|| Box::new(BoundedZlibInflater::new()));
+                        let handle_res = st.direct_rx.handle_frame(
+                            &plain_frame,
+                            &mut *inf,
+                            &mut reply,
+                            |_, d| {
+                                sink.extend_from_slice(d);
+                                Ok::<(), ()>(())
+                            },
+                        );
+                        st.inflater = Some(inf);
+                        if let Ok(res) = handle_res {
                             if !sink.is_empty() {
-                                st.delivered_bytes.extend_from_slice(&sink);
+                                st.staging_bytes.extend_from_slice(&sink);
                             }
                             if res.reply_len > 0 {
                                 emit_ble_reply(&mut st, &reply[..res.reply_len], true);
                             }
                             if matches!(res.event, DirectReceiveEvent::RefreshRequested { .. }) {
+                                let committed = core::mem::take(&mut st.staging_bytes);
+                                st.delivered_bytes.extend_from_slice(&committed);
                                 if let Ok(fin) = st.direct_rx.complete_refresh(true, &mut reply) {
                                     emit_ble_reply(&mut st, &reply[..fin.reply_len], true);
                                     st.direct_rx.reset();
@@ -713,9 +869,13 @@ impl AsyncTransport for ScriptedBleTransport {
                             | wire::CMD_PIPE_WRITE_END
                     ) {
                         let mut reorder = core::mem::take(&mut st.pipe_reorder);
+                        let mut inf = st
+                            .inflater
+                            .take()
+                            .unwrap_or_else(|| Box::new(BoundedZlibInflater::new()));
                         let pipe_res = st.pipe_rx.handle_frame(
                             &plain_frame,
-                            &mut inf,
+                            &mut *inf,
                             &mut reorder,
                             &mut reply,
                             |_, d| {
@@ -723,10 +883,11 @@ impl AsyncTransport for ScriptedBleTransport {
                                 Ok::<(), ()>(())
                             },
                         );
+                        st.inflater = Some(inf);
                         st.pipe_reorder = reorder;
                         if let Ok(res) = pipe_res {
                             if !sink.is_empty() {
-                                st.delivered_bytes.extend_from_slice(&sink);
+                                st.staging_bytes.extend_from_slice(&sink);
                             }
                             if res.reply_len > 0 {
                                 emit_ble_reply(&mut st, &reply[..res.reply_len], true);
@@ -736,6 +897,8 @@ impl AsyncTransport for ScriptedBleTransport {
                                 PipeReceiveEvent::AutoCommitRefreshRequested
                                     | PipeReceiveEvent::RefreshRequested { .. }
                             ) {
+                                let committed = core::mem::take(&mut st.staging_bytes);
+                                st.delivered_bytes.extend_from_slice(&committed);
                                 if let Ok(fin) = st.pipe_rx.complete_refresh(true, &mut reply) {
                                     emit_ble_reply(&mut st, &reply[..fin.reply_len], true);
                                     st.pipe_rx.reset();

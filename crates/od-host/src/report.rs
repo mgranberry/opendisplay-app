@@ -207,6 +207,34 @@ impl TransportMetrics {
     }
 }
 
+/// How a LAN/BLE target endpoint was resolved before connecting (`OD-32`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiscoveryMethod {
+    Explicit,
+    Mdns,
+}
+
+impl DiscoveryMethod {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Explicit => "explicit",
+            Self::Mdns => "mdns",
+        }
+    }
+}
+
+/// Separate discovery, service port, timing, and advertised identity metadata
+/// recorded for LAN / mDNS resolution (`OD-32`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiscoveryReportInfo {
+    pub method: DiscoveryMethod,
+    pub resolved_host: String,
+    pub service_port: u16,
+    pub discovery_us: u64,
+    pub advertised_mac: Option<String>,
+    pub instance_name: Option<String>,
+}
+
 /// Versioned JSONL attempt record shared across CLI and mobile/Flutter clients.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UploadAttemptReport {
@@ -217,6 +245,7 @@ pub struct UploadAttemptReport {
     pub transport: TransportBackend,
     pub clock_kind: ClockKind,
     pub device_id: String,
+    pub discovery: Option<DiscoveryReportInfo>,
     pub fixture_id: Option<String>,
     pub requested_kind: UpdateKind,
     pub confirmed_kind: Option<UpdateKind>,
@@ -340,6 +369,7 @@ impl UploadAttemptReport {
             transport,
             clock_kind,
             device_id: device_id.into(),
+            discovery: None,
             fixture_id,
             requested_kind,
             confirmed_kind,
@@ -385,6 +415,7 @@ impl UploadAttemptReport {
             transport,
             clock_kind,
             device_id: device_id.into(),
+            discovery: None,
             fixture_id,
             requested_kind,
             confirmed_kind: None,
@@ -405,6 +436,13 @@ impl UploadAttemptReport {
         }
     }
 
+    /// Attaches LAN/mDNS target discovery, service port, timing, and identity metadata (`OD-32`).
+    #[must_use]
+    pub fn with_discovery(mut self, discovery: DiscoveryReportInfo) -> Self {
+        self.discovery = Some(discovery);
+        self
+    }
+
     /// Serializes this report as one single-line JSON object (for JSONL output).
     pub fn to_json_line(&self) -> String {
         let mut out = String::with_capacity(512);
@@ -421,6 +459,19 @@ impl UploadAttemptReport {
         out.push(',');
         push_str(&mut out, "device_id", &self.device_id);
         out.push(',');
+        if let Some(disc) = &self.discovery {
+            out.push_str("\"discovery\":{");
+            push_str(&mut out, "method", disc.method.as_str());
+            out.push(',');
+            push_str(&mut out, "resolved_host", &disc.resolved_host);
+            out.push(',');
+            let _ = write!(out, "\"service_port\":{},", disc.service_port);
+            let _ = write!(out, "\"discovery_us\":{},", disc.discovery_us);
+            push_opt_str(&mut out, "advertised_mac", disc.advertised_mac.as_deref());
+            out.push(',');
+            push_opt_str(&mut out, "instance_name", disc.instance_name.as_deref());
+            out.push_str("},");
+        }
         push_opt_str(&mut out, "fixture_id", self.fixture_id.as_deref());
         out.push(',');
         push_str(&mut out, "requested_kind", kind_str(self.requested_kind));
@@ -520,6 +571,19 @@ impl UploadAttemptReport {
             self.raw_bytes,
             self.encoded_bytes,
         );
+        if let Some(disc) = &self.discovery {
+            let _ = write!(
+                s,
+                " discovery={} endpoint={}:{} discovery_us={}",
+                disc.method.as_str(),
+                disc.resolved_host,
+                disc.service_port,
+                disc.discovery_us
+            );
+            if let Some(mac) = &disc.advertised_mac {
+                let _ = write!(s, " mac={mac}");
+            }
+        }
         if let Some(transfer) = self.durations_us.transfer_us {
             let _ = write!(s, " transfer={}us", transfer);
         }
@@ -541,11 +605,93 @@ impl UploadAttemptReport {
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for b in digest {
+    hex_encode(&digest)
+}
+
+pub fn hex_encode(bytes: &[u8]) -> String {
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
         let _ = write!(hex, "{b:02x}");
     }
     hex
+}
+
+/// Hardware-free render-only preview and canonical hash report (`OD-119`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RenderOnlyReport {
+    pub schema_version: u32,
+    pub device_id: Option<String>,
+    pub source: String,
+    pub width: u16,
+    pub height: u16,
+    pub color_scheme: String,
+    pub palette_id: String,
+    pub palette_sha256: Option<String>,
+    pub canonical_pixels_len: usize,
+    pub canonical_sha256: String,
+    pub packed_bytes: usize,
+    pub output_sha256: String,
+    pub fingerprint: String,
+    pub preview_path: Option<String>,
+    pub preview_sha256: Option<String>,
+}
+
+impl RenderOnlyReport {
+    pub fn to_json_line(&self) -> String {
+        let mut out = String::with_capacity(512);
+        out.push('{');
+        let _ = write!(out, "\"schema_version\":{},", self.schema_version);
+        push_str(&mut out, "mode", "render_only");
+        out.push(',');
+        push_str(&mut out, "outcome", "rendered");
+        out.push(',');
+        push_opt_str(&mut out, "device_id", self.device_id.as_deref());
+        out.push(',');
+        push_str(&mut out, "source", &self.source);
+        out.push(',');
+        let _ = write!(out, "\"width\":{},\"height\":{},", self.width, self.height);
+        push_str(&mut out, "color_scheme", &self.color_scheme);
+        out.push(',');
+        push_str(&mut out, "palette_id", &self.palette_id);
+        out.push(',');
+        push_opt_str(&mut out, "palette_sha256", self.palette_sha256.as_deref());
+        out.push(',');
+        let _ = write!(
+            out,
+            "\"canonical_pixels_len\":{},",
+            self.canonical_pixels_len
+        );
+        push_str(&mut out, "canonical_sha256", &self.canonical_sha256);
+        out.push(',');
+        let _ = write!(out, "\"packed_bytes\":{},", self.packed_bytes);
+        push_str(&mut out, "output_sha256", &self.output_sha256);
+        out.push(',');
+        push_str(&mut out, "fingerprint", &self.fingerprint);
+        out.push(',');
+        push_opt_str(&mut out, "preview_path", self.preview_path.as_deref());
+        out.push(',');
+        push_opt_str(&mut out, "preview_sha256", self.preview_sha256.as_deref());
+        out.push('}');
+        out
+    }
+
+    pub fn format_human_summary(&self) -> String {
+        let mut s = format!(
+            "mode=render_only source={} panel={}x{} scheme={} palette={} packed={}B output_sha256={} fingerprint={}",
+            self.source,
+            self.width,
+            self.height,
+            self.color_scheme,
+            self.palette_id,
+            self.packed_bytes,
+            self.output_sha256,
+            self.fingerprint
+        );
+        if let Some(path) = &self.preview_path {
+            let _ = write!(s, " preview={path}");
+        }
+        s
+    }
 }
 
 pub fn json_escape(input: &str) -> String {

@@ -10,10 +10,9 @@ use std::task::{Context, Poll, Waker};
 
 use od_imaging::{ColorScheme, FrameLayout};
 use od_proto::direct::TransferCapabilities;
-use od_proto::direct_receiver::{
-    DirectReceiveEvent, DirectReceiver, DirectReceiverConfig, NoInflater as DirectNoInflater,
-};
+use od_proto::direct_receiver::{DirectReceiveEvent, DirectReceiver, DirectReceiverConfig};
 use od_proto::generated::wire_constants as wire;
+use od_proto::inflate::BoundedZlibInflater;
 use od_proto::pipe_receiver::{PipeReceiveEvent, PipeReceiver, PipeReceiverConfig};
 
 use crate::coordinator::identity::{DiscoveryObservation, DiscoveryPayload, HardwareKey};
@@ -309,6 +308,7 @@ impl AsyncClock for DeterministicClock {
 pub struct ScriptedTransportState {
     next_handle: u64,
     profile: ScriptedDeviceProfile,
+    inflater: Option<Box<BoundedZlibInflater>>,
     direct_rx: DirectReceiver,
     pipe_rx: PipeReceiver,
     pipe_reorder: Vec<u8>,
@@ -355,6 +355,7 @@ impl ScriptedTransport {
             state: Arc::new(Mutex::new(ScriptedTransportState {
                 next_handle: 100,
                 profile,
+                inflater: Some(Box::new(BoundedZlibInflater::new())),
                 direct_rx,
                 pipe_rx,
                 pipe_reorder: vec![0u8; 8 * profile.max_payload],
@@ -410,6 +411,9 @@ impl AsyncTransport for ScriptedTransport {
                 } => {
                     st.direct_rx.reset();
                     st.pipe_rx.reset();
+                    if let Some(inf) = st.inflater.as_mut() {
+                        **inf = BoundedZlibInflater::new();
+                    }
                     st.pending_events.push_back(CoordinatorEvent::Disconnected {
                         device_id,
                         handle,
@@ -460,16 +464,20 @@ impl AsyncTransport for ScriptedTransport {
                         });
 
                     if is_direct {
-                        let mut inf = DirectNoInflater;
+                        let mut inf = st
+                            .inflater
+                            .take()
+                            .unwrap_or_else(|| Box::new(BoundedZlibInflater::new()));
                         let mut reply = [0u8; 16];
                         let mut sink = Vec::new();
-                        if let Ok(res) =
+                        let handle_res =
                             st.direct_rx
-                                .handle_frame(&frame, &mut inf, &mut reply, |_, d| {
+                                .handle_frame(&frame, &mut *inf, &mut reply, |_, d| {
                                     sink.extend_from_slice(d);
                                     Ok::<(), ()>(())
-                                })
-                        {
+                                });
+                        st.inflater = Some(inf);
+                        if let Ok(res) = handle_res {
                             if !sink.is_empty() {
                                 st.metrics.delivered_bytes.extend_from_slice(&sink);
                             }
@@ -503,13 +511,16 @@ impl AsyncTransport for ScriptedTransport {
                             }
                         }
                     } else if is_pipe {
-                        let mut inf = DirectNoInflater;
+                        let mut inf = st
+                            .inflater
+                            .take()
+                            .unwrap_or_else(|| Box::new(BoundedZlibInflater::new()));
                         let mut reply = [0u8; 16];
                         let mut sink = Vec::new();
                         let mut reorder = core::mem::take(&mut st.pipe_reorder);
                         let pipe_res = st.pipe_rx.handle_frame(
                             &frame,
-                            &mut inf,
+                            &mut *inf,
                             &mut reorder,
                             &mut reply,
                             |_, d| {
@@ -517,6 +528,7 @@ impl AsyncTransport for ScriptedTransport {
                                 Ok::<(), ()>(())
                             },
                         );
+                        st.inflater = Some(inf);
                         st.pipe_reorder = reorder;
                         if let Ok(res) = pipe_res {
                             if !sink.is_empty() {

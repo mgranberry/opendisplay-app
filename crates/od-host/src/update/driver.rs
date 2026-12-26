@@ -1275,11 +1275,16 @@ where
             };
             self.request_to_job.retain(|_, &mut jid| jid != job_id);
             let res = self.resolve_lookup(now_ms, meta, lookup);
+            let mut delivered_live_waiter = false;
             if let Some(waiters) = self.waiters.remove(&job_id) {
                 for tx in waiters {
-                    tx.send(res.clone());
+                    if !tx.is_closed() {
+                        delivered_live_waiter = true;
+                        tx.send(res.clone());
+                    }
                 }
-            } else {
+            }
+            if !delivered_live_waiter {
                 self.record_completed(job_id, res);
             }
         }

@@ -7,6 +7,7 @@ pub mod coordinator;
 pub mod lan;
 pub mod mirror_core;
 pub mod mirror_kernel;
+pub mod png_preview;
 pub mod raw_deflate;
 pub mod report;
 pub mod route_policy;

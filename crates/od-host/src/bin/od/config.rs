@@ -16,7 +16,7 @@ use od_host::coordinator::types::{
     TerminalOutcome,
 };
 use od_host::coordinator::{Coordinator, CoordinatorEvent, WakePlan};
-use od_host::lan::{SystemAsyncClock, TcpTransport, LAN_MAX_PAYLOAD};
+use od_host::lan::{LanTargetResolveError, SystemAsyncClock, TcpTransport, LAN_MAX_PAYLOAD};
 use od_host::report::TransportBackend;
 use od_host::sec2_client::parse_encryption_key_hex;
 use od_host::update::{AsyncClock, AsyncTransport};
@@ -27,8 +27,8 @@ use od_proto::generated::tlv_schema::{ConfigField, CONFIG_FIELDS};
 mod config_json;
 
 use super::{
-    block_on_single, parse_tcp_endpoint, parse_transport, resolve_encryption_key, select2, Select2,
-    EXIT_OK, EXIT_RUNTIME, EXIT_USAGE,
+    block_on_single, interrupt, lan_target, parse_cli_transport, resolve_encryption_key, select2,
+    CliTransportChoice, Select2, EXIT_CANCELLED, EXIT_OK, EXIT_RUNTIME, EXIT_USAGE,
 };
 
 const DEFAULT_CONFIG_TIMEOUT_MS: u64 = 60_000;
@@ -41,12 +41,12 @@ pub(super) fn usage() -> &'static str {
     "  od config read  --device <ID> [--json] [--out <FILE>]\n  \
      od config set   --device <ID> [--yes] [--backup <FILE>] <packet[N].field=value>...\n  \
      od config write --device <ID> [--yes] [--backup <FILE>] <FILE.bin|FILE.json>\n  \
-     (config options: [--transport ble|tcp] [--timeout-ms <N>] [--adapter <ID>] [--mtu <N>] [--encryption-key <HEX32>])"
+     (config options: [--transport ble|tcp|auto] [--timeout-ms <N>] [--adapter <ID>] [--mtu <N>] [--encryption-key <HEX32>])"
 }
 
 struct ConfigArgs {
     device: String,
-    transport: TransportBackend,
+    transport: CliTransportChoice,
     timeout_ms: u64,
     adapter: Option<String>,
     mtu: Option<usize>,
@@ -61,7 +61,7 @@ struct ConfigArgs {
 fn parse_args(args: &[String]) -> Result<ConfigArgs, String> {
     let mut parsed = ConfigArgs {
         device: String::new(),
-        transport: TransportBackend::Ble,
+        transport: CliTransportChoice::Explicit(TransportBackend::Ble),
         timeout_ms: DEFAULT_CONFIG_TIMEOUT_MS,
         adapter: None,
         mtu: None,
@@ -83,7 +83,7 @@ fn parse_args(args: &[String]) -> Result<ConfigArgs, String> {
         };
         match flag {
             "--device" => parsed.device = value()?,
-            "--transport" => parsed.transport = parse_transport(&value()?)?,
+            "--transport" => parsed.transport = parse_cli_transport(&value()?)?,
             "--timeout-ms" => {
                 let v = value()?;
                 parsed.timeout_ms = v
@@ -505,32 +505,63 @@ fn print_diff(old: &[u8], new: &[u8]) -> Result<(), String> {
 
 fn run_job(args: &ConfigArgs, spec: JobSpec) -> Result<JobResult, (u8, String)> {
     match args.transport {
-        TransportBackend::Ble => run_job_ble(args, spec),
-        TransportBackend::Tcp => run_job_tcp(args, spec),
-        TransportBackend::Scripted => Err(usage_err("config needs --transport ble or tcp")),
+        CliTransportChoice::Explicit(TransportBackend::Ble) => run_job_ble(args, spec),
+        CliTransportChoice::Explicit(TransportBackend::Tcp) => run_job_tcp(args, None, spec),
+        CliTransportChoice::Explicit(TransportBackend::Scripted) => {
+            Err(usage_err("config needs --transport ble, tcp, or auto"))
+        }
+        CliTransportChoice::Auto => {
+            match lan_target::resolve_cli_lan_target(&args.device, Some(args.timeout_ms)) {
+                Ok(lan) => run_job_tcp(args, Some(lan), spec),
+                Err(err)
+                    if matches!(
+                        err.kind,
+                        LanTargetResolveError::Ambiguous(_)
+                            | LanTargetResolveError::UnsupportedTransport(_)
+                            | LanTargetResolveError::InvalidQuery(_)
+                    ) =>
+                {
+                    Err((err.exit_code, err.message))
+                }
+                Err(err) => {
+                    if cfg!(feature = "ble-btleplug") {
+                        run_job_ble(args, spec)
+                    } else {
+                        Err((err.exit_code, err.message))
+                    }
+                }
+            }
+        }
     }
 }
 
-fn run_job_tcp(args: &ConfigArgs, spec: JobSpec) -> Result<JobResult, (u8, String)> {
-    let (host, port) = parse_tcp_endpoint(&args.device).map_err(usage_err)?;
-    let ep = format!("{host}:{port}");
+fn run_job_tcp(
+    args: &ConfigArgs,
+    pre_resolved: Option<lan_target::CliResolvedLanTarget>,
+    spec: JobSpec,
+) -> Result<JobResult, (u8, String)> {
+    let lan = match pre_resolved {
+        Some(l) => l,
+        None => lan_target::resolve_cli_lan_target(&args.device, Some(args.timeout_ms))
+            .map_err(|e| (e.exit_code, e.message))?,
+    };
+    let lookup_keys = lan.vault_lookup_keys(&args.device);
     let max_payload = args.mtu.unwrap_or(LAN_MAX_PAYLOAD).min(LAN_MAX_PAYLOAD);
     let effective_payload = super::effective_cli_payload(
         max_payload,
-        super::configured_cli_protection_overhead(&ep, args.encryption_key.as_ref()),
+        super::configured_cli_protection_overhead_for_keys(
+            &lookup_keys,
+            args.encryption_key.as_ref(),
+        ),
     )
     .map_err(usage_err)?;
     let mut coord = new_coordinator(args.timeout_ms);
-    let dev = ingest(
-        &mut coord,
-        RouteKind::Lan { host, port },
-        effective_payload,
-        true,
-        &ep,
-    )?;
+    let dev = coord
+        .ingest_discovery_at(0, lan.to_discovery_observation(effective_payload, None))
+        .map_err(|e| runtime(format!("discovery: {e:?}")))?;
     let mut clock = SystemAsyncClock::new();
-    let mut auth = super::build_cli_authenticator(dev, &ep, args.encryption_key);
-    let raw_transport = TcpTransport::new(ep, clock.clone())
+    let mut auth = super::build_cli_authenticator_for_keys(dev, &lookup_keys, args.encryption_key);
+    let raw_transport = TcpTransport::new(lan.endpoint, clock.clone())
         .with_connect_timeout(std::time::Duration::from_millis(args.timeout_ms));
     let mut transport = VaultAuthTransport::new(raw_transport, auth.auth_handle(), max_payload);
     block_on_single(drive_job(
@@ -542,7 +573,6 @@ fn run_job_tcp(args: &ConfigArgs, spec: JobSpec) -> Result<JobResult, (u8, Strin
         max_payload,
         spec,
     ))
-    .map_err(runtime)
 }
 
 #[cfg(feature = "ble-btleplug")]
@@ -588,7 +618,7 @@ fn run_job_ble(args: &ConfigArgs, spec: JobSpec) -> Result<JobResult, (u8, Strin
         spec,
     ));
     raw_transport.disconnect_blocking();
-    out.map_err(runtime)
+    out
 }
 
 #[cfg(not(feature = "ble-btleplug"))]
@@ -608,6 +638,7 @@ fn new_coordinator(timeout_ms: u64) -> Coordinator<MemoryStorage> {
     Coordinator::new(cfg, MemoryStorage::default())
 }
 
+#[cfg_attr(not(feature = "ble-btleplug"), allow(dead_code))]
 fn ingest(
     coord: &mut Coordinator<MemoryStorage>,
     route_kind: RouteKind,
@@ -643,7 +674,10 @@ async fn drive_job<T: AsyncTransport, C: AsyncClock>(
     auth: &mut VaultAuthenticator,
     raw_max_payload: usize,
     spec: JobSpec,
-) -> Result<JobResult, String> {
+) -> Result<JobResult, (u8, String)> {
+    if interrupt::is_interrupted() {
+        return Err((EXIT_CANCELLED, "config job cancelled by SIGINT".into()));
+    }
     let caller = CallerId::new("od-cli-config");
     let permissions = CallerPermissions {
         require_auth: auth.device_requires_auth(dev),
@@ -658,9 +692,21 @@ async fn drive_job<T: AsyncTransport, C: AsyncClock>(
             RouteSelection::Automatic,
             spec,
         )
-        .map_err(|e| format!("submit job failed: {e:?}"))?;
+        .map_err(|e| runtime(format!("submit job failed: {e:?}")))?;
     let mut pending_event: Option<CoordinatorEvent> = None;
+    let mut cancelling = false;
+    let mut cancel_deadline: Option<std::time::Instant> = None;
     loop {
+        let now_ms = clock.now_ms();
+        if interrupt::is_interrupted() && !cancelling {
+            cancelling = true;
+            cancel_deadline = Some(std::time::Instant::now() + std::time::Duration::from_secs(3));
+            if let Ok(eff) = coord.cancel_job(now_ms, &caller, job) {
+                if !eff.is_empty() {
+                    transport.dispatch(eff, now_ms).await;
+                }
+            }
+        }
         if matches!(pending_event, Some(CoordinatorEvent::AuthCompleted { .. })) {
             if let Ok(negotiated_payload) = super::effective_cli_payload(
                 raw_max_payload,
@@ -669,7 +715,6 @@ async fn drive_job<T: AsyncTransport, C: AsyncClock>(
                 let _ = coord.update_device_max_payload(dev, negotiated_payload);
             }
         }
-        let now_ms = clock.now_ms();
         let turn = coord.step_turn(now_ms, pending_event.take(), auth);
         let effects: Vec<CoordinatorEffect> = turn.effects.into_vec();
         if !effects.is_empty() {
@@ -678,20 +723,38 @@ async fn drive_job<T: AsyncTransport, C: AsyncClock>(
         if let ResultLookup::Completed(outcome) = coord.lookup_result(now_ms, &caller, job) {
             return match outcome {
                 TerminalOutcome::Completed(result) => Ok(result),
-                other => Err(format!("job did not complete: {other:?}")),
+                TerminalOutcome::Cancelled { .. } | TerminalOutcome::CancelledBeforeSubmission => {
+                    Err((EXIT_CANCELLED, "config job cancelled by SIGINT".into()))
+                }
+                other => Err(runtime(format!("job did not complete: {other:?}"))),
             };
+        }
+        if cancelling && cancel_deadline.is_some_and(|dl| std::time::Instant::now() >= dl) {
+            return Err((EXIT_CANCELLED, "config job cancelled by SIGINT".into()));
         }
         let sleep_fut = match turn.next_wake {
             WakePlan::Ready => continue,
             WakePlan::WaitUntil(d) => Some(clock.sleep_until(d)),
             WakePlan::Parked => None,
         };
-        match select2(transport.next_event(), sleep_fut).await {
-            Select2::First(Some(ev)) => {
+        let wait_fut = async {
+            match select2(transport.next_event(), sleep_fut).await {
+                Select2::First(ev) => Some(ev),
+                Select2::Second(()) => None,
+            }
+        };
+        let intr_fut = (!cancelling).then(interrupt::wait_for_interrupt);
+        match select2(wait_fut, intr_fut).await {
+            Select2::First(Some(Some(ev))) => {
                 pending_event = Some(ev);
             }
-            Select2::First(None) => return Err("transport closed before job completed".into()),
-            Select2::Second(()) => {}
+            Select2::First(Some(None)) => {
+                if cancelling {
+                    return Err((EXIT_CANCELLED, "config job cancelled by SIGINT".into()));
+                }
+                return Err(runtime("transport closed before job completed"));
+            }
+            Select2::First(None) | Select2::Second(()) => {}
         }
     }
 }

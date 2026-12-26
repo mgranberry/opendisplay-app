@@ -5,8 +5,14 @@
 
 #[path = "od/config.rs"]
 mod config;
+#[path = "od/interrupt.rs"]
+mod interrupt;
+#[path = "od/lan_target.rs"]
+mod lan_target;
 #[path = "od/ota.rs"]
 mod ota;
+#[path = "od/render_only.rs"]
+mod render_only;
 
 use std::env;
 use std::future::Future;
@@ -17,18 +23,24 @@ use std::thread;
 use std::time::Duration;
 
 use od_host::auth::{VaultAuthTransport, VaultAuthenticator};
+#[cfg(feature = "ble-btleplug")]
 use od_host::coordinator::identity::{DiscoveryObservation, DiscoveryPayload, HardwareKey};
 use od_host::coordinator::ports::MemoryStorage;
 use od_host::coordinator::types::{
     CallerId, CallerPermissions, ConnectionStateSnapshot, CoordinatorConfig, CoordinatorEffect,
-    DeviceId, DeviceSnapshot, FailureReason, JobSpec, ResultLookup, RouteCapabilities, RouteKind,
-    RouteSelection, TerminalOutcome, TimeoutPhase,
+    DeviceId, DeviceSnapshot, FailureReason, JobSpec, ResultLookup, RouteSelection,
+    TerminalOutcome, TimeoutPhase,
 };
+#[cfg(feature = "ble-btleplug")]
+use od_host::coordinator::types::{RouteCapabilities, RouteKind};
 use od_host::coordinator::{Coordinator, CoordinatorEvent, WakePlan};
-use od_host::lan::{discover_mdns_once, SystemAsyncClock, TcpTransport, LAN_MAX_PAYLOAD};
+use od_host::lan::{
+    discover_mdns_once, format_mac_lower, LanTargetResolveError, SystemAsyncClock, TcpTransport,
+    LAN_MAX_PAYLOAD,
+};
 use od_host::report::{
-    json_escape, ClockKind, TransportBackend, TransportMetrics, UploadAttemptReport,
-    REPORT_SCHEMA_VERSION,
+    hex_encode, json_escape, ClockKind, DiscoveryReportInfo, ReportOutcome, TransportBackend,
+    TransportMetrics, UploadAttemptReport, REPORT_SCHEMA_VERSION,
 };
 use od_host::scripted::{
     build_scripted_display, drive_with_clock, find_scripted_device, load_named_fixture,
@@ -42,15 +54,22 @@ use od_host::update::{
 use od_host::vault::{AuthProtocol, KeyMaterial, SharedDeviceVault};
 use od_imaging::{ColorScheme, FrameLayout};
 
-const EXIT_OK: u8 = 0;
-const EXIT_RUNTIME: u8 = 1;
-const EXIT_USAGE: u8 = 2;
-const EXIT_UNSUPPORTED: u8 = 3;
-const EXIT_BASELINE: u8 = 4;
-const EXIT_TIMEOUT: u8 = 5;
-const EXIT_CANCELLED: u8 = 6;
+pub(crate) const EXIT_OK: u8 = 0;
+pub(crate) const EXIT_RUNTIME: u8 = 1;
+pub(crate) const EXIT_USAGE: u8 = 2;
+pub(crate) const EXIT_UNSUPPORTED: u8 = 3;
+pub(crate) const EXIT_BASELINE: u8 = 4;
+pub(crate) const EXIT_TIMEOUT: u8 = 5;
+pub(crate) const EXIT_CANCELLED: u8 = 6;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CliTransportChoice {
+    Auto,
+    Explicit(TransportBackend),
+}
 
 fn main() -> ExitCode {
+    interrupt::install_signal_handlers();
     let args: Vec<String> = env::args().skip(1).collect();
     let code = match args.first().map(String::as_str) {
         Some("scan") => run_scan(&args[1..]),
@@ -62,12 +81,13 @@ fn main() -> ExitCode {
             eprintln!(
                 "usage:\n  \
                  od scan [--transport scripted|ble|tcp] [--timeout-ms <N>] [--adapter <ID>] [--jsonl]\n  \
-                 od info --device <ID> [--transport scripted|ble|tcp] [--timeout-ms <N>] [--adapter <ID>] [--mtu <N>] [--encryption-key <HEX32>] [--jsonl]\n  \
-                 od upload --device <ID> <FIXTURE|IMAGE_PATH|pattern:checker|pattern:stripes|pattern:bars|pattern:solid|pattern:orientation> \
-                  [--transport scripted|ble|tcp] [--adapter <ID>] [--mtu <N>] [--encryption-key <HEX32>] \
+                 od info --device <ID> [--transport scripted|ble|tcp|auto] [--timeout-ms <N>] [--adapter <ID>] [--mtu <N>] [--encryption-key <HEX32>] [--jsonl]\n  \
+                 od upload [--device <ID>] <FIXTURE|IMAGE_PATH|pattern:checker|pattern:stripes|pattern:bars|pattern:solid|pattern:orientation> \
+                  [--transport scripted|ble|tcp|auto] [--adapter <ID>] [--mtu <N>] [--encryption-key <HEX32>] \
                   [--refresh-mode full|fast|partial] [--before <FIXTURE>] [--region x,y,w,h]... \
                   [--seed <FIXTURE>] [--establish-baseline] [--compression auto|prefer|none] \
-                  [--dither <MODE>] [--palette <PATH|NAME>] [--fit cover|contain|stretch] [--refine] \
+                  [--dither <MODE>] [--palette <PATH|NAME>] [--fit cover|contain|stretch] [--rotate 0|90|180|270] [--refine] \
+                  [--render-only] [--preview-out <PATH>] [--panel <WxH>] [--scheme <SCHEME>] \
                   [--pipe-ack-every <N>] [--timeout-ms <N>] [--jsonl]"
             );
             eprintln!("{}", config::usage());
@@ -99,6 +119,18 @@ fn parse_transport(val: &str) -> Result<TransportBackend, String> {
         "tcp" => Ok(TransportBackend::Tcp),
         other => Err(format!(
             "unknown transport '{other}' (expected scripted, ble, or tcp)"
+        )),
+    }
+}
+
+pub(crate) fn parse_cli_transport(val: &str) -> Result<CliTransportChoice, String> {
+    match val {
+        "auto" => Ok(CliTransportChoice::Auto),
+        "scripted" => Ok(CliTransportChoice::Explicit(TransportBackend::Scripted)),
+        "ble" => Ok(CliTransportChoice::Explicit(TransportBackend::Ble)),
+        "tcp" => Ok(CliTransportChoice::Explicit(TransportBackend::Tcp)),
+        other => Err(format!(
+            "unknown transport '{other}' (expected scripted, ble, tcp, or auto)"
         )),
     }
 }
@@ -234,36 +266,59 @@ fn run_scan(args: &[String]) -> u8 {
             }
             EXIT_OK
         }
-        TransportBackend::Tcp => match discover_mdns_once(timeout_ms.unwrap_or(2_000)) {
-            Ok(records) => {
-                for rec in records {
-                    if jsonl {
-                        println!(
-                            "{{\"schema_version\":{},\"transport\":{},\"device_id\":{},\"host\":{},\"port\":{},\"tls\":{}}}",
-                            REPORT_SCHEMA_VERSION,
-                            json_escape(transport.as_str()),
-                            json_escape(&format!("{}:{}", rec.host, rec.port)),
-                            json_escape(&rec.host),
-                            rec.port,
-                            rec.tls
-                        );
-                    } else {
-                        println!(
-                            "{}:{}\t{}\ttls={}",
-                            rec.host, rec.port, rec.instance_name, rec.tls
-                        );
+        TransportBackend::Tcp => {
+            let started = std::time::Instant::now();
+            match discover_mdns_once(timeout_ms.unwrap_or(2_000)) {
+                Ok(records) => {
+                    let discovery_us =
+                        u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                    for rec in records {
+                        let mac_str = format_mac_lower(rec.mac);
+                        let net_json = rec
+                            .link_class
+                            .map_or_else(|| "null".into(), |c| json_escape(c.as_str()));
+                        let msd_json = rec
+                            .msd_hex
+                            .as_deref()
+                            .map_or_else(|| "null".into(), json_escape);
+                        if jsonl {
+                            println!(
+                                "{{\"schema_version\":{},\"transport\":{},\"device_id\":{},\"instance_name\":{},\"host\":{},\"port\":{},\"service_port\":{},\"mac\":{},\"tls\":{},\"net\":{},\"msd_hex\":{},\"discovery_us\":{}}}",
+                                REPORT_SCHEMA_VERSION,
+                                json_escape(transport.as_str()),
+                                json_escape(&rec.socket_endpoint()),
+                                json_escape(&rec.instance_name),
+                                json_escape(&rec.host),
+                                rec.port,
+                                rec.port,
+                                json_escape(&mac_str),
+                                rec.tls,
+                                net_json,
+                                msd_json,
+                                discovery_us
+                            );
+                        } else {
+                            println!(
+                                "{}\t{}\tmac={}\ttls={}\tdiscovery_us={}",
+                                rec.socket_endpoint(),
+                                rec.instance_name,
+                                mac_str,
+                                rec.tls,
+                                discovery_us
+                            );
+                        }
                     }
+                    EXIT_OK
                 }
-                EXIT_OK
-            }
-            Err(e) => {
-                eprintln!("error: mdns scan failed: {e}");
-                if jsonl {
-                    emit_cli_json_error("mdns_scan_failed", &e);
+                Err(e) => {
+                    eprintln!("error: mdns scan failed: {e}");
+                    if jsonl {
+                        emit_cli_json_error("mdns_scan_failed", &e);
+                    }
+                    EXIT_RUNTIME
                 }
-                EXIT_RUNTIME
             }
-        },
+        }
         TransportBackend::Ble => {
             run_scan_ble(timeout_ms.unwrap_or(10_000), adapter.as_deref(), jsonl)
         }
@@ -271,7 +326,7 @@ fn run_scan(args: &[String]) -> u8 {
 }
 
 fn run_info(args: &[String]) -> u8 {
-    let mut transport = TransportBackend::Scripted;
+    let mut transport_choice = CliTransportChoice::Explicit(TransportBackend::Scripted);
     let mut device: Option<String> = None;
     let mut timeout_ms: Option<u64> = None;
     let mut adapter: Option<String> = None;
@@ -286,8 +341,8 @@ fn run_info(args: &[String]) -> u8 {
                     eprintln!("error: --transport requires a value");
                     return EXIT_USAGE;
                 };
-                match parse_transport(val) {
-                    Ok(t) => transport = t,
+                match parse_cli_transport(val) {
+                    Ok(t) => transport_choice = t,
                     Err(e) => {
                         eprintln!("error: {e}");
                         return EXIT_USAGE;
@@ -385,6 +440,44 @@ fn run_info(args: &[String]) -> u8 {
         }
     };
 
+    let (transport, pre_resolved_lan) = match transport_choice {
+        CliTransportChoice::Explicit(t) => (t, None),
+        CliTransportChoice::Auto => {
+            if find_scripted_device(&device_id).is_some() {
+                (TransportBackend::Scripted, None)
+            } else {
+                match lan_target::resolve_cli_lan_target(&device_id, timeout_ms) {
+                    Ok(lan) => (TransportBackend::Tcp, Some(lan)),
+                    Err(err)
+                        if matches!(
+                            err.kind,
+                            LanTargetResolveError::Ambiguous(_)
+                                | LanTargetResolveError::UnsupportedTransport(_)
+                                | LanTargetResolveError::InvalidQuery(_)
+                        ) =>
+                    {
+                        eprintln!("error: {}", err.message);
+                        if jsonl {
+                            emit_cli_json_error(err.error_code, &err.message);
+                        }
+                        return err.exit_code;
+                    }
+                    Err(err) => {
+                        if cfg!(feature = "ble-btleplug") {
+                            (TransportBackend::Ble, None)
+                        } else {
+                            eprintln!("error: {}", err.message);
+                            if jsonl {
+                                emit_cli_json_error(err.error_code, &err.message);
+                            }
+                            return err.exit_code;
+                        }
+                    }
+                }
+            }
+        }
+    };
+
     match transport {
         TransportBackend::Scripted => {
             let Some(dev) = find_scripted_device(&device_id) else {
@@ -415,89 +508,88 @@ fn run_info(args: &[String]) -> u8 {
             }
             EXIT_OK
         }
-        TransportBackend::Tcp => match parse_tcp_endpoint(&device_id) {
-            Ok((host, port)) => {
-                let ep = format!("{host}:{port}");
-                let max_payload = mtu.unwrap_or(LAN_MAX_PAYLOAD).min(LAN_MAX_PAYLOAD);
-                let configured_overhead =
-                    configured_cli_protection_overhead(&ep, encryption_key.as_ref());
-                let effective_payload =
-                    match effective_cli_payload(max_payload, configured_overhead) {
-                        Ok(p) => p,
-                        Err(msg) => {
-                            eprintln!("error: {msg}");
-                            return EXIT_USAGE;
-                        }
-                    };
-                let probe_ms = timeout_ms.unwrap_or(5_000);
-                let cfg = CoordinatorConfig {
-                    connect_timeout_ms: probe_ms,
-                    write_timeout_ms: probe_ms,
-                    ..CoordinatorConfig::default()
-                };
-                let mut coord = Coordinator::new(cfg, MemoryStorage::default());
-                let dev = coord
-                    .ingest_discovery_at(
-                        0,
-                        DiscoveryObservation {
-                            route_kind: RouteKind::Lan {
-                                host: host.clone(),
-                                port,
-                            },
-                            route_caps: RouteCapabilities {
-                                max_payload: effective_payload,
-                                supports_encryption: true,
-                                ..RouteCapabilities::default()
-                            },
-                            display_name: Some(ep.clone()),
-                            hardware_key: Some(HardwareKey::Serial(ep.clone())),
-                            target_hint: None,
-                            panel_hint: None,
-                            payload: DiscoveryPayload::None,
-                        },
-                    )
-                    .expect("lan discovery");
-                let mut clock = SystemAsyncClock::new();
-                let mut auth = build_cli_authenticator(dev, &ep, encryption_key);
-                let raw_transport = TcpTransport::new(ep.clone(), clock.clone())
-                    .with_connect_timeout(std::time::Duration::from_millis(probe_ms));
-                let mut sec_transport =
-                    VaultAuthTransport::new(raw_transport, auth.auth_handle(), max_payload);
-                let probe_res = block_on_single(probe_device(
-                    &mut coord,
-                    dev,
-                    &mut sec_transport,
-                    &mut clock,
-                    &mut auth,
-                    true,
-                ));
-                match probe_res {
-                    Ok(snap) => {
-                        let reported_payload = effective_cli_payload(
-                            max_payload,
-                            sec_transport.negotiated_protection_overhead(),
-                        )
-                        .unwrap_or(effective_payload);
-                        emit_snapshot_info(transport.as_str(), &ep, reported_payload, &snap, jsonl);
-                        EXIT_OK
-                    }
-                    Err(msg) => {
-                        eprintln!("error: {msg}");
+        TransportBackend::Tcp => {
+            let lan = match pre_resolved_lan {
+                Some(l) => l,
+                None => match lan_target::resolve_cli_lan_target(&device_id, timeout_ms) {
+                    Ok(l) => l,
+                    Err(err) => {
+                        eprintln!("error: {}", err.message);
                         if jsonl {
-                            emit_cli_json_error("probe_failed", &msg);
+                            emit_cli_json_error(err.error_code, &err.message);
                         }
-                        EXIT_RUNTIME
+                        return err.exit_code;
                     }
+                },
+            };
+            let lookup_keys = lan.vault_lookup_keys(&device_id);
+            let max_payload = mtu.unwrap_or(LAN_MAX_PAYLOAD).min(LAN_MAX_PAYLOAD);
+            let configured_overhead =
+                configured_cli_protection_overhead_for_keys(&lookup_keys, encryption_key.as_ref());
+            let effective_payload = match effective_cli_payload(max_payload, configured_overhead) {
+                Ok(p) => p,
+                Err(msg) => {
+                    eprintln!("error: {msg}");
+                    return EXIT_USAGE;
+                }
+            };
+            let probe_ms = timeout_ms.unwrap_or(5_000);
+            let cfg = CoordinatorConfig {
+                connect_timeout_ms: probe_ms,
+                write_timeout_ms: probe_ms,
+                ..CoordinatorConfig::default()
+            };
+            let mut coord = Coordinator::new(cfg, MemoryStorage::default());
+            let dev = coord
+                .ingest_discovery_at(0, lan.to_discovery_observation(effective_payload, None))
+                .expect("lan discovery");
+            let mut clock = SystemAsyncClock::new();
+            let mut auth = build_cli_authenticator_for_keys(dev, &lookup_keys, encryption_key);
+            let raw_transport = TcpTransport::new(lan.endpoint.clone(), clock.clone())
+                .with_connect_timeout(std::time::Duration::from_millis(probe_ms));
+            let mut sec_transport =
+                VaultAuthTransport::new(raw_transport, auth.auth_handle(), max_payload);
+            let probe_res = block_on_single(probe_device(
+                &mut coord,
+                dev,
+                &mut sec_transport,
+                &mut clock,
+                &mut auth,
+                true,
+            ));
+            match probe_res {
+                Ok(snap) => {
+                    let reported_payload = effective_cli_payload(
+                        max_payload,
+                        sec_transport.negotiated_protection_overhead(),
+                    )
+                    .unwrap_or(effective_payload);
+                    emit_snapshot_info(
+                        transport.as_str(),
+                        &device_id,
+                        reported_payload,
+                        &snap,
+                        Some(&lan.report_info),
+                        jsonl,
+                    );
+                    EXIT_OK
+                }
+                Err(ProbeError::Cancelled) => {
+                    eprintln!("error: device probe cancelled by SIGINT");
+                    if jsonl {
+                        emit_cli_json_error("cancelled", "device probe cancelled by SIGINT");
+                    }
+                    EXIT_CANCELLED
+                }
+                Err(ProbeError::Failed(msg)) => {
+                    eprintln!("error: {msg}");
+                    if jsonl {
+                        emit_cli_json_error("probe_failed", &msg);
+                    }
+                    EXIT_RUNTIME
                 }
             }
-            Err(msg) => {
-                eprintln!("error: {msg}");
-                if jsonl {
-                    emit_cli_json_error("invalid_device", &msg);
-                }
-                EXIT_USAGE
-            }
-        },
+        }
         TransportBackend::Ble => run_info_ble(
             &device_id,
             timeout_ms.unwrap_or(15_000),
@@ -527,38 +619,44 @@ fn format_device_json(dev: &ScriptedDeviceProfile) -> String {
     )
 }
 
-struct UploadArgs {
-    transport: TransportBackend,
-    device: Option<String>,
-    fixture: Option<String>,
-    adapter: Option<String>,
-    mtu: Option<usize>,
-    encryption_key: Option<[u8; 16]>,
-    refresh_mode: UpdateKind,
-    before: Option<String>,
-    regions: Vec<PartialRect>,
-    seed: Option<String>,
-    establish_baseline: bool,
-    compression: CompressionPolicy,
-    dither: String,
-    palette: Option<String>,
-    fit: String,
-    rotate: String,
-    contrast: Option<f64>,
-    exposure: Option<f64>,
-    saturation: Option<f64>,
-    tone: Option<f64>,
-    auto_contrast: bool,
-    refine: bool,
-    drive_mode: Option<String>,
-    pipe_ack_every: Option<u8>,
-    timeout_ms: Option<u64>,
-    jsonl: bool,
+pub(crate) struct UploadArgs {
+    pub transport: TransportBackend,
+    pub transport_auto: bool,
+    pub device: Option<String>,
+    pub fixture: Option<String>,
+    pub adapter: Option<String>,
+    pub mtu: Option<usize>,
+    pub encryption_key: Option<[u8; 16]>,
+    pub refresh_mode: UpdateKind,
+    pub before: Option<String>,
+    pub regions: Vec<PartialRect>,
+    pub seed: Option<String>,
+    pub establish_baseline: bool,
+    pub compression: CompressionPolicy,
+    pub dither: String,
+    pub palette: Option<String>,
+    pub fit: String,
+    pub rotate: String,
+    pub contrast: Option<f64>,
+    pub exposure: Option<f64>,
+    pub saturation: Option<f64>,
+    pub tone: Option<f64>,
+    pub auto_contrast: bool,
+    pub refine: bool,
+    pub drive_mode: Option<String>,
+    pub pipe_ack_every: Option<u8>,
+    pub timeout_ms: Option<u64>,
+    pub render_only: bool,
+    pub preview_out: Option<String>,
+    pub panel: Option<(u16, u16)>,
+    pub scheme: Option<ColorScheme>,
+    pub jsonl: bool,
 }
 
 fn parse_upload_args(args: &[String]) -> Result<UploadArgs, (u8, String)> {
     let mut parsed = UploadArgs {
         transport: TransportBackend::Scripted,
+        transport_auto: false,
         device: None,
         fixture: None,
         adapter: None,
@@ -583,6 +681,10 @@ fn parse_upload_args(args: &[String]) -> Result<UploadArgs, (u8, String)> {
         drive_mode: None,
         pipe_ack_every: None,
         timeout_ms: None,
+        render_only: false,
+        preview_out: None,
+        panel: None,
+        scheme: None,
         jsonl: false,
     };
 
@@ -593,7 +695,15 @@ fn parse_upload_args(args: &[String]) -> Result<UploadArgs, (u8, String)> {
                 let val = args
                     .get(i + 1)
                     .ok_or_else(|| (EXIT_USAGE, "--transport requires a value".into()))?;
-                parsed.transport = parse_transport(val).map_err(|e| (EXIT_USAGE, e))?;
+                match parse_cli_transport(val).map_err(|e| (EXIT_USAGE, e))? {
+                    CliTransportChoice::Auto => {
+                        parsed.transport_auto = true;
+                    }
+                    CliTransportChoice::Explicit(t) => {
+                        parsed.transport = t;
+                        parsed.transport_auto = false;
+                    }
+                }
                 i += 2;
             }
             "--device" => {
@@ -781,6 +891,33 @@ fn parse_upload_args(args: &[String]) -> Result<UploadArgs, (u8, String)> {
                 parsed.timeout_ms = Some(ms);
                 i += 2;
             }
+            "--render-only" => {
+                parsed.render_only = true;
+                i += 1;
+            }
+            "--preview-out" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| (EXIT_USAGE, "--preview-out requires a file path".into()))?;
+                parsed.preview_out = Some(val.clone());
+                i += 2;
+            }
+            "--panel" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| (EXIT_USAGE, "--panel requires <WIDTH>x<HEIGHT>".into()))?;
+                parsed.panel =
+                    Some(render_only::parse_panel_dimensions(val).map_err(|e| (EXIT_USAGE, e))?);
+                i += 2;
+            }
+            "--scheme" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| (EXIT_USAGE, "--scheme requires a scheme name".into()))?;
+                parsed.scheme =
+                    Some(render_only::parse_color_scheme_arg(val).map_err(|e| (EXIT_USAGE, e))?);
+                i += 2;
+            }
             "--jsonl" => {
                 parsed.jsonl = true;
                 i += 1;
@@ -813,7 +950,7 @@ fn parse_upload_args(args: &[String]) -> Result<UploadArgs, (u8, String)> {
     Ok(parsed)
 }
 
-fn emit_report(report: &UploadAttemptReport, jsonl: bool) {
+pub(crate) fn emit_report(report: &UploadAttemptReport, jsonl: bool) {
     if jsonl {
         println!("{}", report.to_json_line());
     } else {
@@ -834,7 +971,7 @@ fn exit_code_for_error(err: &UpdateError) -> u8 {
 
 fn run_upload(args: &[String]) -> u8 {
     let jsonl_hint = args.iter().any(|a| a == "--jsonl");
-    let opts = match parse_upload_args(args) {
+    let mut opts = match parse_upload_args(args) {
         Ok(o) => o,
         Err((code, msg)) => {
             eprintln!("error: {msg}");
@@ -855,29 +992,8 @@ fn run_upload(args: &[String]) -> u8 {
         }
     };
 
-    let device_id = match opts.device.as_deref() {
-        Some(id) => id.to_string(),
-        None => {
-            let msg = "--device <ID> is required";
-            eprintln!("error: {msg}");
-            if opts.jsonl {
-                let r = UploadAttemptReport::from_pre_error(
-                    "od-cli",
-                    opts.transport,
-                    ClockKind::Simulated,
-                    "",
-                    opts.fixture.clone(),
-                    opts.refresh_mode,
-                    "invalid_device",
-                    msg,
-                );
-                emit_report(&r, true);
-            }
-            return EXIT_USAGE;
-        }
-    };
-
-    let Some(fixture_name) = opts.fixture.as_deref() else {
+    let device_hint = opts.device.clone().unwrap_or_default();
+    let Some(fixture_owned) = opts.fixture.clone() else {
         let msg = "<FIXTURE> argument is required";
         eprintln!("error: {msg}");
         if opts.jsonl {
@@ -885,7 +1001,7 @@ fn run_upload(args: &[String]) -> u8 {
                 "od-cli",
                 opts.transport,
                 ClockKind::Simulated,
-                device_id,
+                &device_hint,
                 None,
                 opts.refresh_mode,
                 "missing_fixture",
@@ -895,6 +1011,26 @@ fn run_upload(args: &[String]) -> u8 {
         }
         return EXIT_USAGE;
     };
+    let fixture_name = fixture_owned.as_str();
+
+    if !opts.render_only && opts.device.is_none() {
+        let msg = "--device <ID> is required";
+        eprintln!("error: {msg}");
+        if opts.jsonl {
+            let r = UploadAttemptReport::from_pre_error(
+                "od-cli",
+                opts.transport,
+                ClockKind::Simulated,
+                "",
+                Some(fixture_owned),
+                opts.refresh_mode,
+                "invalid_device",
+                msg,
+            );
+            emit_report(&r, true);
+        }
+        return EXIT_USAGE;
+    }
 
     let is_pattern = is_pattern_spec(fixture_name);
     let is_image_file = !is_pattern && std::path::Path::new(fixture_name).is_file();
@@ -906,7 +1042,7 @@ fn run_upload(args: &[String]) -> u8 {
                     "od-cli",
                     opts.transport,
                     ClockKind::Simulated,
-                    &device_id,
+                    &device_hint,
                     Some(fixture_name.to_string()),
                     opts.refresh_mode,
                     "unknown_fixture",
@@ -929,7 +1065,7 @@ fn run_upload(args: &[String]) -> u8 {
                         "od-cli",
                         opts.transport,
                         ClockKind::Simulated,
-                        device_id,
+                        &device_hint,
                         Some(fixture_name.to_string()),
                         opts.refresh_mode,
                         "unknown_fixture",
@@ -952,7 +1088,7 @@ fn run_upload(args: &[String]) -> u8 {
                         "od-cli",
                         opts.transport,
                         ClockKind::Simulated,
-                        device_id,
+                        &device_hint,
                         Some(fixture_name.to_string()),
                         opts.refresh_mode,
                         "unknown_before_fixture",
@@ -976,7 +1112,7 @@ fn run_upload(args: &[String]) -> u8 {
                         "od-cli",
                         opts.transport,
                         ClockKind::Simulated,
-                        device_id,
+                        &device_hint,
                         Some(fixture_name.to_string()),
                         opts.refresh_mode,
                         "unknown_seed_fixture",
@@ -989,6 +1125,76 @@ fn run_upload(args: &[String]) -> u8 {
         },
         None => None,
     };
+
+    if opts.render_only {
+        return render_only::run_render_only(
+            &opts,
+            fixture_name,
+            named_frame,
+            is_image_file,
+            before_frame.as_ref(),
+        );
+    }
+
+    let device_id = device_hint;
+    let mut pre_resolved_lan = None;
+    if opts.transport_auto {
+        if find_scripted_device(&device_id).is_some() {
+            opts.transport = TransportBackend::Scripted;
+        } else {
+            match lan_target::resolve_cli_lan_target(&device_id, opts.timeout_ms) {
+                Ok(lan) => {
+                    opts.transport = TransportBackend::Tcp;
+                    pre_resolved_lan = Some(lan);
+                }
+                Err(err)
+                    if matches!(
+                        err.kind,
+                        LanTargetResolveError::Ambiguous(_)
+                            | LanTargetResolveError::UnsupportedTransport(_)
+                            | LanTargetResolveError::InvalidQuery(_)
+                    ) =>
+                {
+                    eprintln!("error: {}", err.message);
+                    if opts.jsonl {
+                        let r = UploadAttemptReport::from_pre_error(
+                            "od-cli",
+                            TransportBackend::Tcp,
+                            ClockKind::Hardware,
+                            &device_id,
+                            Some(fixture_name.to_string()),
+                            opts.refresh_mode,
+                            err.error_code,
+                            err.message,
+                        );
+                        emit_report(&r, true);
+                    }
+                    return err.exit_code;
+                }
+                Err(err) => {
+                    if cfg!(feature = "ble-btleplug") {
+                        opts.transport = TransportBackend::Ble;
+                    } else {
+                        eprintln!("error: {}", err.message);
+                        if opts.jsonl {
+                            let r = UploadAttemptReport::from_pre_error(
+                                "od-cli",
+                                TransportBackend::Tcp,
+                                ClockKind::Hardware,
+                                &device_id,
+                                Some(fixture_name.to_string()),
+                                opts.refresh_mode,
+                                err.error_code,
+                                err.message,
+                            );
+                            emit_report(&r, true);
+                        }
+                        return err.exit_code;
+                    }
+                }
+            }
+        }
+    }
 
     match opts.transport {
         TransportBackend::Scripted => {
@@ -1010,23 +1216,23 @@ fn run_upload(args: &[String]) -> u8 {
                 }
                 return EXIT_USAGE;
             };
-            let frame = match named_frame {
-                Some(f) => f,
+            let (frame, photo_preview) = match named_frame {
+                Some(f) => (f, None),
                 None if is_image_file => {
                     let scheme = if profile.caps.is_1bpp {
                         ColorScheme::Mono1Bpp
                     } else {
                         ColorScheme::BwrDualPlane
                     };
-                    match build_image_file_frame(
+                    match render_image_file(
                         fixture_name,
                         profile.width,
                         profile.height,
                         scheme,
                         &opts,
                     ) {
-                        Ok(f) => f,
-                        Err(msg) => {
+                        Ok(r) => (r.frame, r.preview_rgb),
+                        Err((code, err_code, msg)) => {
                             eprintln!("error: {msg}");
                             if opts.jsonl {
                                 let r = UploadAttemptReport::from_pre_error(
@@ -1036,27 +1242,51 @@ fn run_upload(args: &[String]) -> u8 {
                                     device_id,
                                     Some(fixture_name.to_string()),
                                     opts.refresh_mode,
-                                    "image_decode_failed",
+                                    err_code,
                                     msg,
                                 );
                                 emit_report(&r, true);
                             }
-                            return EXIT_USAGE;
+                            return code;
                         }
                     }
                 }
-                None => synthesize_pattern(
-                    fixture_name,
-                    profile.width,
-                    profile.height,
-                    if profile.caps.is_1bpp {
-                        ColorScheme::Mono1Bpp
-                    } else {
-                        ColorScheme::BwrDualPlane
-                    },
-                )
-                .expect("validated pattern"),
+                None => (
+                    synthesize_pattern(
+                        fixture_name,
+                        profile.width,
+                        profile.height,
+                        if profile.caps.is_1bpp {
+                            ColorScheme::Mono1Bpp
+                        } else {
+                            ColorScheme::BwrDualPlane
+                        },
+                    )
+                    .expect("validated pattern"),
+                    None,
+                ),
             };
+            if let Some(preview_path) = opts.preview_out.as_deref() {
+                if let Err(msg) =
+                    render_only::write_preview_png(preview_path, &frame, photo_preview.as_deref())
+                {
+                    eprintln!("error: {msg}");
+                    if opts.jsonl {
+                        let r = UploadAttemptReport::from_pre_error(
+                            "od-cli",
+                            opts.transport,
+                            ClockKind::Simulated,
+                            device_id,
+                            Some(fixture_name.to_string()),
+                            opts.refresh_mode,
+                            "preview_write_failed",
+                            msg,
+                        );
+                        emit_report(&r, true);
+                    }
+                    return EXIT_RUNTIME;
+                }
+            }
             let (display, driver, transport, clock) =
                 build_scripted_display(profile, opts.timeout_ms);
             drive_with_clock(driver, &clock, async {
@@ -1067,6 +1297,7 @@ fn run_upload(args: &[String]) -> u8 {
                     ClockKind::Simulated,
                     &opts,
                     &device_id,
+                    None,
                     fixture_name,
                     &frame,
                     before_frame.as_ref(),
@@ -1078,36 +1309,36 @@ fn run_upload(args: &[String]) -> u8 {
             })
         }
         TransportBackend::Tcp => {
-            let (host, port) = match parse_tcp_endpoint(&device_id) {
-                Ok(hp) => hp,
-                Err(msg) => {
-                    eprintln!("error: {msg}");
-                    if opts.jsonl {
-                        let r = UploadAttemptReport::from_pre_error(
-                            "od-cli",
-                            opts.transport,
-                            ClockKind::Hardware,
-                            device_id,
-                            Some(fixture_name.to_string()),
-                            opts.refresh_mode,
-                            "invalid_device",
-                            msg,
-                        );
-                        emit_report(&r, true);
+            let lan = match pre_resolved_lan {
+                Some(l) => l,
+                None => match lan_target::resolve_cli_lan_target(&device_id, opts.timeout_ms) {
+                    Ok(l) => l,
+                    Err(err) => {
+                        eprintln!("error: {}", err.message);
+                        if opts.jsonl {
+                            let r = UploadAttemptReport::from_pre_error(
+                                "od-cli",
+                                opts.transport,
+                                ClockKind::Hardware,
+                                device_id,
+                                Some(fixture_name.to_string()),
+                                opts.refresh_mode,
+                                err.error_code,
+                                err.message,
+                            );
+                            emit_report(&r, true);
+                        }
+                        return err.exit_code;
                     }
-                    return EXIT_USAGE;
-                }
+                },
             };
-            let clock_kind =
-                if host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]" {
-                    ClockKind::Loopback
-                } else {
-                    ClockKind::Hardware
-                };
-            let ep = format!("{host}:{port}");
+            let clock_kind = lan.clock_kind;
+            let lookup_keys = lan.vault_lookup_keys(&device_id);
             let max_payload = opts.mtu.unwrap_or(LAN_MAX_PAYLOAD).min(LAN_MAX_PAYLOAD);
-            let configured_overhead =
-                configured_cli_protection_overhead(&ep, opts.encryption_key.as_ref());
+            let configured_overhead = configured_cli_protection_overhead_for_keys(
+                &lookup_keys,
+                opts.encryption_key.as_ref(),
+            );
             let effective_payload = match effective_cli_payload(max_payload, configured_overhead) {
                 Ok(p) => p,
                 Err(msg) => {
@@ -1129,27 +1360,15 @@ fn run_upload(args: &[String]) -> u8 {
             let dev = coord
                 .ingest_discovery_at(
                     0,
-                    DiscoveryObservation {
-                        route_kind: RouteKind::Lan {
-                            host: host.clone(),
-                            port,
-                        },
-                        route_caps: RouteCapabilities {
-                            max_payload: effective_payload,
-                            supports_encryption: true,
-                            ..RouteCapabilities::default()
-                        },
-                        display_name: Some(ep.clone()),
-                        hardware_key: Some(HardwareKey::Serial(ep.clone())),
-                        target_hint: None,
-                        panel_hint: named_frame.as_ref().map(|f| (f.width, f.height)),
-                        payload: DiscoveryPayload::None,
-                    },
+                    lan.to_discovery_observation(
+                        effective_payload,
+                        named_frame.as_ref().map(|f| (f.width, f.height)),
+                    ),
                 )
                 .expect("lan discovery");
             let mut clock = SystemAsyncClock::new();
-            let mut auth = build_cli_authenticator(dev, &ep, opts.encryption_key);
-            let raw_transport = TcpTransport::new(ep, clock.clone())
+            let mut auth = build_cli_authenticator_for_keys(dev, &lookup_keys, opts.encryption_key);
+            let raw_transport = TcpTransport::new(lan.endpoint.clone(), clock.clone())
                 .with_connect_timeout(std::time::Duration::from_millis(upload_timeout_ms));
             let mut transport =
                 VaultAuthTransport::new(raw_transport.clone(), auth.auth_handle(), max_payload);
@@ -1162,7 +1381,27 @@ fn run_upload(args: &[String]) -> u8 {
                 false,
             )) {
                 Ok(s) => s,
-                Err(msg) => {
+                Err(ProbeError::Cancelled) => {
+                    let msg = "upload cancelled during device probe";
+                    eprintln!("error: {msg}");
+                    if opts.jsonl {
+                        let mut r = UploadAttemptReport::from_pre_error(
+                            "od-cli",
+                            TransportBackend::Tcp,
+                            clock_kind,
+                            device_id,
+                            Some(fixture_name.to_string()),
+                            opts.refresh_mode,
+                            "cancelled",
+                            msg,
+                        )
+                        .with_discovery(lan.report_info);
+                        r.outcome = ReportOutcome::Cancelled;
+                        emit_report(&r, true);
+                    }
+                    return EXIT_CANCELLED;
+                }
+                Err(ProbeError::Failed(msg)) => {
                     eprintln!("error: {msg}");
                     if opts.jsonl {
                         let r = UploadAttemptReport::from_pre_error(
@@ -1174,7 +1413,8 @@ fn run_upload(args: &[String]) -> u8 {
                             opts.refresh_mode,
                             "probe_failed",
                             msg,
-                        );
+                        )
+                        .with_discovery(lan.report_info);
                         emit_report(&r, true);
                     }
                     return EXIT_RUNTIME;
@@ -1185,27 +1425,54 @@ fn run_upload(args: &[String]) -> u8 {
             {
                 let _ = coord.update_device_max_payload(dev, negotiated_payload);
             }
-            let (frame, resolved_drive_mode, multipass) =
-                match resolve_upload_frame(fixture_name, named_frame, &snap, &opts) {
-                    Ok(f) => f,
-                    Err(msg) => {
-                        eprintln!("error: {msg}");
-                        if opts.jsonl {
-                            let r = UploadAttemptReport::from_pre_error(
-                                "od-cli",
-                                TransportBackend::Tcp,
-                                clock_kind,
-                                device_id,
-                                Some(fixture_name.to_string()),
-                                opts.refresh_mode,
-                                "panel_unknown",
-                                msg,
-                            );
-                            emit_report(&r, true);
-                        }
-                        return EXIT_RUNTIME;
+            let ResolvedUploadFrame {
+                frame,
+                drive_mode: resolved_drive_mode,
+                multipass,
+                preview_rgb: photo_preview,
+            } = match resolve_upload_frame(fixture_name, named_frame, &snap, &opts) {
+                Ok(f) => f,
+                Err((code, err_code, msg)) => {
+                    eprintln!("error: {msg}");
+                    if opts.jsonl {
+                        let r = UploadAttemptReport::from_pre_error(
+                            "od-cli",
+                            TransportBackend::Tcp,
+                            clock_kind,
+                            device_id,
+                            Some(fixture_name.to_string()),
+                            opts.refresh_mode,
+                            err_code,
+                            msg,
+                        )
+                        .with_discovery(lan.report_info);
+                        emit_report(&r, true);
                     }
-                };
+                    return code;
+                }
+            };
+            if let Some(preview_path) = opts.preview_out.as_deref() {
+                if let Err(msg) =
+                    render_only::write_preview_png(preview_path, &frame, photo_preview.as_deref())
+                {
+                    eprintln!("error: {msg}");
+                    if opts.jsonl {
+                        let r = UploadAttemptReport::from_pre_error(
+                            "od-cli",
+                            TransportBackend::Tcp,
+                            clock_kind,
+                            device_id,
+                            Some(fixture_name.to_string()),
+                            opts.refresh_mode,
+                            "preview_write_failed",
+                            msg,
+                        )
+                        .with_discovery(lan.report_info);
+                        emit_report(&r, true);
+                    }
+                    return EXIT_RUNTIME;
+                }
+            }
             let require_auth = auth.device_requires_auth(dev);
             let (display, mut driver) =
                 Display::new(dev, CallerId::new("od-cli"), coord, auth, transport, clock);
@@ -1218,6 +1485,7 @@ fn run_upload(args: &[String]) -> u8 {
                     clock_kind,
                     &opts,
                     &device_id,
+                    Some(&lan.report_info),
                     fixture_name,
                     &frame,
                     before_frame.as_ref(),
@@ -1247,6 +1515,7 @@ async fn run_upload_session(
     clock_kind: ClockKind,
     opts: &UploadArgs,
     device_id: &str,
+    discovery_info: Option<&DiscoveryReportInfo>,
     fixture_name: &str,
     frame: &IndexedFrame,
     before_frame: Option<&IndexedFrame>,
@@ -1257,21 +1526,21 @@ async fn run_upload_session(
     let mut seed_run_id = None;
     if let (Some(seed_name), Some(sf)) = (opts.seed.as_deref(), seed_frame) {
         let raw_bytes = sf.pack_full().unwrap_or_default().len();
-        let seed_res = display
-            .update_with_options(
-                UpdateKind::Full,
-                sf,
-                UpdateOptions {
-                    fixture_id: Some(seed_name.to_string()),
-                    compression: opts.compression,
-                    establish_baseline: true,
-                    ..UpdateOptions::default()
-                },
-            )
-            .await;
+        let seed_res = execute_interruptible_update(
+            display,
+            UpdateKind::Full,
+            sf,
+            UpdateOptions {
+                fixture_id: Some(seed_name.to_string()),
+                compression: opts.compression,
+                establish_baseline: true,
+                ..UpdateOptions::default()
+            },
+        )
+        .await;
         let metrics = get_metrics();
         let events = display.events();
-        let report = UploadAttemptReport::from_update_result(
+        let mut report = UploadAttemptReport::from_update_result(
             "od-cli",
             opts.transport,
             clock_kind,
@@ -1284,6 +1553,9 @@ async fn run_upload_session(
             &events,
             &metrics,
         );
+        if let Some(disc) = discovery_info {
+            report = report.with_discovery(disc.clone());
+        }
         emit_report(&report, opts.jsonl);
         match seed_res {
             Ok(out) => {
@@ -1318,7 +1590,7 @@ async fn run_upload_session(
 
     let metrics = get_metrics();
     let events = display.events();
-    let report = UploadAttemptReport::from_update_result(
+    let mut report = UploadAttemptReport::from_update_result(
         "od-cli",
         opts.transport,
         clock_kind,
@@ -1331,6 +1603,9 @@ async fn run_upload_session(
         &events,
         &metrics,
     );
+    if let Some(disc) = discovery_info {
+        report = report.with_discovery(disc.clone());
+    }
     emit_report(&report, opts.jsonl);
 
     match res {
@@ -1338,6 +1613,37 @@ async fn run_upload_session(
         Err(err) => {
             eprintln!("error: {err}");
             exit_code_for_error(&err)
+        }
+    }
+}
+
+async fn execute_interruptible_update<Src: od_host::update::UpdateSource>(
+    display: &Display,
+    kind: UpdateKind,
+    source: Src,
+    update_opts: UpdateOptions,
+) -> Result<UpdateOutcome, UpdateError> {
+    if interrupt::is_interrupted() {
+        return Err(UpdateError::Cancelled);
+    }
+    let job = display.submit(kind, source, update_opts).await?;
+    let mut wait_fut = pin!(display.wait_outcome(job));
+    match select2(wait_fut.as_mut(), Some(interrupt::wait_for_interrupt())).await {
+        Select2::First(res) => res,
+        Select2::Second(()) => {
+            let _ = display.cancel(job).await;
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            let timeout_fut = std::future::poll_fn(|_cx| {
+                if std::time::Instant::now() >= deadline {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            });
+            match select2(wait_fut.as_mut(), Some(timeout_fut)).await {
+                Select2::First(res) => res,
+                Select2::Second(()) => Err(UpdateError::Cancelled),
+            }
         }
     }
 }
@@ -1357,7 +1663,7 @@ async fn execute_single_update(
                 let raw = frame.pack_full().unwrap_or_default().len();
                 (
                     raw,
-                    display.update_with_options(kind, diff, update_opts).await,
+                    execute_interruptible_update(display, kind, diff, update_opts).await,
                 )
             }
             Err(err) => (0, Err(err)),
@@ -1371,7 +1677,7 @@ async fn execute_single_update(
                     .len();
                 (
                     raw,
-                    display.update_with_options(kind, reg, update_opts).await,
+                    execute_interruptible_update(display, kind, reg, update_opts).await,
                 )
             }
             Err(err) => (0, Err(err)),
@@ -1382,7 +1688,7 @@ async fn execute_single_update(
                 let raw = frame.pack_full().unwrap_or_default().len();
                 (
                     raw,
-                    display.update_with_options(kind, regs, update_opts).await,
+                    execute_interruptible_update(display, kind, regs, update_opts).await,
                 )
             }
             Err(err) => (0, Err(err)),
@@ -1395,13 +1701,13 @@ async fn execute_single_update(
         let raw = mp.pack_full().unwrap_or_default().len();
         (
             raw,
-            display.update_with_options(kind, mp, update_opts).await,
+            execute_interruptible_update(display, kind, mp, update_opts).await,
         )
     } else {
         let raw = frame.pack_full().unwrap_or_default().len();
         (
             raw,
-            display.update_with_options(kind, frame, update_opts).await,
+            execute_interruptible_update(display, kind, frame, update_opts).await,
         )
     }
 }
@@ -1409,15 +1715,23 @@ async fn execute_single_update(
 /// Selects the initial [`od_proto::budget::ProtectionOverhead`] for a CLI
 /// transport session from an explicit `--encryption-key` / `OD_ENCRYPTION_KEY`
 /// or a claimed SEC2 record in [`open_cli_vault`] (`OD-165` / `OD-33`).
+#[cfg_attr(not(feature = "ble-btleplug"), allow(dead_code))]
 pub(crate) fn configured_cli_protection_overhead(
     device_key: &str,
+    encryption_key: Option<&[u8; 16]>,
+) -> od_proto::budget::ProtectionOverhead {
+    configured_cli_protection_overhead_for_keys(&[device_key.to_string()], encryption_key)
+}
+
+pub(crate) fn configured_cli_protection_overhead_for_keys(
+    device_keys: &[String],
     encryption_key: Option<&[u8; 16]>,
 ) -> od_proto::budget::ProtectionOverhead {
     if encryption_key.is_some() {
         return od_proto::budget::ProtectionOverhead::Sec2H2d;
     }
     let probe_id = DeviceId(1);
-    let auth = build_cli_authenticator(probe_id, device_key, None);
+    let auth = build_cli_authenticator_for_keys(probe_id, device_keys, None);
     auth.configured_protection_overhead(probe_id)
 }
 
@@ -1456,6 +1770,7 @@ pub(crate) fn effective_cli_payload(
     })
 }
 
+#[allow(dead_code)]
 fn parse_tcp_endpoint(spec: &str) -> Result<(String, u16), String> {
     if spec.is_empty() {
         return Err("empty endpoint".into());
@@ -1575,20 +1890,51 @@ pub(crate) fn open_cli_vault() -> Option<SharedDeviceVault> {
     SharedDeviceVault::open_protected(path).ok()
 }
 
+#[cfg_attr(not(feature = "ble-btleplug"), allow(dead_code))]
 pub(crate) fn build_cli_authenticator(
     dev: DeviceId,
     device_key: &str,
     encryption_key: Option<[u8; 16]>,
 ) -> VaultAuthenticator {
-    let mut auth = match open_cli_vault() {
-        Some(vault) => VaultAuthenticator::with_vault(vault),
+    build_cli_authenticator_for_keys(dev, &[device_key.to_string()], encryption_key)
+}
+
+pub(crate) fn build_cli_authenticator_for_keys(
+    dev: DeviceId,
+    device_keys: &[String],
+    encryption_key: Option<[u8; 16]>,
+) -> VaultAuthenticator {
+    let vault = open_cli_vault();
+    let mut auth = match vault.clone() {
+        Some(v) => VaultAuthenticator::with_vault(v),
         None => VaultAuthenticator::unclaimed_only(),
     };
-    auth.bind_device(dev, device_key);
+    let selected_key = device_keys
+        .iter()
+        .find(|candidate| {
+            let Some(v) = vault.as_ref() else {
+                return false;
+            };
+            let mut probe = VaultAuthenticator::with_vault(v.clone());
+            probe.bind_device(dev, candidate.as_str());
+            probe.device_requires_auth(dev)
+                || probe.configured_protection_overhead(dev)
+                    != od_proto::budget::ProtectionOverhead::Plain
+        })
+        .or_else(|| device_keys.first());
+    if let Some(k) = selected_key {
+        auth.bind_device(dev, k.as_str());
+    }
     if let Some(key) = encryption_key {
         auth = auth.with_override_key(AuthProtocol::Sec2Ecdh, KeyMaterial::from_bytes(key), None);
     }
     auth
+}
+
+#[derive(Debug)]
+enum ProbeError {
+    Cancelled,
+    Failed(String),
 }
 
 async fn probe_device<T: AsyncTransport, C: AsyncClock>(
@@ -1598,7 +1944,10 @@ async fn probe_device<T: AsyncTransport, C: AsyncClock>(
     clock: &mut C,
     auth: &mut VaultAuthenticator,
     disconnect_after: bool,
-) -> Result<DeviceSnapshot, String> {
+) -> Result<DeviceSnapshot, ProbeError> {
+    if interrupt::is_interrupted() {
+        return Err(ProbeError::Cancelled);
+    }
     let caller = CallerId::new("od-cli-probe");
     let now = clock.now_ms();
     let permissions = CallerPermissions {
@@ -1614,7 +1963,7 @@ async fn probe_device<T: AsyncTransport, C: AsyncClock>(
             RouteSelection::Automatic,
             JobSpec::ReadIdent,
         )
-        .map_err(|e| format!("submit ReadIdent failed: {e:?}"))?;
+        .map_err(|e| ProbeError::Failed(format!("submit ReadIdent failed: {e:?}")))?;
     let cfg_job = coord
         .submit_job(
             now,
@@ -1624,14 +1973,34 @@ async fn probe_device<T: AsyncTransport, C: AsyncClock>(
             RouteSelection::Automatic,
             JobSpec::ReadConfig,
         )
-        .map_err(|e| format!("submit ReadConfig failed: {e:?}"))?;
+        .map_err(|e| ProbeError::Failed(format!("submit ReadConfig failed: {e:?}")))?;
 
     let mut ident_done: Option<TerminalOutcome> = None;
     let mut cfg_done: Option<TerminalOutcome> = None;
+    let mut cancelling = false;
+    let mut cancel_deadline: Option<std::time::Instant> = None;
 
     let mut pending_event: Option<CoordinatorEvent> = None;
     loop {
         let now_ms = clock.now_ms();
+        if interrupt::is_interrupted() && !cancelling {
+            cancelling = true;
+            cancel_deadline = Some(std::time::Instant::now() + Duration::from_secs(3));
+            if ident_done.is_none() {
+                if let Ok(eff) = coord.cancel_job(now_ms, &caller, ident_job) {
+                    if !eff.is_empty() {
+                        transport.dispatch(eff, now_ms).await;
+                    }
+                }
+            }
+            if cfg_done.is_none() {
+                if let Ok(eff) = coord.cancel_job(now_ms, &caller, cfg_job) {
+                    if !eff.is_empty() {
+                        transport.dispatch(eff, now_ms).await;
+                    }
+                }
+            }
+        }
         let turn = coord.step_turn(now_ms, pending_event.take(), auth);
         let eff = turn.effects.into_vec();
         if !eff.is_empty() {
@@ -1639,19 +2008,22 @@ async fn probe_device<T: AsyncTransport, C: AsyncClock>(
         }
         if ident_done.is_none() {
             if let ResultLookup::Completed(out) = coord.lookup_result(now_ms, &caller, ident_job) {
-                let connect_failed = matches!(
-                    out,
-                    TerminalOutcome::TimedOut {
-                        phase: TimeoutPhase::Connect,
-                        ..
-                    } | TerminalOutcome::Failed {
-                        reason: FailureReason::Transport(_),
-                        ..
-                    }
-                );
+                let connect_failed = !cancelling
+                    && matches!(
+                        out,
+                        TerminalOutcome::TimedOut {
+                            phase: TimeoutPhase::Connect,
+                            ..
+                        } | TerminalOutcome::Failed {
+                            reason: FailureReason::Transport(_),
+                            ..
+                        }
+                    );
                 if connect_failed {
                     let _ = coord.cancel_job(now_ms, &caller, cfg_job);
-                    return Err(format!("device probe failed: ident={out:?}"));
+                    return Err(ProbeError::Failed(format!(
+                        "device probe failed: ident={out:?}"
+                    )));
                 }
                 ident_done = Some(out);
             }
@@ -1661,13 +2033,22 @@ async fn probe_device<T: AsyncTransport, C: AsyncClock>(
                 cfg_done = Some(out);
             }
         }
-        if let (Some(id_out), Some(cfg_out)) = (&ident_done, &cfg_done) {
+        if cancelling {
+            if ident_done.is_some() && cfg_done.is_some() {
+                return Err(ProbeError::Cancelled);
+            }
+            if cancel_deadline.is_some_and(|dl| std::time::Instant::now() >= dl) {
+                return Err(ProbeError::Cancelled);
+            }
+        } else if let (Some(id_out), Some(cfg_out)) = (&ident_done, &cfg_done) {
             let snap = coord
                 .snapshot()
                 .devices
                 .into_iter()
                 .find(|d| d.device_id == dev)
-                .ok_or_else(|| "probed device missing from snapshot".to_string())?;
+                .ok_or_else(|| {
+                    ProbeError::Failed("probed device missing from snapshot".to_string())
+                })?;
             if disconnect_after {
                 if let ConnectionStateSnapshot::Connected {
                     handle, generation, ..
@@ -1688,9 +2069,9 @@ async fn probe_device<T: AsyncTransport, C: AsyncClock>(
             let cfg_ok = matches!(cfg_out, TerminalOutcome::Completed(_));
             let id_ok = matches!(id_out, TerminalOutcome::Completed(_));
             if !cfg_ok && !id_ok {
-                return Err(format!(
+                return Err(ProbeError::Failed(format!(
                     "device probe failed: ident={id_out:?}, config={cfg_out:?}"
-                ));
+                )));
             }
             return Ok(snap);
         }
@@ -1700,12 +2081,26 @@ async fn probe_device<T: AsyncTransport, C: AsyncClock>(
             WakePlan::WaitUntil(d) => Some(clock.sleep_until(d)),
             WakePlan::Parked => None,
         };
-        match select2(transport.next_event(), sleep_fut).await {
-            Select2::First(Some(ev)) => {
+        let wait_fut = async {
+            match select2(transport.next_event(), sleep_fut).await {
+                Select2::First(ev) => Some(ev),
+                Select2::Second(()) => None,
+            }
+        };
+        let intr_fut = (!cancelling).then(interrupt::wait_for_interrupt);
+        match select2(wait_fut, intr_fut).await {
+            Select2::First(Some(Some(ev))) => {
                 pending_event = Some(ev);
             }
-            Select2::First(None) => return Err("transport closed before probe completed".into()),
-            Select2::Second(()) => {}
+            Select2::First(Some(None)) => {
+                if cancelling {
+                    return Err(ProbeError::Cancelled);
+                }
+                return Err(ProbeError::Failed(
+                    "transport closed before probe completed".into(),
+                ));
+            }
+            Select2::First(None) | Select2::Second(()) => {}
         }
     }
 }
@@ -1715,6 +2110,7 @@ fn emit_snapshot_info(
     device_id: &str,
     max_payload: usize,
     snap: &DeviceSnapshot,
+    discovery: Option<&DiscoveryReportInfo>,
     jsonl: bool,
 ) {
     let (w, h) = snap.panel.unwrap_or((0, 0));
@@ -1729,8 +2125,20 @@ fn emit_snapshot_info(
     let tc = snap.transfer_capabilities;
     if jsonl {
         let cs_json = color_scheme.map_or_else(|| "null".into(), |c| c.to_string());
+        let disc_suffix = match discovery {
+            Some(d) => format!(
+                ",\"discovery\":{},\"resolved_host\":{},\"service_port\":{},\"discovery_us\":{},\"advertised_mac\":{},\"instance_name\":{}",
+                json_escape(d.method.as_str()),
+                json_escape(&d.resolved_host),
+                d.service_port,
+                d.discovery_us,
+                d.advertised_mac.as_deref().map_or_else(|| "null".into(), json_escape),
+                d.instance_name.as_deref().map_or_else(|| "null".into(), json_escape),
+            ),
+            None => String::new(),
+        };
         println!(
-            "{{\"schema_version\":{},\"transport\":{},\"device_id\":{},\"target\":{},\"width\":{},\"height\":{},\"is_1bpp\":{},\"color_scheme\":{},\"supports_pipe\":{},\"supports_partial\":{},\"supports_fast_refresh\":{},\"supports_compression\":{},\"max_payload\":{}}}",
+            "{{\"schema_version\":{},\"transport\":{},\"device_id\":{},\"target\":{},\"width\":{},\"height\":{},\"is_1bpp\":{},\"color_scheme\":{},\"supports_pipe\":{},\"supports_partial\":{},\"supports_fast_refresh\":{},\"supports_compression\":{},\"max_payload\":{}{}}}",
             REPORT_SCHEMA_VERSION,
             json_escape(transport_name),
             json_escape(device_id),
@@ -1743,9 +2151,28 @@ fn emit_snapshot_info(
             tc.supports_partial,
             supports_fast,
             tc.supports_compression,
-            max_payload
+            max_payload,
+            disc_suffix
         );
     } else {
+        let disc_txt = match discovery {
+            Some(d) => {
+                let mac_part = d
+                    .advertised_mac
+                    .as_deref()
+                    .map(|m| format!(" mac={m}"))
+                    .unwrap_or_default();
+                format!(
+                    " discovery={} endpoint={}:{} discovery_us={}{}",
+                    d.method.as_str(),
+                    d.resolved_host,
+                    d.service_port,
+                    d.discovery_us,
+                    mac_part
+                )
+            }
+            None => String::new(),
+        };
         let modes_suffix = if snap.drive_modes.is_empty() {
             String::new()
         } else {
@@ -1758,7 +2185,7 @@ fn emit_snapshot_info(
             format!(" modes=[{list}]")
         };
         println!(
-            "device={} transport={} target={} panel={}x{} 1bpp={} color_scheme={:?} pipe={} partial={} fast={} compression={} max_payload={}{}",
+            "device={} transport={} target={} panel={}x{} 1bpp={} color_scheme={:?} pipe={} partial={} fast={} compression={} max_payload={}{}{}",
             device_id,
             transport_name,
             target,
@@ -1771,12 +2198,13 @@ fn emit_snapshot_info(
             supports_fast,
             tc.supports_compression,
             max_payload,
+            disc_txt,
             modes_suffix
         );
     }
 }
 
-fn is_pattern_spec(spec: &str) -> bool {
+pub(crate) fn is_pattern_spec(spec: &str) -> bool {
     spec.starts_with("pattern:")
 }
 
@@ -1885,7 +2313,7 @@ fn draw_orientation_pattern(pixels: &mut [u8], w: usize, h: usize, fg: u8, bg: u
     );
 }
 
-fn synthesize_pattern(
+pub(crate) fn synthesize_pattern(
     spec: &str,
     width: u16,
     height: u16,
@@ -1959,31 +2387,43 @@ fn resolve_drive_mode(
     ))
 }
 
+struct ResolvedUploadFrame {
+    frame: IndexedFrame,
+    drive_mode: Option<u8>,
+    multipass: Option<od_host::update::MultipassEncoding>,
+    preview_rgb: Option<Vec<u8>>,
+}
+
 fn resolve_upload_frame(
     fixture_name: &str,
     named_frame: Option<IndexedFrame>,
     snap: &DeviceSnapshot,
     opts: &UploadArgs,
-) -> Result<
-    (
-        IndexedFrame,
-        Option<u8>,
-        Option<od_host::update::MultipassEncoding>,
-    ),
-    String,
-> {
+) -> Result<ResolvedUploadFrame, (u8, &'static str, String)> {
     let resolved_drive = match opts.drive_mode.as_deref() {
-        Some(spec) => Some(resolve_drive_mode(spec, &snap.drive_modes)?),
+        Some(spec) => Some(
+            resolve_drive_mode(spec, &snap.drive_modes)
+                .map_err(|e| (EXIT_USAGE, "invalid_drive_mode", e))?,
+        ),
         None => None,
     };
     let multipass = resolved_drive
         .and_then(|(idx, _)| od_host::update::MultipassEncoding::from_snapshot(snap, idx))
         .map(|(_, enc)| enc);
     if let Some(f) = named_frame {
-        return Ok((f, resolved_drive.map(|(idx, _)| idx), multipass));
+        return Ok(ResolvedUploadFrame {
+            frame: f,
+            drive_mode: resolved_drive.map(|(idx, _)| idx),
+            multipass,
+            preview_rgb: None,
+        });
     }
     let (w, h) = snap.panel.ok_or_else(|| {
-        "device did not report panel dimensions in ReadIdent/ReadConfig".to_string()
+        (
+            EXIT_RUNTIME,
+            "panel_unknown",
+            "device did not report panel dimensions in ReadIdent/ReadConfig".to_string(),
+        )
     })?;
     let scheme = resolved_drive
         .and_then(|(idx, _)| {
@@ -1999,12 +2439,24 @@ fn resolve_upload_frame(
         } else {
             ColorScheme::BwrDualPlane
         });
-    let frame = if is_pattern_spec(fixture_name) {
-        synthesize_pattern(fixture_name, w, h, scheme)?
+    if is_pattern_spec(fixture_name) {
+        let frame = synthesize_pattern(fixture_name, w, h, scheme)
+            .map_err(|e| (EXIT_USAGE, "invalid_pattern", e))?;
+        Ok(ResolvedUploadFrame {
+            frame,
+            drive_mode: resolved_drive.map(|(idx, _)| idx),
+            multipass,
+            preview_rgb: None,
+        })
     } else {
-        build_image_file_frame(fixture_name, w, h, scheme, opts)?
-    };
-    Ok((frame, resolved_drive.map(|(idx, _)| idx), multipass))
+        let rendered = render_image_file(fixture_name, w, h, scheme, opts)?;
+        Ok(ResolvedUploadFrame {
+            frame: rendered.frame,
+            drive_mode: resolved_drive.map(|(idx, _)| idx),
+            multipass,
+            preview_rgb: rendered.preview_rgb,
+        })
+    }
 }
 
 #[cfg(feature = "photo-decode")]
@@ -2054,13 +2506,13 @@ fn parse_non_negative_f64(flag: &str, val: &str) -> Result<f64, (u8, String)> {
 }
 
 #[cfg(feature = "photo-decode")]
-fn build_image_file_frame(
+pub(crate) fn render_image_file(
     path_str: &str,
     width: u16,
     height: u16,
     scheme: ColorScheme,
     opts: &UploadArgs,
-) -> Result<IndexedFrame, String> {
+) -> Result<render_only::PreparedPhotoRender, (u8, &'static str, String)> {
     use od_photo::{
         dither_image_file_with, DecodeLimits, DisplayPalette, DitherAlgorithm, FitMode,
         RenderSettings, Rotation, SourceTransform,
@@ -2069,17 +2521,48 @@ fn build_image_file_frame(
     let algorithm = opts
         .dither
         .parse::<DitherAlgorithm>()
-        .map_err(|e| e.to_string())?;
-    let fit = opts.fit.parse::<FitMode>().map_err(|e| e.to_string())?;
-    let user_rotation = opts.rotate.parse::<Rotation>().map_err(|e| e.to_string())?;
+        .map_err(|e| (EXIT_USAGE, "invalid_dither", e.to_string()))?;
+    let fit = opts
+        .fit
+        .parse::<FitMode>()
+        .map_err(|e| (EXIT_USAGE, "invalid_fit", e.to_string()))?;
+    let user_rotation = opts
+        .rotate
+        .parse::<Rotation>()
+        .map_err(|e| (EXIT_USAGE, "invalid_rotate", e.to_string()))?;
     let palette = match opts.palette.as_deref() {
         Some(spec) if std::path::Path::new(spec).is_file() => {
-            let json = std::fs::read_to_string(spec)
-                .map_err(|e| format!("failed to read palette '{spec}': {e}"))?;
-            DisplayPalette::from_json(spec, scheme, &json).map_err(|e| e.to_string())?
+            let json = std::fs::read_to_string(spec).map_err(|e| {
+                (
+                    EXIT_USAGE,
+                    "invalid_palette",
+                    format!("failed to read palette '{spec}': {e}"),
+                )
+            })?;
+            DisplayPalette::from_json(spec, scheme, &json).map_err(|e| match e {
+                od_photo::PhotoError::IncompatiblePalette { .. } => {
+                    (EXIT_UNSUPPORTED, "incompatible_palette", e.to_string())
+                }
+                other => (EXIT_USAGE, "invalid_palette", other.to_string()),
+            })?
         }
-        Some(name) => DisplayPalette::builtin_by_name(name).map_err(|e| e.to_string())?,
-        None => DisplayPalette::builtin(scheme).map_err(|e| e.to_string())?,
+        Some(name) => {
+            let pal = DisplayPalette::builtin_by_name(name)
+                .map_err(|e| (EXIT_USAGE, "invalid_palette", e.to_string()))?;
+            if pal.provenance().scheme != scheme {
+                return Err((
+                    EXIT_UNSUPPORTED,
+                    "incompatible_palette",
+                    format!(
+                        "builtin palette '{name}' targets {:?}, which is incompatible with target panel scheme {scheme:?}",
+                        pal.provenance().scheme
+                    ),
+                ));
+            }
+            pal
+        }
+        None => DisplayPalette::builtin(scheme)
+            .map_err(|e| (EXIT_USAGE, "invalid_palette", e.to_string()))?,
     };
     let mut settings = RenderSettings {
         algorithm,
@@ -2113,26 +2596,38 @@ fn build_image_file_frame(
         &palette,
         &settings,
     )
-    .map_err(|e| e.to_string())?;
-    Ok(IndexedFrame {
-        width,
-        height,
-        scheme,
-        layout: FrameLayout::default(),
-        pixels: result.canonical_pixels,
+    .map_err(|e| (EXIT_USAGE, "image_decode_failed", e.to_string()))?;
+    let _ = hex_encode;
+    Ok(render_only::PreparedPhotoRender {
+        frame: IndexedFrame {
+            width,
+            height,
+            scheme,
+            layout: FrameLayout::default(),
+            pixels: result.canonical_pixels,
+        },
+        palette_id: result.palette_id,
+        palette_sha256: Some(hex_encode(&result.palette_sha256)),
+        preview_rgb: Some(result.preview_rgb),
+        fingerprint_hex: Some(hex_encode(&result.fingerprint)),
     })
 }
 
 #[cfg(not(feature = "photo-decode"))]
-fn build_image_file_frame(
+pub(crate) fn render_image_file(
     path_str: &str,
     _width: u16,
     _height: u16,
     _scheme: ColorScheme,
     _opts: &UploadArgs,
-) -> Result<IndexedFrame, String> {
-    Err(format!(
-        "cannot decode image file '{path_str}': od-host built without 'photo-decode' feature"
+) -> Result<render_only::PreparedPhotoRender, (u8, &'static str, String)> {
+    let _ = hex_encode;
+    Err((
+        EXIT_UNSUPPORTED,
+        "unsupported_feature",
+        format!(
+            "cannot decode image file '{path_str}': od-host built without 'photo-decode' feature"
+        ),
     ))
 }
 
@@ -2304,10 +2799,18 @@ fn run_info_ble(
             let reported_payload =
                 effective_cli_payload(raw_payload, transport.negotiated_protection_overhead())
                     .unwrap_or(effective_payload);
-            emit_snapshot_info("ble", device_id, reported_payload, &snap, jsonl);
+            emit_snapshot_info("ble", device_id, reported_payload, &snap, None, jsonl);
             EXIT_OK
         }
-        Err(msg) => {
+        Err(ProbeError::Cancelled) => {
+            raw_transport.disconnect_blocking();
+            eprintln!("error: device probe cancelled by SIGINT");
+            if jsonl {
+                emit_cli_json_error("cancelled", "device probe cancelled by SIGINT");
+            }
+            EXIT_CANCELLED
+        }
+        Err(ProbeError::Failed(msg)) => {
             raw_transport.disconnect_blocking();
             eprintln!("error: {msg}");
             if jsonl {
@@ -2429,7 +2932,27 @@ fn run_upload_ble(
         false,
     )) {
         Ok(s) => s,
-        Err(msg) => {
+        Err(ProbeError::Cancelled) => {
+            raw_transport.disconnect_blocking();
+            let msg = "upload cancelled during device probe";
+            eprintln!("error: {msg}");
+            if opts.jsonl {
+                let mut r = UploadAttemptReport::from_pre_error(
+                    "od-cli",
+                    TransportBackend::Ble,
+                    ClockKind::Hardware,
+                    device_id,
+                    Some(fixture_name.to_string()),
+                    opts.refresh_mode,
+                    "cancelled",
+                    msg,
+                );
+                r.outcome = ReportOutcome::Cancelled;
+                emit_report(&r, true);
+            }
+            return EXIT_CANCELLED;
+        }
+        Err(ProbeError::Failed(msg)) => {
             raw_transport.disconnect_blocking();
             eprintln!("error: {msg}");
             if opts.jsonl {
@@ -2453,28 +2976,54 @@ fn run_upload_ble(
     {
         let _ = coord.update_device_max_payload(dev, negotiated_payload);
     }
-    let (frame, resolved_drive_mode, multipass) =
-        match resolve_upload_frame(fixture_name, named_frame, &snap, opts) {
-            Ok(f) => f,
-            Err(msg) => {
-                raw_transport.disconnect_blocking();
-                eprintln!("error: {msg}");
-                if opts.jsonl {
-                    let r = UploadAttemptReport::from_pre_error(
-                        "od-cli",
-                        TransportBackend::Ble,
-                        ClockKind::Hardware,
-                        device_id,
-                        Some(fixture_name.to_string()),
-                        opts.refresh_mode,
-                        "panel_unknown",
-                        msg,
-                    );
-                    emit_report(&r, true);
-                }
-                return EXIT_RUNTIME;
+    let ResolvedUploadFrame {
+        frame,
+        drive_mode: resolved_drive_mode,
+        multipass,
+        preview_rgb: photo_preview,
+    } = match resolve_upload_frame(fixture_name, named_frame, &snap, opts) {
+        Ok(f) => f,
+        Err((code, err_code, msg)) => {
+            raw_transport.disconnect_blocking();
+            eprintln!("error: {msg}");
+            if opts.jsonl {
+                let r = UploadAttemptReport::from_pre_error(
+                    "od-cli",
+                    TransportBackend::Ble,
+                    ClockKind::Hardware,
+                    device_id,
+                    Some(fixture_name.to_string()),
+                    opts.refresh_mode,
+                    err_code,
+                    msg,
+                );
+                emit_report(&r, true);
             }
-        };
+            return code;
+        }
+    };
+    if let Some(preview_path) = opts.preview_out.as_deref() {
+        if let Err(msg) =
+            render_only::write_preview_png(preview_path, &frame, photo_preview.as_deref())
+        {
+            raw_transport.disconnect_blocking();
+            eprintln!("error: {msg}");
+            if opts.jsonl {
+                let r = UploadAttemptReport::from_pre_error(
+                    "od-cli",
+                    TransportBackend::Ble,
+                    ClockKind::Hardware,
+                    device_id,
+                    Some(fixture_name.to_string()),
+                    opts.refresh_mode,
+                    "preview_write_failed",
+                    msg,
+                );
+                emit_report(&r, true);
+            }
+            return EXIT_RUNTIME;
+        }
+    }
 
     raw_transport.reset_attempt_metrics();
     let require_auth = auth.device_requires_auth(dev);
@@ -2489,6 +3038,7 @@ fn run_upload_ble(
             ClockKind::Hardware,
             opts,
             device_id,
+            None,
             fixture_name,
             &frame,
             before_frame,

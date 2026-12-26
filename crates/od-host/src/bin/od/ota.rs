@@ -2,11 +2,11 @@
 //! (`0x2446`) or framed LAN/Thread/Wi-Fi TCP (`u16` LE length-prefixed).
 
 use std::io::Write;
-use std::net::{IpAddr, Shutdown, TcpStream, ToSocketAddrs};
+use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
 use od_crypto_rust::sha256::Sha256;
-use od_host::lan::{encode_lan_frame, LAN_HEADER_LEN, LAN_MAX_PAYLOAD};
+use od_host::lan::{encode_lan_frame, LanTargetResolveError, LAN_HEADER_LEN, LAN_MAX_PAYLOAD};
 use od_host::sec2_client::{
     parse_encryption_key_hex, sec2_authenticate_async, Sec2ClientSession, Sec2FrameLink,
     SEC2_H2D_OVERHEAD,
@@ -18,7 +18,12 @@ use od_ota::wire::{
 };
 use od_proto::compress::{EncodeStatus, ZlibEncoder};
 
-use super::{resolve_encryption_key, EXIT_OK, EXIT_RUNTIME, EXIT_USAGE};
+#[cfg(not(feature = "ble-btleplug"))]
+use super::EXIT_UNSUPPORTED;
+use super::{
+    interrupt, lan_target, resolve_encryption_key, EXIT_CANCELLED, EXIT_OK, EXIT_RUNTIME,
+    EXIT_USAGE,
+};
 
 #[cfg(feature = "ble-btleplug")]
 const DEFAULT_OTA_TIMEOUT_MS: u64 = 60_000;
@@ -28,13 +33,14 @@ const TCP_ACK_TIMEOUT_MS: u64 = 10_000;
 const OTA_MAX_RETRIES: u32 = 8;
 
 pub(super) fn usage() -> &'static str {
-    "  od ota --device <MAC|HOST[:PORT]> --target nrf52840|esp32c3 <IMAGE.bin> [--transport ble|tcp] [--no-compress] [--adapter <ID>] [--timeout-ms <N>] [--encryption-key <HEX32>]"
+    "  od ota --device <MAC|INSTANCE|HOST[:PORT]> --target nrf52840|esp32c3 <IMAGE.bin> [--transport ble|tcp|auto] [--no-compress] [--adapter <ID>] [--timeout-ms <N>] [--encryption-key <HEX32>]"
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OtaTransportKind {
     Ble,
     Tcp,
+    Auto,
 }
 
 struct OtaArgs {
@@ -66,7 +72,10 @@ fn parse_transport(val: &str) -> Result<OtaTransportKind, String> {
     match val {
         "ble" => Ok(OtaTransportKind::Ble),
         "tcp" => Ok(OtaTransportKind::Tcp),
-        other => Err(format!("unknown --transport '{other}' (expected ble, tcp)")),
+        "auto" => Ok(OtaTransportKind::Auto),
+        other => Err(format!(
+            "unknown --transport '{other}' (expected ble, tcp, or auto)"
+        )),
     }
 }
 
@@ -167,14 +176,16 @@ fn compress_512b_zlib(raw: &[u8]) -> Result<Vec<u8>, String> {
 #[derive(Debug)]
 enum OtaReadError {
     Timeout,
+    Interrupted,
     Terminal(String),
 }
 
-impl From<OtaReadError> for String {
+impl From<OtaReadError> for (u8, String) {
     fn from(e: OtaReadError) -> Self {
         match e {
-            OtaReadError::Timeout => "OTA reply timed out".into(),
-            OtaReadError::Terminal(msg) => msg,
+            OtaReadError::Timeout => (EXIT_RUNTIME, "OTA reply timed out".into()),
+            OtaReadError::Interrupted => (EXIT_CANCELLED, "OTA cancelled by SIGINT".into()),
+            OtaReadError::Terminal(msg) => (EXIT_RUNTIME, msg),
         }
     }
 }
@@ -222,7 +233,10 @@ impl<L: OtaLink> Sec2OtaLink<L> {
                 self.0.write_frame(frame, true).await
             }
             async fn recv_frame(&mut self) -> Result<Vec<u8>, String> {
-                self.0.read_raw_frame(10_000).await.map_err(String::from)
+                self.0
+                    .read_raw_frame(10_000)
+                    .await
+                    .map_err(|e| <(u8, String)>::from(e).1)
             }
         }
         let session = if let Some(k) = key {
@@ -292,32 +306,60 @@ impl<L: OtaLink> OtaLink for Sec2OtaLink<L> {
     }
 }
 
+async fn abort_and_close<L: OtaLink>(link: &mut L) {
+    let mut abort_buf = [0u8; 16];
+    if let Ok(n) = encode_abort(&mut abort_buf) {
+        let _ = link.write_frame(&abort_buf[..n], true).await;
+    }
+    link.close().await;
+}
+
 /// Single-source-of-truth OTA uploader state machine shared across BLE and TCP.
 async fn run_ota_session<L: OtaLink>(
     link: &mut L,
     req: &OtaStartRequest,
     payload: &[u8],
-) -> Result<(), String> {
+) -> Result<(), (u8, String)> {
+    if interrupt::is_interrupted() {
+        link.close().await;
+        return Err((EXIT_CANCELLED, "OTA cancelled by SIGINT".into()));
+    }
     // 1. Send CMD_OTA_START
     let mut frame = [0u8; 256];
-    let n = encode_start(req, &mut frame).map_err(|e| format!("encode start: {e:?}"))?;
-    link.write_frame(&frame[..n], true).await?;
+    let n = encode_start(req, &mut frame)
+        .map_err(|e| (EXIT_RUNTIME, format!("encode start: {e:?}")))?;
+    link.write_frame(&frame[..n], true)
+        .await
+        .map_err(|e| (EXIT_RUNTIME, e))?;
 
-    let ready = match link.read_reply(10_000).await? {
-        OtaReply::Ready(r) => r,
-        OtaReply::Error { op_lo, code } => {
+    let ready = match link.read_reply(10_000).await {
+        Ok(OtaReply::Ready(r)) => r,
+        Ok(OtaReply::Error { op_lo, code }) => {
             link.close().await;
-            return Err(format!(
-                "device rejected OTA_START (op={op_lo:#04x}): {code:?}"
+            return Err((
+                EXIT_RUNTIME,
+                format!("device rejected OTA_START (op={op_lo:#04x}): {code:?}"),
             ));
         }
-        other => {
+        Ok(other) => {
             link.close().await;
-            return Err(format!("unexpected OTA_START reply: {other:?}"));
+            return Err((
+                EXIT_RUNTIME,
+                format!("unexpected OTA_START reply: {other:?}"),
+            ));
+        }
+        Err(OtaReadError::Interrupted) => {
+            abort_and_close(link).await;
+            return Err((EXIT_CANCELLED, "OTA cancelled by SIGINT".into()));
+        }
+        Err(err) => {
+            link.close().await;
+            return Err(err.into());
         }
     };
 
-    let chunk_len = ota_chunk_len(ready.max_frame, link.frame_overhead())?;
+    let chunk_len =
+        ota_chunk_len(ready.max_frame, link.frame_overhead()).map_err(|e| (EXIT_RUNTIME, e))?;
     let ack_every = usize::from(ready.max_ack_every).max(1);
     let ack_timeout_ms = link.ack_timeout_ms();
     let chunks: Vec<&[u8]> = payload.chunks(chunk_len).collect();
@@ -335,12 +377,22 @@ async fn run_ota_session<L: OtaLink>(
     let mut base = 0usize;
     let mut retries = 0u32;
     while base < chunks.len() {
+        if interrupt::is_interrupted() {
+            abort_and_close(link).await;
+            return Err((EXIT_CANCELLED, "OTA cancelled by SIGINT".into()));
+        }
         let batch_end = (base + ack_every).min(chunks.len());
         for (idx, data) in chunks[base..batch_end].iter().enumerate() {
+            if interrupt::is_interrupted() {
+                abort_and_close(link).await;
+                return Err((EXIT_CANCELLED, "OTA cancelled by SIGINT".into()));
+            }
             let seq = ((base + idx) & 0xFF) as u8;
-            let n =
-                encode_data(seq, data, &mut frame).map_err(|e| format!("encode data: {e:?}"))?;
-            link.write_frame(&frame[..n], false).await?;
+            let n = encode_data(seq, data, &mut frame)
+                .map_err(|e| (EXIT_RUNTIME, format!("encode data: {e:?}")))?;
+            link.write_frame(&frame[..n], false)
+                .await
+                .map_err(|e| (EXIT_RUNTIME, e))?;
         }
 
         // On the final partial batch (< ack_every frames), proceed directly to
@@ -376,41 +428,60 @@ async fn run_ota_session<L: OtaLink>(
                     retries += 1;
                     if retries > OTA_MAX_RETRIES {
                         link.close().await;
-                        return Err("OTA_DATA exceeded max SACK retransmit retries".into());
+                        return Err((
+                            EXIT_RUNTIME,
+                            "OTA_DATA exceeded max SACK retransmit retries".into(),
+                        ));
                     }
                 }
             }
             Ok(OtaReply::Error { op_lo, code }) => {
                 link.close().await;
-                return Err(format!(
-                    "device error during OTA_DATA (op={op_lo:#04x}): {code:?}"
+                return Err((
+                    EXIT_RUNTIME,
+                    format!("device error during OTA_DATA (op={op_lo:#04x}): {code:?}"),
                 ));
             }
             Ok(other) => {
                 link.close().await;
-                return Err(format!("unexpected OTA_DATA reply: {other:?}"));
+                return Err((
+                    EXIT_RUNTIME,
+                    format!("unexpected OTA_DATA reply: {other:?}"),
+                ));
             }
             Err(OtaReadError::Timeout) => {
                 retries += 1;
                 if retries > OTA_MAX_RETRIES {
                     link.close().await;
-                    return Err("OTA_DATA timed out after max retries".into());
+                    return Err((EXIT_RUNTIME, "OTA_DATA timed out after max retries".into()));
                 }
+            }
+            Err(OtaReadError::Interrupted) => {
+                abort_and_close(link).await;
+                return Err((EXIT_CANCELLED, "OTA cancelled by SIGINT".into()));
             }
             Err(OtaReadError::Terminal(msg)) => {
                 link.close().await;
-                return Err(msg);
+                return Err((EXIT_RUNTIME, msg));
             }
         }
     }
     eprintln!();
 
-    // 3. Send CMD_OTA_FINISH
-    let n = encode_finish(&mut frame).map_err(|e| format!("encode finish: {e:?}"))?;
-    link.write_frame(&frame[..n], true).await?;
+    if interrupt::is_interrupted() {
+        abort_and_close(link).await;
+        return Err((EXIT_CANCELLED, "OTA cancelled by SIGINT".into()));
+    }
 
-    match link.read_reply(15_000).await? {
-        OtaReply::FinishOk => {
+    // 3. Send CMD_OTA_FINISH
+    let n =
+        encode_finish(&mut frame).map_err(|e| (EXIT_RUNTIME, format!("encode finish: {e:?}")))?;
+    link.write_frame(&frame[..n], true)
+        .await
+        .map_err(|e| (EXIT_RUNTIME, e))?;
+
+    match link.read_reply(15_000).await {
+        Ok(OtaReply::FinishOk) => {
             let elapsed = t0.elapsed().as_secs_f64().max(0.001);
             eprintln!(
                 "OTA complete in {:.2}s ({:.1} KB/s wire, {:.1} KB/s raw); device rebooting!",
@@ -421,15 +492,27 @@ async fn run_ota_session<L: OtaLink>(
             link.close().await;
             Ok(())
         }
-        OtaReply::Error { op_lo, code } => {
+        Ok(OtaReply::Error { op_lo, code }) => {
             link.close().await;
-            Err(format!(
-                "device rejected OTA_FINISH (op={op_lo:#04x}): {code:?}"
+            Err((
+                EXIT_RUNTIME,
+                format!("device rejected OTA_FINISH (op={op_lo:#04x}): {code:?}"),
             ))
         }
-        other => {
+        Ok(other) => {
             link.close().await;
-            Err(format!("unexpected OTA_FINISH reply: {other:?}"))
+            Err((
+                EXIT_RUNTIME,
+                format!("unexpected OTA_FINISH reply: {other:?}"),
+            ))
+        }
+        Err(OtaReadError::Interrupted) => {
+            link.close().await;
+            Err((EXIT_CANCELLED, "OTA cancelled by SIGINT".into()))
+        }
+        Err(err) => {
+            link.close().await;
+            Err(err.into())
         }
     }
 }
@@ -491,35 +574,39 @@ pub(super) fn run(args: &[String]) -> u8 {
         flags,
         target: parsed.target,
     };
-    let _ = encode_abort;
     let res = match parsed.transport {
         OtaTransportKind::Ble => run_ble_ota(&parsed, &req, &payload),
-        OtaTransportKind::Tcp => run_tcp_ota(&parsed, &req, &payload),
+        OtaTransportKind::Tcp => run_tcp_ota(&parsed, None, &req, &payload),
+        OtaTransportKind::Auto => {
+            match lan_target::resolve_cli_lan_target(&parsed.device, Some(parsed.timeout_ms)) {
+                Ok(lan) => run_tcp_ota(&parsed, Some(lan), &req, &payload),
+                Err(err)
+                    if matches!(
+                        err.kind,
+                        LanTargetResolveError::Ambiguous(_)
+                            | LanTargetResolveError::UnsupportedTransport(_)
+                            | LanTargetResolveError::InvalidQuery(_)
+                    ) =>
+                {
+                    Err((err.exit_code, err.message))
+                }
+                Err(err) => {
+                    if cfg!(feature = "ble-btleplug") {
+                        run_ble_ota(&parsed, &req, &payload)
+                    } else {
+                        Err((err.exit_code, err.message))
+                    }
+                }
+            }
+        }
     };
     match res {
         Ok(()) => EXIT_OK,
-        Err(e) => {
+        Err((code, e)) => {
             eprintln!("error: {e}");
-            EXIT_RUNTIME
+            code
         }
     }
-}
-
-fn parse_ota_tcp_endpoint(spec: &str) -> Result<(String, u16), String> {
-    if spec.is_empty() {
-        return Err("empty TCP endpoint".into());
-    }
-    // Bare IPv6 address (e.g. `fd05:e38:...`) -> default port 2446.
-    if spec.parse::<IpAddr>().is_ok() {
-        return Ok((spec.to_string(), 2446));
-    }
-    let (host, port) = super::parse_tcp_endpoint(spec)?;
-    let host = host
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(&host)
-        .to_string();
-    Ok((host, port))
 }
 
 struct TcpOtaLink {
@@ -550,24 +637,40 @@ impl TcpOtaLink {
         deadline: Instant,
         ctx: &str,
     ) -> Result<usize, OtaReadError> {
-        let rem = deadline
-            .checked_duration_since(Instant::now())
-            .ok_or(OtaReadError::Timeout)?;
-        stream
-            .set_read_timeout(Some(rem.max(Duration::from_millis(1))))
-            .map_err(|e| OtaReadError::Terminal(format!("TCP set_read_timeout: {e}")))?;
-        match std::io::Read::read(stream, buf) {
-            Ok(0) => Err(OtaReadError::Terminal(format!(
-                "TCP EOF while reading {ctx}"
-            ))),
-            Ok(n) => Ok(n),
-            Err(e)
-                if e.kind() == std::io::ErrorKind::TimedOut
-                    || e.kind() == std::io::ErrorKind::WouldBlock =>
-            {
-                Err(OtaReadError::Timeout)
+        loop {
+            if interrupt::is_interrupted() {
+                return Err(OtaReadError::Interrupted);
             }
-            Err(e) => Err(OtaReadError::Terminal(format!("TCP read {ctx}: {e}"))),
+            let rem = deadline
+                .checked_duration_since(Instant::now())
+                .ok_or(OtaReadError::Timeout)?;
+            let slice = rem
+                .min(Duration::from_millis(100))
+                .max(Duration::from_millis(1));
+            stream
+                .set_read_timeout(Some(slice))
+                .map_err(|e| OtaReadError::Terminal(format!("TCP set_read_timeout: {e}")))?;
+            match std::io::Read::read(stream, buf) {
+                Ok(0) => {
+                    return Err(OtaReadError::Terminal(format!(
+                        "TCP EOF while reading {ctx}"
+                    )))
+                }
+                Ok(n) => return Ok(n),
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::TimedOut
+                        || e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::Interrupted =>
+                {
+                    if interrupt::is_interrupted() {
+                        return Err(OtaReadError::Interrupted);
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(OtaReadError::Timeout);
+                    }
+                }
+                Err(e) => return Err(OtaReadError::Terminal(format!("TCP read {ctx}: {e}"))),
+            }
         }
     }
 }
@@ -648,20 +751,50 @@ impl OtaLink for TcpOtaLink {
     }
 }
 
-fn run_tcp_ota(args: &OtaArgs, req: &OtaStartRequest, payload: &[u8]) -> Result<(), String> {
-    let (host, port) = parse_ota_tcp_endpoint(&args.device)?;
+fn run_tcp_ota(
+    args: &OtaArgs,
+    pre_resolved: Option<lan_target::CliResolvedLanTarget>,
+    req: &OtaStartRequest,
+    payload: &[u8],
+) -> Result<(), (u8, String)> {
+    let lan = match pre_resolved {
+        Some(l) => l,
+        None => lan_target::resolve_cli_lan_target(&args.device, Some(args.timeout_ms))
+            .map_err(|e| (e.exit_code, e.message))?,
+    };
+    let host = lan.resolved.unbracketed_host().to_string();
+    let port = lan.resolved.port();
+    let mut encryption_key = args.encryption_key;
+    if encryption_key.is_none() {
+        if let Some(vault) = super::open_cli_vault() {
+            for candidate in lan.vault_lookup_keys(&args.device) {
+                if let Some(k) = od_host::auth::VaultAuthenticator::lookup_sec2_key_for_target(
+                    &vault, &candidate,
+                ) {
+                    encryption_key = Some(*k.expose_bytes());
+                    break;
+                }
+            }
+        }
+    }
     let addrs: Vec<_> = (host.as_str(), port)
         .to_socket_addrs()
-        .map_err(|e| format!("resolve {host}:{port}: {e}"))?
+        .map_err(|e| (EXIT_RUNTIME, format!("resolve {host}:{port}: {e}")))?
         .collect();
     if addrs.is_empty() {
-        return Err(format!("no addresses resolved for {host}:{port}"));
+        return Err((
+            EXIT_RUNTIME,
+            format!("no addresses resolved for {host}:{port}"),
+        ));
     }
     let connect_timeout = Duration::from_millis(args.timeout_ms.min(15_000));
     eprintln!("connecting to {host}:{port} over TCP...");
     let mut last_err = None;
     let mut connected = None;
     for addr in addrs {
+        if interrupt::is_interrupted() {
+            return Err((EXIT_CANCELLED, "OTA connect cancelled by SIGINT".into()));
+        }
         match od_host::lan::tcp::connect_tcp_with_retry(addr, connect_timeout) {
             Ok(s) => {
                 connected = Some(s);
@@ -671,29 +804,41 @@ fn run_tcp_ota(args: &OtaArgs, req: &OtaStartRequest, payload: &[u8]) -> Result<
         }
     }
     let stream = connected.ok_or_else(|| {
-        format!(
-            "TCP connect to {host}:{port} failed: {}",
-            last_err
-                .map(|e| e.to_string())
-                .unwrap_or_else(|| "unknown error".into())
+        (
+            EXIT_RUNTIME,
+            format!(
+                "TCP connect to {host}:{port} failed: {}",
+                last_err
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "unknown error".into())
+            ),
         )
     })?;
     let _ = stream.set_nodelay(true);
     let _ = stream.set_write_timeout(Some(Duration::from_millis(args.timeout_ms)));
     let raw_link = TcpOtaLink::new(stream);
     super::block_on_single(async move {
-        let mut link = Sec2OtaLink::connect(raw_link, args.encryption_key, 100).await?;
+        let mut link = Sec2OtaLink::connect(raw_link, encryption_key, 100)
+            .await
+            .map_err(|e| (EXIT_RUNTIME, e))?;
         run_ota_session(&mut link, req, payload).await
     })
 }
 
 #[cfg(not(feature = "ble-btleplug"))]
-fn run_ble_ota(_args: &OtaArgs, _req: &OtaStartRequest, _payload: &[u8]) -> Result<(), String> {
-    Err("BLE OTA requires building od with --features ble-btleplug".into())
+fn run_ble_ota(
+    _args: &OtaArgs,
+    _req: &OtaStartRequest,
+    _payload: &[u8],
+) -> Result<(), (u8, String)> {
+    Err((
+        EXIT_UNSUPPORTED,
+        "BLE OTA requires building od with --features ble-btleplug".into(),
+    ))
 }
 
 #[cfg(feature = "ble-btleplug")]
-fn run_ble_ota(args: &OtaArgs, req: &OtaStartRequest, payload: &[u8]) -> Result<(), String> {
+fn run_ble_ota(args: &OtaArgs, req: &OtaStartRequest, payload: &[u8]) -> Result<(), (u8, String)> {
     use btleplug::api::{
         Central, Characteristic, Manager as _, Peripheral as _, ScanFilter, WriteType,
     };
@@ -724,10 +869,30 @@ fn run_ble_ota(args: &OtaArgs, req: &OtaStartRequest, payload: &[u8]) -> Result<
         }
 
         async fn read_raw_frame(&mut self, timeout_ms: u64) -> Result<Vec<u8>, OtaReadError> {
-            tokio::time::timeout(Duration::from_millis(timeout_ms), self.rx.recv())
-                .await
-                .map_err(|_| OtaReadError::Timeout)?
-                .ok_or_else(|| OtaReadError::Terminal("BLE notification stream closed".into()))
+            let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+            loop {
+                if interrupt::is_interrupted() {
+                    return Err(OtaReadError::Interrupted);
+                }
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return Err(OtaReadError::Timeout);
+                }
+                let slice = rem.min(Duration::from_millis(100));
+                match tokio::time::timeout(slice, self.rx.recv()).await {
+                    Ok(Some(v)) => return Ok(v),
+                    Ok(None) => {
+                        return Err(OtaReadError::Terminal(
+                            "BLE notification stream closed".into(),
+                        ))
+                    }
+                    Err(_) => {
+                        if Instant::now() >= deadline {
+                            return Err(OtaReadError::Timeout);
+                        }
+                    }
+                }
+            }
         }
 
         async fn read_reply(&mut self, timeout_ms: u64) -> Result<OtaReply, OtaReadError> {
@@ -756,40 +921,44 @@ fn run_ble_ota(args: &OtaArgs, req: &OtaStartRequest, payload: &[u8]) -> Result<
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .map_err(|e| format!("tokio runtime: {e}"))?;
+        .map_err(|e| (EXIT_RUNTIME, format!("tokio runtime: {e}")))?;
 
     rt.block_on(async move {
         let manager = Manager::new()
             .await
-            .map_err(|e| format!("ble manager: {e}"))?;
+            .map_err(|e| (EXIT_RUNTIME, format!("ble manager: {e}")))?;
         let adapters = manager
             .adapters()
             .await
-            .map_err(|e| format!("ble adapters: {e}"))?;
+            .map_err(|e| (EXIT_RUNTIME, format!("ble adapters: {e}")))?;
         let adapter = match &args.adapter {
             Some(want) => adapters
                 .into_iter()
                 .find(|a| format!("{a:?}").contains(want))
-                .ok_or_else(|| format!("adapter '{want}' not found"))?,
+                .ok_or_else(|| (EXIT_RUNTIME, format!("adapter '{want}' not found")))?,
             None => adapters
                 .into_iter()
                 .next()
-                .ok_or_else(|| "no BLE adapter found".to_string())?,
+                .ok_or_else(|| (EXIT_RUNTIME, "no BLE adapter found".to_string()))?,
         };
 
         let target_mac = args.device.to_ascii_uppercase();
         adapter
             .start_scan(ScanFilter::default())
             .await
-            .map_err(|e| format!("ble scan: {e}"))?;
+            .map_err(|e| (EXIT_RUNTIME, format!("ble scan: {e}")))?;
 
         let deadline =
             Instant::now() + Duration::from_millis(args.timeout_ms.max(DEFAULT_OTA_TIMEOUT_MS));
         let peripheral = loop {
+            if interrupt::is_interrupted() {
+                let _ = adapter.stop_scan().await;
+                return Err((EXIT_CANCELLED, "BLE OTA scan cancelled by SIGINT".into()));
+            }
             let peripherals = adapter
                 .peripherals()
                 .await
-                .map_err(|e| format!("peripherals: {e}"))?;
+                .map_err(|e| (EXIT_RUNTIME, format!("peripherals: {e}")))?;
             let mut found = None;
             for p in peripherals {
                 if let Ok(Some(props)) = p.properties().await {
@@ -805,7 +974,11 @@ fn run_ble_ota(args: &OtaArgs, req: &OtaStartRequest, payload: &[u8]) -> Result<
                 break p;
             }
             if Instant::now() >= deadline {
-                return Err(format!("timed out scanning for {}", args.device));
+                let _ = adapter.stop_scan().await;
+                return Err((
+                    EXIT_RUNTIME,
+                    format!("timed out scanning for {}", args.device),
+                ));
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
         };
@@ -814,13 +987,13 @@ fn run_ble_ota(args: &OtaArgs, req: &OtaStartRequest, payload: &[u8]) -> Result<
         eprintln!("connecting to {}...", args.device);
         tokio::time::timeout(Duration::from_millis(args.timeout_ms), peripheral.connect())
             .await
-            .map_err(|_| "BLE connect timed out".to_string())?
-            .map_err(|e| format!("BLE connect: {e}"))?;
+            .map_err(|_| (EXIT_RUNTIME, "BLE connect timed out".to_string()))?
+            .map_err(|e| (EXIT_RUNTIME, format!("BLE connect: {e}")))?;
 
         peripheral
             .discover_services()
             .await
-            .map_err(|e| format!("discover services: {e}"))?;
+            .map_err(|e| (EXIT_RUNTIME, format!("discover services: {e}")))?;
 
         let uuid_to_16 = |bytes: &[u8; 16]| -> Option<u16> {
             const BASE_TAIL: [u8; 12] = [
@@ -840,16 +1013,21 @@ fn run_ble_ota(args: &OtaArgs, req: &OtaStartRequest, payload: &[u8]) -> Result<
                 uuid_to_16(c.service_uuid.as_bytes()) == Some(OPENDISPLAY_SERVICE_UUID_16)
                     && uuid_to_16(c.uuid.as_bytes()) == Some(OPENDISPLAY_CHAR_UUID_16)
             })
-            .ok_or_else(|| "device missing OpenDisplay 0x2446 characteristic".to_string())?;
+            .ok_or_else(|| {
+                (
+                    EXIT_RUNTIME,
+                    "device missing OpenDisplay 0x2446 characteristic".to_string(),
+                )
+            })?;
 
         peripheral
             .subscribe(&ch)
             .await
-            .map_err(|e| format!("subscribe 0x2446: {e}"))?;
+            .map_err(|e| (EXIT_RUNTIME, format!("subscribe 0x2446: {e}")))?;
         let mut stream = peripheral
             .notifications()
             .await
-            .map_err(|e| format!("notifications: {e}"))?;
+            .map_err(|e| (EXIT_RUNTIME, format!("notifications: {e}")))?;
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
         tokio::spawn(async move {
             while let Some(n) = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
@@ -860,7 +1038,9 @@ fn run_ble_ota(args: &OtaArgs, req: &OtaStartRequest, payload: &[u8]) -> Result<
         });
 
         let raw_link = BleOtaLink { peripheral, ch, rx };
-        let mut link = Sec2OtaLink::connect(raw_link, args.encryption_key, 100).await?;
+        let mut link = Sec2OtaLink::connect(raw_link, args.encryption_key, 100)
+            .await
+            .map_err(|e| (EXIT_RUNTIME, e))?;
         run_ota_session(&mut link, req, payload).await
     })
 }

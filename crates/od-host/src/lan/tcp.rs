@@ -10,10 +10,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use od_proto::direct::TransferCapabilities;
-use od_proto::direct_receiver::{
-    DirectReceiveEvent, DirectReceiver, DirectReceiverConfig, NoInflater,
-};
+use od_proto::direct_receiver::{DirectReceiveEvent, DirectReceiver, DirectReceiverConfig};
 use od_proto::generated::wire_constants as wire;
+use od_proto::inflate::BoundedZlibInflater;
 use od_proto::pipe_receiver::{PipeReceiveEvent, PipeReceiver, PipeReceiverConfig};
 
 use crate::coordinator::types::{
@@ -670,6 +669,7 @@ impl LoopbackLanServer {
             })
             .expect("valid loopback PipeReceiver");
             let mut reorder = vec![0u8; 8 * 244];
+            let mut inflater = Box::new(BoundedZlibInflater::new());
 
             while !stop_bg.load(Ordering::Acquire) {
                 match listener.accept() {
@@ -677,6 +677,7 @@ impl LoopbackLanServer {
                         let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_millis(20)));
                         let mut decoder = LanFrameDecoder::new();
+                        let mut staging_bytes = Vec::new();
                         let mut buf = [0u8; 4096];
                         while !stop_bg.load(Ordering::Acquire) {
                             match stream.read(&mut buf) {
@@ -690,7 +691,14 @@ impl LoopbackLanServer {
                                             continue;
                                         }
                                         let op = u32::from(frame[1]);
-                                        let mut inf = NoInflater;
+                                        if matches!(
+                                            op,
+                                            wire::CMD_DIRECT_WRITE_START
+                                                | wire::CMD_PARTIAL_WRITE_START
+                                                | wire::CMD_PIPE_WRITE_START
+                                        ) {
+                                            staging_bytes.clear();
+                                        }
                                         let mut reply = [0u8; 16];
                                         let mut sink = Vec::new();
                                         if op == wire::CMD_READ_IDENT {
@@ -781,7 +789,7 @@ impl LoopbackLanServer {
                                         ) {
                                             if let Ok(res) = direct_rx.handle_frame(
                                                 &frame,
-                                                &mut inf,
+                                                &mut *inflater,
                                                 &mut reply,
                                                 |_, d| {
                                                     sink.extend_from_slice(d);
@@ -789,10 +797,7 @@ impl LoopbackLanServer {
                                                 },
                                             ) {
                                                 if !sink.is_empty() {
-                                                    delivered_bg
-                                                        .lock()
-                                                        .unwrap()
-                                                        .extend_from_slice(&sink);
+                                                    staging_bytes.extend_from_slice(&sink);
                                                 }
                                                 if res.reply_len > 0 {
                                                     if let Ok(enc) =
@@ -805,6 +810,11 @@ impl LoopbackLanServer {
                                                     res.event,
                                                     DirectReceiveEvent::RefreshRequested { .. }
                                                 ) {
+                                                    delivered_bg
+                                                        .lock()
+                                                        .unwrap()
+                                                        .extend_from_slice(&staging_bytes);
+                                                    staging_bytes.clear();
                                                     if let Ok(fin) =
                                                         direct_rx.complete_refresh(true, &mut reply)
                                                     {
@@ -825,7 +835,7 @@ impl LoopbackLanServer {
                                         ) {
                                             if let Ok(res) = pipe_rx.handle_frame(
                                                 &frame,
-                                                &mut inf,
+                                                &mut *inflater,
                                                 &mut reorder,
                                                 &mut reply,
                                                 |_, d| {
@@ -834,10 +844,7 @@ impl LoopbackLanServer {
                                                 },
                                             ) {
                                                 if !sink.is_empty() {
-                                                    delivered_bg
-                                                        .lock()
-                                                        .unwrap()
-                                                        .extend_from_slice(&sink);
+                                                    staging_bytes.extend_from_slice(&sink);
                                                 }
                                                 if res.reply_len > 0 {
                                                     if let Ok(enc) =
@@ -851,6 +858,11 @@ impl LoopbackLanServer {
                                                     PipeReceiveEvent::AutoCommitRefreshRequested
                                                         | PipeReceiveEvent::RefreshRequested { .. }
                                                 ) {
+                                                    delivered_bg
+                                                        .lock()
+                                                        .unwrap()
+                                                        .extend_from_slice(&staging_bytes);
+                                                    staging_bytes.clear();
                                                     if let Ok(fin) =
                                                         pipe_rx.complete_refresh(true, &mut reply)
                                                     {
@@ -879,6 +891,10 @@ impl LoopbackLanServer {
                                 Err(_) => break,
                             }
                         }
+                        // Clean up any uncommitted in-flight transfer state on TCP disconnect (`OD-102`).
+                        direct_rx.reset();
+                        pipe_rx.reset();
+                        *inflater = BoundedZlibInflater::new();
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(5));
