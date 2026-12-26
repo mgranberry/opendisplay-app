@@ -2,16 +2,17 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 
 import '../theme/studio_theme.dart';
 import 'claim_tag_sheet_controller.dart';
+import 'device_vault_detail_controller.dart';
 import 'fleet_controller.dart';
 import 'fleet_models.dart';
 import 'telemetry_charts.dart';
 
 part 'claim_tag_sheet_views.dart';
 part 'device_vault_detail_sheet.dart';
+part 'device_vault_detail_views.dart';
 part 'claim_flow_widgets.dart';
 
 /// Modal sheet for the `Add & Claim New Tag` flow (`OD-50`).
