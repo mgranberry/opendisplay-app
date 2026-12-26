@@ -472,7 +472,7 @@ fn replay_corpus_direct_fallback_and_exact_assertions() {
         let mut upload = ImageUpload::new(req, ctx).expect("valid image upload");
         let mut early = EarlyNotificationBuffer::<8, 32>::new();
         for frame in split_delimited_frames(data) {
-            let _ = early.push(0, frame);
+            let _ = early.push(od_proto::obligations::TransferGen::new(0), frame);
             let _ = upload.on_notification(frame, &mut source);
         }
 
@@ -728,18 +728,20 @@ fn drive_mode_sequence_and_early_notification_buffer_coverage() {
 
     // Exercise EarlyNotificationBuffer capacity, oversized frame, and epoch pruning.
     let mut early = EarlyNotificationBuffer::<2, 8>::new();
+    let e1 = od_proto::obligations::TransferGen::new(1);
+    let e2 = od_proto::obligations::TransferGen::new(2);
     assert_eq!(
-        early.push(1, &[0u8; 9]),
+        early.push(e1, &[0u8; 9]),
         Err(EarlyBufferPushError::FrameTooLarge)
     );
-    assert_eq!(early.push(1, &[0x00, 0x80]), Ok(()));
-    assert_eq!(early.push(2, &[0x00, 0x81]), Ok(()));
+    assert_eq!(early.push(e1, &[0x00, 0x80]), Ok(()));
+    assert_eq!(early.push(e2, &[0x00, 0x81]), Ok(()));
     assert_eq!(
-        early.push(2, &[0x00, 0x82]),
+        early.push(e2, &[0x00, 0x82]),
         Err(EarlyBufferPushError::QueueFull)
     );
     assert_eq!(early.len(), 2);
-    early.prune_stale_epochs(2);
+    early.prune_stale_epochs(e2);
     assert_eq!(early.len(), 1);
     early.clear();
     assert!(early.is_empty());

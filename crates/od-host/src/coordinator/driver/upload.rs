@@ -17,6 +17,7 @@ use od_proto::image_upload::{
     ImageUploadRequest, NotificationGate, PhaseTimerEffect, RandomAccessSourceState,
     UploadCompletion, UploadPoll, UploadProgress, UploadProgressUnits, UploadTimers,
 };
+use od_proto::obligations::TransferGen;
 use od_proto::pipe::{PipeError, PipeStartNack};
 use od_proto::pipe_sender::AckTimerEffect;
 use od_proto::sack::SackError;
@@ -94,7 +95,7 @@ pub(crate) struct ImageUploadDriver {
     source_state: RandomAccessSourceState,
     raw_bytes: Option<Vec<u8>>,
     compressed_bytes: Option<Vec<u8>>,
-    early_notifications: VecDeque<(u32, Vec<u8>)>,
+    early_notifications: VecDeque<(TransferGen, Vec<u8>)>,
     max_pending_notifications: usize,
     max_payload: usize,
     deadlines: UploadDeadlines,
@@ -388,7 +389,7 @@ impl ImageUploadDriver {
     }
 
     fn prune_stale_early(&mut self) {
-        let epoch = self.engine.control_epoch();
+        let epoch = self.engine.control_epoch_gen();
         while let Some(&(e, _)) = self.early_notifications.front() {
             if e < epoch {
                 self.early_notifications.pop_front();

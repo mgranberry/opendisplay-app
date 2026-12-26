@@ -292,7 +292,9 @@ pub struct UploadEventOutcome {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NotificationGate {
     Accept,
-    GateUntilWriteComplete { epoch: u32 },
+    GateUntilWriteComplete {
+        epoch: crate::obligations::TransferGen,
+    },
 }
 
 /// Reason [`EarlyNotificationBuffer::push`] rejected a frame.
@@ -303,11 +305,32 @@ pub enum EarlyBufferPushError {
 }
 
 /// Bounded, borrow-free FIFO early-notification queue (`#![no_std]`, zero heap).
+///
+/// Entries are tagged with [`crate::obligations::TransferGen`] so callers cannot
+/// accidentally pass a [`crate::obligations::SessionId`] or raw `u32` as a control epoch.
+///
+/// ```compile_fail
+/// use od_proto::image_upload::EarlyNotificationBuffer;
+/// use od_proto::obligations::SessionId;
+///
+/// let mut early: EarlyNotificationBuffer<2, 4> = EarlyNotificationBuffer::new();
+/// let _ = early.push(SessionId::new(1), &[0x00, 0x70]);
+/// ```
+///
+/// ```
+/// use od_proto::image_upload::EarlyNotificationBuffer;
+/// use od_proto::obligations::TransferGen;
+///
+/// let mut early: EarlyNotificationBuffer<2, 4> = EarlyNotificationBuffer::new();
+/// assert_eq!(early.push(TransferGen::new(1), &[0x00, 0x70]), Ok(()));
+/// early.prune_stale_epochs(TransferGen::new(2));
+/// assert!(early.is_empty());
+/// ```
 #[derive(Clone, Debug)]
 pub struct EarlyNotificationBuffer<const SLOTS: usize = 8, const FRAME_CAP: usize = 32> {
     frames: [[u8; FRAME_CAP]; SLOTS],
     lens: [u16; SLOTS],
-    epochs: [u32; SLOTS],
+    epochs: [crate::obligations::TransferGen; SLOTS],
     head: usize,
     len: usize,
 }
@@ -325,7 +348,7 @@ impl<const SLOTS: usize, const FRAME_CAP: usize> EarlyNotificationBuffer<SLOTS, 
         Self {
             frames: [[0u8; FRAME_CAP]; SLOTS],
             lens: [0u16; SLOTS],
-            epochs: [0u32; SLOTS],
+            epochs: [crate::obligations::TransferGen::new(0); SLOTS],
             head: 0,
             len: 0,
         }
@@ -345,7 +368,7 @@ impl<const SLOTS: usize, const FRAME_CAP: usize> EarlyNotificationBuffer<SLOTS, 
     }
 
     /// Discard any queued frames recorded under an older control `epoch`.
-    pub fn prune_stale_epochs(&mut self, active_epoch: u32) {
+    pub fn prune_stale_epochs(&mut self, active_epoch: crate::obligations::TransferGen) {
         while self.len > 0 {
             if self.epochs[self.head] < active_epoch {
                 self.head = (self.head + 1) % SLOTS;
@@ -358,7 +381,11 @@ impl<const SLOTS: usize, const FRAME_CAP: usize> EarlyNotificationBuffer<SLOTS, 
 
     /// Enqueue `frame` tagged with `epoch`. Fails if `SLOTS == 0`, queue is full, or
     /// `frame.len() > FRAME_CAP`.
-    pub fn push(&mut self, epoch: u32, frame: &[u8]) -> Result<(), EarlyBufferPushError> {
+    pub fn push(
+        &mut self,
+        epoch: crate::obligations::TransferGen,
+        frame: &[u8],
+    ) -> Result<(), EarlyBufferPushError> {
         if SLOTS == 0 || self.len >= SLOTS {
             return Err(EarlyBufferPushError::QueueFull);
         }
@@ -376,7 +403,11 @@ impl<const SLOTS: usize, const FRAME_CAP: usize> EarlyNotificationBuffer<SLOTS, 
         Ok(())
     }
 
-    fn pop_into(&mut self, active_epoch: u32, scratch: &mut [u8; FRAME_CAP]) -> Option<usize> {
+    fn pop_into(
+        &mut self,
+        active_epoch: crate::obligations::TransferGen,
+        scratch: &mut [u8; FRAME_CAP],
+    ) -> Option<usize> {
         self.prune_stale_epochs(active_epoch);
         if self.len == 0 {
             return None;
@@ -845,7 +876,7 @@ impl ImageUpload {
             Engine::Pipe(p) => {
                 if p.is_control_write_in_flight() {
                     NotificationGate::GateUntilWriteComplete {
-                        epoch: self.control_epoch.get(),
+                        epoch: self.control_epoch,
                     }
                 } else {
                     NotificationGate::Accept
@@ -854,7 +885,7 @@ impl ImageUpload {
             Engine::Direct(d) => {
                 if d.is_control_gate_active() {
                     NotificationGate::GateUntilWriteComplete {
-                        epoch: self.control_epoch.get(),
+                        epoch: self.control_epoch,
                     }
                 } else {
                     NotificationGate::Accept
@@ -1602,7 +1633,7 @@ impl ImageUpload {
                 completed: None,
             });
         }
-        early.prune_stale_epochs(self.control_epoch.get());
+        early.prune_stale_epochs(self.control_epoch);
         if let NotificationGate::GateUntilWriteComplete { epoch } = self.notification_gate() {
             if early.push(epoch, frame).is_err() {
                 return Err(self.fail_now(ImageUploadError::EarlyNotificationOverflow));
@@ -1615,7 +1646,7 @@ impl ImageUpload {
             });
         }
         if !early.is_empty() {
-            if early.push(self.control_epoch.get(), frame).is_err() {
+            if early.push(self.control_epoch, frame).is_err() {
                 return Err(self.fail_now(ImageUploadError::EarlyNotificationOverflow));
             }
             return self.drain_early_notifications(source, early);
@@ -1670,7 +1701,7 @@ impl ImageUpload {
         while matches!(self.terminal, TerminalState::Active)
             && self.notification_gate() == NotificationGate::Accept
         {
-            let Some(len) = early.pop_into(self.control_epoch.get(), &mut scratch) else {
+            let Some(len) = early.pop_into(self.control_epoch, &mut scratch) else {
                 break;
             };
             let step = self.on_notification(&scratch[..len], source)?;
@@ -1690,7 +1721,7 @@ impl ImageUpload {
                 break;
             }
         }
-        early.prune_stale_epochs(self.control_epoch.get());
+        early.prune_stale_epochs(self.control_epoch);
         Ok(last)
     }
 

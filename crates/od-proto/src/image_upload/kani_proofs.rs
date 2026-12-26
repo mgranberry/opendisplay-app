@@ -816,30 +816,32 @@ fn proof_early_notification_buffer_epoch_pruning_and_overflow() {
     let bump_epoch: bool = kani::any();
 
     let mut buf: EarlyNotificationBuffer<2, 4> = EarlyNotificationBuffer::new();
-    assert!(buf.push(0, &[0x00, b0]).is_ok());
-    assert!(buf.push(1, &[0xFF, b1]).is_ok());
+    let e0 = TransferGen::new(0);
+    let e1 = TransferGen::new(1);
+    assert!(buf.push(e0, &[0x00, b0]).is_ok());
+    assert!(buf.push(e1, &[0xFF, b1]).is_ok());
     assert!(buf.len() == 2);
 
     // Overflow is rejected without mutating existing queued entries.
-    assert!(buf.push(1, &[0x00, 0x70]) == Err(EarlyBufferPushError::QueueFull));
+    assert!(buf.push(e1, &[0x00, 0x70]) == Err(EarlyBufferPushError::QueueFull));
     assert!(buf.len() == 2);
 
     let mut scratch = [0u8; 4];
     if bump_epoch {
         // Epoch 1 prunes stale epoch-0 entry and delivers epoch-1 entry first.
-        let Some(len) = buf.pop_into(1, &mut scratch) else {
+        let Some(len) = buf.pop_into(e1, &mut scratch) else {
             panic!("epoch 1 entry must survive pruning");
         };
         assert!(len == 2 && scratch[0] == 0xFF && scratch[1] == b1);
-        assert!(buf.pop_into(1, &mut scratch).is_none());
+        assert!(buf.pop_into(e1, &mut scratch).is_none());
         assert!(buf.is_empty());
     } else {
         // Epoch 0 preserves strict FIFO order.
-        let Some(len0) = buf.pop_into(0, &mut scratch) else {
+        let Some(len0) = buf.pop_into(e0, &mut scratch) else {
             panic!("first FIFO entry must pop");
         };
         assert!(len0 == 2 && scratch[0] == 0x00 && scratch[1] == b0);
-        let Some(len1) = buf.pop_into(0, &mut scratch) else {
+        let Some(len1) = buf.pop_into(e0, &mut scratch) else {
             panic!("second FIFO entry must pop");
         };
         assert!(len1 == 2 && scratch[0] == 0xFF && scratch[1] == b1);
@@ -847,7 +849,7 @@ fn proof_early_notification_buffer_epoch_pruning_and_overflow() {
     }
 
     // Oversize frame is rejected cleanly without mutating queue state.
-    assert!(buf.push(1, &[1, 2, 3, 4, 5]) == Err(EarlyBufferPushError::FrameTooLarge));
+    assert!(buf.push(e1, &[1, 2, 3, 4, 5]) == Err(EarlyBufferPushError::FrameTooLarge));
     assert!(buf.is_empty());
 
     kani::cover!(bump_epoch);

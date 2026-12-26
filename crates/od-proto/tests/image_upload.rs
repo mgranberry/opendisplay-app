@@ -1405,7 +1405,9 @@ fn od114_negative_validation_early_overflow_and_footprint_report() {
         let _ = engine.poll_transmit(&mut src, &mut out).unwrap();
         assert_eq!(
             engine.notification_gate(),
-            NotificationGate::GateUntilWriteComplete { epoch: 0 }
+            NotificationGate::GateUntilWriteComplete {
+                epoch: od_proto::obligations::TransferGen::new(0)
+            }
         );
         engine
             .on_notification_buffered(&[0x00, 0x70], &mut src, &mut early)

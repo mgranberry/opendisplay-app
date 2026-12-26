@@ -1085,18 +1085,20 @@ fn image_upload_sources_early_notifications_drive_fallback_and_timeout_precedenc
     let mut early = EarlyNotificationBuffer::<2, 4>::default();
     assert!(early.is_empty());
     assert_eq!(early.len(), 0);
+    let e0 = od_proto::obligations::TransferGen::new(0);
+    let e1 = od_proto::obligations::TransferGen::new(1);
     assert_eq!(
-        early.push(0, &[1, 2, 3, 4, 5]),
+        early.push(e0, &[1, 2, 3, 4, 5]),
         Err(EarlyBufferPushError::FrameTooLarge)
     );
-    early.push(0, &[0x00, 0x70]).unwrap();
-    early.push(1, &[0x00, 0x71]).unwrap();
+    early.push(e0, &[0x00, 0x70]).unwrap();
+    early.push(e1, &[0x00, 0x71]).unwrap();
     assert_eq!(early.len(), 2);
     assert_eq!(
-        early.push(1, &[0x00, 0x72]),
+        early.push(e1, &[0x00, 0x72]),
         Err(EarlyBufferPushError::QueueFull)
     );
-    early.prune_stale_epochs(1);
+    early.prune_stale_epochs(e1);
     assert_eq!(early.len(), 1);
     early.clear();
     assert!(early.is_empty());
@@ -1309,7 +1311,9 @@ fn image_upload_sources_early_notifications_drive_fallback_and_timeout_precedenc
     );
     assert_eq!(
         upload.notification_gate(),
-        NotificationGate::GateUntilWriteComplete { epoch: 0 }
+        NotificationGate::GateUntilWriteComplete {
+            epoch: od_proto::obligations::TransferGen::new(0)
+        }
     );
 
     // Early refusal arrives BEFORE write completion -> gated into early_q, then drained on write complete!
