@@ -13,12 +13,11 @@ pub mod power {
     use od_device::flex_epd::{PanelPowerGate, PANEL_RAIL_WAKE_SETTLE_MS};
     use od_device::power::{
         resolve_boot_clocks, validate_boot_retention, BleSleepClockChoice, BoardClocks,
-        BootRetentionStatus, LowFreqClockDiscovery, RestoredClockState, RtcClockRetention,
-        SleepClockPlan, SleepClockState, XtalProbeOutcome, RTC_CLOCK_RETENTION_WORDS,
+        BootRetentionStatus, LowFreqClockDiscovery, RestoredClockState, RtcAllocator,
+        RtcClockRetention, RtcSlotHandle, SleepClockPlan, SleepClockState, XtalProbeOutcome,
+        RTC_CLOCK_RETENTION_WORDS, RTC_RETENTION_MAGIC,
     };
-    use od_device::rtc_margin::{
-        Estimator, Policy as RtcMarginPolicy, RtcMarginRetention, RTC_MARGIN_RETENTION_WORDS,
-    };
+    use od_device::rtc_margin::{Estimator, Policy as RtcMarginPolicy, RTC_MARGIN_RETENTION_WORDS};
 
     pub use hypnos_esp::clocks::{init_low_power, low_power_clock_config};
     pub use hypnos_esp::sleep::{
@@ -26,64 +25,73 @@ pub mod power {
         enter_timed_deep_sleep, hold_power_latch, park_pin_high, park_pin_low, power_off_latch,
         pulse_dff_latch, read_charge_state, reboot, release_power_latch, release_sleep_hold_pins,
         set_pin_input_enable, set_pin_pad_hold, set_power_pin, start_rtos_with_auto_light_sleep,
-        to_esp_pull, UsbWakeLock, ESP32C3_MAX_PIN,
+        to_esp_pull, EspDeepSleepError, UsbWakeLock, ESP32C3_MAX_PIN, ESP_MAX_PIN,
+        ESP_MAX_RTC_GPIO_PIN,
     };
 
-    /// 16-byte (`[u32; 4]`) RTC fast persistent clock snapshot (`OD-195`).
-    #[esp_hal::ram(unstable(rtc_fast, persistent))]
-    static mut RTC_CLOCK_RETENTION: [u32; RTC_CLOCK_RETENTION_WORDS] =
-        [0; RTC_CLOCK_RETENTION_WORDS];
+    const RTC_BANK_WORDS: usize = RTC_CLOCK_RETENTION_WORDS + RTC_MARGIN_RETENTION_WORDS;
 
-    /// 84-byte (`[u32; 21]`) RTC fast persistent RC-margin histogram snapshot (`OD-195`).
+    /// Single shared `RTC_FAST` persistent retention word bank (`4 + 21 = 25` words / 100 B),
+    /// partitioned via [`RtcAllocator`] into non-overlapping [`RtcSlotHandle`]s (`OD-195` / `HYP-05`).
     #[esp_hal::ram(unstable(rtc_fast, persistent))]
-    static mut RTC_MARGIN_RETENTION: [u32; RTC_MARGIN_RETENTION_WORDS] =
-        [0; RTC_MARGIN_RETENTION_WORDS];
+    static mut RTC_RETENTION_BANK: [u32; RTC_BANK_WORDS] = [0; RTC_BANK_WORDS];
 
     #[inline]
-    fn clock_rtc_slot() -> EspRtcFastWords<RTC_CLOCK_RETENTION_WORDS> {
-        // SAFETY: `RTC_CLOCK_RETENTION` is a valid `[u32; 4]` static in `RTC_FAST`,
+    fn rtc_bank() -> EspRtcFastWords<RTC_BANK_WORDS> {
+        // SAFETY: `RTC_RETENTION_BANK` is a valid `[u32; 25]` static in `RTC_FAST`,
         // accessed strictly via volatile reads/writes with no Rust references formed.
         unsafe {
-            EspRtcFastWords::from_raw_ptr(
-                core::ptr::addr_of_mut!(RTC_CLOCK_RETENTION).cast::<u32>(),
-            )
+            EspRtcFastWords::from_raw_ptr(core::ptr::addr_of_mut!(RTC_RETENTION_BANK).cast::<u32>())
         }
     }
 
     #[inline]
-    fn margin_rtc_slot() -> EspRtcFastWords<RTC_MARGIN_RETENTION_WORDS> {
-        // SAFETY: `RTC_MARGIN_RETENTION` is a valid `[u32; 21]` static in `RTC_FAST`,
-        // accessed strictly via volatile reads/writes with no Rust references formed.
-        unsafe {
-            EspRtcFastWords::from_raw_ptr(
-                core::ptr::addr_of_mut!(RTC_MARGIN_RETENTION).cast::<u32>(),
-            )
-        }
+    fn carve_rtc_slots() -> (
+        RtcSlotHandle<RtcClockRetention, RTC_RETENTION_MAGIC>,
+        RtcSlotHandle<Estimator, RTC_RETENTION_MAGIC>,
+    ) {
+        let mut alloc = RtcAllocator::<RTC_RETENTION_MAGIC>::new_with_magic(RTC_BANK_WORDS);
+        let clock_slot = alloc
+            .carve::<RtcClockRetention>()
+            .expect("RTC_BANK_WORDS fits RtcClockRetention");
+        let margin_slot = alloc
+            .carve::<Estimator>()
+            .expect("RTC_BANK_WORDS fits Estimator");
+        (clock_slot, margin_slot)
     }
 
     /// Read and validate the retained sleep-clock snapshot from RTC fast persistent RAM.
     pub fn load_retained_clock_state() -> Option<RestoredClockState> {
-        RtcClockRetention::load_from(&clock_rtc_slot())
+        let (clock_slot, _) = carve_rtc_slots();
+        clock_slot.restore(&rtc_bank()).ok()
     }
 
     /// Persist the active sleep-clock plan and optional calibrated Q19 RC period.
     pub fn save_retained_clock_state(plan: SleepClockPlan, last_rc_period_q19: Option<u32>) {
-        RtcClockRetention::save_to(&mut clock_rtc_slot(), plan, last_rc_period_q19);
+        let (clock_slot, _) = carve_rtc_slots();
+        let snapshot = RtcClockRetention::new(plan, last_rc_period_q19);
+        let _ = clock_slot.stash(&mut rtc_bank(), &snapshot);
     }
 
     /// Read and validate the retained [`Estimator`] RC-margin histogram from RTC fast RAM.
     pub fn load_retained_margin_estimator(policy: RtcMarginPolicy) -> Option<Estimator> {
-        RtcMarginRetention::load_from(&margin_rtc_slot(), policy)
+        let (_, margin_slot) = carve_rtc_slots();
+        margin_slot
+            .restore(&rtc_bank())
+            .ok()
+            .filter(|est| est.policy() == policy)
     }
 
     /// Persist `estimator`'s RC-margin histogram into RTC fast persistent RAM.
     pub fn save_retained_margin_estimator(estimator: &Estimator) {
-        RtcMarginRetention::save_to(&mut margin_rtc_slot(), estimator);
+        let (_, margin_slot) = carve_rtc_slots();
+        let _ = margin_slot.stash(&mut rtc_bank(), estimator);
     }
 
     /// Validate all registered RTC_FAST retention slots on boot through `od-device`.
     pub fn validate_rtc_retention_on_boot(policy: RtcMarginPolicy) -> BootRetentionStatus {
-        validate_boot_retention(&clock_rtc_slot(), &margin_rtc_slot(), policy)
+        let (clock_slot, margin_slot) = carve_rtc_slots();
+        validate_boot_retention(&rtc_bank(), &clock_slot, &margin_slot, policy)
     }
 
     /// Build a low-power ESP32-C3 [`ClockConfig`] for an authoritative [`SleepClockPlan`].
@@ -102,16 +110,10 @@ pub mod power {
                 probe_timeout_ms, ..
             } => probe_timeout_ms,
         };
-        match hypnos_esp::clocks::detect_clock_tree_xtal32k_raw(
+        hypnos_esp::clocks::detect_clock_tree_xtal32k_raw(
             probe_timeout_ms,
             hw.hf_xtal_ble_lp_fallback,
-        ) {
-            hypnos_esp::miser::clocks::XtalProbeOutcome::Skipped => XtalProbeOutcome::Skipped,
-            hypnos_esp::miser::clocks::XtalProbeOutcome::Oscillating => {
-                XtalProbeOutcome::Oscillating
-            }
-            hypnos_esp::miser::clocks::XtalProbeOutcome::TimedOut => XtalProbeOutcome::TimedOut,
-        }
+        )
     }
 
     /// Switch the CPU divider (`80 MHz` vs `160 MHz`) while keeping the 480 MHz PLL running.
@@ -127,9 +129,11 @@ pub mod power {
         SleepClockState,
         Option<u32>,
     ) {
+        let (clock_slot, _) = carve_rtc_slots();
         resolve_boot_clocks(
             hw,
-            &mut clock_rtc_slot(),
+            &mut rtc_bank(),
+            &clock_slot,
             cfg!(feature = "xtal32k"),
             |pre_init_plan| {
                 let peripherals = esp_hal::init(

@@ -425,6 +425,7 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
             od_nrf::power::reboot();
         };
         let crypto = persistence.hooks.crypto.crypto;
+        let sleep_lock = persistence.hooks.sleep_lock;
         let persistence_mutex = embassy_sync::mutex::Mutex::<
             embassy_sync::blocking_mutex::raw::NoopRawMutex,
             _,
@@ -436,6 +437,8 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
                 active_config: active_blob,
                 has_wake_source,
                 crypto: NrfBoardCrypto::new(crypto, 0xA5),
+                sleep_lock,
+                ble_transfer_guard: None,
             },
         );
         let ble_fut = od_device_ble::run_with_device_and_ota::<FRAME_CAPACITY, _, _, _, _>(
@@ -462,6 +465,8 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
                     active_config: active_blob,
                     has_wake_source,
                     crypto: NrfBoardCrypto::new(crypto, 0x5A),
+                    sleep_lock,
+                    ble_transfer_guard: None,
                 },
                 ident: od_device::control::DeviceIdentConfig {
                     display: app_cfg.display,
@@ -488,6 +493,7 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
                         active_poll_ms: tcfg.active_poll_ms,
                         display: app_cfg.display,
                         ready_flag: None,
+                        sleep_lock,
                     },
                     thread_device,
                     &mut thread_sink,
@@ -617,6 +623,7 @@ pub async fn run_thread_only<'d, SPI, DC, RST, BUSY, PWR, P>(
 
     let has_wake_source = persistence.hooks.has_wake_source;
     let crypto = persistence.hooks.crypto.crypto;
+    let sleep_lock = persistence.hooks.sleep_lock;
     let ready_flag = core::sync::atomic::AtomicBool::new(false);
     let persistence_mutex = embassy_sync::mutex::Mutex::<
         embassy_sync::blocking_mutex::raw::NoopRawMutex,
@@ -628,6 +635,8 @@ pub async fn run_thread_only<'d, SPI, DC, RST, BUSY, PWR, P>(
             active_config: active_blob,
             has_wake_source,
             crypto: NrfBoardCrypto::new(crypto, 0x5A),
+            sleep_lock,
+            ble_transfer_guard: None,
         },
         ident: od_device::control::DeviceIdentConfig {
             display,
@@ -667,6 +676,7 @@ pub async fn run_thread_only<'d, SPI, DC, RST, BUSY, PWR, P>(
                 active_poll_ms: tcfg.active_poll_ms,
                 display,
                 ready_flag: Some(&ready_flag),
+                sleep_lock,
             },
             &mut *device.borrow_mut(),
             &mut sink,

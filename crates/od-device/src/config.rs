@@ -399,7 +399,7 @@ impl ResolvedDisplayBus {
 
 pub use miser::sleep_plan::{
     BatterySenseSource, ChargerConfig, ChargerPinConfig, InputPull, PowerLatchMode,
-    PowerRailConfig, ResolvedDigitalInput, SleepHoldPin,
+    PowerRailConfig, ResolvedDigitalInput, SleepHoldPin, WakePinKind,
 };
 
 /// Hardware-agnostic power, battery, USB-sense, and binary-input settings
@@ -737,6 +737,7 @@ impl DevicePowerConfig {
                 pull,
                 inverted,
                 wake_enabled,
+                wake_kind: WakePinKind::UnconditionalExternal,
             });
             count += 1;
         }
@@ -1071,6 +1072,7 @@ mod tests {
                 pull: InputPull::Up,
                 inverted: true,
                 wake_enabled: true,
+                wake_kind: WakePinKind::UnconditionalExternal,
             })
         );
         assert_eq!(
@@ -1081,6 +1083,7 @@ mod tests {
                 pull: InputPull::Up,
                 inverted: false,
                 wake_enabled: true,
+                wake_kind: WakePinKind::UnconditionalExternal,
             })
         );
         assert_eq!(
@@ -1091,6 +1094,7 @@ mod tests {
                 pull: InputPull::Up,
                 inverted: true,
                 wake_enabled: true,
+                wake_kind: WakePinKind::UnconditionalExternal,
             })
         );
         assert_eq!(
@@ -1101,6 +1105,7 @@ mod tests {
                 pull: InputPull::Down,
                 inverted: true,
                 wake_enabled: true,
+                wake_kind: WakePinKind::UnconditionalExternal,
             })
         );
         assert_eq!(inputs[4], None);

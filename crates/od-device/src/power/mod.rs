@@ -23,22 +23,27 @@ pub use buttons::{
 };
 pub use clocks::{
     clamp_ble_sca_ppm, plan_sleep_clocks, reserve_active_clock_pins, resolve_boot_clocks,
-    should_probe_xtal32k, validate_boot_retention, BleSleepClockChoice, BoardClocks,
-    InternalRcClock, LowFreqClockDiscovery, RestoredClockState, RtcClockRetention,
-    RtcSlowClockChoice, SleepClockPlan, SleepClockPolicy, SleepClockState, Xtal32kClock,
-    XtalProbeOutcome, DEFAULT_RC_ACCURACY_PPM, MAX_BLE_SCA_PPM, MIN_BLE_SCA_PPM,
-    RTC_CLOCK_PAYLOAD_WORDS, RTC_CLOCK_RETENTION_WORDS,
+    should_probe_xtal32k, validate_boot_retention, BleCompanionController, BleIdleAction,
+    BleIdlePolicy, BleSleepClockChoice, BoardClocks, InternalRcClock, LowFreqClockDiscovery,
+    RestoredClockState, RtcClockRetention, RtcSlowClockChoice, SleepClockPlan, SleepClockPolicy,
+    SleepClockState, Xtal32kClock, XtalProbeOutcome, DEFAULT_RC_ACCURACY_PPM, MAX_BLE_SCA_PPM,
+    MIN_BLE_SCA_PPM, RTC_CLOCK_PAYLOAD_WORDS, RTC_CLOCK_RETENTION_WORDS,
 };
 pub use dormant::{
     ActivePeripheral, DormantPeripheral, IdleAuditReport, IdleLeakFlags, PeripheralDormancy,
 };
 pub use retention::{
-    checksum_slot, encode_header, BootRetentionStatus, RetentionError, RtcBlockTag,
-    RtcRetentionSlot, RtcWordStorage, RTC_RETENTION_MAGIC,
+    checksum_init, checksum_slot, checksum_step, encode_header, BootRetentionStatus,
+    RetentionError, RtcAllocator, RtcBlockTag, RtcRetentionSlot, RtcSlotHandle, RtcStorable,
+    RtcWordBank, RtcWordStorage, RTC_RETENTION_MAGIC,
 };
-pub use sleep_lock::{LeakageArm, LeakageSchedule, SleepGuard, SleepLevel, SleepLock};
+pub use sleep_lock::{
+    DeepSleepDenyReason, DeepSleepPermit, DeepSleepWakeContext, LeakageArm, LeakageSchedule,
+    SleepGuard, SleepLevel, SleepLock,
+};
 pub use sleep_plan::{
     AdaptivePollCadence, AnalogWakeTrigger, IdleSleepTracker, SleepPinPlan, SleepPinPlanConfigExt,
+    WakePinKind,
 };
 pub use telemetry::{BoardTelemetry, BoardTelemetrySnapshot};
 

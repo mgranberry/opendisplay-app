@@ -198,6 +198,7 @@ pub(crate) async fn board_monitor_task(
     charger_cfg: ChargerConfig,
     sleep_plan: SleepPinPlan,
     preserve_xiao_qspi_csn: bool,
+    sleep_lock: &'static od_device::power::SleepLock,
 ) {
     let mut vbus_rx = VBUS_PRESENT.receiver().unwrap();
     let mut last_temperature = Instant::now();
@@ -205,11 +206,20 @@ pub(crate) async fn board_monitor_task(
     app::TELEMETRY.seed_battery_policy(&mut battery_policy);
     loop {
         let interval_ms = telemetry_sample_interval_ms(od_nrf::power::usb_vbus_present());
-        // Sample on the slow battery cadence, but immediately on a VBUS plug/unplug or power-off.
+        // Sample on the slow battery cadence, immediately on a VBUS plug/unplug or power-off,
+        // and zero-poll wait on `sleep_lock.wait_can_deep_sleep()` if a prior power-off was
+        // deferred by an active transfer/flash/refresh `SleepGuard`.
+        let power_off_ready = async {
+            if app::TELEMETRY.is_power_off_requested() {
+                sleep_lock.wait_can_deep_sleep().await;
+            } else {
+                POWER_OFF_WAKE.wait().await;
+            }
+        };
         embassy_futures::select::select3(
             Timer::after_millis(u64::from(interval_ms)),
             vbus_rx.changed(),
-            POWER_OFF_WAKE.wait(),
+            power_off_ready,
         )
         .await;
 
@@ -249,10 +259,29 @@ pub(crate) async fn board_monitor_task(
         }
 
         // Idle System OFF is disabled (no RTC timer wake on nRF52840), but explicit
-        // CMD_POWER_OFF is still honored when off USB and a button/analog wake exists.
-        if app::TELEMETRY.take_power_off_requested() {
-            let extra: &[u8] = if preserve_xiao_qspi_csn { &[25] } else { &[] };
-            od_nrf::power::enter_system_off_with_plan(&sleep_plan, extra);
+        // CMD_POWER_OFF is still honored when off USB, no SleepGuard is held, and a
+        // button/analog wake or power latch exists.
+        if app::TELEMETRY.is_power_off_requested() {
+            if od_nrf::power::usb_vbus_present() {
+                app::TELEMETRY.clear_power_off_requested();
+            } else {
+                let ctx = od_nrf::power::nrf52840_system_off_context(false, true);
+                match od_device::power::DeepSleepPermit::try_new(sleep_lock, &sleep_plan, ctx) {
+                    Ok(permit) => {
+                        app::TELEMETRY.clear_power_off_requested();
+                        let extra: &[u8] = if preserve_xiao_qspi_csn { &[25] } else { &[] };
+                        od_nrf::power::enter_system_off_with_plan(permit, &sleep_plan, extra);
+                    }
+                    Err(od_device::power::DeepSleepDenyReason::SleepLocked) => {
+                        // Preserve `power_off_requested`: `power_off_ready` awaits
+                        // `sleep_lock.wait_can_deep_sleep()` on the next loop iteration.
+                    }
+                    Err(_) => {
+                        // Permanent refusal (e.g. NoWakeSource) — clear so we do not spin.
+                        app::TELEMETRY.clear_power_off_requested();
+                    }
+                }
+            }
         }
     }
 }

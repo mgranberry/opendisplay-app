@@ -22,14 +22,15 @@ pub mod power {
     };
 
     pub use hypnos_nrf::clocks::{
-        init_low_power_config, init_low_power_config_with_reg0, is_high_voltage_vddh,
+        detect_active_lfclk, init_low_power_config, init_low_power_config_with_reg0,
+        is_high_voltage_vddh, probe_lfclk_xtal,
     };
     pub use hypnos_nrf::gpio::{
         apply_charger_enable, apply_sleep_hold_pins, arm_gpio_sense_wake, connect_pin_input,
         disable_system_off_ram_retention, disconnect_pin_input, disconnect_unused_gpio_buffers,
         drive_pin_level, enter_system_off, enter_system_off_with_plan, enter_uf2_bootloader,
-        park_pin_high, park_pin_low, qspi_flash_deep_power_down, read_charge_state, reboot,
-        release_power_latch, usb_vbus_present, NRF52840_MAX_PIN,
+        nrf52840_system_off_context, park_pin_high, park_pin_low, qspi_flash_deep_power_down,
+        read_charge_state, reboot, release_power_latch, usb_vbus_present, NRF52840_MAX_PIN,
     };
 
     /// Map an authoritative [`SleepClockPlan`] to `embassy_nrf::config::LfclkSource`.
@@ -39,26 +40,6 @@ pub mod power {
             plan.rtc_slow_clock,
             RtcSlowClockChoice::ExternalXtal32k
         ))
-    }
-
-    fn map_probe(outcome: hypnos_nrf::miser::clocks::XtalProbeOutcome) -> XtalProbeOutcome {
-        match outcome {
-            hypnos_nrf::miser::clocks::XtalProbeOutcome::Skipped => XtalProbeOutcome::Skipped,
-            hypnos_nrf::miser::clocks::XtalProbeOutcome::Oscillating => {
-                XtalProbeOutcome::Oscillating
-            }
-            hypnos_nrf::miser::clocks::XtalProbeOutcome::TimedOut => XtalProbeOutcome::TimedOut,
-        }
-    }
-
-    /// Probe the external 32.768 kHz LFCLK crystal (`LFXO`) with a bounded timeout (`OD-195`).
-    pub fn probe_lfclk_xtal(timeout_ms: u16) -> XtalProbeOutcome {
-        map_probe(hypnos_nrf::clocks::probe_lfclk_xtal(timeout_ms))
-    }
-
-    /// Detect the active nRF52840 LFCLK source from `CLOCK.LFCLKSTAT` (`OD-195`).
-    pub fn detect_active_lfclk() -> XtalProbeOutcome {
-        map_probe(hypnos_nrf::clocks::detect_active_lfclk())
     }
 
     /// Probe [`BoardClocks`] with a bounded timeout and build a low-power

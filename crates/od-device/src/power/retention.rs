@@ -15,7 +15,10 @@
 //! If power drops or a watchdog fires at any intermediate step (`1..=(N + 1)`),
 //! `words[0]` remains `0` and boot validation deterministically rejects the torn block.
 
-pub use miser::retention::{checksum_slot, RetentionError, RtcBlockTag, RtcWordStorage};
+pub use miser::retention::{
+    checksum_init, checksum_slot, checksum_step, RetentionError, RtcAllocator, RtcBlockTag,
+    RtcSlotHandle, RtcStorable, RtcWordBank, RtcWordStorage,
+};
 
 /// Shared 16-bit magic prefix (`"OD"` = `0x4F44`) placed in bits `16..=31` of every
 /// RTC retention slot header word.
@@ -121,9 +124,9 @@ mod kani_proofs {
     fn proof_rtc_retention_slot_torn_write_always_rejected() {
         const N: usize = 4;
         let tag = if kani::any() {
-            RtcBlockTag::ClockPlan
+            RtcBlockTag::CLOCK_PLAN
         } else {
-            RtcBlockTag::MarginHistogram
+            RtcBlockTag::MARGIN_HISTOGRAM
         };
         let ver: u8 = kani::any();
 
@@ -170,8 +173,8 @@ mod kani_proofs {
     #[kani::proof]
     fn proof_rtc_retention_slot_roundtrip_tag_isolation_and_bitflip_rejection() {
         const N: usize = 4;
-        let tag = RtcBlockTag::ClockPlan;
-        let other_tag = RtcBlockTag::MarginHistogram;
+        let tag = RtcBlockTag::CLOCK_PLAN;
+        let other_tag = RtcBlockTag::MARGIN_HISTOGRAM;
         let ver: u8 = kani::any();
         let payload: [u32; N] = [kani::any(), kani::any(), kani::any(), kani::any()];
 
@@ -237,14 +240,14 @@ mod tests {
         for cut in 1..=(N + 2) {
             let mut ram = [0u32; N + 2];
             assert!(RtcRetentionSlot::<N>::encode_to_slice(
-                RtcBlockTag::ClockPlan,
+                RtcBlockTag::CLOCK_PLAN,
                 1,
                 &old,
                 &mut ram
             ));
             let mut step = 0usize;
             RtcRetentionSlot::<N>::write_committed(
-                RtcBlockTag::ClockPlan,
+                RtcBlockTag::CLOCK_PLAN,
                 1,
                 &new,
                 |idx, val| {
@@ -256,7 +259,7 @@ mod tests {
                 || {},
             );
             assert_eq!(
-                RtcRetentionSlot::<N>::validate(&ram, RtcBlockTag::ClockPlan, 1),
+                RtcRetentionSlot::<N>::validate(&ram, RtcBlockTag::CLOCK_PLAN, 1),
                 Err(RetentionError::EmptyOrTorn),
                 "torn write at cut={cut} must be rejected"
             );
@@ -264,14 +267,14 @@ mod tests {
 
         let mut ram = [0u32; N + 2];
         RtcRetentionSlot::<N>::write_committed(
-            RtcBlockTag::ClockPlan,
+            RtcBlockTag::CLOCK_PLAN,
             1,
             &new,
             |idx, val| ram[idx] = val,
             || {},
         );
         assert_eq!(
-            RtcRetentionSlot::<N>::validate(&ram, RtcBlockTag::ClockPlan, 1),
+            RtcRetentionSlot::<N>::validate(&ram, RtcBlockTag::CLOCK_PLAN, 1),
             Ok(new)
         );
     }

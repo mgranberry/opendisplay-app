@@ -18,7 +18,9 @@
 //! assert!(lock.can_light_sleep());
 //! ```
 
-pub use miser::sleep_lock::{SleepGuard, SleepLevel, SleepLock};
+pub use miser::sleep_lock::{
+    DeepSleepDenyReason, DeepSleepPermit, DeepSleepWakeContext, SleepGuard, SleepLevel, SleepLock,
+};
 
 /// Input-pull configuration arm for the OD-139 GPIO7 (MISO) / GPIO6 (BUSY)
 /// single-image leakage schedule.

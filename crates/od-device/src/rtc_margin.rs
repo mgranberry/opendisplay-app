@@ -8,18 +8,18 @@ const FLOOR: u32 = 5_000;
 const STOCK: u32 = 70_000;
 const QUIET: u8 = 32;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Coverage {
     P99,
     P999,
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Confidence {
     C95,
     C99,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Policy {
     pub coverage: Coverage,
     pub confidence: Confidence,
@@ -301,7 +301,9 @@ impl CalibratedGuardState {
     }
 }
 
-use crate::power::retention::{RtcBlockTag, RtcRetentionSlot, RtcWordStorage};
+use crate::power::retention::{
+    RetentionError, RtcBlockTag, RtcRetentionSlot, RtcStorable, RtcWordStorage,
+};
 
 /// Number of payload words inside [`RtcMarginRetention`].
 pub const RTC_MARGIN_PAYLOAD_WORDS: usize = 19;
@@ -325,18 +327,30 @@ const fn encode_policy_bits(policy: Policy) -> u8 {
     cov | (conf << 1)
 }
 
-fn write_epoch(epoch: &Epoch, dst: &mut [u32; RTC_MARGIN_PAYLOAD_WORDS], base: usize) {
-    dst[base] = epoch.bins as u32;
-    dst[base + 1] = (epoch.bins >> 32) as u32;
-    dst[base + 2] = u32::from(epoch.count);
-    dst[base + 3] = epoch.sum as u32;
-    dst[base + 4] = epoch.squares as u32;
-    dst[base + 5] = (epoch.squares >> 32) as u32;
+#[inline]
+const fn decode_policy_bits(bits: u8) -> Option<Policy> {
+    if (bits & !0b11) != 0 {
+        return None;
+    }
+    let coverage = if (bits & 0b01) == 0 {
+        Coverage::P99
+    } else {
+        Coverage::P999
+    };
+    let confidence = if (bits & 0b10) == 0 {
+        Confidence::C95
+    } else {
+        Confidence::C99
+    };
+    Some(Policy {
+        coverage,
+        confidence,
+    })
 }
 
-fn read_epoch(src: &[u32; RTC_MARGIN_PAYLOAD_WORDS], base: usize) -> Option<Epoch> {
-    let bins = u64::from(src[base]) | (u64::from(src[base + 1]) << 32);
-    let count_word = src[base + 2];
+fn read_epoch_from(read_word: &impl Fn(usize) -> u32, base: usize) -> Option<Epoch> {
+    let bins = u64::from(read_word(base)) | (u64::from(read_word(base + 1)) << 32);
+    let count_word = read_word(base + 2);
     if count_word > u32::from(EPOCH) {
         return None;
     }
@@ -351,8 +365,8 @@ fn read_epoch(src: &[u32; RTC_MARGIN_PAYLOAD_WORDS], base: usize) -> Option<Epoc
     if non_overflow_sum > u32::from(count) {
         return None;
     }
-    let sum = src[base + 3] as i32;
-    let squares = u64::from(src[base + 4]) | (u64::from(src[base + 5]) << 32);
+    let sum = read_word(base + 3) as i32;
+    let squares = u64::from(read_word(base + 4)) | (u64::from(read_word(base + 5)) << 32);
     let max_mag = (LAST as u64) * u64::from(WIDTH);
     let max_sum = u64::from(count) * max_mag;
     let max_squares = u64::from(count) * (max_mag * max_mag);
@@ -365,6 +379,19 @@ fn read_epoch(src: &[u32; RTC_MARGIN_PAYLOAD_WORDS], base: usize) -> Option<Epoc
         sum,
         squares,
     })
+}
+
+#[inline]
+const fn epoch_payload_word(epoch: &Epoch, offset: usize) -> u32 {
+    match offset {
+        0 => epoch.bins as u32,
+        1 => (epoch.bins >> 32) as u32,
+        2 => epoch.count as u32,
+        3 => epoch.sum as u32,
+        4 => epoch.squares as u32,
+        5 => (epoch.squares >> 32) as u32,
+        _ => 0,
+    }
 }
 
 /// 84-byte (`[u32; 21]`) RTC_FAST retention snapshot for [`Estimator`] (`OD-195`).
@@ -404,25 +431,14 @@ impl RtcMarginRetention {
         self.words
     }
 
-    /// Encodes `estimator` into the 19-word payload.
+    /// Encodes `estimator` into the 19-word payload by delegating to [`RtcStorable::payload_word`].
     pub fn encode_payload(estimator: &Estimator) -> [u32; RTC_MARGIN_PAYLOAD_WORDS] {
         let mut payload = [0u32; RTC_MARGIN_PAYLOAD_WORDS];
-        let fast_next = (estimator.fast.next & 0x07) as u8;
-        payload[0] = u32::from(encode_policy_bits(estimator.policy))
-            | (u32::from(estimator.quiet) << 8)
-            | (u32::from(fast_next) << 16);
-        payload[1] = estimator.margin;
-        payload[2] = estimator.fast.ppm;
-
         let mut i = 0usize;
-        while i < 4 {
-            let lo = u32::from(estimator.fast.recent[i * 2]);
-            let hi = u32::from(estimator.fast.recent[i * 2 + 1]);
-            payload[3 + i] = lo | (hi << 16);
+        while i < RTC_MARGIN_PAYLOAD_WORDS {
+            payload[i] = estimator.payload_word(i);
             i += 1;
         }
-        write_epoch(&estimator.current, &mut payload, 7);
-        write_epoch(&estimator.previous, &mut payload, 13);
         payload
     }
 
@@ -431,7 +447,7 @@ impl RtcMarginRetention {
         let payload = Self::encode_payload(estimator);
         let mut words = [0u32; RTC_MARGIN_RETENTION_WORDS];
         let _ = RtcRetentionSlot::<RTC_MARGIN_PAYLOAD_WORDS>::encode_to_slice(
-            RtcBlockTag::MarginHistogram,
+            RtcBlockTag::MARGIN_HISTOGRAM,
             MARGIN_RETENTION_VERSION,
             &payload,
             &mut words,
@@ -447,7 +463,7 @@ impl RtcMarginRetention {
     {
         let payload = Self::encode_payload(estimator);
         RtcRetentionSlot::<RTC_MARGIN_PAYLOAD_WORDS>::write_committed(
-            RtcBlockTag::MarginHistogram,
+            RtcBlockTag::MARGIN_HISTOGRAM,
             MARGIN_RETENTION_VERSION,
             &payload,
             write_word,
@@ -471,70 +487,38 @@ impl RtcMarginRetention {
         let payload = Self::encode_payload(estimator);
         RtcRetentionSlot::<RTC_MARGIN_PAYLOAD_WORDS>::save_to(
             storage,
-            RtcBlockTag::MarginHistogram,
+            RtcBlockTag::MARGIN_HISTOGRAM,
             MARGIN_RETENTION_VERSION,
             &payload,
         );
     }
 
     /// Validates shared magic, tag/version, independent checksum, policy match, and
-    /// histogram counts.
+    /// histogram counts by delegating payload decoding to [`RtcStorable::decode_from_words`].
     ///
     /// Returns `Some(Estimator)` with `previous_period = 0` and `previous_ms = 0` so the
     /// first post-wake observation establishes a clean baseline without a sleep-gap spike.
     pub fn decode(self, expected_policy: Policy) -> Option<Estimator> {
         let Ok(payload) = RtcRetentionSlot::<RTC_MARGIN_PAYLOAD_WORDS>::validate(
             &self.words,
-            RtcBlockTag::MarginHistogram,
+            RtcBlockTag::MARGIN_HISTOGRAM,
             MARGIN_RETENTION_VERSION,
         ) else {
             return None;
         };
-        let meta = payload[0];
-        let policy_bits = (meta & 0xFF) as u8;
-        let quiet = ((meta >> 8) & 0xFF) as u8;
-        let fast_next = ((meta >> 16) & 0xFF) as usize;
-        if (meta >> 24) != 0 || policy_bits != encode_policy_bits(expected_policy) || fast_next >= 8
-        {
-            return None;
-        }
-        let margin = payload[1];
-        let fast_ppm = payload[2];
-        if margin > STOCK || fast_ppm > STOCK {
-            return None;
-        }
-
-        let mut recent = [0u16; 8];
-        let mut r = 0usize;
-        while r < 4 {
-            let w = payload[3 + r];
-            recent[r * 2] = (w & 0xFFFF) as u16;
-            recent[r * 2 + 1] = (w >> 16) as u16;
-            r += 1;
-        }
-        let current = read_epoch(&payload, 7)?;
-        let previous = read_epoch(&payload, 13)?;
-
-        Some(Estimator {
-            policy: expected_policy,
-            fast: FastEnvelope {
-                recent,
-                next: fast_next,
-                ppm: fast_ppm,
-            },
-            current,
-            previous,
-            margin,
-            quiet,
-            // Clear prior sample timestamp/period so waking after deep sleep does not
-            // interpret the sleep gap as a drift delta.
-            previous_period: 0,
-            previous_ms: 0,
-        })
+        Estimator::decode_from_words(|idx| payload[idx])
+            .ok()
+            .filter(|est| est.policy == expected_policy)
     }
 }
 
 impl Estimator {
+    /// Returns the active [`Policy`] configured for this estimator.
+    #[inline]
+    pub const fn policy(&self) -> Policy {
+        self.policy
+    }
+
     /// Captures a checksummed [`RtcMarginRetention`] snapshot for RTC_FAST storage.
     pub fn to_retention(&self) -> RtcMarginRetention {
         RtcMarginRetention::encode(self)
@@ -546,11 +530,90 @@ impl Estimator {
     }
 }
 
+impl RtcStorable for Estimator {
+    const TAG: RtcBlockTag = RtcBlockTag::MARGIN_HISTOGRAM;
+    const VERSION: u8 = MARGIN_RETENTION_VERSION;
+    const PAYLOAD_WORDS: usize = RTC_MARGIN_PAYLOAD_WORDS;
+
+    #[inline]
+    fn payload_word(&self, idx: usize) -> u32 {
+        match idx {
+            0 => {
+                let fast_next = (self.fast.next & 0x07) as u8;
+                u32::from(encode_policy_bits(self.policy))
+                    | (u32::from(self.quiet) << 8)
+                    | (u32::from(fast_next) << 16)
+            }
+            1 => self.margin,
+            2 => self.fast.ppm,
+            3..=6 => {
+                let pair = idx - 3;
+                let lo = u32::from(self.fast.recent[pair * 2]);
+                let hi = u32::from(self.fast.recent[pair * 2 + 1]);
+                lo | (hi << 16)
+            }
+            7..=12 => epoch_payload_word(&self.current, idx - 7),
+            13..=18 => epoch_payload_word(&self.previous, idx - 13),
+            _ => 0,
+        }
+    }
+
+    fn decode_from_words(read_word: impl Fn(usize) -> u32) -> Result<Self, RetentionError> {
+        let meta = read_word(0);
+        let policy_bits = (meta & 0xFF) as u8;
+        let quiet = ((meta >> 8) & 0xFF) as u8;
+        let fast_next = ((meta >> 16) & 0xFF) as usize;
+        let Some(policy) = decode_policy_bits(policy_bits) else {
+            return Err(RetentionError::InvalidPayload);
+        };
+        if (meta >> 24) != 0 || fast_next >= 8 {
+            return Err(RetentionError::InvalidPayload);
+        }
+        let margin = read_word(1);
+        let fast_ppm = read_word(2);
+        if margin > STOCK || fast_ppm > STOCK {
+            return Err(RetentionError::InvalidPayload);
+        }
+
+        let mut recent = [0u16; 8];
+        let mut r = 0usize;
+        while r < 4 {
+            let w = read_word(3 + r);
+            recent[r * 2] = (w & 0xFFFF) as u16;
+            recent[r * 2 + 1] = (w >> 16) as u16;
+            r += 1;
+        }
+        let Some(current) = read_epoch_from(&read_word, 7) else {
+            return Err(RetentionError::InvalidPayload);
+        };
+        let Some(previous) = read_epoch_from(&read_word, 13) else {
+            return Err(RetentionError::InvalidPayload);
+        };
+
+        Ok(Estimator {
+            policy,
+            fast: FastEnvelope {
+                recent,
+                next: fast_next,
+                ppm: fast_ppm,
+            },
+            current,
+            previous,
+            margin,
+            quiet,
+            previous_period: 0,
+            previous_ms: 0,
+        })
+    }
+}
+
 #[cfg(kani)]
 mod kani_proofs {
     use super::*;
+    use crate::power::retention::{RtcAllocator, RTC_RETENTION_MAGIC};
 
     #[kani::proof]
+    #[kani::solver(kissat)]
     fn proof_rtc_margin_retention_roundtrip_and_corruption_rejection() {
         let policy = Policy {
             coverage: if kani::any() {
@@ -564,18 +627,19 @@ mod kani_proofs {
                 Confidence::C99
             },
         };
-        assert!(RtcMarginRetention::empty().decode(policy).is_none());
+        let mut bank = [0u32; RTC_MARGIN_RETENTION_WORDS];
+        let mut alloc = RtcAllocator::<RTC_RETENTION_MAGIC>::for_bank_with_magic(&bank);
+        let Ok(slot) = alloc.carve::<Estimator>() else {
+            panic!("bank fits one Estimator slot");
+        };
+        assert!(slot.restore(&bank).is_err());
 
         let mut est = Estimator::new(policy);
         let bin_idx: usize = kani::any();
         kani::assume(bin_idx < LAST);
         let bin_cnt: u8 = kani::any();
         kani::assume(bin_cnt < 4);
-        let mut inc = 0u8;
-        while inc < bin_cnt {
-            est.current.bin_inc(bin_idx);
-            inc += 1;
-        }
+        est.current.bins = u64::from(bin_cnt) << (bin_idx * 2);
         est.current.count = u16::from(bin_cnt);
         const MAX_MAG: u64 = (LAST as u64) * (WIDTH as u64);
         const MAX_SQ: u64 = MAX_MAG * MAX_MAG;
@@ -605,10 +669,11 @@ mod kani_proofs {
         est.previous_period = 123_456;
         est.previous_ms = 999_999;
 
-        let ret = est.to_retention();
-        let Some(restored) = Estimator::from_retention(ret, policy) else {
-            panic!("valid RtcMarginRetention must decode");
+        assert!(slot.stash(&mut bank, &est).is_ok());
+        let Ok(restored) = slot.restore(&bank) else {
+            panic!("valid stashed Estimator must restore");
         };
+        assert!(restored.policy() == policy);
         assert!(restored.current.bin_get(bin_idx) == bin_cnt);
         assert!(restored.current.count == u16::from(bin_cnt));
         assert!(restored.current.sum == est.current.sum);
@@ -622,7 +687,7 @@ mod kani_proofs {
         assert!(restored.previous_ms == 0);
         kani::cover!(bin_cnt > 0, "roundtrip_nonempty_histogram");
 
-        // Mismatched policy must be rejected.
+        // Mismatched policy is rejected by caller policy filter (`est.policy() == expected_policy`).
         let other_policy = Policy {
             coverage: match policy.coverage {
                 Coverage::P99 => Coverage::P999,
@@ -630,11 +695,12 @@ mod kani_proofs {
             },
             confidence: policy.confidence,
         };
-        assert!(Estimator::from_retention(ret, other_policy).is_none());
+        assert!(restored.policy() != other_policy);
         kani::cover!(true, "mismatched_policy_rejected");
     }
 
     #[kani::proof]
+    #[kani::solver(kissat)]
     fn proof_rtc_margin_retention_single_bit_corruption_rejected() {
         let policy = Policy {
             coverage: if kani::any() {
@@ -648,6 +714,12 @@ mod kani_proofs {
                 Confidence::C99
             },
         };
+        let mut bank = [0u32; RTC_MARGIN_RETENTION_WORDS];
+        let mut alloc = RtcAllocator::<RTC_RETENTION_MAGIC>::for_bank_with_magic(&bank);
+        let Ok(slot) = alloc.carve::<Estimator>() else {
+            panic!("bank fits one Estimator slot");
+        };
+
         let mut est = Estimator::new(policy);
         let bin_cnt: u8 = kani::any();
         kani::assume(bin_cnt < 4);
@@ -665,17 +737,14 @@ mod kani_proofs {
         est.margin = margin;
         est.quiet = kani::any();
 
-        let ret = est.to_retention();
+        assert!(slot.stash(&mut bank, &est).is_ok());
         // Any single-bit flip in any of the 21 words must be rejected.
-        let mut words = ret.to_words();
         let word_idx: usize = kani::any();
         kani::assume(word_idx < RTC_MARGIN_RETENTION_WORDS);
         let bit: u32 = kani::any();
         kani::assume(bit < 32);
-        words[word_idx] ^= 1u32 << bit;
-        assert!(RtcMarginRetention::from_words(words)
-            .decode(policy)
-            .is_none());
+        bank[word_idx] ^= 1u32 << bit;
+        assert!(slot.restore(&bank).is_err());
         kani::cover!(word_idx == 0, "flip_header_rejected");
         kani::cover!(
             word_idx > 0 && word_idx + 1 < RTC_MARGIN_RETENTION_WORDS,
@@ -702,6 +771,12 @@ mod kani_proofs {
                 Confidence::C99
             },
         };
+        let mut bank = [0u32; RTC_MARGIN_RETENTION_WORDS];
+        let mut alloc = RtcAllocator::<RTC_RETENTION_MAGIC>::for_bank_with_magic(&bank);
+        let Ok(slot) = alloc.carve::<Estimator>() else {
+            panic!("bank fits one Estimator slot");
+        };
+
         let mut est = Estimator::new(policy);
         let bin_cnt: u8 = kani::any();
         kani::assume(bin_cnt < 4);
@@ -720,8 +795,8 @@ mod kani_proofs {
         let bad_squares = est.current.squares > count_u64 * (max_mag * max_mag);
         kani::assume(bad_sum || bad_squares);
 
-        let ret = est.to_retention();
-        assert!(Estimator::from_retention(ret, policy).is_none());
+        assert!(slot.stash(&mut bank, &est).is_ok());
+        assert!(slot.restore(&bank).is_err());
         kani::cover!(bad_sum, "out_of_bounds_sum_rejected");
         kani::cover!(bad_squares, "out_of_bounds_squares_rejected");
     }

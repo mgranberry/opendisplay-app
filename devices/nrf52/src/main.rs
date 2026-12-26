@@ -233,7 +233,10 @@ async fn main(spawner: Spawner) {
         core::ptr::addr_of!(_od_storage_start) as u32..core::ptr::addr_of!(_od_storage_end) as u32,
     )
     .ok();
-    let mut boot_cfg = app::boot_config_async(flash_region, epd_stage, crypto).await;
+    static SLEEP_LOCK: StaticCell<od_device::power::SleepLock> = StaticCell::new();
+    let sleep_lock: &'static od_device::power::SleepLock =
+        SLEEP_LOCK.init(od_device::power::SleepLock::new());
+    let mut boot_cfg = app::boot_config_async(flash_region, epd_stage, crypto, sleep_lock).await;
     usb_println!("stage 4: gpio+rail");
     Timer::after_millis(20).await;
     let power_cfg = DevicePowerConfig::from_blob(boot_cfg.current_config());
@@ -294,6 +297,7 @@ async fn main(spawner: Spawner) {
             board.charger_cfg,
             board.sleep_plan,
             board.preserve_xiao_qspi_csn,
+            sleep_lock,
         )
         .unwrap(),
     );

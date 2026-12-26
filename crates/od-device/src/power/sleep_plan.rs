@@ -4,7 +4,7 @@
 use crate::config::{DevicePowerConfig, MAX_DIGITAL_INPUTS};
 
 pub use miser::sleep_plan::{
-    AdaptivePollCadence, AnalogWakeTrigger, IdleSleepTracker, SleepPinPlan,
+    AdaptivePollCadence, AnalogWakeTrigger, IdleSleepTracker, SleepPinPlan, WakePinKind,
 };
 
 /// OpenDisplay [`DevicePowerConfig`] builder extension for [`SleepPinPlan`].

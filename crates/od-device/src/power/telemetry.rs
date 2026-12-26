@@ -122,6 +122,14 @@ impl BoardTelemetry {
         self.power_off_requested.store(true, Ordering::Relaxed);
     }
 
+    pub fn is_power_off_requested(&self) -> bool {
+        self.power_off_requested.load(Ordering::Relaxed)
+    }
+
+    pub fn clear_power_off_requested(&self) {
+        self.power_off_requested.store(false, Ordering::Relaxed);
+    }
+
     pub fn take_power_off_requested(&self) -> bool {
         let val = self.power_off_requested.load(Ordering::Relaxed);
         if val {

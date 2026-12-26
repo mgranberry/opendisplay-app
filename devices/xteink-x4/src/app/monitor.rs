@@ -927,15 +927,23 @@ pub(crate) async fn board_monitor_task(inputs: BoardMonitorInputs) {
         ) {
             SleepDecision::DeepSleep => {
                 esp_println::println!("entering deep sleep");
-                od_esp32::power::enter_timed_deep_sleep(
+                let sleep_secs = app::TELEMETRY.deep_sleep_time_seconds();
+                let sleep_ms = (sleep_secs > 0).then(|| u64::from(sleep_secs) * 1_000);
+                match od_esp32::power::enter_timed_deep_sleep(
                     pwr_latch,
                     sd_cs,
                     pwr_btn,
                     &sleep_plan,
                     epd_hold_slice,
                     deep_sleep,
-                    app::TELEMETRY.deep_sleep_time_seconds(),
-                );
+                    sleep_ms,
+                ) {
+                    Ok(never) => match never {},
+                    Err(err) => {
+                        esp_println::println!("deep sleep refused ({:?}); rebooting", err);
+                        od_esp32::power::reboot();
+                    }
+                }
             }
             SleepDecision::NextPoll(next) => state.next_poll_at = next,
         }
