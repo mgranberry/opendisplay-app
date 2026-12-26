@@ -257,6 +257,7 @@ where
 {
     let display = config.display;
     let command_handle = command.handle;
+    let command_cccd_handle = command.cccd_handle;
     #[cfg(feature = "ota-smp")]
     let smp_handle = smp_char.handle;
     let Ok(mut client) = Client::connect(device) else {
@@ -417,6 +418,31 @@ where
                             break 'session SessionExit::local_disconnect();
                         }
                     }
+                }
+                GattConnectionEvent::Gatt {
+                    event: GattEvent::Write(event),
+                } if command_cccd_handle == Some(event.handle()) => {
+                    let mut cccd_disabled = false;
+                    event.with_data(|_, data| {
+                        cccd_disabled = data.len() >= 2 && data[0] == 0 && data[1] == 0;
+                    });
+                    if let Ok(reply) = event.accept() {
+                        if matches!(
+                            select(reply.send(), Timer::at(deadline)).await,
+                            Either::Second(())
+                        ) {
+                            break 'session SessionExit::local_disconnect();
+                        }
+                    }
+                    if cccd_disabled && client.is_upload_active() {
+                        // Client explicitly unsubscribed mid-upload (e.g. Android
+                        // cancel where the OS holds the BLE ACL link open ~5-7s
+                        // after BluetoothGatt.close()): abort and send peripheral
+                        // LL_TERMINATE_IND immediately so the next send gets a
+                        // clean link instead of OD_ERR_PANEL_BUSY.
+                        break 'session SessionExit::local_disconnect();
+                    }
+                    continue 'session;
                 }
                 #[cfg(feature = "ota-smp")]
                 GattConnectionEvent::Gatt {
@@ -1036,6 +1062,21 @@ where
                             bf_disconnect_state = DisconnectState::Observed;
                             peer_failed = true;
                             break None;
+                        }
+                        Either::Second(Either::First(GattConnectionEvent::Gatt {
+                            event: GattEvent::Write(ev),
+                        })) if command_cccd_handle == Some(ev.handle()) => {
+                            let mut cccd_disabled = false;
+                            ev.with_data(|_, data| {
+                                cccd_disabled = data.len() >= 2 && data[0] == 0 && data[1] == 0;
+                            });
+                            if let Ok(reply) = ev.accept() {
+                                let _ = select(reply.send(), Timer::at(deadline)).await;
+                            }
+                            if cccd_disabled {
+                                peer_failed = true;
+                                break None;
+                            }
                         }
                         Either::Second(Either::First(GattConnectionEvent::Gatt {
                             event: GattEvent::Write(ev),

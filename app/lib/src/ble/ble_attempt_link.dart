@@ -99,6 +99,8 @@ class BleAttemptLink {
   final BleCloseTracker _closeTracker = BleCloseTracker();
   bool _connectAttempted = false;
   bool _closed = false;
+  String? _subscribedServiceUuid;
+  String? _subscribedCharUuid;
   Future<void>? _connectFuture;
   frb.BleLink? _link;
   StreamSubscription<bool>? _connSub;
@@ -191,6 +193,8 @@ class BleAttemptLink {
           charInfo.characteristicUuid,
         )
         .timeout(timeouts.subscribe);
+    _subscribedServiceUuid = charInfo.serviceUuid;
+    _subscribedCharUuid = charInfo.characteristicUuid;
     checkAliveOrDisconnected();
 
     // Race-to-sleep (`OD-154`): request high-performance CI for transfer, then
@@ -313,8 +317,26 @@ class BleAttemptLink {
 
     // Keep `_connSub` alive through disconnect and retain `_connectFuture` so a
     // late connect winning during teardown cannot report premature closure (`B1`).
-    // Skip redundant GATT CCCD unsubscribe() before disconnect (`OD-154`) so
+    // Skip redundant GATT CCCD unsubscribe() on normal completion (`OD-154`) so
     // the tag's radio drops straight to sleep without an extra GATT round-trip.
+    // On cancel/abort/error, issue a bounded CCCD 0x0000 unsubscribe BEFORE
+    // disconnect() so Rodie peripherals tear down the physical BLE ACL link
+    // immediately instead of waiting 5-7s for Android's L2CAP idle timer.
+    final subService = _subscribedServiceUuid;
+    final subChar = _subscribedCharUuid;
+    _subscribedServiceUuid = null;
+    _subscribedCharUuid = null;
+    final isNormalCompletion =
+        reason == 'upload_finished' || reason == 'probe_finished';
+    if (!isNormalCompletion && subService != null && subChar != null) {
+      try {
+        await Future<void>.sync(
+          () => _driver.unsubscribe(bleAddress, subService, subChar),
+        ).timeout(const Duration(milliseconds: 500));
+      } catch (_) {
+        // Best-effort: fall through to disconnect().
+      }
+    }
     var lastDisconnectSeq = _closeTracker.connectSeq;
     // Use Future.sync so synchronous driver exceptions enter the same recovery
     // path as async Future errors instead of stranding the native lease (`B5`).

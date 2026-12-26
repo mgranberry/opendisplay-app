@@ -5,7 +5,7 @@ extension _PhotoEditorRenderAndSend on PhotoEditorController {
   static const int _kThumbHeight = 72;
 
   Future<BigInt?> _ensurePreviewSurface(int width, int height) async {
-    if (!_surfaceClient.isSupported) return null;
+    if (!_useNativePreviewSurface || !_surfaceClient.isSupported) return null;
     final existing = _previewTextureId;
     if (existing != null) {
       if (_previewTextureWidth == width && _previewTextureHeight == height) {
@@ -127,6 +127,10 @@ extension _PhotoEditorRenderAndSend on PhotoEditorController {
     if (bytes == null || bytes.isEmpty) return;
 
     final panel = _selectedPanel;
+    final reqRotationDeg = _rotationDeg;
+    final reqUserRotationDeg = _userRotationDeg;
+    final reqFlipH = _flipHorizontal;
+    final reqFlipV = _flipVertical;
     final surfaceId = await _ensurePreviewSurface(panel.width, panel.height);
     if (_disposed || requestGen != _generation) return;
     final currentKey = (panel.width, panel.height, _rotationDeg, _fitMode);
@@ -250,6 +254,10 @@ extension _PhotoEditorRenderAndSend on PhotoEditorController {
         sourceRgba: res.sourceRgba,
         sourceHandle: res.sourceHandle,
         handleKey: currentKey,
+        renderedRotationDeg: reqRotationDeg,
+        renderedUserRotationDeg: reqUserRotationDeg,
+        renderedFlipHorizontal: reqFlipH,
+        renderedFlipVertical: reqFlipV,
         elapsedMs: sw.elapsedMilliseconds,
         paletteId: res.paletteId,
         paletteMeasured:
@@ -315,6 +323,10 @@ extension _PhotoEditorRenderAndSend on PhotoEditorController {
     required Uint8List? sourceRgba,
     required BigInt? sourceHandle,
     required (int, int, int, String) handleKey,
+    required int renderedRotationDeg,
+    required double renderedUserRotationDeg,
+    required bool renderedFlipHorizontal,
+    required bool renderedFlipVertical,
     required int elapsedMs,
     required String paletteId,
     required bool paletteMeasured,
@@ -324,6 +336,10 @@ extension _PhotoEditorRenderAndSend on PhotoEditorController {
       _sourceHandle = sourceHandle;
       _sourceHandleKey = handleKey;
     }
+    _renderedRotationDeg = renderedRotationDeg;
+    _renderedUserRotationDeg = renderedUserRotationDeg;
+    _renderedFlipHorizontal = renderedFlipHorizontal;
+    _renderedFlipVertical = renderedFlipVertical;
     _elapsedMs = elapsedMs;
     _paletteId = paletteId;
     _paletteMeasured = paletteMeasured;

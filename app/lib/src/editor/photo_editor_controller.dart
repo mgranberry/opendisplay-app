@@ -45,6 +45,7 @@ class PhotoEditorController extends ChangeNotifier {
     RgbaPreviewDecoder? imageDecoder,
     Duration debounce = const Duration(milliseconds: 50),
     bool enableAlgorithmThumbnails = true,
+    bool useNativePreviewSurface = false,
   }) : _ble = ble,
        _intake = intake,
        _initialDeviceKey = initialDeviceKey,
@@ -56,7 +57,8 @@ class PhotoEditorController extends ChangeNotifier {
            renderSmartCropEncoded ?? _defaultRenderSmartCropEncoded,
        _savePresetFn = savePresetFn ?? _defaultSavePreset,
        _debounce = debounce,
-       _enableAlgorithmThumbnails = enableAlgorithmThumbnails {
+       _enableAlgorithmThumbnails = enableAlgorithmThumbnails,
+       _useNativePreviewSurface = useNativePreviewSurface {
     final decoder = imageDecoder ?? _defaultRgbaDecode;
     _previewSlot = PreviewImageSlot(onUpdated: _safeNotify, decoder: decoder);
     _sourceSlot = PreviewImageSlot(onUpdated: _safeNotify, decoder: decoder);
@@ -150,6 +152,8 @@ class PhotoEditorController extends ChangeNotifier {
   final SaveEditorPresetFn _savePresetFn;
   final Duration _debounce;
   final bool _enableAlgorithmThumbnails;
+  final bool _useNativePreviewSurface;
+  bool _desktopLayoutActive = true;
 
   late final PreviewImageSlot _previewSlot;
   late final PreviewImageSlot _sourceSlot;
@@ -196,6 +200,10 @@ class PhotoEditorController extends ChangeNotifier {
   double _userRotationDeg = 0.0;
   bool _flipHorizontal = false;
   bool _flipVertical = false;
+  int _renderedRotationDeg = 0;
+  double _renderedUserRotationDeg = 0.0;
+  bool _renderedFlipHorizontal = false;
+  bool _renderedFlipVertical = false;
   bool _saliencyFraming = false;
   String _aspectPreset = 'panel';
   SmartCropRect? _manualCropRect;
@@ -295,6 +303,15 @@ class PhotoEditorController extends ChangeNotifier {
   double get userRotationDeg => _userRotationDeg;
   bool get flipHorizontal => _flipHorizontal;
   bool get flipVertical => _flipVertical;
+  /// Live rotation angle delta (degrees) between the current UI controls and
+  /// the most recently Rust-rendered `sourceImage`, used by mobile Step 1 for
+  /// instant GPU rotation feedback while Rust bakes the canonical frame.
+  double get pendingRotationDeltaDeg =>
+      (_rotationDeg + _userRotationDeg) -
+      (_renderedRotationDeg + _renderedUserRotationDeg);
+  bool get pendingFlipHorizontalDelta =>
+      _flipHorizontal != _renderedFlipHorizontal;
+  bool get pendingFlipVerticalDelta => _flipVertical != _renderedFlipVertical;
   bool get saliencyFraming => _saliencyFraming;
   String get aspectPreset => _aspectPreset;
   SmartCropRect? get manualCropRect => _manualCropRect;
@@ -362,9 +379,49 @@ class PhotoEditorController extends ChangeNotifier {
     );
   }
 
+  void setDesktopLayoutActive(bool active) {
+    if (_disposed || _desktopLayoutActive == active) return;
+    _desktopLayoutActive = active;
+    if (!active) {
+      _thumbsPending = false;
+      final drain = _thumbDrainCompleter;
+      _thumbDrainCompleter = null;
+      if (drain != null && !drain.isCompleted) {
+        drain.complete();
+      }
+      return;
+    }
+    if (_enableAlgorithmThumbnails &&
+        hasPhoto &&
+        !_thumbsInFlight &&
+        _latestThumbRgba.isEmpty) {
+      _thumbGeneration = _thumbGeneration + BigInt.one;
+      _thumbsPending = true;
+      _thumbDrainCompleter ??= Completer<void>();
+      unawaited(_pumpThumbnailRenders());
+    }
+  }
+
   void setMobileStep(PhotoEditorMobileStep step) {
     if (_disposed || _mobileStep == step) return;
     _mobileStep = step;
+    if (step == PhotoEditorMobileStep.epaperFilter &&
+        _debounce > Duration.zero &&
+        hasPhoto &&
+        _refineDithering &&
+        _dbsPasses > 0 &&
+        !_renderInFlight &&
+        !_pendingRender) {
+      final gen = _generation;
+      _refineTimer?.cancel();
+      _refineTimer = Timer(const Duration(milliseconds: 180), () {
+        if (!_disposed && gen == _generation && !_pendingRender) {
+          _pendingRender = true;
+          _pendingRefinePass = true;
+          unawaited(_pumpRenderLoop());
+        }
+      });
+    }
     _safeNotify();
   }
 
@@ -654,7 +711,14 @@ class PhotoEditorController extends ChangeNotifier {
       _manualCropRect = manualCropRect;
     }
     _invalidateSourceHandle();
-    await _scheduleRender(immediate: immediate);
+    await _scheduleRender(
+      immediate: immediate,
+      debounceOverride: !immediate && _debounce > Duration.zero
+          ? (_debounce > const Duration(milliseconds: 140)
+                ? _debounce
+                : const Duration(milliseconds: 140))
+          : null,
+    );
   }
 
   Future<void> resetGeometry() => setGeometry(
@@ -744,6 +808,7 @@ class PhotoEditorController extends ChangeNotifier {
   Future<void> _scheduleRender({
     required bool immediate,
     bool refreshThumbnails = true,
+    Duration? debounceOverride,
   }) async {
     if (_disposed) return;
     _cancelRenderTimers();
@@ -753,7 +818,9 @@ class PhotoEditorController extends ChangeNotifier {
       return;
     }
     _generation = _generation + BigInt.one;
-    if (refreshThumbnails && _enableAlgorithmThumbnails) {
+    if (refreshThumbnails &&
+        _enableAlgorithmThumbnails &&
+        _desktopLayoutActive) {
       _thumbGeneration = _thumbGeneration + BigInt.one;
       _thumbsPending = true;
       _thumbDrainCompleter ??= Completer<void>();
@@ -770,8 +837,12 @@ class PhotoEditorController extends ChangeNotifier {
     if (_renderInFlight) {
       return drain.future;
     }
-    if (!immediate && _debounce > Duration.zero) {
-      _debounceTimer = Timer(_debounce, () => unawaited(_pumpRenderLoop()));
+    final effectiveDebounce = debounceOverride ?? _debounce;
+    if (!immediate && effectiveDebounce > Duration.zero) {
+      _debounceTimer = Timer(
+        effectiveDebounce,
+        () => unawaited(_pumpRenderLoop()),
+      );
       return drain.future;
     }
     await _pumpRenderLoop();
@@ -788,7 +859,11 @@ class PhotoEditorController extends ChangeNotifier {
         _pendingRefinePass = false;
         await _dispatchRender(gen, refinePass: refinePass);
         if (_disposed) break;
+        final onMobileStep1 =
+            !_desktopLayoutActive &&
+            _mobileStep == PhotoEditorMobileStep.selectAndRotate;
         final wantsRefine =
+            !onMobileStep1 &&
             !_pendingRender &&
             !refinePass &&
             gen == _generation &&
@@ -809,7 +884,10 @@ class PhotoEditorController extends ChangeNotifier {
           }
         }
       }
-      if (!_disposed && _thumbsPending && _enableAlgorithmThumbnails) {
+      if (!_disposed &&
+          _thumbsPending &&
+          _enableAlgorithmThumbnails &&
+          _desktopLayoutActive) {
         unawaited(_pumpThumbnailRenders());
       }
     } finally {

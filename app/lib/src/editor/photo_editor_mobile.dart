@@ -477,11 +477,28 @@ class _DarkCropViewportBox extends StatelessWidget {
                           ),
                         )
                       : (img != null
-                            ? RawImage(
-                                image: img,
-                                fit: controller.fitMode == 'contain'
-                                    ? BoxFit.contain
-                                    : BoxFit.cover,
+                            ? Transform(
+                                alignment: Alignment.center,
+                                transform: Matrix4.identity()
+                                  ..scale(
+                                    controller.pendingFlipHorizontalDelta
+                                        ? -1.0
+                                        : 1.0,
+                                    controller.pendingFlipVerticalDelta
+                                        ? -1.0
+                                        : 1.0,
+                                  )
+                                  ..rotateZ(
+                                    controller.pendingRotationDeltaDeg *
+                                        math.pi /
+                                        180.0,
+                                  ),
+                                child: RawImage(
+                                  image: img,
+                                  fit: controller.fitMode == 'contain'
+                                      ? BoxFit.contain
+                                      : BoxFit.cover,
+                                ),
                               )
                             : const Center(
                                 child: CircularProgressIndicator(

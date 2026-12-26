@@ -1278,5 +1278,77 @@ void main() {
         expect(ble.routeAvailabilityFor(lanKey).pinnedRoute, isNull);
       },
     );
+
+    test(
+      'stale auto-discovered LAN route hides LAN badge on BLE-capable devices while manual LAN stays visible',
+      () async {
+        final now = DateTime.utc(2026, 12, 25, 22, 0);
+        final driver = _FakeBleDriver();
+        final ble = BleBridgeController(
+          driver: driver,
+          simulated: true,
+          registryStore: SessionOnlyDeviceStore(),
+          externalLibrary: extLib,
+          ownerFencingChannel: const UnsupportedPlatformTransportOwnerFencing(),
+          clock: () => now,
+        );
+        addTearDown(() => ble.close());
+
+        // Device 1: was once discovered via mDNS/Thread (`verifiedRoutes` only,
+        // NOT `manualLanEndpoint`), now BLE-only and absent from DNS-SD.
+        const staleMac = 'E1:96:E3:FA:E5:EC';
+        const staleLanKey = 'lan:$staleMac';
+        final oldThreadEp = LanEndpoint.tryParse(
+          'fd05:e38:f42b:1::beef',
+          2446,
+          linkClass: LanLinkClass.thread,
+        )!;
+        await ble.registry.execute(
+          ClaimTargetCommand(
+            deviceKey: staleMac,
+            hardwareId: staleMac,
+          ),
+        );
+        await ble.registry.execute(
+          RecordVerifiedAliasCommand(
+            deviceKey: staleLanKey,
+            hardwareId: staleMac,
+            route: VerifiedRouteBinding(
+              kind: RegistryRouteKind.lan,
+              address: staleLanKey,
+              lanEndpoint: oldThreadEp,
+            ),
+          ),
+        );
+        ble.registry.beginBleScan(BigInt.one);
+        ble.registry.recordBleObservation(
+          scanGeneration: BigInt.one,
+          deviceKey: staleMac,
+          rssi: -62,
+          hardwareId: staleMac,
+        );
+
+        final staleAvail = ble.routeAvailabilityFor(staleMac);
+        expect(staleAvail.bleConfigured, isTrue);
+        expect(staleAvail.bleAvailable, isTrue);
+        expect(staleAvail.hasLan, isFalse);
+        expect(staleAvail.lanEndpoint, isNull);
+
+        // Device 2: explicit manual LAN endpoint still shows unavailable LAN badge.
+        const manualMac = 'AA:BB:CC:DD:EE:02';
+        final manualEp = LanEndpoint.tryParse('192.168.88.55', 2446)!;
+        await ble.registry.execute(
+          ClaimTargetCommand(
+            deviceKey: manualMac,
+            hardwareId: manualMac,
+            manualLanEndpoint: manualEp,
+          ),
+        );
+        final manualAvail = ble.routeAvailabilityFor(manualMac);
+        expect(manualAvail.hasLan, isTrue);
+        expect(manualAvail.lanAvailable, isFalse);
+        expect(manualAvail.lanEndpoint, manualEp);
+      },
+    );
   });
 }

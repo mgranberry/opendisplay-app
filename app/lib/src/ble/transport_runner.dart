@@ -115,6 +115,7 @@ class TransportTargetBinding {
     this.bleRssi,
     this.lanEndpoint,
     this.lanReachable = false,
+    this.lanIsManual = false,
     this.conflictReason,
   });
 
@@ -129,6 +130,7 @@ class TransportTargetBinding {
   final int? bleRssi;
   final LanEndpoint? lanEndpoint;
   final bool lanReachable;
+  final bool lanIsManual;
   final String? conflictReason;
 
   bool get isBlockedByIdentity =>
@@ -419,6 +421,7 @@ class TransportRunner {
     final pendingLan = _pendingLanEndpointFor(keyOrTargetId);
     LanEndpoint? lanEndpoint = pendingLan;
     var lanReachable = pendingLan != null;
+    var lanIsManual = false;
 
     for (final route in resolution.routes) {
       if (route.kind == RegistryRouteKind.ble) {
@@ -434,15 +437,20 @@ class TransportRunner {
       } else if ((route.kind == RegistryRouteKind.lan ||
               route.kind == RegistryRouteKind.manualLan) &&
           route.lanEndpoint != null) {
-        if (lanEndpoint == null || (route.reachable && !lanReachable)) {
+        final isManual = route.kind == RegistryRouteKind.manualLan;
+        if (lanEndpoint == null ||
+            (route.reachable && !lanReachable) ||
+            (isManual && !lanReachable && !lanIsManual)) {
           lanEndpoint = route.lanEndpoint;
           lanReachable = route.reachable;
+          lanIsManual = isManual;
         } else if (route.reachable &&
             lanReachable &&
             lanEndpoint.isThreadLink &&
             !route.lanEndpoint!.isThreadLink) {
           // Prefer Wi-Fi LAN over Thread LAN when both are live.
           lanEndpoint = route.lanEndpoint;
+          lanIsManual = isManual;
         }
       }
     }
@@ -471,6 +479,7 @@ class TransportRunner {
       bleRssi: bleRssi,
       lanEndpoint: lanEndpoint,
       lanReachable: lanReachable,
+      lanIsManual: lanIsManual,
       conflictReason: resolution.conflictReason,
     );
   }
@@ -584,17 +593,22 @@ class TransportRunner {
   TransportRouteAvailability routeAvailabilityFor(String keyOrTargetId) {
     final binding = resolveBinding(keyOrTargetId);
     final d = _evaluateRustRoute(binding, TransportRoutePreference.auto);
+    // Hide stale auto-discovered mDNS/Thread LAN badges on BLE-capable devices
+    // that are no longer advertising in DNS-SD. Keep manual LAN endpoints and
+    // LAN-only devices visible so offline state remains actionable.
+    final showLan =
+        binding.lanReachable || binding.lanIsManual || !d.bleConfigured;
     return TransportRouteAvailability(
       bleConfigured: d.bleConfigured,
       bleAvailable: d.bleAvailable,
       bleRssi: d.bleRssi,
       bleStrongSignal: d.bleStrongSignal,
-      lanEndpoint: binding.lanEndpoint,
-      lanConfigured: d.lanConfigured,
-      lanAvailable: d.lanAvailable,
-      lanInCooldown: d.lanInCooldown,
+      lanEndpoint: showLan ? binding.lanEndpoint : null,
+      lanConfigured: showLan && d.lanConfigured,
+      lanAvailable: showLan && d.lanAvailable,
+      lanInCooldown: showLan && d.lanInCooldown,
       preferredAutoRoute: d.preferredAutoRoute,
-      pinnedRoute: d.temporaryOverride,
+      pinnedRoute: showLan ? d.temporaryOverride : null,
     );
   }
 

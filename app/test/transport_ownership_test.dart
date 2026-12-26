@@ -872,9 +872,11 @@ void main() {
         await cancel1;
         await f1;
 
-        // Race-to-sleep (OD-154): teardown skips redundant GATT unsubscribe()
-        // and drops straight to disconnect(), while requesting highPerformance CI.
-        expect(driver.unsubscribeCount, 0);
+        // On explicit mid-upload cancel, teardown issues a bounded CCCD 0x0000
+        // unsubscribe() before disconnect() so Rodie peripherals tear down the
+        // BLE ACL link immediately instead of waiting 5-7s for Android L2CAP
+        // idle timeout (and swallows unsubscribe throws cleanly).
+        expect(driver.unsubscribeCount, 1);
         expect(driver.disconnectCount, 1);
         expect(
           driver.requestedPriorities,
