@@ -8,6 +8,8 @@ import '../intake/image_intake.dart';
 import '../rust/prefs.dart' as frb_prefs;
 import '../theme/studio_theme.dart';
 import '../widgets/studio_primitives.dart';
+import '../widgets/transfer_status_panel.dart';
+import '../widgets/transfer_status_view.dart';
 import 'photo_editor_controller.dart';
 import 'photo_editor_desktop.dart';
 import 'photo_editor_mobile.dart';
@@ -48,6 +50,7 @@ class PhotoEditorScreen extends StatefulWidget {
 
 class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
   PhotoEditorController? _ownedController;
+  BigInt? _dismissedReportJobId;
 
   PhotoEditorController get _controller =>
       widget.controller ?? _ownedController!;
@@ -184,9 +187,7 @@ class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
               ),
               body: Column(
                 children: [
-                  if (_controller.sendError != null ||
-                      _controller.sendStatusMessage != null)
-                    _buildSendBanner(),
+                  _buildTransferStatusStrip(panel.deviceKey, panel.name),
                   Expanded(
                     child: isDesktop
                         ? PhotoEditorDesktopWorkbench(
@@ -207,25 +208,43 @@ class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
     );
   }
 
-  Widget _buildSendBanner() {
-    final isError = _controller.sendError != null;
-    final text = _controller.sendError ?? _controller.sendStatusMessage ?? '';
-    return Container(
-      width: double.infinity,
-      color: isError
-          ? StudioColors.crimsonAccent.withValues(alpha: 0.1)
-          : StudioColors.sageSuccess.withValues(alpha: 0.12),
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-      child: Text(
-        text,
-        style: TextStyle(
-          fontSize: 12,
-          fontWeight: FontWeight.w600,
-          color: isError
-              ? StudioColors.crimsonAccent
-              : StudioColors.sageSuccess,
-        ),
-      ),
+  Widget _buildTransferStatusStrip(String? deviceKey, String panelName) {
+    if (deviceKey == null) return const SizedBox.shrink();
+    return ListenableBuilder(
+      listenable: widget.ble,
+      builder: (context, _) {
+        final isUploading = widget.ble.isUploadingDevice(deviceKey);
+        final progress = widget.ble.progressForDevice(deviceKey);
+        final rawReport = widget.ble.reportForDevice(deviceKey);
+        final report =
+            (rawReport != null && rawReport.jobId == _dismissedReportJobId)
+            ? null
+            : rawReport;
+        final snapshot = TransferStatusSnapshot.fromBle(
+          progress: progress,
+          isUploading: isUploading,
+          report: report,
+          displayName: panelName,
+        );
+        if (snapshot.isIdle) return const SizedBox.shrink();
+        return Padding(
+          padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
+          child: TransferStatusPanel.compactInline(
+            snapshot: snapshot,
+            onCancel: isUploading
+                ? () => unawaited(widget.ble.cancelUpload())
+                : null,
+            onDismiss: !isUploading && report != null
+                ? () {
+                    if (report.outcome == 'uncertain') {
+                      widget.ble.acknowledgeUncertainUpload(deviceKey);
+                    }
+                    setState(() => _dismissedReportJobId = report.jobId);
+                  }
+                : null,
+          ),
+        );
+      },
     );
   }
 }
