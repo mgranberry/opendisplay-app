@@ -227,6 +227,69 @@ async fn run_session_cleanup_core<
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn finish_upload_refresh<'stack, 'server, S, P, const FRAME: usize>(
+    command: &'server Characteristic<heapless::Vec<u8, CHARACTERISTIC_CAPACITY>>,
+    connection: &GattConnection<'stack, 'server, DefaultPacketPool>,
+    sec: &mut ConnectionSecurity,
+    upload_protection: &mut ReplyProtection,
+    refresh_mode: RefreshMode,
+    upload_start: &mut Option<Instant>,
+    deadline: &mut Instant,
+    client: &mut Client<'_, FRAME>,
+    sink: &mut S,
+    persistence: &mut P,
+    monitor: &LinkMonitor,
+    timings: &mut TransferTimings,
+) -> bool
+where
+    S: DisplaySink,
+    P: ConfigPersistence,
+{
+    set_transfer_activity(monitor, persistence, true);
+    timings.conn_interval_us = connection.raw().params().conn_interval.as_micros() as u32;
+    let ref_start = Instant::now();
+    if let Some(started) = *upload_start {
+        timings.transfer_us = ref_start.saturating_duration_since(started).as_micros();
+    }
+    let ok = sink.refresh(refresh_mode).await.is_ok();
+    timings.refresh_us = ref_start.elapsed().as_micros();
+    if let Some(started) = *upload_start {
+        timings.total_us = started.elapsed().as_micros();
+    }
+    timings.completed = ok;
+    let info = monitor.snapshot();
+    timings.rssi_dbm = info.rssi_dbm;
+    timings.tx_phy = info.tx_phy;
+    timings.rx_phy = info.rx_phy;
+    *deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
+    let refresh_prot = *upload_protection;
+    *upload_protection = ReplyProtection::Plain;
+    if let Ok(refresh_reply) = client.complete_refresh(ok) {
+        set_transfer_activity(monitor, persistence, false);
+        if !seal_and_notify_or_teardown(
+            command,
+            connection,
+            sec,
+            refresh_prot,
+            PreparedReply::new(refresh_reply.response()),
+            *deadline,
+            client,
+            sink,
+            persistence,
+            timings,
+        )
+        .await
+        {
+            return false;
+        }
+    }
+    persistence.on_transfer_timings(timings);
+    timings.reset();
+    *upload_start = None;
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn serve_client<'stack, 'server, S, P, O, const FRAME: usize>(
     connection: &GattConnection<'stack, 'server, DefaultPacketPool>,
     command: &'server Characteristic<heapless::Vec<u8, CHARACTERISTIC_CAPACITY>>,
@@ -1276,48 +1339,24 @@ where
                 pending_replay = staged_rx.take_parked();
             }
         }
-        if refresh_pending {
-            set_transfer_activity(monitor, persistence, true);
-            timings.conn_interval_us = connection.raw().params().conn_interval.as_micros() as u32;
-            let ref_start = Instant::now();
-            if let Some(started) = upload_start {
-                timings.transfer_us = ref_start.saturating_duration_since(started).as_micros();
-            }
-            let ok = sink.refresh(refresh_mode).await.is_ok();
-            timings.refresh_us = ref_start.elapsed().as_micros();
-            if let Some(started) = upload_start {
-                timings.total_us = started.elapsed().as_micros();
-            }
-            timings.completed = ok;
-            let info = monitor.snapshot();
-            timings.rssi_dbm = info.rssi_dbm;
-            timings.tx_phy = info.tx_phy;
-            timings.rx_phy = info.rx_phy;
-            deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
-            let refresh_prot = upload_protection;
-            upload_protection = ReplyProtection::Plain;
-            if let Ok(refresh_reply) = client.complete_refresh(ok) {
-                set_transfer_activity(monitor, persistence, false);
-                if !seal_and_notify_or_teardown(
-                    command,
-                    connection,
-                    &mut sec,
-                    refresh_prot,
-                    PreparedReply::new(refresh_reply.response()),
-                    deadline,
-                    &mut client,
-                    sink,
-                    persistence,
-                    &mut timings,
-                )
-                .await
-                {
-                    break 'session SessionExit::local_disconnect();
-                }
-            }
-            persistence.on_transfer_timings(&timings);
-            timings.reset();
-            upload_start = None;
+        if refresh_pending
+            && !finish_upload_refresh(
+                command,
+                connection,
+                &mut sec,
+                &mut upload_protection,
+                refresh_mode,
+                &mut upload_start,
+                &mut deadline,
+                &mut client,
+                sink,
+                persistence,
+                monitor,
+                &mut timings,
+            )
+            .await
+        {
+            break 'session SessionExit::local_disconnect();
         }
     };
 
