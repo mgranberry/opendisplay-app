@@ -62,52 +62,29 @@ impl NetDeviceIdentity {
     /// Builds canonical MAC, hostname, and DNS-SD instance strings from the
     /// 6-byte advertised MAC in network (big-endian display) order.
     pub const fn from_mac(mac_be: [u8; 6]) -> Self {
-        const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
-        const fn upper_hex(c: u8) -> u8 {
-            c & !((c & 0x40) >> 1)
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+
+        let mut mac = [b':'; 17];
+        let mut i = 0;
+        while i < 6 {
+            mac[i * 3] = HEX[(mac_be[i] >> 4) as usize];
+            mac[i * 3 + 1] = HEX[(mac_be[i] & 0x0f) as usize];
+            i += 1;
         }
 
-        let mac = [
-            HEX_LOWER[(mac_be[0] >> 4) as usize],
-            HEX_LOWER[(mac_be[0] & 0x0f) as usize],
-            b':',
-            HEX_LOWER[(mac_be[1] >> 4) as usize],
-            HEX_LOWER[(mac_be[1] & 0x0f) as usize],
-            b':',
-            HEX_LOWER[(mac_be[2] >> 4) as usize],
-            HEX_LOWER[(mac_be[2] & 0x0f) as usize],
-            b':',
-            HEX_LOWER[(mac_be[3] >> 4) as usize],
-            HEX_LOWER[(mac_be[3] & 0x0f) as usize],
-            b':',
-            HEX_LOWER[(mac_be[4] >> 4) as usize],
-            HEX_LOWER[(mac_be[4] & 0x0f) as usize],
-            b':',
-            HEX_LOWER[(mac_be[5] >> 4) as usize],
-            HEX_LOWER[(mac_be[5] & 0x0f) as usize],
-        ];
-        let host = [
-            b'o',
-            b'd',
-            b'-',
-            HEX_LOWER[(mac_be[3] >> 4) as usize],
-            HEX_LOWER[(mac_be[3] & 0x0f) as usize],
-            HEX_LOWER[(mac_be[4] >> 4) as usize],
-            HEX_LOWER[(mac_be[4] & 0x0f) as usize],
-            HEX_LOWER[(mac_be[5] >> 4) as usize],
-            HEX_LOWER[(mac_be[5] & 0x0f) as usize],
-        ];
-        let instance = [
-            b'O',
-            b'D',
-            b'-',
-            upper_hex(host[3]),
-            upper_hex(host[4]),
-            upper_hex(host[5]),
-            upper_hex(host[6]),
-            upper_hex(host[7]),
-            upper_hex(host[8]),
-        ];
+        let mut host = *b"od-000000";
+        let mut instance = *b"OD-000000";
+        let mut j = 0;
+        while j < 3 {
+            let hi = mac[(j + 3) * 3];
+            let lo = mac[(j + 3) * 3 + 1];
+            host[3 + j * 2] = hi;
+            host[4 + j * 2] = lo;
+            instance[3 + j * 2] = hi & !((hi & 0x40) >> 1);
+            instance[4 + j * 2] = lo & !((lo & 0x40) >> 1);
+            j += 1;
+        }
+
         Self {
             mac,
             host,
