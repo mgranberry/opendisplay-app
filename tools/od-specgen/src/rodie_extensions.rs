@@ -32,169 +32,203 @@ pub fn generate(
     );
 
     let mut seen_names = BTreeSet::new();
-    let mut seen_opcodes = BTreeSet::new();
-    let mut seen_tlvs = BTreeSet::new();
 
     if let Some(opcodes) = map.get(Value::String("opcodes".into())) {
-        let list = opcodes
-            .as_sequence()
-            .ok_or("rodie_extensions.yaml: `opcodes` must be a sequence")?;
-        for entry in list {
-            let name = req_str(entry, "name")?;
-            let val = req_u64(entry, "value")?;
-            let rust_type = req_str(entry, "rust_type")?;
-            let owner = req_str(entry, "owner")?;
-            let doc = req_str(entry, "doc")?;
-            if !name.starts_with("CMD_") {
-                return Err(format!(
-                    "rodie_extensions.yaml: opcode `{name}` must start with `CMD_`"
-                )
-                .into());
-            }
-            if !seen_names.insert(name.to_owned()) {
-                return Err(format!("rodie_extensions.yaml: duplicate symbol `{name}`").into());
-            }
-            let op_u16 = u16::try_from(val).map_err(|_| {
-                format!("rodie_extensions.yaml: opcode `{name}` value {val:#x} overflows u16")
-            })?;
-            if !(PRIVATE_OPCODE_MIN..=PRIVATE_OPCODE_MAX).contains(&op_u16) {
-                return Err(format!(
-                    "rodie_extensions.yaml: opcode `{name}` ({op_u16:#06x}) outside reserved Rodie range {PRIVATE_OPCODE_MIN:#06x}..={PRIVATE_OPCODE_MAX:#06x}"
-                )
-                .into());
-            }
-            if upstream_opcodes.contains(&u32::from(op_u16)) {
-                return Err(format!(
-                    "rodie_extensions.yaml: opcode `{name}` ({op_u16:#06x}) collides with upstream wire_constants"
-                )
-                .into());
-            }
-            if !seen_opcodes.insert(op_u16) {
-                return Err(format!(
-                    "rodie_extensions.yaml: duplicate opcode value {op_u16:#06x} (`{name}`)"
-                )
-                .into());
-            }
-            match rust_type {
-                "u16" => {
-                    out.push_str(&format!(
-                        "/// {doc}\n///\n/// Authoritative owner: `{owner}`.\npub const {name}: u16 = 0x{op_u16:04X};\n"
-                    ));
-                }
-                "u8" => {
-                    let lo = (op_u16 & 0x00FF) as u8;
-                    out.push_str(&format!(
-                        "/// {doc}\n///\n/// Authoritative owner: `{owner}` (full opcode `0x{op_u16:04X}`).\npub const {name}: u8 = 0x{lo:02X};\n"
-                    ));
-                }
-                other => {
-                    return Err(format!(
-                        "rodie_extensions.yaml: opcode `{name}` invalid rust_type `{other}` (expected `u8` or `u16`)"
-                    )
-                    .into());
-                }
-            }
-        }
+        emit_opcodes(opcodes, &upstream_opcodes, &mut seen_names, &mut out)?;
     }
-
     if let Some(tlvs) = map.get(Value::String("flex_tlvs".into())) {
-        let list = tlvs
-            .as_sequence()
-            .ok_or("rodie_extensions.yaml: `flex_tlvs` must be a sequence")?;
-        if !list.is_empty() {
-            out.push('\n');
-        }
-        for entry in list {
-            let name = req_str(entry, "name")?;
-            let val = req_u64(entry, "value")?;
-            let owner = req_str(entry, "owner")?;
-            let doc = req_str(entry, "doc")?;
-            if !name.ends_with("_TLV_ID") {
-                return Err(format!(
-                    "rodie_extensions.yaml: flex_tlv `{name}` must end with `_TLV_ID`"
-                )
-                .into());
-            }
-            if !seen_names.insert(name.to_owned()) {
-                return Err(format!("rodie_extensions.yaml: duplicate symbol `{name}`").into());
-            }
-            let id_u8 = u8::try_from(val).map_err(|_| {
-                format!("rodie_extensions.yaml: flex_tlv `{name}` value {val:#x} overflows u8")
-            })?;
-            if !(PRIVATE_TLV_MIN..=PRIVATE_TLV_MAX).contains(&id_u8) {
-                return Err(format!(
-                    "rodie_extensions.yaml: flex_tlv `{name}` ({id_u8:#04x}) outside private TLV range {PRIVATE_TLV_MIN:#04x}..={PRIVATE_TLV_MAX:#04x}"
-                )
-                .into());
-            }
-            if upstream_tlv_ids.contains(&id_u8) {
-                return Err(format!(
-                    "rodie_extensions.yaml: flex_tlv `{name}` ({id_u8:#04x}) collides with upstream tlv_schema"
-                )
-                .into());
-            }
-            if !seen_tlvs.insert(id_u8) {
-                return Err(format!(
-                    "rodie_extensions.yaml: duplicate flex_tlv ID {id_u8:#04x} (`{name}`)"
-                )
-                .into());
-            }
-            out.push_str(&format!(
-                "/// {doc}\n///\n/// Authoritative owner: `{owner}`.\npub const {name}: u8 = 0x{id_u8:02X};\n"
-            ));
-        }
+        emit_flex_tlvs(tlvs, upstream_tlv_ids, &mut seen_names, &mut out)?;
     }
-
     if let Some(constants) = map.get(Value::String("constants".into())) {
-        let list = constants
-            .as_sequence()
-            .ok_or("rodie_extensions.yaml: `constants` must be a sequence")?;
-        if !list.is_empty() {
-            out.push('\n');
-        }
-        for entry in list {
-            let name = req_str(entry, "name")?;
-            let val = req_u64(entry, "value")?;
-            let rust_type = req_str(entry, "rust_type")?;
-            let owner = req_str(entry, "owner")?;
-            let doc = req_str(entry, "doc")?;
-            if !seen_names.insert(name.to_owned()) {
-                return Err(format!("rodie_extensions.yaml: duplicate symbol `{name}`").into());
-            }
-            if !matches!(rust_type, "u8" | "u16" | "u32" | "usize") {
-                return Err(format!(
-                    "rodie_extensions.yaml: constant `{name}` invalid rust_type `{rust_type}`"
-                )
-                .into());
-            }
-            out.push_str(&format!(
-                "/// {doc}\n///\n/// Authoritative owner: `{owner}`.\npub const {name}: {rust_type} = {val};\n"
-            ));
-        }
+        emit_constants(constants, &mut seen_names, &mut out)?;
     }
-
     if let Some(txt_keys) = map.get(Value::String("txt_keys".into())) {
-        let list = txt_keys
-            .as_sequence()
-            .ok_or("rodie_extensions.yaml: `txt_keys` must be a sequence")?;
-        if !list.is_empty() {
-            out.push('\n');
-        }
-        for entry in list {
-            let name = req_str(entry, "name")?;
-            let val = req_str(entry, "value")?;
-            let owner = req_str(entry, "owner")?;
-            let doc = req_str(entry, "doc")?;
-            if !seen_names.insert(name.to_owned()) {
-                return Err(format!("rodie_extensions.yaml: duplicate symbol `{name}`").into());
-            }
-            out.push_str(&format!(
-                "/// {doc}\n///\n/// Authoritative owner: `{owner}`.\npub const {name}: &str = {val:?};\n"
-            ));
-        }
+        emit_txt_keys(txt_keys, &mut seen_names, &mut out)?;
     }
 
     Ok(out)
+}
+
+fn emit_opcodes(
+    opcodes: &Value,
+    upstream_opcodes: &BTreeSet<u32>,
+    seen_names: &mut BTreeSet<String>,
+    out: &mut String,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let list = opcodes
+        .as_sequence()
+        .ok_or("rodie_extensions.yaml: `opcodes` must be a sequence")?;
+    let mut seen_opcodes = BTreeSet::new();
+    for entry in list {
+        let name = req_str(entry, "name")?;
+        let val = req_u64(entry, "value")?;
+        let rust_type = req_str(entry, "rust_type")?;
+        let owner = req_str(entry, "owner")?;
+        let doc = req_str(entry, "doc")?;
+        if !name.starts_with("CMD_") {
+            return Err(
+                format!("rodie_extensions.yaml: opcode `{name}` must start with `CMD_`").into(),
+            );
+        }
+        if !seen_names.insert(name.to_owned()) {
+            return Err(format!("rodie_extensions.yaml: duplicate symbol `{name}`").into());
+        }
+        let op_u16 = u16::try_from(val).map_err(|_| {
+            format!("rodie_extensions.yaml: opcode `{name}` value {val:#x} overflows u16")
+        })?;
+        if !(PRIVATE_OPCODE_MIN..=PRIVATE_OPCODE_MAX).contains(&op_u16) {
+            return Err(format!(
+                "rodie_extensions.yaml: opcode `{name}` ({op_u16:#06x}) outside reserved Rodie range {PRIVATE_OPCODE_MIN:#06x}..={PRIVATE_OPCODE_MAX:#06x}"
+            )
+            .into());
+        }
+        if upstream_opcodes.contains(&u32::from(op_u16)) {
+            return Err(format!(
+                "rodie_extensions.yaml: opcode `{name}` ({op_u16:#06x}) collides with upstream wire_constants"
+            )
+            .into());
+        }
+        if !seen_opcodes.insert(op_u16) {
+            return Err(format!(
+                "rodie_extensions.yaml: duplicate opcode value {op_u16:#06x} (`{name}`)"
+            )
+            .into());
+        }
+        match rust_type {
+            "u16" => {
+                out.push_str(&format!(
+                    "/// {doc}\n///\n/// Authoritative owner: `{owner}`.\npub const {name}: u16 = 0x{op_u16:04X};\n"
+                ));
+            }
+            "u8" => {
+                let lo = (op_u16 & 0x00FF) as u8;
+                out.push_str(&format!(
+                    "/// {doc}\n///\n/// Authoritative owner: `{owner}` (full opcode `0x{op_u16:04X}`).\npub const {name}: u8 = 0x{lo:02X};\n"
+                ));
+            }
+            other => {
+                return Err(format!(
+                    "rodie_extensions.yaml: opcode `{name}` invalid rust_type `{other}` (expected `u8` or `u16`)"
+                )
+                .into());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn emit_flex_tlvs(
+    tlvs: &Value,
+    upstream_tlv_ids: &BTreeSet<u8>,
+    seen_names: &mut BTreeSet<String>,
+    out: &mut String,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let list = tlvs
+        .as_sequence()
+        .ok_or("rodie_extensions.yaml: `flex_tlvs` must be a sequence")?;
+    if !list.is_empty() {
+        out.push('\n');
+    }
+    let mut seen_tlvs = BTreeSet::new();
+    for entry in list {
+        let name = req_str(entry, "name")?;
+        let val = req_u64(entry, "value")?;
+        let owner = req_str(entry, "owner")?;
+        let doc = req_str(entry, "doc")?;
+        if !name.ends_with("_TLV_ID") {
+            return Err(format!(
+                "rodie_extensions.yaml: flex_tlv `{name}` must end with `_TLV_ID`"
+            )
+            .into());
+        }
+        if !seen_names.insert(name.to_owned()) {
+            return Err(format!("rodie_extensions.yaml: duplicate symbol `{name}`").into());
+        }
+        let id_u8 = u8::try_from(val).map_err(|_| {
+            format!("rodie_extensions.yaml: flex_tlv `{name}` value {val:#x} overflows u8")
+        })?;
+        if !(PRIVATE_TLV_MIN..=PRIVATE_TLV_MAX).contains(&id_u8) {
+            return Err(format!(
+                "rodie_extensions.yaml: flex_tlv `{name}` ({id_u8:#04x}) outside private TLV range {PRIVATE_TLV_MIN:#04x}..={PRIVATE_TLV_MAX:#04x}"
+            )
+            .into());
+        }
+        if upstream_tlv_ids.contains(&id_u8) {
+            return Err(format!(
+                "rodie_extensions.yaml: flex_tlv `{name}` ({id_u8:#04x}) collides with upstream tlv_schema"
+            )
+            .into());
+        }
+        if !seen_tlvs.insert(id_u8) {
+            return Err(format!(
+                "rodie_extensions.yaml: duplicate flex_tlv ID {id_u8:#04x} (`{name}`)"
+            )
+            .into());
+        }
+        out.push_str(&format!(
+            "/// {doc}\n///\n/// Authoritative owner: `{owner}`.\npub const {name}: u8 = 0x{id_u8:02X};\n"
+        ));
+    }
+    Ok(())
+}
+
+fn emit_constants(
+    constants: &Value,
+    seen_names: &mut BTreeSet<String>,
+    out: &mut String,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let list = constants
+        .as_sequence()
+        .ok_or("rodie_extensions.yaml: `constants` must be a sequence")?;
+    if !list.is_empty() {
+        out.push('\n');
+    }
+    for entry in list {
+        let name = req_str(entry, "name")?;
+        let val = req_u64(entry, "value")?;
+        let rust_type = req_str(entry, "rust_type")?;
+        let owner = req_str(entry, "owner")?;
+        let doc = req_str(entry, "doc")?;
+        if !seen_names.insert(name.to_owned()) {
+            return Err(format!("rodie_extensions.yaml: duplicate symbol `{name}`").into());
+        }
+        if !matches!(rust_type, "u8" | "u16" | "u32" | "usize") {
+            return Err(format!(
+                "rodie_extensions.yaml: constant `{name}` invalid rust_type `{rust_type}`"
+            )
+            .into());
+        }
+        out.push_str(&format!(
+            "/// {doc}\n///\n/// Authoritative owner: `{owner}`.\npub const {name}: {rust_type} = {val};\n"
+        ));
+    }
+    Ok(())
+}
+
+fn emit_txt_keys(
+    txt_keys: &Value,
+    seen_names: &mut BTreeSet<String>,
+    out: &mut String,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let list = txt_keys
+        .as_sequence()
+        .ok_or("rodie_extensions.yaml: `txt_keys` must be a sequence")?;
+    if !list.is_empty() {
+        out.push('\n');
+    }
+    for entry in list {
+        let name = req_str(entry, "name")?;
+        let val = req_str(entry, "value")?;
+        let owner = req_str(entry, "owner")?;
+        let doc = req_str(entry, "doc")?;
+        if !seen_names.insert(name.to_owned()) {
+            return Err(format!("rodie_extensions.yaml: duplicate symbol `{name}`").into());
+        }
+        out.push_str(&format!(
+            "/// {doc}\n///\n/// Authoritative owner: `{owner}`.\npub const {name}: &str = {val:?};\n"
+        ));
+    }
+    Ok(())
 }
 
 fn req_str<'a>(entry: &'a Value, key: &str) -> Result<&'a str, Box<dyn std::error::Error>> {
