@@ -868,88 +868,83 @@ fn sphere_color(
     }
 }
 
-/// Render a single semantic scanline (`px[..w]`) of the op-art demoscene boot screen.
 #[allow(clippy::too_many_arguments)]
-fn render_semantic_row(
-    px: &mut [Color],
+fn render_top_banner_row(
+    row: &mut [Color],
     y: u16,
     w: u16,
-    h: u16,
+    banner_core: u16,
+    title_scale: u16,
+    sub_scale: u16,
     lines: &FormattedLines,
     phase: u8,
-    show_card: bool,
     tier: PaletteTier,
 ) {
-    let w_usize = usize::from(w).min(px.len());
-    let row = &mut px[..w_usize];
-    let bayer_row = BAYER4[usize::from(y & 3)];
-
-    let title_scale: u16 = if w >= 600 {
-        4
-    } else if w >= 360 {
-        2
-    } else {
-        1
-    };
-    let sub_scale: u16 = if w >= 600 { 2 } else { 1 };
-    let trim_h: u16 = 13;
-    let banner_core = (title_scale * 7 + 16).min(h / 5).max(20);
-    let banner_h = banner_core + trim_h;
-    let ticker_core = (sub_scale * 7 + 18).min(h / 6).max(20);
-    let ticker_h = ticker_core + trim_h;
-    let ticker_top = h.saturating_sub(ticker_h);
-
-    // 1. Top banner + Café Wall optical-illusion trim.
-    if y < banner_h {
-        if y >= banner_core {
-            draw_cafe_wall_row(row, y - banner_core, phase, tier);
-            return;
-        }
-        row.fill(Color::Black);
-        let title = "OPENDISPLAY";
-        let tw = text_width(title, title_scale);
-        let tx = 20u16.min(w.saturating_sub(tw) / 2);
-        let ty = banner_core.saturating_sub(title_scale * 7) / 2;
-        draw_text_row(row, title, y, tx, ty, title_scale, Color::White);
-
-        let sub = lines.header_sub.as_str();
-        let sw = text_width(sub, sub_scale);
-        if w > tx + tw + sw + 32 {
-            let sx = w - sw - 20;
-            let sy = banner_core.saturating_sub(sub_scale * 7) / 2;
-            let sub_ink = match tier {
-                PaletteTier::Spectra6 | PaletteTier::Bwy | PaletteTier::Bwry => Color::Yellow,
-                PaletteTier::Bwr => Color::Red,
-                PaletteTier::Mono => Color::White,
-            };
-            draw_text_row(row, sub, y, sx, sy, sub_scale, sub_ink);
-        }
+    if y >= banner_core {
+        draw_cafe_wall_row(row, y - banner_core, phase, tier);
         return;
     }
+    row.fill(Color::Black);
+    let title = "OPENDISPLAY";
+    let tw = text_width(title, title_scale);
+    let tx = 20u16.min(w.saturating_sub(tw) / 2);
+    let ty = banner_core.saturating_sub(title_scale * 7) / 2;
+    draw_text_row(row, title, y, tx, ty, title_scale, Color::White);
 
-    // 2. Bottom Café Wall trim + animated sine-wave demoscene ticker.
-    if y >= ticker_top {
-        let local_y = y - ticker_top;
-        if local_y < trim_h {
-            draw_cafe_wall_row(row, local_y, phase.wrapping_add(1), tier);
-            return;
-        }
-        row.fill(Color::White);
-        let ticker = "*** RODIE PURE RUST // OP-ART DEMOSCENE ***";
-        let tw = text_width(ticker, sub_scale);
-        let tx = w.saturating_sub(tw) / 2;
-        let base_y = ticker_top + trim_h + ticker_core.saturating_sub(sub_scale * 7) / 2;
-        let amp: i16 = if ticker_core >= 30 { 6 } else { 3 };
-        draw_wave_text_row(row, ticker, y, tx, base_y, sub_scale, amp, phase, tier);
+    let sub = lines.header_sub.as_str();
+    let sw = text_width(sub, sub_scale);
+    if w > tx + tw + sw + 32 {
+        let sx = w - sw - 20;
+        let sy = banner_core.saturating_sub(sub_scale * 7) / 2;
+        let sub_ink = match tier {
+            PaletteTier::Spectra6 | PaletteTier::Bwy | PaletteTier::Bwry => Color::Yellow,
+            PaletteTier::Bwr => Color::Red,
+            PaletteTier::Mono => Color::White,
+        };
+        draw_text_row(row, sub, y, sx, sy, sub_scale, sub_ink);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_bottom_ticker_row(
+    row: &mut [Color],
+    y: u16,
+    w: u16,
+    ticker_top: u16,
+    trim_h: u16,
+    ticker_core: u16,
+    sub_scale: u16,
+    phase: u8,
+    tier: PaletteTier,
+) {
+    let local_y = y - ticker_top;
+    if local_y < trim_h {
+        draw_cafe_wall_row(row, local_y, phase.wrapping_add(1), tier);
         return;
     }
+    row.fill(Color::White);
+    let ticker = "*** RODIE PURE RUST // OP-ART DEMOSCENE ***";
+    let tw = text_width(ticker, sub_scale);
+    let tx = w.saturating_sub(tw) / 2;
+    let base_y = ticker_top + trim_h + ticker_core.saturating_sub(sub_scale * 7) / 2;
+    let amp: i16 = if ticker_core >= 30 { 6 } else { 3 };
+    draw_wave_text_row(row, ticker, y, tx, base_y, sub_scale, amp, phase, tier);
+}
 
-    // 3. Full-bleed op-art canvas: Moiré interference super-waves + Vasarely 3D bulging sphere.
-    let mid_top = banner_h;
-    let mid_h = ticker_top.saturating_sub(mid_top);
-    let wide = w >= 560;
-    let split_x = if wide { (w * 42) / 100 } else { 0 };
-
+#[allow(clippy::too_many_arguments)]
+fn render_opart_canvas_row(
+    row: &mut [Color],
+    y: u16,
+    w: u16,
+    mid_top: u16,
+    mid_h: u16,
+    wide: bool,
+    split_x: u16,
+    phase: u8,
+    show_card: bool,
+    bayer_row: [u8; 4],
+    tier: PaletteTier,
+) {
     // Sphere glides from dead-center (Frame 0 flash hero) into the left art zone as the card arrives.
     let (sphere_cx, sphere_cy, sphere_r): (i32, i32, u32) = if !show_card {
         let cx = if phase == 0 {
@@ -1004,12 +999,80 @@ fn render_semantic_row(
             *slot = moire_color(r_a, r_b, tier);
         }
     }
+}
 
-    if !show_card {
-        return;
+#[allow(clippy::too_many_arguments)]
+fn render_card_qr_row(
+    row: &mut [Color],
+    y: u16,
+    card_x0: u16,
+    card_y0: u16,
+    card_x1: u16,
+    card_y1: u16,
+    cx1: usize,
+    qr: Option<&BootQrMatrix>,
+) -> u16 {
+    let default_left = card_x1.saturating_sub(8);
+    let Some(qr) = qr else {
+        return default_left;
+    };
+    let card_w = card_x1.saturating_sub(card_x0);
+    let card_h = card_y1.saturating_sub(card_y0);
+    let qsize = u16::from(qr.size);
+    let quiet: u16 = 2; // 2-module quiet zone on each side (plus card white padding)
+    let total_mods = qsize + quiet * 2;
+    // Pick largest integer module scale (2..=4 px) that fits inside the card cleanly.
+    let max_qr_px = (card_h.saturating_sub(28)).min(card_w / 3);
+    let scale = (max_qr_px / total_mods).clamp(2, 4);
+    let qr_box = total_mods * scale;
+    if card_w < qr_box + 140 || card_h < qr_box + 24 {
+        return default_left;
     }
 
-    // 4. Floating drop-shadow OpenDisplay pairing & telemetry card.
+    let qx0 = card_x1.saturating_sub(qr_box + 14);
+    let qy0 = card_y0 + (card_h.saturating_sub(qr_box)) / 2;
+    let qx1 = qx0 + qr_box;
+    let qy1 = qy0 + qr_box;
+    let qr_left_x = qx0.saturating_sub(8);
+    if y < qy0 || y >= qy1 {
+        return qr_left_x;
+    }
+
+    let mod_y = (y - qy0) / scale;
+    let qx0_u = usize::from(qx0);
+    let qx1_u = usize::from(qx1).min(cx1);
+    row[qx0_u..qx1_u].fill(Color::White);
+    if mod_y < quiet || mod_y >= quiet + qsize {
+        return qr_left_x;
+    }
+    let my = (mod_y - quiet) as u8;
+    for mx in 0..qr.size {
+        if !qr.is_dark(mx, my) {
+            continue;
+        }
+        let px0 = usize::from(qx0 + (quiet + u16::from(mx)) * scale);
+        let px1 = (px0 + usize::from(scale)).min(qx1_u);
+        if px0 < px1 {
+            row[px0..px1].fill(Color::Black);
+        }
+    }
+    qr_left_x
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_floating_card_row(
+    row: &mut [Color],
+    y: u16,
+    w: u16,
+    mid_top: u16,
+    ticker_top: u16,
+    wide: bool,
+    split_x: u16,
+    lines: &FormattedLines,
+    bayer_row: [u8; 4],
+    tier: PaletteTier,
+) {
+    let w_usize = row.len();
     let pad: u16 = if wide { 18 } else { 10 };
     let card_x0 = if wide { split_x + pad / 2 } else { pad };
     let card_y0 = mid_top + pad;
@@ -1042,7 +1105,6 @@ fn render_semantic_row(
     if y < card_y0 || y > card_y1 {
         return;
     }
-
     let cx0 = usize::from(card_x0);
     let cx1 = usize::from(card_x1).min(w_usize.saturating_sub(1));
     if cx0 >= cx1 {
@@ -1081,46 +1143,16 @@ fn render_semantic_row(
         }
     }
 
-    // Scannable OpenDisplay `/l/` QR code in the card's bottom-right / right side
-    // (with crisp white quiet zone) when the card has room.
-    let card_w = card_x1.saturating_sub(card_x0);
-    let card_h = card_y1.saturating_sub(card_y0);
-    let mut qr_left_x = card_x1.saturating_sub(8);
-    if let Some(qr) = lines.qr.as_ref() {
-        let qsize = u16::from(qr.size);
-        let quiet: u16 = 2; // 2-module quiet zone on each side (plus card white padding)
-        let total_mods = qsize + quiet * 2;
-        // Pick largest integer module scale (2..=4 px) that fits inside the card cleanly.
-        let max_qr_px = (card_h.saturating_sub(28)).min(card_w / 3);
-        let scale = (max_qr_px / total_mods).clamp(2, 4);
-        let qr_box = total_mods * scale;
-        if card_w >= qr_box + 140 && card_h >= qr_box + 24 {
-            let qx0 = card_x1.saturating_sub(qr_box + 14);
-            let qy0 = card_y0 + (card_h.saturating_sub(qr_box)) / 2;
-            let qx1 = qx0 + qr_box;
-            let qy1 = qy0 + qr_box;
-            qr_left_x = qx0.saturating_sub(8);
-            if y >= qy0 && y < qy1 {
-                let rel_y = y - qy0;
-                let mod_y = rel_y / scale;
-                let qx0_u = usize::from(qx0);
-                let qx1_u = usize::from(qx1).min(cx1);
-                row[qx0_u..qx1_u].fill(Color::White);
-                if mod_y >= quiet && mod_y < quiet + qsize {
-                    let my = (mod_y - quiet) as u8;
-                    for mx in 0..qr.size {
-                        if qr.is_dark(mx, my) {
-                            let px0 = usize::from(qx0 + (quiet + u16::from(mx)) * scale);
-                            let px1 = (px0 + usize::from(scale)).min(qx1_u);
-                            if px0 < px1 {
-                                row[px0..px1].fill(Color::Black);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
+    let qr_left_x = render_card_qr_row(
+        row,
+        y,
+        card_x0,
+        card_y0,
+        card_x1,
+        card_y1,
+        cx1,
+        lines.qr.as_ref(),
+    );
 
     // Pairing & telemetry text inside the floating card.
     let inner_x = card_x0 + 18;
@@ -1208,6 +1240,80 @@ fn render_semantic_row(
             key_y0 + key_step,
             key_scale,
             Color::Black,
+        );
+    }
+}
+
+/// Render a single semantic scanline (`px[..w]`) of the op-art demoscene boot screen.
+#[allow(clippy::too_many_arguments)]
+fn render_semantic_row(
+    px: &mut [Color],
+    y: u16,
+    w: u16,
+    h: u16,
+    lines: &FormattedLines,
+    phase: u8,
+    show_card: bool,
+    tier: PaletteTier,
+) {
+    let w_usize = usize::from(w).min(px.len());
+    let row = &mut px[..w_usize];
+    let bayer_row = BAYER4[usize::from(y & 3)];
+
+    let title_scale: u16 = if w >= 600 {
+        4
+    } else if w >= 360 {
+        2
+    } else {
+        1
+    };
+    let sub_scale: u16 = if w >= 600 { 2 } else { 1 };
+    let trim_h: u16 = 13;
+    let banner_core = (title_scale * 7 + 16).min(h / 5).max(20);
+    let banner_h = banner_core + trim_h;
+    let ticker_core = (sub_scale * 7 + 18).min(h / 6).max(20);
+    let ticker_h = ticker_core + trim_h;
+    let ticker_top = h.saturating_sub(ticker_h);
+
+    if y < banner_h {
+        render_top_banner_row(
+            row,
+            y,
+            w,
+            banner_core,
+            title_scale,
+            sub_scale,
+            lines,
+            phase,
+            tier,
+        );
+        return;
+    }
+    if y >= ticker_top {
+        render_bottom_ticker_row(
+            row,
+            y,
+            w,
+            ticker_top,
+            trim_h,
+            ticker_core,
+            sub_scale,
+            phase,
+            tier,
+        );
+        return;
+    }
+
+    let mid_top = banner_h;
+    let mid_h = ticker_top.saturating_sub(mid_top);
+    let wide = w >= 560;
+    let split_x = if wide { (w * 42) / 100 } else { 0 };
+    render_opart_canvas_row(
+        row, y, w, mid_top, mid_h, wide, split_x, phase, show_card, bayer_row, tier,
+    );
+    if show_card {
+        render_floating_card_row(
+            row, y, w, mid_top, ticker_top, wide, split_x, lines, bayer_row, tier,
         );
     }
 }
@@ -1517,215 +1623,218 @@ pub async fn render_boot_screen<S: DisplaySink>(
 ///
 /// - When `animate_partial == true` and `scratch.len() >= 2 * plane_len`, uses a ping-pong
 ///   double-buffer pipeline:
-///   - Frame 0 math overlaps with `begin_frame()` (`power_on` + reset + `0x04` `BUSY`).
-///   - Frame `k` math overlaps with Frame `k - 1`'s `refresh()` `BUSY` wait, and `OLD` planes
-///     are reused directly from the opposite ping-pong buffer (zero re-rendering!).
-/// - Otherwise falls back cleanly to the zero-RAM 512 B scanline streaming path.
-pub async fn render_boot_screen_with_scratch<S: DisplaySink>(
+#[allow(clippy::too_many_arguments)]
+async fn render_ping_pong_animated<S: DisplaySink>(
     sink: &mut S,
     display: DisplayConfiguration,
-    info: &BootScreenInfo<'_>,
+    row_bytes: usize,
+    plane_len: usize,
+    lines: &FormattedLines,
+    animate_frames: u8,
+    scheme: ColorScheme,
     scratch: &mut [u8],
 ) -> Result<(), S::Error> {
     let w = display.width;
     let h = display.height;
-    let scheme =
-        ColorScheme::from_display_config(display.color_scheme).unwrap_or(ColorScheme::Mono1Bpp);
-    let Some(row_bytes) = scheme.row_bytes(usize::from(w)) else {
-        return Ok(());
-    };
-    if w == 0 || h == 0 || usize::from(w) > MAX_WIDTH || row_bytes > MAX_ROW_BYTES {
-        return Ok(());
-    }
+    let (buf_a, rest) = scratch.split_at_mut(plane_len);
+    let buf_b = &mut rest[..plane_len];
 
-    let lines = FormattedLines::from_info(info, w, h);
-    let plane_len = row_bytes * usize::from(h);
-    let animate_partial =
-        display.supports_partial && scheme == ColorScheme::Mono1Bpp && info.animate_frames > 0;
-
-    // Fast ping-pong overlapped path when caller supplies 2 full planes of scratch RAM.
-    if animate_partial && scratch.len() >= plane_len * 2 {
-        let (buf_a, rest) = scratch.split_at_mut(plane_len);
-        let buf_b = &mut rest[..plane_len];
-
-        // Frame 0: overlap Frame 0 CPU math with begin_frame() (rail settle + reset + 0x04 BUSY).
-        sink.set_keep_awake(true);
-        sink.select_drive_mode(None);
-        let (bf_res, ()) = join2(
-            sink.begin_frame(display, None),
-            render_plane_into_async(buf_a, row_bytes, w, h, &lines, 0, false, scheme, 0),
-        )
-        .await;
-        if let Err(err) = bf_res {
-            sink.set_keep_awake(false);
-            return Err(err);
-        }
-        if let Err(err) = sink.write_chunk(0, buf_a).await {
-            sink.set_keep_awake(false);
-            return Err(err);
-        }
-
-        // Overlap Frame 1 CPU math inside Frame 0's ~3.9 s Full refresh BUSY wait!
-        let f1_show_card = info.animate_frames == 1;
-        let (rf_res, ()) = join2(
-            sink.refresh(RefreshMode::Full),
-            render_plane_into_async(buf_b, row_bytes, w, h, &lines, 1, f1_show_card, scheme, 0),
-        )
-        .await;
-        if let Err(err) = rf_res {
-            sink.set_keep_awake(false);
-            return Err(err);
-        }
-
-        let full_rect = PartialRect { x: 0, y: 0, w, h };
-        // Ping-pong: `a_is_old == true` means `buf_a` holds OLD (frame - 1) and `buf_b` holds NEW (frame).
-        let mut a_is_old = true;
-        for frame in 1..=info.animate_frames {
-            let is_last = frame == info.animate_frames;
-            sink.set_keep_awake(!is_last);
-            sink.select_drive_mode(None);
-            if sink.begin_frame(display, Some(full_rect)).await.is_err() {
-                sink.abort().await;
-                break;
-            }
-            let (old_buf, new_buf): (&[u8], &[u8]) = if a_is_old {
-                (buf_a, buf_b)
-            } else {
-                (buf_b, buf_a)
-            };
-            if sink.write_chunk(0, old_buf).await.is_err()
-                || sink.write_chunk(plane_len, new_buf).await.is_err()
-            {
-                sink.abort().await;
-                break;
-            }
-            if is_last {
-                if sink.refresh(RefreshMode::Partial).await.is_err() {
-                    sink.abort().await;
-                    break;
-                }
-            } else {
-                // Overlap next frame's CPU math inside this frame's ~1.0 s Partial refresh BUSY wait!
-                let next_phase = frame + 1;
-                let next_show_card = next_phase == info.animate_frames;
-                let next_dst = if a_is_old { &mut *buf_a } else { &mut *buf_b };
-                let (rf_res, ()) = join2(
-                    sink.refresh(RefreshMode::Partial),
-                    render_plane_into_async(
-                        next_dst,
-                        row_bytes,
-                        w,
-                        h,
-                        &lines,
-                        next_phase,
-                        next_show_card,
-                        scheme,
-                        0,
-                    ),
-                )
-                .await;
-                if rf_res.is_err() {
-                    sink.abort().await;
-                    break;
-                }
-                a_is_old = !a_is_old;
-            }
-        }
+    // Frame 0: overlap Frame 0 CPU math with begin_frame() (rail settle + reset + 0x04 BUSY).
+    sink.set_keep_awake(true);
+    sink.select_drive_mode(None);
+    let (bf_res, ()) = join2(
+        sink.begin_frame(display, None),
+        render_plane_into_async(buf_a, row_bytes, w, h, lines, 0, false, scheme, 0),
+    )
+    .await;
+    if let Err(err) = bf_res {
         sink.set_keep_awake(false);
-        return Ok(());
+        return Err(err);
     }
-
-    // Single-plane overlapped path when caller supplies 1 full plane of scratch RAM (48 KiB on 800x480):
-    // hides Frame 0 math inside `begin_frame()` and every subsequent `NEW` plane inside the previous
-    // frame's `refresh()` BUSY wait while keeping ~87 KiB of stack headroom on nRF52840.
-    if animate_partial && scratch.len() >= plane_len {
-        let buf = &mut scratch[..plane_len];
-
-        sink.set_keep_awake(true);
-        sink.select_drive_mode(None);
-        let (bf_res, ()) = join2(
-            sink.begin_frame(display, None),
-            render_plane_into_async(buf, row_bytes, w, h, &lines, 0, false, scheme, 0),
-        )
-        .await;
-        if let Err(err) = bf_res {
-            sink.set_keep_awake(false);
-            return Err(err);
-        }
-        if let Err(err) = sink.write_chunk(0, buf).await {
-            sink.set_keep_awake(false);
-            return Err(err);
-        }
-
-        let f1_show_card = info.animate_frames == 1;
-        let (rf_res, ()) = join2(
-            sink.refresh(RefreshMode::Full),
-            render_plane_into_async(buf, row_bytes, w, h, &lines, 1, f1_show_card, scheme, 0),
-        )
-        .await;
-        if let Err(err) = rf_res {
-            sink.set_keep_awake(false);
-            return Err(err);
-        }
-
-        let full_rect = PartialRect { x: 0, y: 0, w, h };
-        for frame in 1..=info.animate_frames {
-            let is_last = frame == info.animate_frames;
-            sink.set_keep_awake(!is_last);
-            sink.select_drive_mode(None);
-            if sink.begin_frame(display, Some(full_rect)).await.is_err() {
-                sink.abort().await;
-                break;
-            }
-            if stream_plane(sink, w, h, &lines, frame - 1, false, scheme, 0, 0)
-                .await
-                .is_err()
-                || sink.write_chunk(plane_len, buf).await.is_err()
-            {
-                sink.abort().await;
-                break;
-            }
-            if is_last {
-                if sink.refresh(RefreshMode::Partial).await.is_err() {
-                    sink.abort().await;
-                    break;
-                }
-            } else {
-                let next_phase = frame + 1;
-                let next_show_card = next_phase == info.animate_frames;
-                let (rf_res, ()) = join2(
-                    sink.refresh(RefreshMode::Partial),
-                    render_plane_into_async(
-                        buf,
-                        row_bytes,
-                        w,
-                        h,
-                        &lines,
-                        next_phase,
-                        next_show_card,
-                        scheme,
-                        0,
-                    ),
-                )
-                .await;
-                if rf_res.is_err() {
-                    sink.abort().await;
-                    break;
-                }
-            }
-        }
+    if let Err(err) = sink.write_chunk(0, buf_a).await {
         sink.set_keep_awake(false);
-        return Ok(());
+        return Err(err);
     }
 
-    // Strip-overlapped streaming path (works with any scratch >= 1 row, e.g. 16 KiB = 160 rows):
-    // kicks off `begin_frame()` hardware init BEFORE calculations and pre-renders the leading
-    // strip concurrently with panel rail/reset/0x04 init on every frame.
+    // Overlap Frame 1 CPU math inside Frame 0's ~3.9 s Full refresh BUSY wait!
+    let f1_show_card = animate_frames == 1;
+    let (rf_res, ()) = join2(
+        sink.refresh(RefreshMode::Full),
+        render_plane_into_async(buf_b, row_bytes, w, h, lines, 1, f1_show_card, scheme, 0),
+    )
+    .await;
+    if let Err(err) = rf_res {
+        sink.set_keep_awake(false);
+        return Err(err);
+    }
+
+    let full_rect = PartialRect { x: 0, y: 0, w, h };
+    // Ping-pong: `a_is_old == true` means `buf_a` holds OLD (frame - 1) and `buf_b` holds NEW (frame).
+    let mut a_is_old = true;
+    for frame in 1..=animate_frames {
+        let is_last = frame == animate_frames;
+        sink.set_keep_awake(!is_last);
+        sink.select_drive_mode(None);
+        if sink.begin_frame(display, Some(full_rect)).await.is_err() {
+            sink.abort().await;
+            break;
+        }
+        let (old_buf, new_buf): (&[u8], &[u8]) = if a_is_old {
+            (buf_a, buf_b)
+        } else {
+            (buf_b, buf_a)
+        };
+        if sink.write_chunk(0, old_buf).await.is_err()
+            || sink.write_chunk(plane_len, new_buf).await.is_err()
+        {
+            sink.abort().await;
+            break;
+        }
+        if is_last {
+            if sink.refresh(RefreshMode::Partial).await.is_err() {
+                sink.abort().await;
+                break;
+            }
+            continue;
+        }
+        // Overlap next frame's CPU math inside this frame's ~1.0 s Partial refresh BUSY wait!
+        let next_phase = frame + 1;
+        let next_show_card = next_phase == animate_frames;
+        let next_dst = if a_is_old { &mut *buf_a } else { &mut *buf_b };
+        let (rf_res, ()) = join2(
+            sink.refresh(RefreshMode::Partial),
+            render_plane_into_async(
+                next_dst,
+                row_bytes,
+                w,
+                h,
+                lines,
+                next_phase,
+                next_show_card,
+                scheme,
+                0,
+            ),
+        )
+        .await;
+        if rf_res.is_err() {
+            sink.abort().await;
+            break;
+        }
+        a_is_old = !a_is_old;
+    }
+    sink.set_keep_awake(false);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn render_single_plane_animated<S: DisplaySink>(
+    sink: &mut S,
+    display: DisplayConfiguration,
+    row_bytes: usize,
+    plane_len: usize,
+    lines: &FormattedLines,
+    animate_frames: u8,
+    scheme: ColorScheme,
+    buf: &mut [u8],
+) -> Result<(), S::Error> {
+    let w = display.width;
+    let h = display.height;
+
+    sink.set_keep_awake(true);
+    sink.select_drive_mode(None);
+    let (bf_res, ()) = join2(
+        sink.begin_frame(display, None),
+        render_plane_into_async(buf, row_bytes, w, h, lines, 0, false, scheme, 0),
+    )
+    .await;
+    if let Err(err) = bf_res {
+        sink.set_keep_awake(false);
+        return Err(err);
+    }
+    if let Err(err) = sink.write_chunk(0, buf).await {
+        sink.set_keep_awake(false);
+        return Err(err);
+    }
+
+    let f1_show_card = animate_frames == 1;
+    let (rf_res, ()) = join2(
+        sink.refresh(RefreshMode::Full),
+        render_plane_into_async(buf, row_bytes, w, h, lines, 1, f1_show_card, scheme, 0),
+    )
+    .await;
+    if let Err(err) = rf_res {
+        sink.set_keep_awake(false);
+        return Err(err);
+    }
+
+    let full_rect = PartialRect { x: 0, y: 0, w, h };
+    for frame in 1..=animate_frames {
+        let is_last = frame == animate_frames;
+        sink.set_keep_awake(!is_last);
+        sink.select_drive_mode(None);
+        if sink.begin_frame(display, Some(full_rect)).await.is_err() {
+            sink.abort().await;
+            break;
+        }
+        if stream_plane(sink, w, h, lines, frame - 1, false, scheme, 0, 0)
+            .await
+            .is_err()
+            || sink.write_chunk(plane_len, buf).await.is_err()
+        {
+            sink.abort().await;
+            break;
+        }
+        if is_last {
+            if sink.refresh(RefreshMode::Partial).await.is_err() {
+                sink.abort().await;
+                break;
+            }
+            continue;
+        }
+        let next_phase = frame + 1;
+        let next_show_card = next_phase == animate_frames;
+        let (rf_res, ()) = join2(
+            sink.refresh(RefreshMode::Partial),
+            render_plane_into_async(
+                buf,
+                row_bytes,
+                w,
+                h,
+                lines,
+                next_phase,
+                next_show_card,
+                scheme,
+                0,
+            ),
+        )
+        .await;
+        if rf_res.is_err() {
+            sink.abort().await;
+            break;
+        }
+    }
+    sink.set_keep_awake(false);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn render_strip_streaming<S: DisplaySink>(
+    sink: &mut S,
+    display: DisplayConfiguration,
+    row_bytes: usize,
+    plane_len: usize,
+    lines: &FormattedLines,
+    animate_partial: bool,
+    animate_frames: u8,
+    scheme: ColorScheme,
+    scratch: &mut [u8],
+) -> Result<(), S::Error> {
+    let w = display.width;
+    let h = display.height;
     let strip_rows = (scratch.len() / row_bytes).min(usize::from(h)) as u16;
     let strip_bytes = usize::from(strip_rows) * row_bytes;
 
     // Frame 0: full crisp baseline (hide card only when partial frames will reveal it!).
-    // Keep the panel rail awake across consecutive boot frames to avoid redundant rail/sleep cycles.
     let f0_show_card = !animate_partial;
     sink.set_keep_awake(animate_partial);
     sink.select_drive_mode(None);
@@ -1739,7 +1848,7 @@ pub async fn render_boot_screen_with_scratch<S: DisplaySink>(
                 w,
                 h,
                 strip_rows,
-                &lines,
+                lines,
                 0,
                 f0_show_card,
                 scheme,
@@ -1767,7 +1876,7 @@ pub async fn render_boot_screen_with_scratch<S: DisplaySink>(
             h,
             start_y,
             row_bytes,
-            &lines,
+            lines,
             0,
             f0_show_card,
             scheme,
@@ -1785,88 +1894,155 @@ pub async fn render_boot_screen_with_scratch<S: DisplaySink>(
         return Err(err);
     }
 
+    if !animate_partial {
+        return Ok(());
+    }
+
     // Frames 1..=animate_frames: non-blinking 2-plane differential partial animation!
-    if animate_partial {
-        let full_rect = PartialRect { x: 0, y: 0, w, h };
-        for frame in 1..=info.animate_frames {
-            let prev_show_card = false;
-            let cur_show_card = frame == info.animate_frames;
-            // Allow the final frame's refresh() to run sleep + rail power-off cleanly.
-            sink.set_keep_awake(!cur_show_card);
-            sink.select_drive_mode(None);
-            let old_start_y = if strip_rows > 0 {
-                let strip = &mut scratch[..strip_bytes];
-                let (bf_res, ()) = join2(
-                    sink.begin_frame(display, Some(full_rect)),
-                    render_rows_into_async(
-                        strip,
-                        row_bytes,
-                        w,
-                        h,
-                        strip_rows,
-                        &lines,
-                        frame - 1,
-                        prev_show_card,
-                        scheme,
-                        0,
-                    ),
-                )
-                .await;
-                if bf_res.is_err() || sink.write_chunk(0, strip).await.is_err() {
-                    sink.abort().await;
-                    break;
-                }
-                strip_rows
-            } else {
-                if sink.begin_frame(display, Some(full_rect)).await.is_err() {
-                    sink.abort().await;
-                    break;
-                }
-                0
-            };
-            if stream_plane_from_row(
+    let full_rect = PartialRect { x: 0, y: 0, w, h };
+    for frame in 1..=animate_frames {
+        let prev_show_card = false;
+        let cur_show_card = frame == animate_frames;
+        // Allow the final frame's refresh() to run sleep + rail power-off cleanly.
+        sink.set_keep_awake(!cur_show_card);
+        sink.select_drive_mode(None);
+        let old_start_y = if strip_rows > 0 {
+            let strip = &mut scratch[..strip_bytes];
+            let (bf_res, ()) = join2(
+                sink.begin_frame(display, Some(full_rect)),
+                render_rows_into_async(
+                    strip,
+                    row_bytes,
+                    w,
+                    h,
+                    strip_rows,
+                    lines,
+                    frame - 1,
+                    prev_show_card,
+                    scheme,
+                    0,
+                ),
+            )
+            .await;
+            if bf_res.is_err() || sink.write_chunk(0, strip).await.is_err() {
+                sink.abort().await;
+                break;
+            }
+            strip_rows
+        } else {
+            if sink.begin_frame(display, Some(full_rect)).await.is_err() {
+                sink.abort().await;
+                break;
+            }
+            0
+        };
+        if stream_plane_from_row(
+            sink,
+            w,
+            h,
+            old_start_y,
+            row_bytes,
+            lines,
+            frame - 1,
+            prev_show_card,
+            scheme,
+            0,
+            0,
+        )
+        .await
+        .is_err()
+            || stream_plane_from_row(
                 sink,
                 w,
                 h,
-                old_start_y,
+                0,
                 row_bytes,
-                &lines,
-                frame - 1,
-                prev_show_card,
+                lines,
+                frame,
+                cur_show_card,
                 scheme,
                 0,
-                0,
+                plane_len,
             )
             .await
             .is_err()
-                || stream_plane_from_row(
-                    sink,
-                    w,
-                    h,
-                    0,
-                    row_bytes,
-                    &lines,
-                    frame,
-                    cur_show_card,
-                    scheme,
-                    0,
-                    plane_len,
-                )
-                .await
-                .is_err()
-            {
-                sink.abort().await;
-                break;
-            }
-            if sink.refresh(RefreshMode::Partial).await.is_err() {
-                sink.abort().await;
-                break;
-            }
+        {
+            sink.abort().await;
+            break;
         }
-        sink.set_keep_awake(false);
+        if sink.refresh(RefreshMode::Partial).await.is_err() {
+            sink.abort().await;
+            break;
+        }
+    }
+    sink.set_keep_awake(false);
+    Ok(())
+}
+
+///   - Frame 0 math overlaps with `begin_frame()` (`power_on` + reset + `0x04` `BUSY`).
+///   - Frame `k` math overlaps with Frame `k - 1`'s `refresh()` `BUSY` wait, and `OLD` planes
+///     are reused directly from the opposite ping-pong buffer (zero re-rendering!).
+/// - Otherwise falls back cleanly to the zero-RAM 512 B scanline streaming path.
+pub async fn render_boot_screen_with_scratch<S: DisplaySink>(
+    sink: &mut S,
+    display: DisplayConfiguration,
+    info: &BootScreenInfo<'_>,
+    scratch: &mut [u8],
+) -> Result<(), S::Error> {
+    let w = display.width;
+    let h = display.height;
+    let scheme =
+        ColorScheme::from_display_config(display.color_scheme).unwrap_or(ColorScheme::Mono1Bpp);
+    let Some(row_bytes) = scheme.row_bytes(usize::from(w)) else {
+        return Ok(());
+    };
+    if w == 0 || h == 0 || usize::from(w) > MAX_WIDTH || row_bytes > MAX_ROW_BYTES {
+        return Ok(());
     }
 
-    Ok(())
+    let lines = FormattedLines::from_info(info, w, h);
+    let plane_len = row_bytes * usize::from(h);
+    let animate_partial =
+        display.supports_partial && scheme == ColorScheme::Mono1Bpp && info.animate_frames > 0;
+
+    if animate_partial && scratch.len() >= plane_len * 2 {
+        return render_ping_pong_animated(
+            sink,
+            display,
+            row_bytes,
+            plane_len,
+            &lines,
+            info.animate_frames,
+            scheme,
+            scratch,
+        )
+        .await;
+    }
+    if animate_partial && scratch.len() >= plane_len {
+        return render_single_plane_animated(
+            sink,
+            display,
+            row_bytes,
+            plane_len,
+            &lines,
+            info.animate_frames,
+            scheme,
+            &mut scratch[..plane_len],
+        )
+        .await;
+    }
+    render_strip_streaming(
+        sink,
+        display,
+        row_bytes,
+        plane_len,
+        &lines,
+        animate_partial,
+        info.animate_frames,
+        scheme,
+        scratch,
+    )
+    .await
 }
 
 /// Microsecond timing breakdown collected while rendering a boot screen (`OD-181`).

@@ -440,48 +440,63 @@ impl TransferMux {
             DriveAdmissionOutcome::Admitted(admitted) => admitted,
         };
 
-        let mut reply_buf = [0u8; MAX_DEVICE_REPLY_LEN];
         if admitted.is_pipelined {
-            let outcome = self
-                .pipe_receiver
-                .begin_drive_pipelined(
-                    admitted.config,
-                    admitted.passes,
-                    admitted.expected_bytes,
-                    self.temperature_c,
-                    &mut self.inflater,
-                    &mut reply_buf,
-                )
-                .map_err(Self::map_pipe_error)?;
-
-            let mut begin_frame_pending = false;
-            let mut drive_mode = None;
-            let mut active_display = None;
-            if let PipeReceiveEvent::Started { .. } = outcome.event {
-                self.active = ActiveProtocol::Pipe;
-                begin_frame_pending = true;
-                drive_mode = Some(admitted.config.mode);
-                active_display = Some(admitted.panel_display);
-            }
-            if self.pipe_receiver.phase() == PipeReceivePhase::Failed {
-                self.reset();
-            }
-
-            let mut reply = DeviceReply::with_lifecycle(
-                &reply_buf[..outcome.reply_len],
-                begin_frame_pending,
-                false,
-                false,
-                false,
-                None,
-            )?;
-            reply.drive_mode = drive_mode;
-            reply.active_display = active_display;
-            reply.partial_rect = admitted.config.rect;
-            reply.skip_old_plane = admitted.skip_old_plane;
-            return Ok((reply, request.len()));
+            return self.begin_drive_pipelined(&admitted, request.len());
         }
+        self.begin_drive_direct(&admitted)
+    }
 
+    fn build_drive_start_reply(
+        reply_bytes: &[u8],
+        started: bool,
+        admitted: &crate::drive_admission::AdmittedDriveStart,
+    ) -> Result<DeviceReply, DeviceError> {
+        let mut reply =
+            DeviceReply::with_lifecycle(reply_bytes, started, false, false, false, None)?;
+        reply.partial_rect = admitted.config.rect;
+        reply.skip_old_plane = admitted.skip_old_plane;
+        if started {
+            reply.drive_mode = Some(admitted.config.mode);
+            reply.active_display = Some(admitted.panel_display);
+        }
+        Ok(reply)
+    }
+
+    fn begin_drive_pipelined(
+        &mut self,
+        admitted: &crate::drive_admission::AdmittedDriveStart,
+        request_len: usize,
+    ) -> Result<(DeviceReply, usize), DeviceError> {
+        let mut reply_buf = [0u8; MAX_DEVICE_REPLY_LEN];
+        let outcome = self
+            .pipe_receiver
+            .begin_drive_pipelined(
+                admitted.config,
+                admitted.passes,
+                admitted.expected_bytes,
+                self.temperature_c,
+                &mut self.inflater,
+                &mut reply_buf,
+            )
+            .map_err(Self::map_pipe_error)?;
+
+        let started = matches!(outcome.event, PipeReceiveEvent::Started { .. });
+        if started {
+            self.active = ActiveProtocol::Pipe;
+        }
+        if self.pipe_receiver.phase() == PipeReceivePhase::Failed {
+            self.reset();
+        }
+        let reply =
+            Self::build_drive_start_reply(&reply_buf[..outcome.reply_len], started, admitted)?;
+        Ok((reply, request_len))
+    }
+
+    fn begin_drive_direct(
+        &mut self,
+        admitted: &crate::drive_admission::AdmittedDriveStart,
+    ) -> Result<(DeviceReply, usize), DeviceError> {
+        let mut reply_buf = [0u8; MAX_DEVICE_REPLY_LEN];
         let outcome = self
             .receiver
             .begin_drive_write(
@@ -494,36 +509,16 @@ impl TransferMux {
             )
             .map_err(Self::map_direct_error)?;
 
-        let mut begin_frame_pending = false;
-        let mut drive_mode = None;
-        let mut active_display = None;
-        match outcome.event {
-            DirectReceiveEvent::Started { .. } => {
-                self.active = ActiveProtocol::Direct;
-                begin_frame_pending = true;
-                drive_mode = Some(admitted.config.mode);
-                active_display = Some(admitted.panel_display);
-            }
-            DirectReceiveEvent::Rejected { .. }
-                if self.receiver.phase() == DirectReceivePhase::Failed =>
-            {
-                self.reset();
-            }
-            _ => {}
+        let started = matches!(outcome.event, DirectReceiveEvent::Started { .. });
+        if started {
+            self.active = ActiveProtocol::Direct;
+        } else if matches!(outcome.event, DirectReceiveEvent::Rejected { .. })
+            && self.receiver.phase() == DirectReceivePhase::Failed
+        {
+            self.reset();
         }
-
-        let mut reply = DeviceReply::with_lifecycle(
-            &reply_buf[..outcome.reply_len],
-            begin_frame_pending,
-            false,
-            false,
-            false,
-            None,
-        )?;
-        reply.partial_rect = admitted.config.rect;
-        reply.drive_mode = drive_mode;
-        reply.active_display = active_display;
-        reply.skip_old_plane = admitted.skip_old_plane;
+        let reply =
+            Self::build_drive_start_reply(&reply_buf[..outcome.reply_len], started, admitted)?;
         Ok((reply, admitted.initial_offset))
     }
 

@@ -700,108 +700,68 @@ fn choose_boot_slot(
     slot_b: Option<SlotMeta>,
     unconfirmed_boots: u16,
 ) -> BootSlotChoice {
+    let fallback = |recovery: BootRecovery, failed_sectors: FailedSectors| BootSlotChoice {
+        chosen_slot: None,
+        chosen_meta: None,
+        recovery,
+        failed_sectors,
+    };
+    let select = |slot: u32,
+                  meta: SlotMeta,
+                  recovery: BootRecovery,
+                  failed_sectors: FailedSectors| BootSlotChoice {
+        chosen_slot: Some(slot as u8),
+        chosen_meta: Some(meta),
+        recovery,
+        failed_sectors,
+    };
+
     if let (Some(a), Some(b)) = (slot_a, slot_b) {
         if a.generation == b.generation {
             // Equal non-zero generations cannot occur under strictly monotonic commits and
             // make primary vs. rollback ambiguous; fail closed to defaults and reclaim both.
-            return BootSlotChoice {
-                chosen_slot: None,
-                chosen_meta: None,
-                recovery: BootRecovery::FellBackToDefaults,
-                failed_sectors: FailedSectors::BOTH,
-            };
+            return fallback(BootRecovery::FellBackToDefaults, FailedSectors::BOTH);
         }
     }
 
     if unconfirmed_boots >= BOOT_LOOP_DEFAULTS_THRESHOLD {
-        let failed_sectors = match (slot_a.is_some(), slot_b.is_some()) {
+        let failed = match (slot_a.is_some(), slot_b.is_some()) {
             (true, true) => FailedSectors::BOTH,
             (true, false) => FailedSectors::SLOT_A,
             (false, true) => FailedSectors::SLOT_B,
             (false, false) => FailedSectors::NONE,
         };
-        BootSlotChoice {
-            chosen_slot: None,
-            chosen_meta: None,
-            recovery: BootRecovery::FellBackToDefaults,
-            failed_sectors,
+        return fallback(BootRecovery::FellBackToDefaults, failed);
+    }
+
+    if unconfirmed_boots >= BOOT_LOOP_THRESHOLD {
+        return match (slot_a, slot_b) {
+            (Some(a), Some(b)) if a.generation > b.generation => select(
+                SECTOR_SLOT_B,
+                b,
+                BootRecovery::RolledBackToPrevious,
+                FailedSectors::SLOT_A,
+            ),
+            (Some(a), Some(_)) => select(
+                SECTOR_SLOT_A,
+                a,
+                BootRecovery::RolledBackToPrevious,
+                FailedSectors::SLOT_B,
+            ),
+            (Some(_), None) => fallback(BootRecovery::FellBackToDefaults, FailedSectors::SLOT_A),
+            (None, Some(_)) => fallback(BootRecovery::FellBackToDefaults, FailedSectors::SLOT_B),
+            (None, None) => fallback(BootRecovery::FellBackToDefaults, FailedSectors::NONE),
+        };
+    }
+
+    match (slot_a, slot_b) {
+        (Some(a), Some(b)) if a.generation > b.generation => {
+            select(SECTOR_SLOT_A, a, BootRecovery::None, FailedSectors::NONE)
         }
-    } else if unconfirmed_boots >= BOOT_LOOP_THRESHOLD {
-        match (slot_a, slot_b) {
-            (Some(a), Some(b)) => {
-                if a.generation > b.generation {
-                    BootSlotChoice {
-                        chosen_slot: Some(SECTOR_SLOT_B as u8),
-                        chosen_meta: Some(b),
-                        recovery: BootRecovery::RolledBackToPrevious,
-                        failed_sectors: FailedSectors::SLOT_A,
-                    }
-                } else {
-                    BootSlotChoice {
-                        chosen_slot: Some(SECTOR_SLOT_A as u8),
-                        chosen_meta: Some(a),
-                        recovery: BootRecovery::RolledBackToPrevious,
-                        failed_sectors: FailedSectors::SLOT_B,
-                    }
-                }
-            }
-            (Some(_), None) => BootSlotChoice {
-                chosen_slot: None,
-                chosen_meta: None,
-                recovery: BootRecovery::FellBackToDefaults,
-                failed_sectors: FailedSectors::SLOT_A,
-            },
-            (None, Some(_)) => BootSlotChoice {
-                chosen_slot: None,
-                chosen_meta: None,
-                recovery: BootRecovery::FellBackToDefaults,
-                failed_sectors: FailedSectors::SLOT_B,
-            },
-            (None, None) => BootSlotChoice {
-                chosen_slot: None,
-                chosen_meta: None,
-                recovery: BootRecovery::FellBackToDefaults,
-                failed_sectors: FailedSectors::NONE,
-            },
-        }
-    } else {
-        match (slot_a, slot_b) {
-            (Some(a), Some(b)) => {
-                if a.generation > b.generation {
-                    BootSlotChoice {
-                        chosen_slot: Some(SECTOR_SLOT_A as u8),
-                        chosen_meta: Some(a),
-                        recovery: BootRecovery::None,
-                        failed_sectors: FailedSectors::NONE,
-                    }
-                } else {
-                    BootSlotChoice {
-                        chosen_slot: Some(SECTOR_SLOT_B as u8),
-                        chosen_meta: Some(b),
-                        recovery: BootRecovery::None,
-                        failed_sectors: FailedSectors::NONE,
-                    }
-                }
-            }
-            (Some(a), None) => BootSlotChoice {
-                chosen_slot: Some(SECTOR_SLOT_A as u8),
-                chosen_meta: Some(a),
-                recovery: BootRecovery::None,
-                failed_sectors: FailedSectors::NONE,
-            },
-            (None, Some(b)) => BootSlotChoice {
-                chosen_slot: Some(SECTOR_SLOT_B as u8),
-                chosen_meta: Some(b),
-                recovery: BootRecovery::None,
-                failed_sectors: FailedSectors::NONE,
-            },
-            (None, None) => BootSlotChoice {
-                chosen_slot: None,
-                chosen_meta: None,
-                recovery: BootRecovery::DefaultInitial,
-                failed_sectors: FailedSectors::NONE,
-            },
-        }
+        (Some(_), Some(b)) => select(SECTOR_SLOT_B, b, BootRecovery::None, FailedSectors::NONE),
+        (Some(a), None) => select(SECTOR_SLOT_A, a, BootRecovery::None, FailedSectors::NONE),
+        (None, Some(b)) => select(SECTOR_SLOT_B, b, BootRecovery::None, FailedSectors::NONE),
+        (None, None) => fallback(BootRecovery::DefaultInitial, FailedSectors::NONE),
     }
 }
 
