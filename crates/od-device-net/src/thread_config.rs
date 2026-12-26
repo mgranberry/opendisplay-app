@@ -131,11 +131,14 @@ impl TlvEncode<u8> for ThreadDatasetTlv<'_> {
 }
 
 fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
+    if b.is_ascii_digit() {
+        return Some(b - b'0');
+    }
+    let upper = b & !0x20;
+    if (b'A'..=b'F').contains(&upper) {
+        Some(upper - b'A' + 10)
+    } else {
+        None
     }
 }
 
