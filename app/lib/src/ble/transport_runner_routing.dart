@@ -255,12 +255,21 @@ extension _TransportRunnerRouting on TransportRunner {
     required int width,
     required int height,
   }) {
-    if (width <= 0 || height <= 0) return false;
+    if (_simulated || width <= 0 || height <= 0) return false;
     final binding = resolveBinding(keyOrTargetId);
     if (binding.isBlockedByIdentity) return false;
     final choice = _selectRoute(binding, TransportRoutePreference.auto);
     if (choice.routeKind != 'ble') return false;
-    final cached = _cachedConfigFor(keyOrTargetId);
+    final cached =
+        _cachedConfigFor(keyOrTargetId) ??
+        (binding.canonicalTargetId != keyOrTargetId
+            ? _cachedConfigFor(binding.canonicalTargetId)
+            : null) ??
+        (binding.bleAddress != null &&
+                binding.bleAddress != keyOrTargetId &&
+                binding.bleAddress != binding.canonicalTargetId
+            ? _cachedConfigFor(binding.bleAddress!)
+            : null);
     return cached != null &&
         cached.panelWidth == width &&
         cached.panelHeight == height;

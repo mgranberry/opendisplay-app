@@ -8,6 +8,8 @@ extension _TransportRunnerUpload on TransportRunner {
     int colorSchemeWire = 0xFF,
     int? driveMode,
     Uint8List? rgba,
+    int? rgbaWidth,
+    int? rgbaHeight,
     Uint8List? encodedImage,
     int rotationDeg = 0,
     String fitMode = 'cover',
@@ -141,7 +143,11 @@ extension _TransportRunnerUpload on TransportRunner {
 
       _acquireLeaseOrThrow(attempt, jobId);
 
-      final cached = _cachedConfigFor(deviceKey);
+      final cached =
+          _cachedConfigFor(deviceKey) ??
+          (binding.canonicalTargetId != deviceKey
+              ? _cachedConfigFor(binding.canonicalTargetId)
+              : null);
       final fallbackReport =
           (_lastReport != null &&
               _lastReport!.deviceKey == deviceKey &&
@@ -156,9 +162,32 @@ extension _TransportRunnerUpload on TransportRunner {
       final effectiveWire = colorSchemeWire != 0xFF
           ? colorSchemeWire
           : knownScheme;
+      final srcW = (rgbaWidth != null && rgbaWidth > 0)
+          ? rgbaWidth
+          : knownWidth;
+      final srcH = (rgbaHeight != null && rgbaHeight > 0)
+          ? rgbaHeight
+          : knownHeight;
 
       Future<frb_ble.TransferSessionReport>
       runBleUploadFallbackOrPrimary() async {
+        var bleRgba = rgba ?? Uint8List(0);
+        var bleEncoded = encodedImage ?? Uint8List(0);
+        if (bleEncoded.isEmpty &&
+            bleRgba.isNotEmpty &&
+            knownWidth > 0 &&
+            knownHeight > 0 &&
+            srcW > 0 &&
+            srcH > 0 &&
+            (srcW != knownWidth || srcH != knownHeight) &&
+            bleRgba.length == srcW * srcH * 4) {
+          bleEncoded = frb.encodeRgbaToPng(
+            width: srcW,
+            height: srcH,
+            rgba: bleRgba,
+          );
+          bleRgba = Uint8List(0);
+        }
         final bleReq = frb_ble.BleUploadSessionRequest(
           jobId: jobId,
           deviceKey: binding.bleAddress ?? deviceKey,
@@ -168,8 +197,8 @@ extension _TransportRunnerUpload on TransportRunner {
           height: knownHeight,
           colorSchemeWire: effectiveWire,
           driveMode: driveMode,
-          rgba: rgba ?? Uint8List(0),
-          encodedImage: encodedImage ?? Uint8List(0),
+          rgba: bleRgba,
+          encodedImage: bleEncoded,
           rotationDeg: rotationDeg,
           fitMode: fitMode,
           contrast: contrast,
@@ -216,17 +245,18 @@ extension _TransportRunnerUpload on TransportRunner {
           lanTransferStarted: false,
         );
         var lanEncoded = encodedImage ?? Uint8List(0);
-        if (lanEncoded.isEmpty &&
-            rgba != null &&
-            rgba.isNotEmpty &&
-            knownWidth > 0 &&
-            knownHeight > 0 &&
-            rgba.length == knownWidth * knownHeight * 4) {
-          lanEncoded = frb.encodeRgbaToPng(
-            width: knownWidth,
-            height: knownHeight,
-            rgba: rgba,
-          );
+        if (lanEncoded.isEmpty && rgba != null && rgba.isNotEmpty) {
+          if (srcW > 0 && srcH > 0 && rgba.length == srcW * srcH * 4) {
+            lanEncoded = frb.encodeRgbaToPng(
+              width: srcW,
+              height: srcH,
+              rgba: rgba,
+            );
+          } else {
+            throw StateError(
+              'Invalid RGBA buffer length ${rgba.length} for ${srcW}x$srcH LAN upload',
+            );
+          }
         }
         final lanOutcome = await _runLanUpload(
           attempt,

@@ -19,9 +19,15 @@ extension _TransportRunnerLinkIo on TransportRunner {
             jobId: ev.jobId,
             stage: ev.stage,
             fraction: monotonicFraction,
-            bytesSent: ev.bytesSent,
-            bytesAcked: ev.bytesAcked,
-            totalBytes: ev.totalBytes,
+            bytesSent: prev != null && ev.bytesSent < prev.bytesSent
+                ? prev.bytesSent
+                : ev.bytesSent,
+            bytesAcked: prev != null && ev.bytesAcked < prev.bytesAcked
+                ? prev.bytesAcked
+                : ev.bytesAcked,
+            totalBytes: prev != null && ev.totalBytes < prev.totalBytes
+                ? prev.totalBytes
+                : ev.totalBytes,
             writes: ev.writes,
             elapsedMs: ev.elapsedMs,
             panelWidth: ev.panelWidth,
@@ -184,19 +190,20 @@ extension _TransportRunnerLinkIo on TransportRunner {
             'uncertain' => 'uncertain',
             _ => 'error',
           };
-    final prevFraction =
-        _progressByDevice[attempt.requestedKey]?.fraction ??
-        _progressByDevice[binding.canonicalTargetId]?.fraction ??
-        0.0;
+    final prev =
+        _progressByDevice[attempt.requestedKey] ??
+        _progressByDevice[binding.canonicalTargetId];
+    final prevFraction = prev?.fraction ?? 0.0;
     if (!(suppressPreTransferErrorProgress &&
         !transferStarted &&
         terminalStage == 'error')) {
+      final isCompleted = terminalStage == 'completed';
       _emitSyntheticProgress(
         attempt,
         binding,
         jobId: req.jobId,
         stage: terminalStage,
-        fraction: terminalStage == 'completed' ? 1.0 : prevFraction,
+        fraction: isCompleted ? 1.0 : prevFraction,
         panelWidth: resolvedReport.panelWidth > 0
             ? resolvedReport.panelWidth
             : req.width,
@@ -206,11 +213,13 @@ extension _TransportRunnerLinkIo on TransportRunner {
         colorSchemeWire: resolvedReport.colorSchemeWire != 0xFF
             ? resolvedReport.colorSchemeWire
             : req.colorSchemeWire,
-        bytesTotal: resolvedReport.rawBytes,
-        bytesSent: resolvedReport.rawBytes,
-        bytesAcked: terminalStage == 'completed'
+        bytesTotal: isCompleted
             ? resolvedReport.rawBytes
-            : BigInt.zero,
+            : (resolvedReport.rawBytes > BigInt.zero
+                  ? resolvedReport.rawBytes
+                  : prev?.totalBytes),
+        bytesSent: isCompleted ? resolvedReport.rawBytes : prev?.bytesSent,
+        bytesAcked: isCompleted ? resolvedReport.rawBytes : prev?.bytesAcked,
         writes: resolvedReport.writes,
         elapsedMs: elapsedMs,
       );

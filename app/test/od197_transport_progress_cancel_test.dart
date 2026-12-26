@@ -175,6 +175,7 @@ class _ControllableLanAdapter implements LanTransportAdapter {
       StreamController<frb_ble.TransferProgressEvent>.broadcast();
   Completer<frb_ble.TransferSessionReport>? uploadCompleter;
   Object? throwOnUpload;
+  Uint8List? lastEncodedImage;
 
   @override
   Stream<frb_ble.TransferProgressEvent> openProgressStream(BigInt jobId) =>
@@ -184,6 +185,7 @@ class _ControllableLanAdapter implements LanTransportAdapter {
   Future<frb_ble.TransferSessionReport> runUploadSession({
     required frb_lan.LanUploadRequest req,
   }) async {
+    lastEncodedImage = req.encodedImage;
     if (uploadCompleter != null) {
       return uploadCompleter!.future;
     }
@@ -259,7 +261,7 @@ class _ControllableLanAdapter implements LanTransportAdapter {
 
 class _DirectRgbaRecordingBle extends BleBridgeController {
   _DirectRgbaRecordingBle({required super.driver})
-    : super(registryStore: SessionOnlyDeviceStore(), simulated: true);
+    : super(registryStore: SessionOnlyDeviceStore(), simulated: false);
 
   Uint8List? lastDirectRgba;
   Uint8List? lastEncodedImage;
@@ -274,6 +276,8 @@ class _DirectRgbaRecordingBle extends BleBridgeController {
     int colorSchemeWire = 0xFF,
     int? driveMode,
     Uint8List? rgba,
+    int? rgbaWidth,
+    int? rgbaHeight,
     Uint8List? encodedImage,
     int rotationDeg = 0,
     String fitMode = 'cover',
@@ -666,11 +670,11 @@ void main() {
           ),
         );
 
-        final seen = <(String, double)>[];
+        final seen = <frb_ble.TransferProgressEvent>[];
         ctrl.addListener(() {
           final p = ctrl.progressForDevice(mac);
           if (p != null) {
-            seen.add((p.stage, p.fraction));
+            seen.add(p);
           }
         });
 
@@ -681,7 +685,8 @@ void main() {
         await Future<void>.delayed(const Duration(milliseconds: 25));
 
         final activeJobId = ctrl.progressForDevice(mac)!.jobId;
-        expect(seen.first, ('connecting', 0.05));
+        expect(seen.first.stage, 'connecting');
+        expect(seen.first.fraction, closeTo(0.05, 1e-6));
 
         // Emit uploading at 0.72, then a backwards 0.12 event (must be clamped!).
         lan.progressCtrl.add(
@@ -746,8 +751,11 @@ void main() {
 
         final report = await uploadFuture;
         expect(report?.outcome, 'error');
-        expect(seen.last.$1, 'error');
-        expect(seen.last.$2, closeTo(0.72, 1e-6));
+        expect(seen.last.stage, 'error');
+        expect(seen.last.fraction, closeTo(0.72, 1e-6));
+        expect(seen.last.bytesSent, BigInt.from(15000));
+        expect(seen.last.bytesAcked, BigInt.from(14000));
+        expect(seen.last.totalBytes, BigInt.from(20000));
         expect(ctrl.latestProgress, isNull);
       },
     );
@@ -877,6 +885,59 @@ void main() {
         expect(ctrl.reportForDevice(mac)?.outcome, 'cancelled');
         expect(ctrl.reportForDevice(mac)?.error, isNull);
         expect(ctrl.latestProgress, isNull);
+      },
+    );
+
+    test(
+      'sendUploadWithRoute lazily encodes rgba to PNG on unprobed LAN target (knownWidth == 0)',
+      () async {
+        expect(extLib, isNotNull, reason: 'build od-bridge before running');
+        final driver = _StageBleDriver();
+        final lan = _ControllableLanAdapter();
+        final ctrl = BleBridgeController(
+          driver: driver,
+          simulated: false,
+          externalLibrary: extLib,
+          registryStore: SessionOnlyDeviceStore(),
+          lanAdapter: lan,
+          ownerFencingChannel: const UnsupportedPlatformTransportOwnerFencing(),
+        );
+        addTearDown(() async {
+          await ctrl.close();
+          ctrl.dispose();
+          await lan.dispose();
+          await driver.dispose();
+        });
+
+        const mac = 'AA:BB:CC:DD:97:06';
+        final ep = LanEndpoint.tryParse(
+          '192.168.1.100',
+          2446,
+          linkClass: LanLinkClass.wifi,
+        )!;
+        // Claim with NO cached ProbedDisplayConfig (knownWidth == 0).
+        await ctrl.registry.execute(
+          ClaimTargetCommand(
+            deviceKey: mac,
+            hardwareId: mac,
+            manualLanEndpoint: ep,
+          ),
+        );
+
+        final rgba = Uint8List(8 * 6 * 4);
+        final report = await ctrl.sendUploadWithRoute(
+          deviceKeyOverride: mac,
+          rgba: rgba,
+          rgbaWidth: 8,
+          rgbaHeight: 6,
+          routePreference: TransportRoutePreference.lan,
+        );
+
+        expect(report?.outcome, 'completed');
+        expect(lan.lastEncodedImage, isNotNull);
+        expect(lan.lastEncodedImage!.length, greaterThan(8));
+        // PNG magic header: 0x89 'P' 'N' 'G'
+        expect(lan.lastEncodedImage!.sublist(0, 4), [0x89, 0x50, 0x4E, 0x47]);
       },
     );
   });
