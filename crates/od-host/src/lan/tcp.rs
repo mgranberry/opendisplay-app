@@ -23,6 +23,10 @@ use crate::update::{AsyncClock, AsyncTransport};
 
 use super::framing::{encode_lan_frame, LanFrameDecoder};
 
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Default per-attempt TCP connect timeout for [`TcpTransport`], matching
 /// [`crate::coordinator::types::CoordinatorConfig::default`].
 pub const DEFAULT_TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -234,7 +238,7 @@ impl TcpTransport {
     /// Cancels any in-flight background TCP connect attempt so stale sockets
     /// are closed and dropped instead of emitting `Connected` (`OD-183`).
     pub fn cancel_pending_connect(&self) {
-        if let Some(pending) = self.pending_connect.lock().unwrap().take() {
+        if let Some(pending) = lock_unpoisoned(&self.pending_connect).take() {
             pending.cancel.store(true, Ordering::Release);
         }
     }
@@ -247,8 +251,8 @@ impl TcpTransport {
     }
 
     pub fn reset_attempt_metrics(&self) {
-        *self.attempt_origin_us.lock().unwrap() = self.clock.now_ms() * 1_000;
-        let mut m = self.metrics.lock().unwrap();
+        *lock_unpoisoned(&self.attempt_origin_us) = self.clock.now_ms() * 1_000;
+        let mut m = lock_unpoisoned(&self.metrics);
         let trace = core::mem::take(&mut m.command_trace);
         *m = TransportMetrics {
             command_trace: trace,
@@ -257,7 +261,36 @@ impl TcpTransport {
     }
 
     pub fn metrics_snapshot(&self) -> TransportMetrics {
-        self.metrics.lock().unwrap().clone()
+        lock_unpoisoned(&self.metrics).clone()
+    }
+
+    fn record_rx_frame_metrics(
+        metrics: &Arc<Mutex<TransportMetrics>>,
+        clock: &SystemAsyncClock,
+        trace_origin_us: u64,
+        rel_us: u64,
+        frame: &[u8],
+    ) {
+        let trace_us = (clock.now_ms() * 1_000).saturating_sub(trace_origin_us);
+        let mut m = lock_unpoisoned(metrics);
+        m.record_command(CommandTimingEvent {
+            offset_us: trace_us,
+            dir: "rx",
+            label: opcode_label("rx", frame),
+            bytes: frame.len(),
+        });
+        if frame.len() < 2 {
+            return;
+        }
+        let resp = u32::from(frame[0]);
+        let op = u32::from(frame[1]);
+        if resp == wire::RESP_ACK
+            && matches!(op, wire::CMD_DIRECT_WRITE_END | wire::CMD_PIPE_WRITE_END)
+        {
+            m.end_ack_us = Some(rel_us);
+        } else if matches!(op, wire::RESP_DIRECT_WRITE_REFRESH_SUCCESS) {
+            m.refresh_us = Some(rel_us);
+        }
     }
 
     fn spawn_reader(
@@ -278,56 +311,287 @@ impl TcpTransport {
             loop {
                 match stream.read(&mut buf) {
                     Ok(0) => break,
-                    Ok(n) => match decoder.push(&buf[..n]) {
-                        Ok(frames) => {
-                            let rel_us =
-                                (clock.now_ms() * 1_000).saturating_sub(*origin_us.lock().unwrap());
-                            let mut q = queue.lock().unwrap();
-                            for frame in frames {
-                                let trace_us =
-                                    (clock.now_ms() * 1_000).saturating_sub(trace_origin_us);
-                                metrics.lock().unwrap().record_command(CommandTimingEvent {
-                                    offset_us: trace_us,
-                                    dir: "rx",
-                                    label: opcode_label("rx", &frame),
-                                    bytes: frame.len(),
-                                });
-                                if frame.len() >= 2 {
-                                    let resp = u32::from(frame[0]);
-                                    let op = u32::from(frame[1]);
-                                    if resp == wire::RESP_ACK
-                                        && matches!(
-                                            op,
-                                            wire::CMD_DIRECT_WRITE_END | wire::CMD_PIPE_WRITE_END
-                                        )
-                                    {
-                                        metrics.lock().unwrap().end_ack_us = Some(rel_us);
-                                    } else if matches!(op, wire::RESP_DIRECT_WRITE_REFRESH_SUCCESS)
-                                    {
-                                        metrics.lock().unwrap().refresh_us = Some(rel_us);
-                                    }
-                                }
-                                q.push(CoordinatorEvent::Notification {
-                                    device_id,
-                                    handle,
-                                    generation,
-                                    frame,
-                                });
-                            }
+                    Ok(n) => {
+                        let Ok(frames) = decoder.push(&buf[..n]) else {
+                            break;
+                        };
+                        let rel_us = (clock.now_ms() * 1_000)
+                            .saturating_sub(*lock_unpoisoned(&origin_us));
+                        let mut q = lock_unpoisoned(&queue);
+                        for frame in frames {
+                            Self::record_rx_frame_metrics(
+                                &metrics,
+                                &clock,
+                                trace_origin_us,
+                                rel_us,
+                                &frame,
+                            );
+                            q.push(CoordinatorEvent::Notification {
+                                device_id,
+                                handle,
+                                generation,
+                                frame,
+                            });
                         }
-                        Err(_) => break,
-                    },
+                    }
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(_) => break,
                 }
             }
             let _ = decoder.finish();
-            queue.lock().unwrap().push(CoordinatorEvent::Disconnected {
+            lock_unpoisoned(&queue).push(CoordinatorEvent::Disconnected {
                 device_id,
                 handle,
                 generation,
             });
         })
+    }
+
+    fn take_matching_pending_connect(
+        &self,
+        device_id: DeviceId,
+        generation: crate::coordinator::types::ConnectionGeneration,
+        cancel: &Arc<AtomicBool>,
+    ) -> bool {
+        let mut slot = lock_unpoisoned(&self.pending_connect);
+        let matches = slot.as_ref().is_some_and(|p| {
+            p.device_id == device_id
+                && p.generation == generation
+                && Arc::ptr_eq(&p.cancel, cancel)
+        });
+        if matches {
+            *slot = None;
+        }
+        matches
+    }
+
+    fn finish_connect_ok(
+        &self,
+        stream: TcpStream,
+        device_id: DeviceId,
+        route_id: crate::coordinator::types::RouteId,
+        generation: crate::coordinator::types::ConnectionGeneration,
+        cancel: &Arc<AtomicBool>,
+    ) {
+        let still_active = self.take_matching_pending_connect(device_id, generation, cancel)
+            && !cancel.load(Ordering::Acquire);
+        if !still_active {
+            let _ = stream.shutdown(Shutdown::Both);
+            return;
+        }
+        let _ = stream.set_nodelay(true);
+        let Ok(reader_stream) = stream.try_clone() else {
+            lock_unpoisoned(&self.queue).push(CoordinatorEvent::ConnectFailed {
+                device_id,
+                route_id,
+                generation,
+                kind: ConnectFailureKind::Transport,
+                reason: "tcp try_clone failed".into(),
+            });
+            return;
+        };
+        let handle = {
+            let mut nh = lock_unpoisoned(&self.next_handle);
+            let id = ConnectionHandle(*nh);
+            *nh += 1;
+            id
+        };
+        let reader = self.spawn_reader(reader_stream, device_id, handle, generation);
+        *lock_unpoisoned(&self.link) = Some(ActiveTcpLink {
+            device_id,
+            handle,
+            generation,
+            stream,
+            reader: Some(reader),
+        });
+        lock_unpoisoned(&self.queue).push(CoordinatorEvent::Connected {
+            device_id,
+            route_id,
+            handle,
+            generation,
+        });
+    }
+
+    fn dispatch_connect(
+        &self,
+        device_id: DeviceId,
+        route_id: crate::coordinator::types::RouteId,
+        generation: crate::coordinator::types::ConnectionGeneration,
+    ) {
+        // Run TCP connect off `dispatch()` on a background thread (`OD-183`)
+        // so `CancelConnect` / external cancellation never stalls behind
+        // a 10 s blackholed SYN timeout.
+        let cancel = Arc::new(AtomicBool::new(false));
+        {
+            let mut slot = lock_unpoisoned(&self.pending_connect);
+            if let Some(prev) = slot.replace(PendingTcpConnect {
+                device_id,
+                generation,
+                cancel: Arc::clone(&cancel),
+            }) {
+                prev.cancel.store(true, Ordering::Release);
+            }
+        }
+        let transport = self.clone();
+        let endpoint = self.endpoint.clone();
+        let connect_timeout = self.connect_timeout;
+        thread::spawn(move || {
+            if cancel.load(Ordering::Acquire) {
+                return;
+            }
+            let addr_res: Result<SocketAddr, String> = endpoint
+                .to_socket_addrs()
+                .map_err(|e| e.to_string())
+                .and_then(|mut it| it.next().ok_or_else(|| "no resolved address".into()));
+            let connect_res = addr_res.and_then(|a| {
+                connect_tcp_with_retry_cancellable(a, connect_timeout, &cancel)
+                    .map_err(|e| e.to_string())
+            });
+            match connect_res {
+                Ok(stream) => {
+                    transport.finish_connect_ok(stream, device_id, route_id, generation, &cancel);
+                }
+                Err(reason) => {
+                    let matched =
+                        transport.take_matching_pending_connect(device_id, generation, &cancel);
+                    if matched && !cancel.load(Ordering::Acquire) {
+                        lock_unpoisoned(&transport.queue).push(CoordinatorEvent::ConnectFailed {
+                            device_id,
+                            route_id,
+                            generation,
+                            kind: ConnectFailureKind::Transport,
+                            reason,
+                        });
+                    }
+                }
+            }
+        });
+    }
+
+    fn dispatch_disconnect(
+        &self,
+        device_id: DeviceId,
+        generation: crate::coordinator::types::ConnectionGeneration,
+    ) {
+        {
+            let mut slot = lock_unpoisoned(&self.pending_connect);
+            if let Some(pending) = slot.as_ref() {
+                if pending.device_id == device_id && pending.generation == generation {
+                    pending.cancel.store(true, Ordering::Release);
+                    *slot = None;
+                }
+            }
+        }
+        if let Some(mut active) = lock_unpoisoned(&self.link).take() {
+            let _ = active.stream.shutdown(Shutdown::Both);
+            if let Some(jh) = active.reader.take() {
+                let _ = jh.join();
+            }
+        }
+    }
+
+    fn record_tx_image_metrics(&self, frame: &[u8], now_ms: u64) -> bool {
+        let rel_us =
+            (now_ms * 1_000).saturating_sub(*lock_unpoisoned(&self.attempt_origin_us));
+        let trace_us = (now_ms * 1_000).saturating_sub(self.trace_origin_us);
+        let op = frame.get(1).copied().map(u32::from).unwrap_or(0);
+        let is_image = matches!(
+            op,
+            wire::CMD_DIRECT_WRITE_START
+                | wire::CMD_PARTIAL_WRITE_START
+                | wire::CMD_DIRECT_WRITE_DATA
+                | wire::CMD_DIRECT_WRITE_END
+                | wire::CMD_PIPE_WRITE_START
+                | wire::CMD_PIPE_WRITE_DATA
+                | wire::CMD_PIPE_WRITE_END
+        );
+        let mut m = lock_unpoisoned(&self.metrics);
+        m.record_command(CommandTimingEvent {
+            offset_us: trace_us,
+            dir: "tx",
+            label: opcode_label("tx", frame),
+            bytes: frame.len(),
+        });
+        if is_image {
+            m.image_writes += 1;
+            m.encoded_bytes += frame.len();
+            if m.first_write_us.is_none() {
+                m.first_write_us = Some(rel_us);
+            }
+            if matches!(op, wire::CMD_DIRECT_WRITE_DATA | wire::CMD_PIPE_WRITE_DATA) {
+                m.last_data_submit_us = Some(rel_us);
+            }
+        }
+        is_image
+    }
+
+    fn dispatch_transmit(
+        &self,
+        device_id: DeviceId,
+        handle: ConnectionHandle,
+        generation: crate::coordinator::types::ConnectionGeneration,
+        write_id: crate::coordinator::types::WriteId,
+        frame: &[u8],
+        now_ms: u64,
+    ) {
+        let is_image = self.record_tx_image_metrics(frame, now_ms);
+        let encoded = match encode_lan_frame(frame) {
+            Ok(b) => b,
+            Err(e) => {
+                lock_unpoisoned(&self.queue).push(CoordinatorEvent::WriteFailed {
+                    device_id,
+                    handle,
+                    generation,
+                    write_id,
+                    reason: e.to_string(),
+                });
+                return;
+            }
+        };
+
+        let write_res = {
+            let mut guard = lock_unpoisoned(&self.link);
+            match guard.as_mut() {
+                Some(active)
+                    if active.device_id == device_id
+                        && active.handle == handle
+                        && active.generation == generation =>
+                {
+                    active
+                        .stream
+                        .write_all(&encoded)
+                        .and_then(|()| active.stream.flush())
+                }
+                _ => Err(std::io::Error::new(
+                    std::io::ErrorKind::NotConnected,
+                    "no matching active tcp link",
+                )),
+            }
+        };
+        match write_res {
+            Ok(()) => {
+                if is_image {
+                    let done_us = (self.clock.now_ms() * 1_000)
+                        .saturating_sub(*lock_unpoisoned(&self.attempt_origin_us));
+                    lock_unpoisoned(&self.metrics).last_local_complete_us = Some(done_us);
+                }
+                lock_unpoisoned(&self.queue).push(CoordinatorEvent::WriteCompleted {
+                    device_id,
+                    handle,
+                    generation,
+                    write_id,
+                });
+            }
+            Err(e) => {
+                lock_unpoisoned(&self.queue).push(CoordinatorEvent::WriteFailed {
+                    device_id,
+                    handle,
+                    generation,
+                    write_id,
+                    reason: e.to_string(),
+                });
+            }
+        }
     }
 }
 
@@ -340,129 +604,7 @@ impl AsyncTransport for TcpTransport {
                     route_id,
                     generation,
                     ..
-                } => {
-                    // Run TCP connect off `dispatch()` on a background thread (`OD-183`)
-                    // so `CancelConnect` / external cancellation never stalls behind
-                    // a 10 s blackholed SYN timeout.
-                    let cancel = Arc::new(AtomicBool::new(false));
-                    {
-                        let mut slot = self.pending_connect.lock().unwrap();
-                        if let Some(prev) = slot.replace(PendingTcpConnect {
-                            device_id,
-                            generation,
-                            cancel: Arc::clone(&cancel),
-                        }) {
-                            prev.cancel.store(true, Ordering::Release);
-                        }
-                    }
-                    let transport = self.clone();
-                    let endpoint = self.endpoint.clone();
-                    let connect_timeout = self.connect_timeout;
-                    thread::spawn(move || {
-                        if cancel.load(Ordering::Acquire) {
-                            return;
-                        }
-                        let addr_res: Result<SocketAddr, String> = endpoint
-                            .to_socket_addrs()
-                            .map_err(|e| e.to_string())
-                            .and_then(|mut it| {
-                                it.next().ok_or_else(|| "no resolved address".into())
-                            });
-                        let connect_res = addr_res.and_then(|a| {
-                            connect_tcp_with_retry_cancellable(a, connect_timeout, &cancel)
-                                .map_err(|e| e.to_string())
-                        });
-                        match connect_res {
-                            Ok(stream) => {
-                                let still_active = {
-                                    let mut slot = transport.pending_connect.lock().unwrap();
-                                    let matches = slot.as_ref().is_some_and(|p| {
-                                        p.device_id == device_id
-                                            && p.generation == generation
-                                            && Arc::ptr_eq(&p.cancel, &cancel)
-                                            && !cancel.load(Ordering::Acquire)
-                                    });
-                                    if matches {
-                                        *slot = None;
-                                        true
-                                    } else {
-                                        false
-                                    }
-                                };
-                                if !still_active {
-                                    let _ = stream.shutdown(Shutdown::Both);
-                                    return;
-                                }
-                                let _ = stream.set_nodelay(true);
-                                let reader_stream = match stream.try_clone() {
-                                    Ok(s) => s,
-                                    Err(_) => {
-                                        transport.queue.lock().unwrap().push(
-                                            CoordinatorEvent::ConnectFailed {
-                                                device_id,
-                                                route_id,
-                                                generation,
-                                                kind: ConnectFailureKind::Transport,
-                                                reason: "tcp try_clone failed".into(),
-                                            },
-                                        );
-                                        return;
-                                    }
-                                };
-                                let h = {
-                                    let mut nh = transport.next_handle.lock().unwrap();
-                                    let id = ConnectionHandle(*nh);
-                                    *nh += 1;
-                                    id
-                                };
-                                let reader =
-                                    transport.spawn_reader(reader_stream, device_id, h, generation);
-                                *transport.link.lock().unwrap() = Some(ActiveTcpLink {
-                                    device_id,
-                                    handle: h,
-                                    generation,
-                                    stream,
-                                    reader: Some(reader),
-                                });
-                                transport
-                                    .queue
-                                    .lock()
-                                    .unwrap()
-                                    .push(CoordinatorEvent::Connected {
-                                        device_id,
-                                        route_id,
-                                        handle: h,
-                                        generation,
-                                    });
-                            }
-                            Err(reason) => {
-                                let should_emit = {
-                                    let mut slot = transport.pending_connect.lock().unwrap();
-                                    let matches = slot.as_ref().is_some_and(|p| {
-                                        p.device_id == device_id
-                                            && p.generation == generation
-                                            && Arc::ptr_eq(&p.cancel, &cancel)
-                                    });
-                                    if matches {
-                                        *slot = None;
-                                    }
-                                    matches && !cancel.load(Ordering::Acquire)
-                                };
-                                if should_emit {
-                                    transport.queue.lock().unwrap().push(
-                                        CoordinatorEvent::ConnectFailed {
-                                            device_id,
-                                            route_id,
-                                            generation,
-                                            kind: ConnectFailureKind::Transport,
-                                            reason,
-                                        },
-                                    );
-                                }
-                            }
-                        }
-                    });
-                }
+                } => self.dispatch_connect(device_id, route_id, generation),
                 CoordinatorEffect::Disconnect {
                     device_id,
                     generation,
@@ -472,23 +614,7 @@ impl AsyncTransport for TcpTransport {
                     device_id,
                     generation,
                     ..
-                } => {
-                    {
-                        let mut slot = self.pending_connect.lock().unwrap();
-                        if let Some(pending) = slot.as_ref() {
-                            if pending.device_id == device_id && pending.generation == generation {
-                                pending.cancel.store(true, Ordering::Release);
-                                *slot = None;
-                            }
-                        }
-                    }
-                    if let Some(mut active) = self.link.lock().unwrap().take() {
-                        let _ = active.stream.shutdown(Shutdown::Both);
-                        if let Some(jh) = active.reader.take() {
-                            let _ = jh.join();
-                        }
-                    }
-                }
+                } => self.dispatch_disconnect(device_id, generation),
                 CoordinatorEffect::Transmit {
                     device_id,
                     handle,
@@ -496,109 +622,7 @@ impl AsyncTransport for TcpTransport {
                     write_id,
                     frame,
                     ..
-                } => {
-                    let rel_us =
-                        (now_ms * 1_000).saturating_sub(*self.attempt_origin_us.lock().unwrap());
-                    let trace_us = (now_ms * 1_000).saturating_sub(self.trace_origin_us);
-                    self.metrics
-                        .lock()
-                        .unwrap()
-                        .record_command(CommandTimingEvent {
-                            offset_us: trace_us,
-                            dir: "tx",
-                            label: opcode_label("tx", &frame),
-                            bytes: frame.len(),
-                        });
-                    let op = frame.get(1).copied().map(u32::from).unwrap_or(0);
-                    let is_image = matches!(
-                        op,
-                        wire::CMD_DIRECT_WRITE_START
-                            | wire::CMD_PARTIAL_WRITE_START
-                            | wire::CMD_DIRECT_WRITE_DATA
-                            | wire::CMD_DIRECT_WRITE_END
-                            | wire::CMD_PIPE_WRITE_START
-                            | wire::CMD_PIPE_WRITE_DATA
-                            | wire::CMD_PIPE_WRITE_END
-                    );
-                    if is_image {
-                        let mut m = self.metrics.lock().unwrap();
-                        m.image_writes += 1;
-                        m.encoded_bytes += frame.len();
-                        if m.first_write_us.is_none() {
-                            m.first_write_us = Some(rel_us);
-                        }
-                        if matches!(op, wire::CMD_DIRECT_WRITE_DATA | wire::CMD_PIPE_WRITE_DATA) {
-                            m.last_data_submit_us = Some(rel_us);
-                        }
-                    }
-
-                    let encoded = match encode_lan_frame(&frame) {
-                        Ok(b) => b,
-                        Err(e) => {
-                            self.queue
-                                .lock()
-                                .unwrap()
-                                .push(CoordinatorEvent::WriteFailed {
-                                    device_id,
-                                    handle,
-                                    generation,
-                                    write_id,
-                                    reason: e.to_string(),
-                                });
-                            continue;
-                        }
-                    };
-
-                    let write_res = {
-                        let mut guard = self.link.lock().unwrap();
-                        match guard.as_mut() {
-                            Some(active)
-                                if active.device_id == device_id
-                                    && active.handle == handle
-                                    && active.generation == generation =>
-                            {
-                                active
-                                    .stream
-                                    .write_all(&encoded)
-                                    .and_then(|()| active.stream.flush())
-                            }
-                            _ => Err(std::io::Error::new(
-                                std::io::ErrorKind::NotConnected,
-                                "no matching active tcp link",
-                            )),
-                        }
-                    };
-                    match write_res {
-                        Ok(()) => {
-                            if is_image {
-                                let done_us = (self.clock.now_ms() * 1_000)
-                                    .saturating_sub(*self.attempt_origin_us.lock().unwrap());
-                                self.metrics.lock().unwrap().last_local_complete_us = Some(done_us);
-                            }
-                            self.queue
-                                .lock()
-                                .unwrap()
-                                .push(CoordinatorEvent::WriteCompleted {
-                                    device_id,
-                                    handle,
-                                    generation,
-                                    write_id,
-                                });
-                        }
-                        Err(e) => {
-                            self.queue
-                                .lock()
-                                .unwrap()
-                                .push(CoordinatorEvent::WriteFailed {
-                                    device_id,
-                                    handle,
-                                    generation,
-                                    write_id,
-                                    reason: e.to_string(),
-                                });
-                        }
-                    }
-                }
+                } => self.dispatch_transmit(device_id, handle, generation, write_id, &frame, now_ms),
                 _ => {}
             }
         }
@@ -606,7 +630,7 @@ impl AsyncTransport for TcpTransport {
 
     async fn next_event(&mut self) -> Option<CoordinatorEvent> {
         std::future::poll_fn(|cx| {
-            let mut q = self.queue.lock().unwrap();
+            let mut q = lock_unpoisoned(&self.queue);
             if let Some(ev) = q.events.pop_front() {
                 return Poll::Ready(Some(ev));
             }
@@ -617,6 +641,229 @@ impl AsyncTransport for TcpTransport {
             Poll::Pending
         })
         .await
+    }
+}
+
+struct LoopbackPeerState {
+    panel_width: u16,
+    panel_height: u16,
+    caps: TransferCapabilities,
+    direct_rx: DirectReceiver,
+    pipe_rx: PipeReceiver,
+    reorder: Vec<u8>,
+    inflater: Box<BoundedZlibInflater>,
+    delivered_bytes: Arc<Mutex<Vec<u8>>>,
+}
+
+impl LoopbackPeerState {
+    fn write_framed(stream: &mut TcpStream, payload: &[u8]) {
+        if let Ok(enc) = encode_lan_frame(payload) {
+            let _ = stream.write_all(&enc);
+        }
+    }
+
+    fn handle_read_ident(&self, stream: &mut TcpStream) {
+        let displays = [od_proto::identity::DisplayIdentity {
+            panel_ic_type: 0,
+            pixel_width: self.panel_width,
+            pixel_height: self.panel_height,
+            color_scheme: if self.caps.is_1bpp {
+                wire::OD_COLOR_SCHEME_MONO as u8
+            } else {
+                wire::OD_COLOR_SCHEME_BWR as u8
+            },
+        }];
+        let Ok(ident) = od_proto::identity::DeviceIdentity::new(
+            1,
+            od_proto::identity::FirmwareTarget::Esp32,
+            &displays,
+            None,
+        ) else {
+            return;
+        };
+        let mut id_buf = [0u8; 64];
+        if let Ok(n) = od_proto::response::ResponseEncoder::encode_read_ident(&ident, &mut id_buf) {
+            Self::write_framed(stream, &id_buf[..n]);
+        }
+    }
+
+    fn handle_config_read(&self, stream: &mut TcpStream) {
+        let mut flex_buf = [0u8; 128];
+        let Ok(mut builder) = od_proto::config::FlexBuilder::new(&mut flex_buf) else {
+            return;
+        };
+        let mut d = od_proto::generated::tlv_schema::DisplayConfig::zeroed();
+        d.set_instance_number(0);
+        d.set_pixel_width(self.panel_width);
+        d.set_pixel_height(self.panel_height);
+        d.set_color_scheme(if self.caps.is_1bpp {
+            wire::OD_COLOR_SCHEME_MONO as u8
+        } else {
+            wire::OD_COLOR_SCHEME_BWR as u8
+        });
+        d.set_partial_update_support(u8::from(self.caps.supports_partial));
+        let mut tx_modes = 0u8;
+        if self.caps.supports_pipe {
+            tx_modes |= wire::OD_TRANSMISSION_MODE_PIPE_WRITE as u8;
+        }
+        if self.caps.supports_compression {
+            tx_modes |= wire::OD_TRANSMISSION_MODE_STREAMING_DECOMPRESSION as u8;
+        }
+        d.set_transmission_modes(tx_modes);
+        if builder.push(&d).is_err() {
+            return;
+        }
+        let Ok(flex_bytes) = builder.finish() else {
+            return;
+        };
+        let mut chunk0 = vec![wire::RESP_ACK as u8, wire::CMD_CONFIG_READ as u8, 0, 0];
+        chunk0.extend_from_slice(&(flex_bytes.len() as u16).to_le_bytes());
+        chunk0.extend_from_slice(flex_bytes);
+        Self::write_framed(stream, &chunk0);
+    }
+
+    fn handle_direct_frame(
+        &mut self,
+        stream: &mut TcpStream,
+        frame: &[u8],
+        staging_bytes: &mut Vec<u8>,
+    ) {
+        let mut reply = [0u8; 16];
+        let mut sink = Vec::new();
+        let Ok(res) =
+            self.direct_rx
+                .handle_frame(frame, &mut *self.inflater, &mut reply, |_, d| {
+                    sink.extend_from_slice(d);
+                    Ok::<(), ()>(())
+                })
+        else {
+            return;
+        };
+        if !sink.is_empty() {
+            staging_bytes.extend_from_slice(&sink);
+        }
+        if res.reply_len > 0 {
+            Self::write_framed(stream, &reply[..res.reply_len]);
+        }
+        if !matches!(res.event, DirectReceiveEvent::RefreshRequested { .. }) {
+            return;
+        }
+        lock_unpoisoned(&self.delivered_bytes).extend_from_slice(staging_bytes);
+        staging_bytes.clear();
+        if let Ok(fin) = self.direct_rx.complete_refresh(true, &mut reply) {
+            Self::write_framed(stream, &reply[..fin.reply_len]);
+            self.direct_rx.reset();
+        }
+    }
+
+    fn handle_pipe_frame(
+        &mut self,
+        stream: &mut TcpStream,
+        frame: &[u8],
+        staging_bytes: &mut Vec<u8>,
+    ) {
+        let mut reply = [0u8; 16];
+        let mut sink = Vec::new();
+        let Ok(res) = self.pipe_rx.handle_frame(
+            frame,
+            &mut *self.inflater,
+            &mut self.reorder,
+            &mut reply,
+            |_, d| {
+                sink.extend_from_slice(d);
+                Ok::<(), ()>(())
+            },
+        ) else {
+            return;
+        };
+        if !sink.is_empty() {
+            staging_bytes.extend_from_slice(&sink);
+        }
+        if res.reply_len > 0 {
+            Self::write_framed(stream, &reply[..res.reply_len]);
+        }
+        if !matches!(
+            res.event,
+            PipeReceiveEvent::AutoCommitRefreshRequested | PipeReceiveEvent::RefreshRequested { .. }
+        ) {
+            return;
+        }
+        lock_unpoisoned(&self.delivered_bytes).extend_from_slice(staging_bytes);
+        staging_bytes.clear();
+        if let Ok(fin) = self.pipe_rx.complete_refresh(true, &mut reply) {
+            Self::write_framed(stream, &reply[..fin.reply_len]);
+            self.pipe_rx.reset();
+        }
+    }
+
+    fn handle_frame(
+        &mut self,
+        stream: &mut TcpStream,
+        frame: &[u8],
+        staging_bytes: &mut Vec<u8>,
+    ) {
+        if frame.len() < 2 {
+            return;
+        }
+        let op = u32::from(frame[1]);
+        if matches!(
+            op,
+            wire::CMD_DIRECT_WRITE_START
+                | wire::CMD_PARTIAL_WRITE_START
+                | wire::CMD_PIPE_WRITE_START
+        ) {
+            staging_bytes.clear();
+        }
+        match op {
+            wire::CMD_READ_IDENT => self.handle_read_ident(stream),
+            wire::CMD_CONFIG_READ => self.handle_config_read(stream),
+            wire::CMD_DIRECT_WRITE_START
+            | wire::CMD_PARTIAL_WRITE_START
+            | wire::CMD_DIRECT_WRITE_DATA
+            | wire::CMD_DIRECT_WRITE_END => {
+                self.handle_direct_frame(stream, frame, staging_bytes);
+            }
+            wire::CMD_PIPE_WRITE_START | wire::CMD_PIPE_WRITE_DATA | wire::CMD_PIPE_WRITE_END => {
+                self.handle_pipe_frame(stream, frame, staging_bytes);
+            }
+            _ => {}
+        }
+    }
+
+    fn serve_connection(&mut self, stream: &mut TcpStream, stop: &AtomicBool) {
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(20)));
+        let mut decoder = LanFrameDecoder::new();
+        let mut staging_bytes = Vec::new();
+        let mut buf = [0u8; 4096];
+        while !stop.load(Ordering::Acquire) {
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let Ok(frames) = decoder.push(&buf[..n]) else {
+                        break;
+                    };
+                    for frame in frames {
+                        self.handle_frame(stream, &frame, &mut staging_bytes);
+                    }
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::Interrupted
+                            | std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue;
+                }
+                Err(_) => break,
+            }
+        }
+        // Clean up any uncommitted in-flight transfer state on TCP disconnect (`OD-102`).
+        self.direct_rx.reset();
+        self.pipe_rx.reset();
+        *self.inflater = BoundedZlibInflater::new();
     }
 }
 
@@ -638,264 +885,58 @@ impl LoopbackLanServer {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         listener.set_nonblocking(true)?;
         let addr = listener.local_addr()?;
+        let direct_rx = DirectReceiver::new(DirectReceiverConfig {
+            panel_width,
+            panel_height,
+            expected_frame_bytes,
+            supports_compression: caps.supports_compression,
+            supports_partial: caps.supports_partial,
+            is_1bpp: caps.is_1bpp,
+            initial_etag: None,
+        })
+        .map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("invalid loopback DirectReceiver config: {e:?}"),
+            )
+        })?;
+        let pipe_rx = PipeReceiver::new(PipeReceiverConfig {
+            panel_width,
+            panel_height,
+            expected_frame_bytes,
+            max_window: 8,
+            max_ack_every: 1,
+            max_frame: 244,
+            supports_selective_repeat: true,
+            supports_compression: caps.supports_compression,
+            supports_partial: caps.supports_partial,
+            is_1bpp: caps.is_1bpp,
+            initial_etag: None,
+        })
+        .map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("invalid loopback PipeReceiver config: {e:?}"),
+            )
+        })?;
         let delivered_bytes = Arc::new(Mutex::new(Vec::new()));
-        let delivered_bg = Arc::clone(&delivered_bytes);
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
+        let mut peer = LoopbackPeerState {
+            panel_width,
+            panel_height,
+            caps,
+            direct_rx,
+            pipe_rx,
+            reorder: vec![0u8; 8 * 244],
+            inflater: Box::new(BoundedZlibInflater::new()),
+            delivered_bytes: Arc::clone(&delivered_bytes),
+        };
 
         let accept_thread = thread::spawn(move || {
-            let mut direct_rx = DirectReceiver::new(DirectReceiverConfig {
-                panel_width,
-                panel_height,
-                expected_frame_bytes,
-                supports_compression: caps.supports_compression,
-                supports_partial: caps.supports_partial,
-                is_1bpp: caps.is_1bpp,
-                initial_etag: None,
-            })
-            .expect("valid loopback DirectReceiver");
-            let mut pipe_rx = PipeReceiver::new(PipeReceiverConfig {
-                panel_width,
-                panel_height,
-                expected_frame_bytes,
-                max_window: 8,
-                max_ack_every: 1,
-                max_frame: 244,
-                supports_selective_repeat: true,
-                supports_compression: caps.supports_compression,
-                supports_partial: caps.supports_partial,
-                is_1bpp: caps.is_1bpp,
-                initial_etag: None,
-            })
-            .expect("valid loopback PipeReceiver");
-            let mut reorder = vec![0u8; 8 * 244];
-            let mut inflater = Box::new(BoundedZlibInflater::new());
-
             while !stop_bg.load(Ordering::Acquire) {
                 match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        let _ = stream.set_nonblocking(false);
-                        let _ = stream.set_read_timeout(Some(Duration::from_millis(20)));
-                        let mut decoder = LanFrameDecoder::new();
-                        let mut staging_bytes = Vec::new();
-                        let mut buf = [0u8; 4096];
-                        while !stop_bg.load(Ordering::Acquire) {
-                            match stream.read(&mut buf) {
-                                Ok(0) => break,
-                                Ok(n) => {
-                                    let Ok(frames) = decoder.push(&buf[..n]) else {
-                                        break;
-                                    };
-                                    for frame in frames {
-                                        if frame.len() < 2 {
-                                            continue;
-                                        }
-                                        let op = u32::from(frame[1]);
-                                        if matches!(
-                                            op,
-                                            wire::CMD_DIRECT_WRITE_START
-                                                | wire::CMD_PARTIAL_WRITE_START
-                                                | wire::CMD_PIPE_WRITE_START
-                                        ) {
-                                            staging_bytes.clear();
-                                        }
-                                        let mut reply = [0u8; 16];
-                                        let mut sink = Vec::new();
-                                        if op == wire::CMD_READ_IDENT {
-                                            let displays = [od_proto::identity::DisplayIdentity {
-                                                panel_ic_type: 0,
-                                                pixel_width: panel_width,
-                                                pixel_height: panel_height,
-                                                color_scheme: if caps.is_1bpp {
-                                                    wire::OD_COLOR_SCHEME_MONO as u8
-                                                } else {
-                                                    wire::OD_COLOR_SCHEME_BWR as u8
-                                                },
-                                            }];
-                                            if let Ok(ident) =
-                                                od_proto::identity::DeviceIdentity::new(
-                                                    1,
-                                                    od_proto::identity::FirmwareTarget::Esp32,
-                                                    &displays,
-                                                    None,
-                                                )
-                                            {
-                                                let mut id_buf = [0u8; 64];
-                                                if let Ok(n) =
-                                                    od_proto::response::ResponseEncoder::encode_read_ident(
-                                                        &ident, &mut id_buf,
-                                                    )
-                                                {
-                                                    if let Ok(enc) = encode_lan_frame(&id_buf[..n])
-                                                    {
-                                                        let _ = stream.write_all(&enc);
-                                                    }
-                                                }
-                                            }
-                                        } else if op == wire::CMD_CONFIG_READ {
-                                            let mut flex_buf = [0u8; 128];
-                                            if let Ok(mut builder) =
-                                                od_proto::config::FlexBuilder::new(&mut flex_buf)
-                                            {
-                                                let mut d =
-                                                    od_proto::generated::tlv_schema::DisplayConfig::zeroed();
-                                                d.set_instance_number(0);
-                                                d.set_pixel_width(panel_width);
-                                                d.set_pixel_height(panel_height);
-                                                d.set_color_scheme(if caps.is_1bpp {
-                                                    wire::OD_COLOR_SCHEME_MONO as u8
-                                                } else {
-                                                    wire::OD_COLOR_SCHEME_BWR as u8
-                                                });
-                                                d.set_partial_update_support(u8::from(
-                                                    caps.supports_partial,
-                                                ));
-                                                let mut tx_modes = 0u8;
-                                                if caps.supports_pipe {
-                                                    tx_modes |=
-                                                        wire::OD_TRANSMISSION_MODE_PIPE_WRITE as u8;
-                                                }
-                                                if caps.supports_compression {
-                                                    tx_modes |=
-                                                        wire::OD_TRANSMISSION_MODE_STREAMING_DECOMPRESSION
-                                                            as u8;
-                                                }
-                                                d.set_transmission_modes(tx_modes);
-                                                if builder.push(&d).is_ok() {
-                                                    if let Ok(flex_bytes) = builder.finish() {
-                                                        let mut chunk0 = vec![
-                                                            wire::RESP_ACK as u8,
-                                                            wire::CMD_CONFIG_READ as u8,
-                                                            0,
-                                                            0,
-                                                        ];
-                                                        chunk0.extend_from_slice(
-                                                            &(flex_bytes.len() as u16)
-                                                                .to_le_bytes(),
-                                                        );
-                                                        chunk0.extend_from_slice(flex_bytes);
-                                                        if let Ok(enc) = encode_lan_frame(&chunk0) {
-                                                            let _ = stream.write_all(&enc);
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        } else if matches!(
-                                            op,
-                                            wire::CMD_DIRECT_WRITE_START
-                                                | wire::CMD_PARTIAL_WRITE_START
-                                                | wire::CMD_DIRECT_WRITE_DATA
-                                                | wire::CMD_DIRECT_WRITE_END
-                                        ) {
-                                            if let Ok(res) = direct_rx.handle_frame(
-                                                &frame,
-                                                &mut *inflater,
-                                                &mut reply,
-                                                |_, d| {
-                                                    sink.extend_from_slice(d);
-                                                    Ok::<(), ()>(())
-                                                },
-                                            ) {
-                                                if !sink.is_empty() {
-                                                    staging_bytes.extend_from_slice(&sink);
-                                                }
-                                                if res.reply_len > 0 {
-                                                    if let Ok(enc) =
-                                                        encode_lan_frame(&reply[..res.reply_len])
-                                                    {
-                                                        let _ = stream.write_all(&enc);
-                                                    }
-                                                }
-                                                if matches!(
-                                                    res.event,
-                                                    DirectReceiveEvent::RefreshRequested { .. }
-                                                ) {
-                                                    delivered_bg
-                                                        .lock()
-                                                        .unwrap()
-                                                        .extend_from_slice(&staging_bytes);
-                                                    staging_bytes.clear();
-                                                    if let Ok(fin) =
-                                                        direct_rx.complete_refresh(true, &mut reply)
-                                                    {
-                                                        if let Ok(enc) = encode_lan_frame(
-                                                            &reply[..fin.reply_len],
-                                                        ) {
-                                                            let _ = stream.write_all(&enc);
-                                                        }
-                                                        direct_rx.reset();
-                                                    }
-                                                }
-                                            }
-                                        } else if matches!(
-                                            op,
-                                            wire::CMD_PIPE_WRITE_START
-                                                | wire::CMD_PIPE_WRITE_DATA
-                                                | wire::CMD_PIPE_WRITE_END
-                                        ) {
-                                            if let Ok(res) = pipe_rx.handle_frame(
-                                                &frame,
-                                                &mut *inflater,
-                                                &mut reorder,
-                                                &mut reply,
-                                                |_, d| {
-                                                    sink.extend_from_slice(d);
-                                                    Ok::<(), ()>(())
-                                                },
-                                            ) {
-                                                if !sink.is_empty() {
-                                                    staging_bytes.extend_from_slice(&sink);
-                                                }
-                                                if res.reply_len > 0 {
-                                                    if let Ok(enc) =
-                                                        encode_lan_frame(&reply[..res.reply_len])
-                                                    {
-                                                        let _ = stream.write_all(&enc);
-                                                    }
-                                                }
-                                                if matches!(
-                                                    res.event,
-                                                    PipeReceiveEvent::AutoCommitRefreshRequested
-                                                        | PipeReceiveEvent::RefreshRequested { .. }
-                                                ) {
-                                                    delivered_bg
-                                                        .lock()
-                                                        .unwrap()
-                                                        .extend_from_slice(&staging_bytes);
-                                                    staging_bytes.clear();
-                                                    if let Ok(fin) =
-                                                        pipe_rx.complete_refresh(true, &mut reply)
-                                                    {
-                                                        if let Ok(enc) = encode_lan_frame(
-                                                            &reply[..fin.reply_len],
-                                                        ) {
-                                                            let _ = stream.write_all(&enc);
-                                                        }
-                                                        pipe_rx.reset();
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                Err(e)
-                                    if matches!(
-                                        e.kind(),
-                                        std::io::ErrorKind::Interrupted
-                                            | std::io::ErrorKind::WouldBlock
-                                            | std::io::ErrorKind::TimedOut
-                                    ) =>
-                                {
-                                    continue
-                                }
-                                Err(_) => break,
-                            }
-                        }
-                        // Clean up any uncommitted in-flight transfer state on TCP disconnect (`OD-102`).
-                        direct_rx.reset();
-                        pipe_rx.reset();
-                        *inflater = BoundedZlibInflater::new();
-                    }
+                    Ok((mut stream, _)) => peer.serve_connection(&mut stream, &stop_bg),
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(5));
                     }
@@ -917,7 +958,7 @@ impl LoopbackLanServer {
     }
 
     pub fn delivered_bytes(&self) -> Vec<u8> {
-        self.delivered_bytes.lock().unwrap().clone()
+        lock_unpoisoned(&self.delivered_bytes).clone()
     }
 }
 
