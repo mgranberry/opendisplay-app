@@ -2,6 +2,8 @@ import 'package:flutter/foundation.dart';
 
 import '../ble/universal_ble_adapter.dart';
 import '../platform/local_fs.dart';
+import '../platform/studio_platform_config.dart'
+    show PlaylistTransportKind, StudioRuntimePlatform;
 import '../rust/api.dart' as frb;
 import '../rust/frb_generated.dart' show RustLib;
 import 'gallery_settings.dart';
@@ -337,13 +339,138 @@ abstract class PlaylistTransport {
   void cancel(int attemptId);
 }
 
+/// Per-attempt route & provenance observation reported by real transport
+/// delegates so [PlatformAdapterPlaylistTransport] never conflates LAN vs BLE
+/// routes or tags loopback/simulated runs as physical (`OD-151`).
+abstract class PlaylistDelegateSendObservation {
+  ({PlaylistTransportKind? actualTransport, bool simulatedOrLoopback})?
+  takeSendObservation(int attemptId);
+}
+
 /// Production [PlaylistTransport] adapter routing playlist deliveries through
 /// the real [BleBridgeController] / `TransportRunner` (`BLE` / `Wi-Fi` / `Thread`).
-class BleControllerPlaylistTransport implements PlaylistTransport {
+class BleControllerPlaylistTransport
+    implements PlaylistTransport, PlaylistDelegateSendObservation {
   BleControllerPlaylistTransport({required this.ble});
 
   final BleBridgeController ble;
   final Map<int, String> _activeTargetByAttempt = {};
+  final Map<
+    int,
+    ({PlaylistTransportKind? actualTransport, bool simulatedOrLoopback})
+  >
+  _observationsByAttempt = {};
+
+  /// Resolves the pre-send [PlaylistTransportKind] for [targetId] on [platform]
+  /// before `PlatformAdapterPlaylistTransport` checks platform capability support.
+  static PlaylistTransportKind resolvePreSendTransportKind(
+    BleBridgeController ble,
+    String targetId, {
+    required StudioRuntimePlatform platform,
+  }) {
+    final normalized = targetId.trim().toLowerCase();
+    final isExplicitLan = normalized.startsWith('lan:');
+    if (platform == StudioRuntimePlatform.web) {
+      return isExplicitLan
+          ? PlaylistTransportKind.threadTcp
+          : PlaylistTransportKind.webBluetooth;
+    }
+    if (isExplicitLan ||
+        (ble.isLanReachable(targetId) && !ble.isHeard(targetId))) {
+      return PlaylistTransportKind.threadTcp;
+    }
+    return PlaylistTransportKind.ble;
+  }
+
+  static bool isLoopbackTarget(BleBridgeController ble, String targetId) {
+    final normalized = targetId.trim().toLowerCase();
+    if (normalized.startsWith('lan:127.0.0.1') ||
+        normalized.startsWith('lan:localhost') ||
+        normalized.startsWith('lan:[::1]') ||
+        normalized.startsWith('lan:::1')) {
+      return true;
+    }
+    final ep =
+        ble.routeAvailabilityFor(targetId).lanEndpoint ??
+        ble.transportRunner.resolveBinding(targetId).lanEndpoint;
+    if (ep != null) {
+      final host = ep.host.trim().toLowerCase();
+      if (host == '127.0.0.1' ||
+          host == 'localhost' ||
+          host == '::1' ||
+          host == '[::1]') {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  @override
+  ({PlaylistTransportKind? actualTransport, bool simulatedOrLoopback})?
+  takeSendObservation(int attemptId) =>
+      _observationsByAttempt.remove(attemptId);
+
+  Future<Uint8List> _prepareCroppedBytesIfNeeded(
+    Uint8List assetBytes,
+    ResolvedImageSettings s,
+    TargetDisplayProfile profile,
+  ) async {
+    if (s.crop == CropRect.full || !RustLib.instance.initialized) {
+      return assetBytes;
+    }
+    try {
+      final rendered = await frb.smartCropRenderEncoded(
+        req: frb.SmartCropEncodedPreviewRequest(
+          generation: BigInt.one,
+          bytes: assetBytes,
+          targetWidth: profile.width,
+          targetHeight: profile.height,
+          colorSchemeWire: profile.colorSchemeWire,
+          algorithm: s.algorithm,
+          deviceRotationDeg: s.rotationDeg,
+          userRotationDeg: 0.0,
+          flipHorizontal: false,
+          flipVertical: false,
+          fitMode: s.fitMode,
+          aspectPreset: 'free',
+          manualCrop: frb.SmartCropRectDto(
+            x: s.crop.left,
+            y: s.crop.top,
+            width: s.crop.width,
+            height: s.crop.height,
+          ),
+          saliencyFraming: false,
+          contrast: s.contrast,
+          exposure: s.exposure,
+          saturation: s.saturation,
+          autoContrast: s.autoContrast,
+          toneMapKnee: s.toneMapKnee,
+          gamma: 1.0,
+          shadowBoost: 0.0,
+          highlightCompress: 0.0,
+          vibrance: 0.0,
+          sharpen: 0.0,
+          mattePx: 0,
+          refineDithering: false,
+          dbsMaxPasses: 0,
+        ),
+      );
+      final src = rendered.sourceRgba;
+      if (src != null &&
+          src.length == rendered.width * rendered.height * 4 &&
+          rendered.width > 0 &&
+          rendered.height > 0) {
+        return frb.encodeRgbaToPng(
+          width: rendered.width,
+          height: rendered.height,
+          rgba: src,
+        );
+      }
+    } catch (_) {
+      // Fall back to uncropped encoded bytes so delivery still proceeds.
+    }
+    return assetBytes;
+  }
 
   @override
   Future<TransportSendOutcome> send(PlaylistSendRequest request) async {
@@ -351,18 +478,41 @@ class BleControllerPlaylistTransport implements PlaylistTransport {
     _activeTargetByAttempt[request.attemptId] = targetId;
     try {
       final s = request.resolvedSettings;
+      final hasCustomCrop = s.crop != CropRect.full;
+      final encodedBytes = await _prepareCroppedBytesIfNeeded(
+        request.assetBytes,
+        s,
+        request.targetProfile,
+      );
+      final preCropped = !identical(encodedBytes, request.assetBytes) && hasCustomCrop;
       final report = await ble.sendTestPattern(
         deviceKeyOverride: targetId,
         refreshMode: s.refreshMode,
         algorithm: s.algorithm,
-        encodedImage: request.assetBytes,
-        rotationDeg: s.rotationDeg,
-        fitMode: s.fitMode,
+        colorSchemeWire: request.targetProfile.colorSchemeWire,
+        encodedImage: encodedBytes,
+        rotationDeg: preCropped ? 0 : s.rotationDeg,
+        fitMode: preCropped ? 'stretch' : s.fitMode,
         contrast: s.contrast,
         exposure: s.exposure,
         saturation: s.saturation,
         toneMapKnee: s.toneMapKnee,
+        autoContrast: s.autoContrast,
         trigger: 'playlist',
+      );
+      final usedRoute = ble.lastUploadTransportForDevice(targetId);
+      final actualKind = switch (usedRoute) {
+        'lan' => PlaylistTransportKind.threadTcp,
+        'ble' => PlaylistTransportKind.ble,
+        _ => null,
+      };
+      final isSimOrLoopback =
+          ble.simulated ||
+          (report?.simulated ?? false) ||
+          (usedRoute == 'lan' && isLoopbackTarget(ble, targetId));
+      _observationsByAttempt[request.attemptId] = (
+        actualTransport: actualKind,
+        simulatedOrLoopback: isSimOrLoopback,
       );
       if (report == null) {
         return TransportSendOutcome.offline('Display "$targetId" not found.');
@@ -378,6 +528,10 @@ class BleControllerPlaylistTransport implements PlaylistTransport {
         ),
       };
     } catch (err) {
+      _observationsByAttempt[request.attemptId] = (
+        actualTransport: null,
+        simulatedOrLoopback: ble.simulated || isLoopbackTarget(ble, targetId),
+      );
       return TransportSendOutcome.failed(err.toString());
     } finally {
       _activeTargetByAttempt.remove(request.attemptId);

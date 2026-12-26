@@ -91,14 +91,19 @@ class PlatformAdapterPlaylistTransport implements PlaylistTransport {
     required this.evidenceKind,
     required PlaylistTransport delegate,
     required PlaylistClock clock,
+    PlaylistTransportKind Function(PlaylistSendRequest request)?
+    resolveTransportKind,
   }) : _delegate = delegate, // ignore: prefer_initializing_formals
-       _clock = clock; // ignore: prefer_initializing_formals
+       _clock = clock, // ignore: prefer_initializing_formals
+       _resolveTransportKind = resolveTransportKind; // ignore: prefer_initializing_formals
 
   final StudioPlatformConfig capabilities;
   final PlaylistTransportKind transportKind;
   final VerificationEvidenceKind evidenceKind;
   final PlaylistTransport _delegate;
   final PlaylistClock _clock;
+  final PlaylistTransportKind Function(PlaylistSendRequest request)?
+  _resolveTransportKind;
 
   final List<PlatformSendVerificationRecord> _records = [];
 
@@ -111,20 +116,35 @@ class PlatformAdapterPlaylistTransport implements PlaylistTransport {
 
   void clearRecords() => _records.clear();
 
+  VerificationEvidenceKind _effectiveEvidence({
+    required bool observedSimulatedOrLoopback,
+  }) {
+    if (capabilities.isSimulator ||
+        evidenceKind == VerificationEvidenceKind.simulator) {
+      return VerificationEvidenceKind.simulator;
+    }
+    if (evidenceKind == VerificationEvidenceKind.scripted ||
+        observedSimulatedOrLoopback) {
+      return VerificationEvidenceKind.scripted;
+    }
+    return VerificationEvidenceKind.physical;
+  }
+
   @override
   Future<TransportSendOutcome> send(PlaylistSendRequest request) async {
-    final cap = capabilities.transportOf(transportKind);
+    final preSendKind = _resolveTransportKind?.call(request) ?? transportKind;
+    final cap = capabilities.transportOf(preSendKind);
     if (cap == null || cap.isUnsupported) {
       final reason =
           cap?.limitationReason ??
-          'Transport ${transportKind.name} is unsupported on '
+          'Transport ${preSendKind.name} is unsupported on '
               '${capabilities.platformLabel}';
       final outcome = TransportSendOutcome.failed(reason);
       _records.add(
         PlatformSendVerificationRecord(
           platform: capabilities.platform,
-          transportKind: transportKind,
-          evidenceKind: evidenceKind,
+          transportKind: preSendKind,
+          evidenceKind: _effectiveEvidence(observedSimulatedOrLoopback: false),
           targetId: request.targetProfile.targetId,
           assetId: request.assetId,
           slotId: request.slotId,
@@ -138,11 +158,20 @@ class PlatformAdapterPlaylistTransport implements PlaylistTransport {
     }
 
     final outcome = await _delegate.send(request);
+    final obs = _delegate is PlaylistDelegateSendObservation
+        ? (_delegate as PlaylistDelegateSendObservation).takeSendObservation(
+            request.attemptId,
+          )
+        : null;
+    final recordedTransportKind = obs?.actualTransport ?? preSendKind;
+    final recordedEvidence = _effectiveEvidence(
+      observedSimulatedOrLoopback: obs?.simulatedOrLoopback ?? false,
+    );
     _records.add(
       PlatformSendVerificationRecord(
         platform: capabilities.platform,
-        transportKind: transportKind,
-        evidenceKind: evidenceKind,
+        transportKind: recordedTransportKind,
+        evidenceKind: recordedEvidence,
         targetId: request.targetProfile.targetId,
         assetId: request.assetId,
         slotId: request.slotId,

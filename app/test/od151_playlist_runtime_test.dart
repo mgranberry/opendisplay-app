@@ -552,8 +552,12 @@ void main() {
           required PlaylistTransportKind transportKind,
           required VerificationEvidenceKind evidenceKind,
           required bool expectSupported,
+          bool webBluetoothAvailable = false,
         }) async {
-          final caps = StudioPlatformConfig.forPlatform(platform);
+          final caps = StudioPlatformConfig.forPlatform(
+            platform,
+            webBluetoothAvailable: webBluetoothAvailable,
+          );
           final delegate = _ScriptedTransport();
           final adapter = PlatformAdapterPlaylistTransport(
             capabilities: caps,
@@ -600,12 +604,14 @@ void main() {
           allRecords.add(rec);
         }
 
-        // Supported platform adapters across distinct evidence kinds:
+        // Supported platform adapters across distinct evidence kinds
+        // (Web Bluetooth opt-in preview contract when OD-45 is enabled):
         await runAdapterCase(
           platform: StudioRuntimePlatform.web,
           transportKind: PlaylistTransportKind.webBluetooth,
           evidenceKind: VerificationEvidenceKind.scripted,
           expectSupported: true,
+          webBluetoothAvailable: true,
         );
         await runAdapterCase(
           platform: StudioRuntimePlatform.ios,
@@ -627,7 +633,14 @@ void main() {
         );
 
         // Unsupported transports must be rejected by the platform adapter
-        // without calling the delegate:
+        // without calling the delegate (including default production Web
+        // where OD-45 Web Bluetooth is honestly blocked until it lands):
+        await runAdapterCase(
+          platform: StudioRuntimePlatform.web,
+          transportKind: PlaylistTransportKind.webBluetooth,
+          evidenceKind: VerificationEvidenceKind.scripted,
+          expectSupported: false,
+        );
         await runAdapterCase(
           platform: StudioRuntimePlatform.web,
           transportKind: PlaylistTransportKind.threadTcp,
@@ -653,7 +666,7 @@ void main() {
 
         expect(physical.length, 2);
         expect(simulator.length, 2);
-        expect(scripted.length, 2);
+        expect(scripted.length, 3);
         expect(physical.every((r) => r.isRefreshCompleted), isTrue);
       },
     );
@@ -670,6 +683,7 @@ void main() {
         final delegate = _ScriptedTransport();
         final caps = StudioPlatformConfig.forPlatform(
           StudioRuntimePlatform.web,
+          webBluetoothAvailable: true,
         );
         final adapter = PlatformAdapterPlaylistTransport(
           capabilities: caps,

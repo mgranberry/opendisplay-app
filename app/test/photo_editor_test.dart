@@ -135,7 +135,17 @@ void main() {
       });
       await tester.pump(const Duration(milliseconds: 50));
 
-      // Presets tab shows Rust presets.
+      // Step 1 (`1. Select & Rotate`) -> tap terracotta CTA `Customize E-Paper ->` to enter Step 2.
+      expect(
+        find.byKey(const ValueKey('mobile_step1_select_rotate')),
+        findsOneWidget,
+      );
+      await tester.tap(
+        find.byKey(const ValueKey('mobile_customize_epaper_cta')),
+      );
+      await tester.pumpAndSettle();
+
+      // Step 2 (`2. E-Paper Filter`) shows Rust presets.
       expect(find.byKey(const ValueKey('tone_preset_vivid')), findsOneWidget);
       await tester.runAsync(() async {
         await controller.applyPreset(
@@ -144,10 +154,13 @@ void main() {
       });
       await tester.pump(const Duration(milliseconds: 50));
 
-      // Tone tab shows Shadows, Highlights, Gamma, Sharpen, Vibrance (color panel).
+      // Expand fine Tone/Dither controls on Step 2 and verify Shadows, Highlights, Gamma, Vibrance (color panel).
       await tester.tap(find.byKey(const ValueKey('editor_tab_tone')));
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 400));
+      await tester.pumpAndSettle();
+      await tester.scrollUntilVisible(
+        find.byKey(const ValueKey('tone_vibrance_slider')),
+        120,
+      );
       expect(find.byKey(const ValueKey('tone_shadow_boost_slider')), findsOneWidget);
       expect(find.byKey(const ValueKey('tone_highlight_compress_slider')), findsOneWidget);
       expect(find.byKey(const ValueKey('tone_gamma_slider')), findsOneWidget);
@@ -175,19 +188,23 @@ void main() {
       expect(ble.lastSharpen, closeTo(0.4, 1e-6));
       expect(ble.lastMattePx, 12);
 
-      // Dither tab lists standard algorithms and switches algorithm cleanly.
-      await tester.tap(find.byKey(const ValueKey('editor_tab_dither')));
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 400));
+      // Standard algorithms are listed and switch algorithm cleanly; switching
+      // Color Palette to Classic Black & White hides Vibrance on Mono.
+      await tester.scrollUntilVisible(
+        find.byKey(const ValueKey('dither_std_burkes')),
+        120,
+      );
       expect(find.byKey(const ValueKey('dither_std_burkes')), findsOneWidget);
 
       await tester.runAsync(() async {
         await controller.selectDitherMethod('burkes');
         await controller.send();
+        await controller.setColorSchemeOverride(0); // Mono 1bpp
       });
       await tester.pump(const Duration(milliseconds: 50));
       expect(ble.lastAlgorithm, 'burkes');
       expect(ble.lastMattePx, 12);
+      expect(find.byKey(const ValueKey('tone_vibrance_slider')), findsNothing);
     },
   );
 }

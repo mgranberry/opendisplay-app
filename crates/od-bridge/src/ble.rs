@@ -1343,6 +1343,35 @@ impl BleLinkHandle {
                     raw_bytes,
                 ))
             }
+            Err(UpdateError::UncertainOutcome(reason)) => {
+                self.inner
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .emit_terminal_progress("uncertain", raw_bytes);
+                Ok(TransferSessionReport {
+                    job_id: req.job_id,
+                    connection_id: 1,
+                    device_key: req.device_key,
+                    simulated: req.simulated,
+                    att_mtu,
+                    max_write_value,
+                    max_write_nr_value,
+                    config_read_ok,
+                    panel_width: frame.width,
+                    panel_height: frame.height,
+                    color_scheme_wire: frame.scheme as u8,
+                    compressed_upload: actually_compressed,
+                    outcome: "uncertain".to_owned(),
+                    writes: metrics.image_writes as u64,
+                    retransmissions: 0,
+                    raw_bytes,
+                    encoded_bytes: metrics.encoded_bytes as u64,
+                    transfer_us,
+                    refresh_us,
+                    e2e_us,
+                    error: Some(reason),
+                })
+            }
             Err(err) => {
                 if crate::cache::should_invalidate_cache_for_upload_error(&err) {
                     device_cache()
@@ -2200,7 +2229,13 @@ async fn run_probe_phase(
         .into_iter()
         .find(|d| d.device_id == dev)
         .ok_or_else(|| "probed device missing from coordinator".to_string())?;
+    let ident_read_ok = matches!(ident_done, Some(TerminalOutcome::Completed(_)));
     let config_read_ok = matches!(cfg_done, Some(TerminalOutcome::Completed(_)));
+    if !ident_read_ok && !config_read_ok && snap.panel.is_none() && panel_hint.is_none() {
+        return Err(format!(
+            "BLE probe failed: ident={ident_done:?}, config={cfg_done:?}"
+        ));
+    }
     Ok(ProbeResult::Completed(Box::new(ProbeOutput {
         coord,
         dev,

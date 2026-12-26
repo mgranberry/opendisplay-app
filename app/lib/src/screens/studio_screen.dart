@@ -55,6 +55,7 @@ class StudioScreen extends StatelessWidget {
               onScan: () => unawaited(
                 ble.discoverAndPrefetchConfigs(requestPermissions: true),
               ),
+              onOpenOfflineEditor: cardCallbacks.onOpenOfflineEditor,
             )
           else ...[
             for (final tag in visible) ...[

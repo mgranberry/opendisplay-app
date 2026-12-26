@@ -46,6 +46,7 @@ class DisplayCardViewCallbacks {
     required this.onDismissReport,
     this.onOpenLoupe,
     this.onOpenEditor,
+    this.onOpenOfflineEditor,
     this.allowGalleryInput = true,
   });
 
@@ -63,6 +64,7 @@ class DisplayCardViewCallbacks {
   final VoidCallback? onOpenLoupe;
   final void Function(frb_ble.DiscoveredDisplay tag, {bool autoPickOnEmpty})?
   onOpenEditor;
+  final VoidCallback? onOpenOfflineEditor;
 
   Widget buildCard(frb_ble.DiscoveredDisplay tag) {
     final selected = ble.selectedTag;
@@ -225,10 +227,12 @@ class EmptyDisplaysCard extends StatelessWidget {
     super.key,
     required this.isScanning,
     required this.onScan,
+    this.onOpenOfflineEditor,
   });
 
   final bool isScanning;
   final VoidCallback onScan;
+  final VoidCallback? onOpenOfflineEditor;
 
   @override
   Widget build(BuildContext context) {
@@ -280,6 +284,16 @@ class EmptyDisplaysCard extends StatelessWidget {
               busy: isScanning,
               onPressed: isScanning ? null : onScan,
             ),
+            if (onOpenOfflineEditor != null) ...[
+              const SizedBox(height: 10),
+              StudioSecondaryButton(
+                key: const ValueKey('studio_open_offline_editor_button'),
+                label: 'Open Photo Studio',
+                icon: Icons.tune_rounded,
+                expand: true,
+                onPressed: onOpenOfflineEditor,
+              ),
+            ],
           ],
         ),
       ),

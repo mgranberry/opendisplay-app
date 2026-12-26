@@ -635,7 +635,7 @@ class _StudioShellPageState extends State<StudioShellPage>
   }
 
   Future<void> _openPhotoEditor(
-    frb_ble.DiscoveredDisplay tag, {
+    frb_ble.DiscoveredDisplay? tag, {
     bool autoPickOnEmpty = false,
   }) async {
     if (!mounted) return;
@@ -644,7 +644,7 @@ class _StudioShellPageState extends State<StudioShellPage>
         builder: (_) => PhotoEditorScreen(
           ble: _ble,
           intake: _intake,
-          initialDeviceKey: tag.deviceKey,
+          initialDeviceKey: tag?.deviceKey,
           initialPrefs: _prefs.prefs,
           autoPickOnEmpty: autoPickOnEmpty,
           onSendCompleted: ({
@@ -746,6 +746,7 @@ class _StudioShellPageState extends State<StudioShellPage>
       onOpenLoupe: () => unawaited(_openSplitLoupe()),
       onOpenEditor: (tag, {bool autoPickOnEmpty = false}) =>
           unawaited(_openPhotoEditor(tag, autoPickOnEmpty: autoPickOnEmpty)),
+      onOpenOfflineEditor: () => unawaited(_openPhotoEditor(null)),
     );
 
     return StudioShell(

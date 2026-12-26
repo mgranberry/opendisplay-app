@@ -92,6 +92,8 @@ class StudioPlatformConfig {
   const StudioPlatformConfig({
     required this.capabilities,
     this.platform = StudioRuntimePlatform.linux,
+    this.isSimulator = false,
+    this.webBluetoothAvailable = false,
     this.autoDiscoverOnBoot,
     this.enableForegroundMirrorScheduler,
     this.clock = DateTime.now,
@@ -108,6 +110,8 @@ class StudioPlatformConfig {
   factory StudioPlatformConfig.forPlatform(
     StudioRuntimePlatform platform, {
     bool? androidMirrorAvailable,
+    bool isSimulator = false,
+    bool webBluetoothAvailable = false,
     bool? autoDiscoverOnBoot,
     bool? enableForegroundMirrorScheduler,
     DateTime Function() clock = DateTime.now,
@@ -117,6 +121,8 @@ class StudioPlatformConfig {
     final hasMirror = androidMirrorAvailable ?? isAndroid;
     return StudioPlatformConfig(
       platform: platform,
+      isSimulator: isSimulator,
+      webBluetoothAvailable: webBluetoothAvailable,
       capabilities: hasMirror
           ? const StudioCapabilities.android()
           : const StudioCapabilities.portable(),
@@ -130,6 +136,8 @@ class StudioPlatformConfig {
 
   /// Production configuration resolved for the current target platform.
   factory StudioPlatformConfig.forCurrentPlatform({
+    bool isSimulator = false,
+    bool webBluetoothAvailable = false,
     bool? autoDiscoverOnBoot,
     bool? enableForegroundMirrorScheduler,
     DateTime Function() clock = DateTime.now,
@@ -137,6 +145,8 @@ class StudioPlatformConfig {
   }) {
     return StudioPlatformConfig.forPlatform(
       StudioRuntimePlatform.current(),
+      isSimulator: isSimulator,
+      webBluetoothAvailable: webBluetoothAvailable,
       autoDiscoverOnBoot: autoDiscoverOnBoot,
       enableForegroundMirrorScheduler: enableForegroundMirrorScheduler,
       clock: clock,
@@ -147,6 +157,8 @@ class StudioPlatformConfig {
   /// Portable configuration (web / iOS / desktop without Android mirroring).
   const StudioPlatformConfig.portable({
     this.platform = StudioRuntimePlatform.linux,
+    this.isSimulator = false,
+    this.webBluetoothAvailable = false,
     this.autoDiscoverOnBoot = false,
     this.clock = DateTime.now,
     this.createImageIntakeDriver = _createNoopIntakeDriver,
@@ -161,6 +173,8 @@ class StudioPlatformConfig {
 
   final StudioCapabilities capabilities;
   final StudioRuntimePlatform platform;
+  final bool isSimulator;
+  final bool webBluetoothAvailable;
   final bool? autoDiscoverOnBoot;
   final bool? enableForegroundMirrorScheduler;
   final DateTime Function() clock;
@@ -202,28 +216,31 @@ class StudioPlatformConfig {
   };
 
   List<PlatformTransportCapability> get transports => switch (platform) {
-    StudioRuntimePlatform.web => const [
+    StudioRuntimePlatform.web => [
       PlatformTransportCapability(
         kind: PlaylistTransportKind.webBluetooth,
         label: 'Web Bluetooth',
-        support: TransportSupportState.foregroundOnly,
-        limitationReason:
-            'Requires an active foreground tab and browser Bluetooth permission.',
+        support: webBluetoothAvailable
+            ? TransportSupportState.foregroundOnly
+            : TransportSupportState.unsupported,
+        limitationReason: webBluetoothAvailable
+            ? 'Requires an active foreground tab and browser Bluetooth permission.'
+            : 'Web Bluetooth adapter (OD-45) is not yet enabled in this build; browser GATT sends are blocked until Web Bluetooth lands.',
       ),
-      PlatformTransportCapability(
+      const PlatformTransportCapability(
         kind: PlaylistTransportKind.ble,
         label: 'Native BLE',
         support: TransportSupportState.unsupported,
         limitationReason:
             'Native BLE sockets are unavailable in browser sandboxes; use Web Bluetooth.',
       ),
-      PlatformTransportCapability(
+      const PlatformTransportCapability(
         kind: PlaylistTransportKind.threadTcp,
         label: 'Thread TCP',
         support: TransportSupportState.unsupported,
         limitationReason: 'Raw TCP sockets are unavailable in browser sandboxes.',
       ),
-      PlatformTransportCapability(
+      const PlatformTransportCapability(
         kind: PlaylistTransportKind.serialUsb,
         label: 'USB Serial',
         support: TransportSupportState.unsupported,

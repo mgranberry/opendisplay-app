@@ -623,6 +623,8 @@ class BleBridgeController extends ChangeNotifier {
       _runner.progressForDevice(deviceKey);
   frb_ble.TransferSessionReport? reportForDevice(String deviceKey) =>
       _runner.reportForDevice(deviceKey);
+  String? lastUploadTransportForDevice(String deviceKey) =>
+      _runner.lastUploadTransportForDevice(deviceKey);
   String? get activeUploadDeviceKey => _runner.activeUploadDeviceKey;
   bool get isProbing => _runner.isProbing;
   String? get probingDeviceKey => _runner.probingDeviceKey;

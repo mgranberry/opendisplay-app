@@ -451,15 +451,26 @@ class _CropTab extends StatelessWidget {
   Future<void> _openInteractiveCropScreen(BuildContext context) async {
     final encoded = controller.encodedBytes;
     if (encoded == null || encoded.isEmpty) return;
-    await Navigator.of(context).push(
-      MaterialPageRoute<void>(
-        builder: (_) => _InteractiveSmartCropRoute(
-          editorController: controller,
-          encodedBytes: encoded,
-        ),
-      ),
-    );
+    await openInteractiveSmartCropRoute(context, controller);
   }
+}
+
+/// Pushes the full `OD-56` interactive smart-crop, radial dial, and upward
+/// flick-to-send sheet backed by [PhotoEditorController].
+Future<void> openInteractiveSmartCropRoute(
+  BuildContext context,
+  PhotoEditorController controller,
+) async {
+  final encoded = controller.encodedBytes;
+  if (encoded == null || encoded.isEmpty) return;
+  await Navigator.of(context).push(
+    MaterialPageRoute<void>(
+      builder: (_) => _InteractiveSmartCropRoute(
+        editorController: controller,
+        encodedBytes: encoded,
+      ),
+    ),
+  );
 }
 
 class _InteractiveSmartCropRoute extends StatefulWidget {

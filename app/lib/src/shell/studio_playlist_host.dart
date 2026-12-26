@@ -101,12 +101,20 @@ class StudioPlaylistHost {
     final gate = BleControllerAdmissionGate();
     final transport = PlatformAdapterPlaylistTransport(
       capabilities: platformConfig,
-      transportKind: kIsWeb
+      transportKind: platformConfig.platform == StudioRuntimePlatform.web
           ? PlaylistTransportKind.webBluetooth
           : PlaylistTransportKind.ble,
-      evidenceKind: ble.simulated
-          ? VerificationEvidenceKind.scripted
-          : VerificationEvidenceKind.physical,
+      resolveTransportKind: (req) =>
+          BleControllerPlaylistTransport.resolvePreSendTransportKind(
+            ble,
+            req.targetProfile.targetId,
+            platform: platformConfig.platform,
+          ),
+      evidenceKind: platformConfig.isSimulator
+          ? VerificationEvidenceKind.simulator
+          : (ble.simulated
+                ? VerificationEvidenceKind.scripted
+                : VerificationEvidenceKind.physical),
       delegate: BleControllerPlaylistTransport(ble: ble),
       clock: clock,
     );

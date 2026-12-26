@@ -455,7 +455,13 @@ mod imp {
             .into_iter()
             .find(|d| d.device_id == dev)
             .ok_or_else(|| "probed LAN device missing from coordinator".to_owned())?;
+        let ident_read_ok = matches!(ident_done, Some(TerminalOutcome::Completed(_)));
         let config_read_ok = matches!(cfg_done, Some(TerminalOutcome::Completed(_)));
+        if !ident_read_ok && !config_read_ok && snap.panel.is_none() && panel_hint.is_none() {
+            return Err(format!(
+                "LAN probe failed: ident={ident_done:?}, config={cfg_done:?}"
+            ));
+        }
         Ok(ConnectedLanSession {
             coord,
             dev,
@@ -833,6 +839,42 @@ mod imp {
             },
         ) {
             Ok(Ok(out)) => out,
+            Ok(Err(UpdateError::UncertainOutcome(reason))) => {
+                transport_cancel.cancel_pending_connect();
+                progress.emit(
+                    "uncertain",
+                    progress.last_fraction,
+                    progress.last_sent,
+                    progress.last_acked,
+                    raw_bytes,
+                );
+                let e2e_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                return Ok(TransferSessionReport {
+                    job_id: req.job_id,
+                    connection_id: 0,
+                    device_key: req.device_key,
+                    simulated: false,
+                    att_mtu: None,
+                    max_write_value: send_req.route_budget().max_payload_bytes() as u32,
+                    max_write_nr_value: send_req.route_budget().max_payload_bytes() as u32,
+                    config_read_ok,
+                    panel_width: panel_w,
+                    panel_height: panel_h,
+                    color_scheme_wire: scheme as u8,
+                    compressed_upload: snap_opt
+                        .as_ref()
+                        .is_some_and(|s| s.transfer_capabilities.supports_compression),
+                    outcome: "uncertain".to_owned(),
+                    writes: 0,
+                    retransmissions: 0,
+                    raw_bytes,
+                    encoded_bytes: raw_bytes,
+                    transfer_us: e2e_us,
+                    refresh_us: 0,
+                    e2e_us,
+                    error: Some(reason),
+                });
+            }
             Ok(Err(e)) => {
                 transport_cancel.cancel_pending_connect();
                 if crate::cache::should_invalidate_cache_for_upload_error(&e) {

@@ -213,21 +213,33 @@ class StudioPrimaryButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final btn = FilledButton.icon(
+    final btn = FilledButton(
       onPressed: busy ? null : onPressed,
-      icon: busy
-          ? const SizedBox(
-              width: 16,
-              height: 16,
-              child: CircularProgressIndicator(
-                strokeWidth: 2,
-                color: Colors.white,
-              ),
-            )
-          : Icon(icon ?? Icons.send_outlined, size: 18),
-      label: Text(label),
       style: FilledButton.styleFrom(
         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 13),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          busy
+              ? const SizedBox(
+                  width: 16,
+                  height: 16,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2,
+                    color: Colors.white,
+                  ),
+                )
+              : Icon(icon ?? Icons.send_outlined, size: 18),
+          const SizedBox(width: 8),
+          Flexible(
+            child: Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
+        ],
       ),
     );
     if (!expand) return btn;
@@ -253,12 +265,31 @@ class StudioSecondaryButton extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final btn = icon != null
-        ? OutlinedButton.icon(
+        ? OutlinedButton(
             onPressed: onPressed,
-            icon: Icon(icon, size: 17),
-            label: Text(label),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(icon, size: 17),
+                const SizedBox(width: 6),
+                Flexible(
+                  child: Text(
+                    label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+              ],
+            ),
           )
-        : OutlinedButton(onPressed: onPressed, child: Text(label));
+        : OutlinedButton(
+            onPressed: onPressed,
+            child: Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+          );
     if (!expand) return btn;
     return SizedBox(width: double.infinity, child: btn);
   }

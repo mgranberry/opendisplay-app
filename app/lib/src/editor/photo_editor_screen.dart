@@ -7,12 +7,19 @@ import '../ble/universal_ble_adapter.dart';
 import '../intake/image_intake.dart';
 import '../rust/prefs.dart' as frb_prefs;
 import '../theme/studio_theme.dart';
-import 'photo_editor_canvas.dart';
+import '../widgets/studio_primitives.dart';
 import 'photo_editor_controller.dart';
-import 'photo_editor_drawer.dart';
+import 'photo_editor_desktop.dart';
+import 'photo_editor_mobile.dart';
 
-/// ONE unified Guy-Sie-grade Photo Editor screen (single AppBar, zero double
-/// back buttons, zero fake sample photos).
+/// Unified responsive Photo Studio & E-Paper Editor (`OD-130`):
+/// - Mobile (`< 768 px`): 2-step `Select & Rotate` -> `E-Paper Filter` flow.
+/// - Desktop & Web (`>= 768 px`): 3-column workbench (`Source Photo &
+///   Adjustments` | `Live E-Paper Simulated Preview` | `Dithering Algorithm &
+///   Preset Explorer`).
+///
+/// Backed by a single [PhotoEditorController] (zero Dart image math, single
+/// `AppBar`, and live Rust-dithered previews with stale-request cancellation).
 class PhotoEditorScreen extends StatefulWidget {
   const PhotoEditorScreen({
     super.key,
@@ -20,6 +27,7 @@ class PhotoEditorScreen extends StatefulWidget {
     required this.intake,
     this.initialDeviceKey,
     this.initialPrefs,
+    this.initialMobileStep = PhotoEditorMobileStep.selectAndRotate,
     this.controller,
     this.onSendCompleted,
     this.autoPickOnEmpty = false,
@@ -29,6 +37,7 @@ class PhotoEditorScreen extends StatefulWidget {
   final ImageIntakeController intake;
   final String? initialDeviceKey;
   final frb_prefs.StudioAppPrefs? initialPrefs;
+  final PhotoEditorMobileStep initialMobileStep;
   final PhotoEditorController? controller;
   final OnEditorSendCompleted? onSendCompleted;
   final bool autoPickOnEmpty;
@@ -52,6 +61,7 @@ class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
         intake: widget.intake,
         initialDeviceKey: widget.initialDeviceKey,
         initialPrefs: widget.initialPrefs,
+        initialMobileStep: widget.initialMobileStep,
         onSendCompleted: widget.onSendCompleted,
       );
     }
@@ -83,7 +93,7 @@ class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
           children: [
             const ListTile(
               title: Text(
-                'Target Display',
+                'Target Display & Profile',
                 style: TextStyle(fontWeight: FontWeight.w700),
               ),
             ),
@@ -122,131 +132,77 @@ class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
             !_controller.isSending &&
             panel.deviceKey != null;
 
-        return Scaffold(
-          key: const ValueKey('photo_editor_screen'),
-          backgroundColor: StudioColors.canvas,
-          appBar: AppBar(
-            title: Text(
-              panel.name,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-            ),
-          ),
-          body: Column(
-            children: [
-              PhotoEditorCanvas(
-                controller: _controller,
-                onPickPhoto: () => unawaited(_controller.pickPhoto()),
-              ),
-              _buildActionStrip(context, panel, canSend),
-              if (_controller.sendError != null ||
-                  _controller.sendStatusMessage != null)
-                _buildSendBanner(),
-              const Divider(height: 1),
-              Expanded(child: PhotoEditorDrawer(controller: _controller)),
-            ],
-          ),
-        );
-      },
-    );
-  }
+        return LayoutBuilder(
+          builder: (context, constraints) {
+            final isDesktop =
+                constraints.maxWidth >= StudioBreakpoints.desktop;
+            final titleText = isDesktop
+                ? (constraints.maxWidth < 960
+                      ? 'Photo Studio'
+                      : 'OpenDisplay Photo Studio')
+                : (_controller.mobileStep ==
+                          PhotoEditorMobileStep.selectAndRotate
+                      ? 'Studio'
+                      : 'E-Paper Preview');
+            final pillMaxWidth = isDesktop
+                ? (constraints.maxWidth * 0.34).clamp(160.0, 320.0)
+                : (constraints.maxWidth * 0.46).clamp(120.0, 210.0);
 
-  Widget _buildActionStrip(
-    BuildContext context,
-    EditorPanelTarget panel,
-    bool canSend,
-  ) {
-    return Container(
-      key: const ValueKey('photo_editor_action_strip'),
-      color: StudioColors.surfaceCard,
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-      child: Row(
-        children: [
-          OutlinedButton.icon(
-            key: const ValueKey('editor_pick_photo_button'),
-            onPressed: () => unawaited(_controller.pickPhoto()),
-            style: OutlinedButton.styleFrom(
-              visualDensity: VisualDensity.compact,
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-            ),
-            icon: const Icon(Icons.photo_library_outlined, size: 16),
-            label: const Text('Pick Photo', style: TextStyle(fontSize: 12.5)),
-          ),
-          const SizedBox(width: 8),
-          Expanded(
-            child: InkWell(
-              key: const ValueKey('editor_target_panel_pill'),
-              onTap: _controller.panels.length > 1
-                  ? () => unawaited(_showTargetPicker(context))
-                  : null,
-              borderRadius: BorderRadius.circular(999),
-              child: Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 10,
-                  vertical: 7,
+            return Scaffold(
+              key: const ValueKey('photo_editor_screen'),
+              backgroundColor: StudioColors.canvas,
+              appBar: AppBar(
+                title: Text(
+                  titleText,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
                 ),
-                decoration: BoxDecoration(
-                  color: StudioColors.pillSurface,
-                  borderRadius: BorderRadius.circular(999),
-                  border: Border.all(color: StudioColors.hairline),
-                ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(
-                      Icons.tablet_outlined,
-                      size: 14,
-                      color: panel.connected
-                          ? StudioColors.sageSuccess
-                          : StudioColors.mutedInk,
-                    ),
-                    const SizedBox(width: 6),
-                    Expanded(
-                      child: Text(
-                        '${panel.name} · ${panel.schemeLabel}',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          fontSize: 11.5,
-                          fontWeight: FontWeight.w600,
-                          color: StudioColors.charcoal,
+                actions: [
+                  Center(
+                    child: Padding(
+                      padding: const EdgeInsets.only(right: 12),
+                      child: ConstrainedBox(
+                        constraints: BoxConstraints(maxWidth: pillMaxWidth),
+                        child: ActiveTagContextPill(
+                          key: const ValueKey('editor_target_panel_pill'),
+                          label:
+                              '${panel.name} · ${_controller.effectiveSchemeLabel}',
+                          connected: panel.connected,
+                          onTap: _controller.panels.length > 1
+                              ? () => unawaited(_showTargetPicker(context))
+                              : null,
                         ),
                       ),
                     ),
-                    if (_controller.panels.length > 1)
-                      const Icon(Icons.expand_more, size: 15),
-                  ],
+                  ),
+                ],
+                bottom: const PreferredSize(
+                  preferredSize: Size.fromHeight(1),
+                  child: Divider(height: 1),
                 ),
               ),
-            ),
-          ),
-          const SizedBox(width: 8),
-          FilledButton.icon(
-            key: const ValueKey('editor_send_button'),
-            onPressed: canSend ? () => unawaited(_controller.send()) : null,
-            style: FilledButton.styleFrom(
-              backgroundColor: StudioColors.terracotta,
-              foregroundColor: Colors.white,
-              visualDensity: VisualDensity.compact,
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-            ),
-            icon: _controller.isSending
-                ? const SizedBox(
-                    width: 14,
-                    height: 14,
-                    child: CircularProgressIndicator(
-                      strokeWidth: 2,
-                      color: Colors.white,
-                    ),
-                  )
-                : const Icon(Icons.send_rounded, size: 15),
-            label: Text(
-              _controller.isSending ? 'Sending…' : 'Send',
-              style: const TextStyle(fontSize: 12.5),
-            ),
-          ),
-        ],
-      ),
+              body: Column(
+                children: [
+                  if (_controller.sendError != null ||
+                      _controller.sendStatusMessage != null)
+                    _buildSendBanner(),
+                  Expanded(
+                    child: isDesktop
+                        ? PhotoEditorDesktopWorkbench(
+                            controller: _controller,
+                            canSend: canSend,
+                          )
+                        : PhotoEditorMobileFlow(
+                            controller: _controller,
+                            canSend: canSend,
+                          ),
+                  ),
+                ],
+              ),
+            );
+          },
+        );
+      },
     );
   }
 

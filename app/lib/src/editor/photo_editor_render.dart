@@ -1,6 +1,9 @@
 part of 'photo_editor_controller.dart';
 
 extension _PhotoEditorRenderAndSend on PhotoEditorController {
+  static const int _kThumbWidth = 96;
+  static const int _kThumbHeight = 72;
+
   Future<BigInt?> _ensurePreviewSurface(int width, int height) async {
     if (!_surfaceClient.isSupported) return null;
     final existing = _previewTextureId;
@@ -33,6 +36,86 @@ extension _PhotoEditorRenderAndSend on PhotoEditorController {
     _previewTextureWidth = width;
     _previewTextureHeight = height;
     return BigInt.from(created);
+  }
+
+  Future<void> _pumpThumbnailRenders() async {
+    if (_disposed || _thumbsInFlight || !_thumbsPending) return;
+    _thumbsInFlight = true;
+    try {
+      while (!_disposed && _thumbsPending) {
+        final batchGen = _thumbGeneration;
+        _thumbsPending = false;
+        final bytes = _encodedBytes;
+        if (bytes == null || bytes.isEmpty) break;
+        final effectiveScheme = effectiveColorSchemeWire;
+        final effectiveVibrance = isEffectiveMonochrome ? 0.0 : _vibrance;
+        final panel = _selectedPanel;
+
+        for (final card in kDesktopAlgorithmCards) {
+          if (_disposed || batchGen != _thumbGeneration) break;
+          try {
+            final res = await _renderEncoded(
+              frb.EncodedPreviewRequest(
+                generation: batchGen,
+                width: _kThumbWidth,
+                height: _kThumbHeight,
+                bytes: bytes,
+                colorSchemeWire: effectiveScheme,
+                paletteName: null,
+                deviceKey: panel.deviceKey,
+                driveMode: _selectedDriveMode,
+                algorithm: card.id,
+                rotationDeg: _rotationDeg,
+                fitMode: _fitMode,
+                contrast: _contrast,
+                exposure: _exposure,
+                saturation: _saturation,
+                autoContrast: _autoContrast,
+                toneMapKnee: 0.0,
+                gamma: _gamma,
+                shadowBoost: _shadowBoost,
+                highlightCompress: _highlightCompress,
+                vibrance: effectiveVibrance,
+                sharpen: _sharpen,
+                mattePx: 0,
+                refineDithering: false,
+                dbsMaxPasses: 0,
+                targetSurfaceId: null,
+              ),
+            );
+            if (_disposed ||
+                batchGen != _thumbGeneration ||
+                res.generation != batchGen) {
+              break;
+            }
+            if (res.previewRgba.isNotEmpty) {
+              _latestThumbRgba[card.id] = res.previewRgba;
+              _thumbSlots[card.id]?.update(
+                pixels: res.previewRgba,
+                width: res.width,
+                height: res.height,
+                generation: batchGen,
+                currentSourceGeneration: () => _thumbGeneration,
+              );
+            }
+          } catch (_) {
+            // Non-fatal: individual mini-thumbnail falls back to placeholder.
+          }
+        }
+        if (!_disposed && batchGen == _thumbGeneration) {
+          _safeNotify();
+        }
+      }
+    } finally {
+      _thumbsInFlight = false;
+      if (!_thumbsPending) {
+        final drain = _thumbDrainCompleter;
+        _thumbDrainCompleter = null;
+        if (drain != null && !drain.isCompleted) {
+          drain.complete();
+        }
+      }
+    }
   }
 
   Future<void> _dispatchRender(
@@ -169,7 +252,8 @@ extension _PhotoEditorRenderAndSend on PhotoEditorController {
         handleKey: currentKey,
         elapsedMs: sw.elapsedMilliseconds,
         paletteId: res.paletteId,
-        paletteMeasured: res.paletteId.contains('measured') ||
+        paletteMeasured:
+            res.paletteId.contains('measured') ||
             res.paletteId.contains('spectra') ||
             res.paletteId.contains('e6'),
         fingerprintHex: res.fingerprintHex,
@@ -308,7 +392,7 @@ extension _PhotoEditorRenderAndSend on PhotoEditorController {
     final capturedPreviewHeight = _latestPreviewHeight > 0
         ? _latestPreviewHeight
         : panelSnapshot.height;
-    final capturedPaletteId = _paletteId ?? panelSnapshot.schemeLabel;
+    final capturedPaletteId = _paletteId ?? effectiveSchemeLabel;
     final capturedFingerprintHex = _fingerprintHex ?? '';
     final capturedPreviewRgba = _latestPreviewRgba;
     final useCustomGeometryPng =
@@ -415,7 +499,7 @@ extension _PhotoEditorRenderAndSend on PhotoEditorController {
     final capturedAlgorithm = _ditherMethodId;
     final effectiveScheme = effectiveColorSchemeWire;
     final effectiveVibrance = isEffectiveMonochrome ? 0.0 : _vibrance;
-    final capturedPaletteId = _paletteId ?? panelSnapshot.schemeLabel;
+    final capturedPaletteId = _paletteId ?? effectiveSchemeLabel;
 
     _isSending = true;
     _sendError = null;

@@ -272,6 +272,7 @@ class TransportRunner {
   final Set<String> _uploadingDeviceKeys = {};
   final Map<String, frb_ble.TransferProgressEvent> _progressByDevice = {};
   final Map<String, frb_ble.TransferSessionReport> _reportByDevice = {};
+  final Map<String, String> _lastTransportByDevice = {};
   final Set<String> _uncertainDeviceKeys = {};
   final Map<String, Future<void>> _recoveringTargets = {};
 
@@ -306,6 +307,8 @@ class TransportRunner {
   String? get lastError => _lastError;
   String get lastUploadTrigger => _lastUploadTrigger;
   String get lastUploadTransport => _lastUploadTransport;
+  String? lastUploadTransportForDevice(String deviceKey) =>
+      _lastTransportByDevice[deviceKey];
   bool get isProbing => _probing;
   String? get probingDeviceKey => _probingDeviceKey;
 
@@ -1209,6 +1212,7 @@ class TransportRunner {
     _activeUploadDeviceKey = deviceKey;
     _lastUploadTrigger = trigger;
     _lastUploadTransport = routeKind;
+    _lastTransportByDevice[deviceKey] = routeKind;
     _latestProgress = null;
     _lastError = null;
     _onStateChanged();
@@ -1366,6 +1370,7 @@ class TransportRunner {
           _checkAttemptAlive(attempt);
           attempt.routeKind = 'ble';
           _lastUploadTransport = 'ble';
+          _lastTransportByDevice[deviceKey] = 'ble';
           _emitSyntheticProgress(
             attempt,
             binding,
@@ -1682,7 +1687,21 @@ class TransportRunner {
         transferStarted = true;
       }
     } catch (err) {
-      error = err;
+      final errText = err.toString();
+      if (errText.contains('UncertainOutcome')) {
+        transferStarted = true;
+        report = syntheticReport(
+          jobId: req.jobId,
+          deviceKey: req.deviceKey,
+          panelWidth: req.width,
+          panelHeight: req.height,
+          colorSchemeWire: req.colorSchemeWire,
+          outcome: 'uncertain',
+          error: errText,
+        );
+      } else {
+        error = err;
+      }
     } finally {
       unawaited(progressSub.cancel().catchError((_) {}));
     }
@@ -1696,6 +1715,7 @@ class TransportRunner {
     final terminalStage = switch (resolvedReport.outcome) {
       'completed' => 'completed',
       'cancelled' => 'cancelled',
+      'uncertain' => 'uncertain',
       _ => 'error',
     };
     if (!(suppressPreTransferErrorProgress &&

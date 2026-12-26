@@ -526,9 +526,15 @@ class _AdapterVerificationCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final physical = records.where((r) => r.evidenceKind == VerificationEvidenceKind.physical).length;
-    final simulator = records.where((r) => r.evidenceKind == VerificationEvidenceKind.simulator).length;
-    final scripted = records.where((r) => r.evidenceKind == VerificationEvidenceKind.scripted).length;
+    final physical = records
+        .where((r) => r.evidenceKind == VerificationEvidenceKind.physical)
+        .length;
+    final simulator = records
+        .where((r) => r.evidenceKind == VerificationEvidenceKind.simulator)
+        .length;
+    final scripted = records
+        .where((r) => r.evidenceKind == VerificationEvidenceKind.scripted)
+        .length;
     return Card(
       key: const Key('playlist-verification-card'),
       child: Padding(
@@ -536,13 +542,31 @@ class _AdapterVerificationCard extends StatelessWidget {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text('Adapter send verification', style: theme.textTheme.titleMedium),
+            Text(
+              'Adapter send verification',
+              style: theme.textTheme.titleMedium,
+            ),
             const SizedBox(height: 8),
             Text(
               'Physical: $physical · Simulator: $simulator · Scripted: $scripted',
               key: const Key('playlist-verification-counts'),
               style: theme.textTheme.bodyMedium,
             ),
+            if (records.isNotEmpty) ...[
+              const SizedBox(height: 8),
+              for (var i = 0; i < records.length; i++)
+                Padding(
+                  padding: const EdgeInsets.only(top: 2),
+                  child: Text(
+                    '${records[i].platform.displayName} · '
+                    '${records[i].transportKind.name} · '
+                    '${records[i].evidenceKind.name} · '
+                    '${records[i].outcomeKind.name}',
+                    key: Key('playlist-verification-record-$i'),
+                    style: theme.textTheme.bodySmall,
+                  ),
+                ),
+            ],
           ],
         ),
       ),

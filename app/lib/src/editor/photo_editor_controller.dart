@@ -4,8 +4,10 @@ import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
 
+import '../battery/battery_soc.dart';
 import '../ble/universal_ble_adapter.dart';
 import '../bridge/studio_bridge.dart';
+import '../gallery/gallery_settings.dart';
 import '../intake/image_intake.dart';
 import '../rust/api.dart' as frb;
 import '../rust/ble.dart' as frb_ble;
@@ -19,36 +21,49 @@ export 'photo_editor_models.dart';
 
 part 'photo_editor_render.dart';
 
-/// Single authoritative controller for the ONE unified Guy-Sie Photo Editor.
+/// Single authoritative controller for the unified Photo Studio & Editor (`OD-130`).
 ///
-/// Zero Dart image math: all tone curves, OKLab mapping, cropping, rotation,
-/// saliency framing, and dithering execute inside Rust via FRB with zero-copy
-/// `source_handle` ticks.
+/// Serves both the `< 768 px` mobile 2-step flow (`Select & Rotate` ->
+/// `E-Paper Filter`) and the `>= 768 px` desktop 3-column workbench without
+/// duplicating state, timers, or BLE sessions. Zero Dart image math: all tone
+/// curves, OKLab mapping, cropping, rotation, saliency framing, dithering, and
+/// live mini-dithered algorithm explorer thumbnails execute inside Rust via FRB.
 class PhotoEditorController extends ChangeNotifier {
   PhotoEditorController({
     required BleBridgeController ble,
     required ImageIntakeController intake,
     String? initialDeviceKey,
     frb_prefs.StudioAppPrefs? initialPrefs,
+    PhotoEditorMobileStep initialMobileStep =
+        PhotoEditorMobileStep.selectAndRotate,
     this.onSendCompleted,
     ListTonePresetsFn? listTonePresets,
     RenderEncodedFn? renderEncoded,
     RenderRgbaFn? renderRgba,
     RenderSmartCropEncodedFn? renderSmartCropEncoded,
+    SaveEditorPresetFn? savePresetFn,
     RgbaPreviewDecoder? imageDecoder,
-    Duration debounce = const Duration(milliseconds: 24),
+    Duration debounce = const Duration(milliseconds: 50),
+    bool enableAlgorithmThumbnails = true,
   }) : _ble = ble,
        _intake = intake,
        _initialDeviceKey = initialDeviceKey,
+       _mobileStep = initialMobileStep,
        _listTonePresets = listTonePresets ?? _defaultListTonePresets,
        _renderEncoded = renderEncoded ?? _defaultRenderEncoded,
        _renderRgba = renderRgba ?? _defaultRenderRgba,
        _renderSmartCropEncoded =
            renderSmartCropEncoded ?? _defaultRenderSmartCropEncoded,
-       _debounce = debounce {
+       _savePresetFn = savePresetFn ?? _defaultSavePreset,
+       _debounce = debounce,
+       _enableAlgorithmThumbnails = enableAlgorithmThumbnails {
     final decoder = imageDecoder ?? _defaultRgbaDecode;
     _previewSlot = PreviewImageSlot(onUpdated: _safeNotify, decoder: decoder);
     _sourceSlot = PreviewImageSlot(onUpdated: _safeNotify, decoder: decoder);
+    _thumbSlots = {
+      for (final card in kDesktopAlgorithmCards)
+        card.id: PreviewImageSlot(onUpdated: _safeNotify, decoder: decoder),
+    };
     if (initialPrefs != null) {
       _ditherMethodId = initialPrefs.defaultDitherMethod.isNotEmpty
           ? initialPrefs.defaultDitherMethod
@@ -61,6 +76,7 @@ class PhotoEditorController extends ChangeNotifier {
       _activePresetId = initialPrefs.defaultTonePreset;
     }
     _ble.addListener(_onBleChanged);
+    _intake.addListener(_onIntakeItemsChanged);
     _syncPanels(triggerRender: false);
   }
 
@@ -90,6 +106,26 @@ class PhotoEditorController extends ChangeNotifier {
     return frb.smartCropRenderEncoded(req: req);
   }
 
+  static Future<void> _defaultSavePreset({
+    required String ditherMethodId,
+    required int dbsPasses,
+    required String tonePresetId,
+    required String fitMode,
+  }) async {
+    await ensureRustLibInitialized();
+    final current = await frb.getAppPrefs();
+    await frb.setAppPrefs(
+      prefs: frb_prefs.StudioAppPrefs(
+        temperatureUnit: current.temperatureUnit,
+        defaultDitherMethod: ditherMethodId,
+        defaultDbsPasses: dbsPasses,
+        defaultTonePreset: tonePresetId,
+        defaultFitMode: fitMode,
+        showTelemetryCharts: current.showTelemetryCharts,
+      ),
+    );
+  }
+
   static void _defaultRgbaDecode(
     Uint8List pixels,
     int width,
@@ -111,10 +147,13 @@ class PhotoEditorController extends ChangeNotifier {
   final RenderEncodedFn _renderEncoded;
   final RenderRgbaFn _renderRgba;
   final RenderSmartCropEncodedFn _renderSmartCropEncoded;
+  final SaveEditorPresetFn _savePresetFn;
   final Duration _debounce;
+  final bool _enableAlgorithmThumbnails;
 
   late final PreviewImageSlot _previewSlot;
   late final PreviewImageSlot _sourceSlot;
+  late final Map<String, PreviewImageSlot> _thumbSlots;
   final PreviewSurfaceClient _surfaceClient = const PreviewSurfaceClient();
   int? _previewTextureId;
   int _previewTextureWidth = 0;
@@ -123,9 +162,13 @@ class PhotoEditorController extends ChangeNotifier {
 
   bool _disposed = false;
   bool _initialized = false;
+  PhotoEditorMobileStep _mobileStep;
   List<frb.StudioTonePresetInfo> _presets = const [];
-  List<EditorPanelTarget> _panels = const [EditorPanelTarget.fallbackSpectra6];
+  List<EditorPanelTarget> _panels = kOfflineReferencePanels;
   EditorPanelTarget _selectedPanel = EditorPanelTarget.fallbackSpectra6;
+  int? _colorSchemeOverride;
+  bool _overlayHeaderEnabled = false;
+  String? _savedPresetMessage;
 
   Uint8List? _encodedBytes;
   BigInt? _sourceHandle;
@@ -163,6 +206,10 @@ class PhotoEditorController extends ChangeNotifier {
 
   BigInt _generation = BigInt.zero;
   BigInt _sourceDecodeGen = BigInt.zero;
+  BigInt _thumbGeneration = BigInt.zero;
+  bool _thumbsInFlight = false;
+  bool _thumbsPending = false;
+  Completer<void>? _thumbDrainCompleter;
   bool _isRendering = false;
   String? _renderError;
   int? _elapsedMs;
@@ -171,6 +218,7 @@ class PhotoEditorController extends ChangeNotifier {
   String? _fingerprintHex;
   Uint8List? _latestPreviewRgba;
   Uint8List? _latestSourceRgba;
+  final Map<String, Uint8List> _latestThumbRgba = {};
   int _latestPreviewWidth = 0;
   int _latestPreviewHeight = 0;
 
@@ -186,10 +234,15 @@ class PhotoEditorController extends ChangeNotifier {
   Completer<void>? _renderDrainCompleter;
 
   BleBridgeController get ble => _ble;
+  ImageIntakeController get intake => _intake;
   bool get isInitialized => _initialized;
+  PhotoEditorMobileStep get mobileStep => _mobileStep;
   List<frb.StudioTonePresetInfo> get presets => _presets;
   List<EditorPanelTarget> get panels => _panels;
   EditorPanelTarget get selectedPanel => _selectedPanel;
+  int? get colorSchemeOverride => _colorSchemeOverride;
+  bool get overlayHeaderEnabled => _overlayHeaderEnabled;
+  String? get savedPresetMessage => _savedPresetMessage;
   bool get hasPhoto => _encodedBytes != null && _encodedBytes!.isNotEmpty;
   Uint8List? get encodedBytes => _encodedBytes;
   Uint8List? get latestSourceRgba => _latestSourceRgba;
@@ -217,11 +270,15 @@ class PhotoEditorController extends ChangeNotifier {
   }
 
   int get effectiveColorSchemeWire =>
-      activeDriveMode?.colorSchemeWire ?? _selectedPanel.colorSchemeWire;
+      _colorSchemeOverride ??
+      activeDriveMode?.colorSchemeWire ??
+      _selectedPanel.colorSchemeWire;
   bool get isEffectiveMonochrome =>
       effectiveColorSchemeWire == 0 ||
       effectiveColorSchemeWire == 5 ||
       effectiveColorSchemeWire == 6;
+  String get effectiveSchemeLabel =>
+      _selectedPanel.schemeLabelFor(overrideWire: effectiveColorSchemeWire);
   String get effectiveRefreshMode {
     final name = activeDriveMode?.name.toLowerCase() ?? '';
     if (name == 'fast') return 'fast';
@@ -255,13 +312,19 @@ class PhotoEditorController extends ChangeNotifier {
 
   ui.Image? get previewImage => _previewSlot.image;
   ui.Image? get sourceImage => _sourceSlot.image;
+  ui.Image? algorithmThumbnailFor(String algorithmId) =>
+      _thumbSlots[algorithmId]?.image;
+  bool hasAlgorithmThumbnail(String algorithmId) =>
+      _thumbSlots[algorithmId]?.image != null ||
+      _latestThumbRgba.containsKey(algorithmId);
   int? get previewTextureId => _previewTextureId;
   int get previewTextureWidth => _previewTextureWidth;
   int get previewTextureHeight => _previewTextureHeight;
   bool get hasTextureFrame => _hasTextureFrame;
   bool get hasPreviewOutput =>
       (_previewTextureId != null && _hasTextureFrame) ||
-      _previewSlot.image != null;
+      _previewSlot.image != null ||
+      _latestPreviewRgba != null;
   bool get isRendering => _isRendering;
   String? get renderError => _renderError;
   int? get elapsedMs => _elapsedMs;
@@ -275,6 +338,51 @@ class PhotoEditorController extends ChangeNotifier {
   String? get sendStatusMessage => _sendStatusMessage;
   String? get sendError => _sendError;
   frb_ble.TransferSessionReport? get lastSendReport => _lastSendReport;
+
+  /// Exports current editing adjustments as portable `OD-150` [ImageRenderOverrides].
+  ImageRenderOverrides toImageRenderOverrides() {
+    final crop = _manualCropRect;
+    return ImageRenderOverrides(
+      fitMode: _fitMode,
+      rotationDeg: _rotationDeg,
+      crop: crop == null
+          ? null
+          : CropRect(
+              left: crop.x,
+              top: crop.y,
+              width: crop.width,
+              height: crop.height,
+            ),
+      algorithm: _ditherMethodId,
+      autoContrast: _autoContrast,
+      contrast: _contrast,
+      exposure: _exposure,
+      saturation: isEffectiveMonochrome ? 1.0 : _saturation,
+      refreshMode: effectiveRefreshMode,
+    );
+  }
+
+  void setMobileStep(PhotoEditorMobileStep step) {
+    if (_disposed || _mobileStep == step) return;
+    _mobileStep = step;
+    _safeNotify();
+  }
+
+  void setOverlayHeaderEnabled(bool enabled) {
+    if (_disposed || _overlayHeaderEnabled == enabled) return;
+    _overlayHeaderEnabled = enabled;
+    _safeNotify();
+  }
+
+  Future<void> setColorSchemeOverride(int? wire) async {
+    if (_disposed || _colorSchemeOverride == wire) return;
+    _colorSchemeOverride = wire;
+    if (hasPhoto) {
+      await _scheduleRender(immediate: true);
+    } else {
+      _safeNotify();
+    }
+  }
 
   Future<void> initialize() async {
     if (_disposed || _initialized) return;
@@ -307,10 +415,21 @@ class PhotoEditorController extends ChangeNotifier {
     if (!_disposed) _syncPanels(triggerRender: true);
   }
 
+  void _onIntakeItemsChanged() {
+    if (!_disposed) _safeNotify();
+  }
+
   void _syncPanels({required bool triggerRender}) {
     final built = <EditorPanelTarget>[];
     for (final tag in _ble.visibleTags) {
       final cfg = _ble.cachedConfigFor(tag.deviceKey);
+      final isLan = _ble.isLanReachable(tag.deviceKey);
+      final isBle = _ble.isHeard(tag.deviceKey);
+      final batteryPct = estimateBatteryPercent(
+        batteryMv: tag.batteryMv,
+        capacityEstimatorWire: cfg?.capacityEstimatorWire,
+        powerModeWire: cfg?.powerModeWire,
+      );
       built.add(
         EditorPanelTarget(
           id: tag.deviceKey,
@@ -319,22 +438,26 @@ class PhotoEditorController extends ChangeNotifier {
           width: (cfg != null && cfg.panelWidth > 0) ? cfg.panelWidth : 800,
           height: (cfg != null && cfg.panelHeight > 0) ? cfg.panelHeight : 480,
           colorSchemeWire: cfg?.colorSchemeWire ?? 4,
-          connected:
-              _ble.isHeard(tag.deviceKey) ||
-              _ble.isLanReachable(tag.deviceKey),
+          connected: isBle || isLan,
+          batteryPercent: batteryPct,
+          routeLabel: isLan ? 'LAN' : 'BLE',
           driveModes: cfg?.driveModes ?? const [],
         ),
       );
     }
-    if (built.isEmpty) built.add(EditorPanelTarget.fallbackSpectra6);
+    built.addAll(kOfflineReferencePanels);
 
+    final currentId = _selectedPanel.id;
     final preferredKey =
         _selectedPanel.deviceKey ??
         _initialDeviceKey ??
         _ble.selectedTag?.deviceKey;
-    final nextSelected =
-        built.where((p) => p.deviceKey == preferredKey).firstOrNull ??
-        built.first;
+    EditorPanelTarget? nextSelected;
+    if (preferredKey != null) {
+      nextSelected = built.where((p) => p.deviceKey == preferredKey).firstOrNull;
+    }
+    nextSelected ??= built.where((p) => p.id == currentId).firstOrNull;
+    nextSelected ??= built.first;
 
     final dimsChanged =
         _selectedPanel.width != nextSelected.width ||
@@ -365,6 +488,7 @@ class PhotoEditorController extends ChangeNotifier {
         _selectedPanel.height != next.height;
     _selectedPanel = next;
     _selectedDriveMode = null;
+    _colorSchemeOverride = null;
     _sendError = null;
     if (next.deviceKey != null) {
       final tag = _ble.visibleTags
@@ -389,6 +513,7 @@ class PhotoEditorController extends ChangeNotifier {
       if (!supported) return;
     }
     _selectedDriveMode = modeIndex;
+    _colorSchemeOverride = null;
     if (hasPhoto) {
       await _scheduleRender(immediate: true);
     } else {
@@ -404,12 +529,29 @@ class PhotoEditorController extends ChangeNotifier {
     if (bytes != null && bytes.isNotEmpty) await setEncodedPhoto(bytes);
   }
 
+  Future<void> browseGallery() async {
+    if (_disposed) return;
+    await _intake.pickMultiple();
+    if (_disposed) return;
+    final bytes = _intake.selectedBytes;
+    if (bytes != null && bytes.isNotEmpty) await setEncodedPhoto(bytes);
+  }
+
+  Future<void> selectGalleryItem(int index) async {
+    if (_disposed || index < 0 || index >= _intake.items.length) return;
+    await _intake.selectIndex(index);
+    if (_disposed) return;
+    final bytes = _intake.selectedBytes;
+    if (bytes != null && bytes.isNotEmpty) await setEncodedPhoto(bytes);
+  }
+
   Future<void> setEncodedPhoto(Uint8List bytes) async {
     if (_disposed || bytes.isEmpty) return;
     _encodedBytes = bytes;
     _invalidateSourceHandle();
     _sendError = null;
     _sendStatusMessage = null;
+    _savedPresetMessage = null;
     await _scheduleRender(immediate: true);
   }
 
@@ -442,6 +584,7 @@ class PhotoEditorController extends ChangeNotifier {
     double? exposure,
     double? sharpen,
     double? vibrance,
+    double? saturation,
     bool immediate = false,
   }) async {
     if (_disposed) return;
@@ -454,26 +597,27 @@ class PhotoEditorController extends ChangeNotifier {
     if (exposure != null) _exposure = exposure;
     if (sharpen != null) _sharpen = sharpen;
     if (vibrance != null) _vibrance = vibrance;
+    if (saturation != null) _saturation = saturation;
     await _scheduleRender(immediate: immediate);
   }
 
   Future<void> selectDitherMethod(String methodId) async {
     if (_disposed || _ditherMethodId == methodId) return;
     _ditherMethodId = methodId;
-    await _scheduleRender(immediate: true);
+    await _scheduleRender(immediate: true, refreshThumbnails: false);
   }
 
   Future<void> setDbs({bool? enabled, int? passes, bool immediate = false}) async {
     if (_disposed) return;
     if (enabled != null) _refineDithering = enabled;
     if (passes != null) _dbsPasses = passes.clamp(0, 10);
-    await _scheduleRender(immediate: immediate);
+    await _scheduleRender(immediate: immediate, refreshThumbnails: false);
   }
 
   Future<void> setMattePx(int px, {bool immediate = false}) async {
     if (_disposed) return;
     _mattePx = px.clamp(0, 48);
-    await _scheduleRender(immediate: immediate);
+    await _scheduleRender(immediate: immediate, refreshThumbnails: false);
   }
 
   Future<void> setGeometry({
@@ -490,7 +634,10 @@ class PhotoEditorController extends ChangeNotifier {
   }) async {
     if (_disposed) return;
     if (fitMode != null) _fitMode = fitMode;
-    if (rotationDeg != null) _rotationDeg = rotationDeg % 360;
+    if (rotationDeg != null) {
+      final norm = rotationDeg % 360;
+      _rotationDeg = norm < 0 ? norm + 360 : norm;
+    }
     if (userRotationDeg != null) {
       _userRotationDeg = userRotationDeg.clamp(-180.0, 180.0);
     }
@@ -528,6 +675,12 @@ class PhotoEditorController extends ChangeNotifier {
     _safeNotify();
   }
 
+  void setZoom1to1(bool enabled) {
+    if (_disposed || _zoom1to1 == enabled) return;
+    _zoom1to1 = enabled;
+    _safeNotify();
+  }
+
   void setSplitEnabled(bool enabled) {
     if (_disposed || _splitEnabled == enabled) return;
     _splitEnabled = enabled;
@@ -540,6 +693,31 @@ class PhotoEditorController extends ChangeNotifier {
     if ((clamped - _curtainPosition).abs() < 1e-6) return;
     _curtainPosition = clamped;
     _safeNotify();
+  }
+
+  Future<bool> savePreset() async {
+    if (_disposed) return false;
+    try {
+      final presetId = _activePresetId ?? 'auto';
+      final passes = _refineDithering ? _dbsPasses : 0;
+      await _savePresetFn(
+        ditherMethodId: _ditherMethodId,
+        dbsPasses: passes,
+        tonePresetId: presetId,
+        fitMode: _fitMode,
+      );
+      if (_disposed) return false;
+      _savedPresetMessage =
+          "Saved default preset (${friendlyDitherMethodLabel(_ditherMethodId)})";
+      _safeNotify();
+      return true;
+    } catch (err) {
+      if (!_disposed) {
+        _sendError = 'Failed to save preset: $err';
+        _safeNotify();
+      }
+      return false;
+    }
   }
 
   void _invalidateSourceHandle() {
@@ -563,7 +741,10 @@ class PhotoEditorController extends ChangeNotifier {
     }
   }
 
-  Future<void> _scheduleRender({required bool immediate}) async {
+  Future<void> _scheduleRender({
+    required bool immediate,
+    bool refreshThumbnails = true,
+  }) async {
     if (_disposed) return;
     _cancelRenderTimers();
     if (!hasPhoto) {
@@ -572,6 +753,11 @@ class PhotoEditorController extends ChangeNotifier {
       return;
     }
     _generation = _generation + BigInt.one;
+    if (refreshThumbnails && _enableAlgorithmThumbnails) {
+      _thumbGeneration = _thumbGeneration + BigInt.one;
+      _thumbsPending = true;
+      _thumbDrainCompleter ??= Completer<void>();
+    }
     _isRendering = true;
     _renderError = null;
     // Latest-wins single-slot coalescing: never queue more than 1 pending
@@ -623,6 +809,9 @@ class PhotoEditorController extends ChangeNotifier {
           }
         }
       }
+      if (!_disposed && _thumbsPending && _enableAlgorithmThumbnails) {
+        unawaited(_pumpThumbnailRenders());
+      }
     } finally {
       _renderInFlight = false;
       final drain = _renderDrainCompleter;
@@ -634,6 +823,14 @@ class PhotoEditorController extends ChangeNotifier {
   }
 
   Future<bool> send() => _sendImpl();
+
+  /// Waits for any queued or in-flight Rust mini-thumbnail renders to settle.
+  Future<void> waitForPendingThumbnails() async {
+    final c = _thumbDrainCompleter;
+    if (c != null) {
+      await c.future;
+    }
+  }
 
   /// Sends an already exact-sized (`width × height`) Rust-cropped RGBA8888
   /// buffer (`OD-56` upward flick-to-send) through the normal upload queue.
@@ -661,14 +858,23 @@ class PhotoEditorController extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     _pendingRender = false;
+    _thumbsPending = false;
     _cancelRenderTimers();
     _disposePreviewSurface();
     final drain = _renderDrainCompleter;
     _renderDrainCompleter = null;
     if (drain != null && !drain.isCompleted) drain.complete();
+    final thumbDrain = _thumbDrainCompleter;
+    _thumbDrainCompleter = null;
+    if (thumbDrain != null && !thumbDrain.isCompleted) thumbDrain.complete();
     _ble.removeListener(_onBleChanged);
+    _intake.removeListener(_onIntakeItemsChanged);
     _previewSlot.dispose();
     _sourceSlot.dispose();
+    for (final slot in _thumbSlots.values) {
+      slot.dispose();
+    }
+    _latestThumbRgba.clear();
     _encodedBytes = null;
     _latestPreviewRgba = null;
     _latestSourceRgba = null;
