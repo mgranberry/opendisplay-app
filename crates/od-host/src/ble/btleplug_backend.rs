@@ -29,6 +29,10 @@ use super::contract::{
     BleWriteToken, ScanGeneration, OPENDISPLAY_CHAR_UUID_16, OPENDISPLAY_SERVICE_UUID_16,
 };
 
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn uuid_to_16(bytes: &[u8; 16]) -> Option<u16> {
     // Standard Bluetooth SIG base UUID: 0000XXXX-0000-1000-8000-00805F9B34FB
     if bytes[0..2] == [0x00, 0x00]
@@ -55,7 +59,10 @@ async fn select_adapter(
         return Err("no BLE adapter found".to_string());
     }
     let Some(filter) = adapter_filter.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(adapters.into_iter().next().expect("non-empty"));
+        return adapters
+            .into_iter()
+            .next()
+            .ok_or_else(|| "no BLE adapter found".to_string());
     };
     if let Ok(idx) = filter.parse::<usize>() {
         return adapters
@@ -301,8 +308,8 @@ impl BtleplugTransport {
     }
 
     pub fn reset_attempt_metrics(&self) {
-        *self.attempt_origin_us.lock().unwrap() = self.clock.now_ms() * 1_000;
-        let mut m = self.metrics.lock().unwrap();
+        *lock_unpoisoned(&self.attempt_origin_us) = self.clock.now_ms() * 1_000;
+        let mut m = lock_unpoisoned(&self.metrics);
         let trace = core::mem::take(&mut m.command_trace);
         *m = TransportMetrics {
             command_trace: trace,
@@ -319,7 +326,7 @@ impl BtleplugTransport {
         bytes: usize,
     ) {
         let offset_us = (clock.now_ms() * 1_000).saturating_sub(trace_origin_us);
-        metrics.lock().unwrap().record_command(CommandTimingEvent {
+        lock_unpoisoned(metrics).record_command(CommandTimingEvent {
             offset_us,
             dir,
             label,
@@ -328,15 +335,15 @@ impl BtleplugTransport {
     }
 
     pub fn metrics_snapshot(&self) -> TransportMetrics {
-        self.metrics.lock().unwrap().clone()
+        lock_unpoisoned(&self.metrics).clone()
     }
 
     /// Synchronously disconnects the active BLE peripheral (bounded to 3s) so BlueZ
     /// releases the ACL link before a CLI process exits.
     pub fn disconnect_blocking(&self) {
-        let taken = self.link.lock().unwrap().take();
+        let taken = lock_unpoisoned(&self.link).take();
         if let Some(active) = taken {
-            let _ = active.session.lock().unwrap().retire("disconnected");
+            let _ = lock_unpoisoned(&active.session).retire("disconnected");
             let p = active.peripheral.clone();
             self.rt.block_on(async move {
                 let _ = tokio::time::timeout(Duration::from_secs(3), p.disconnect()).await;
@@ -423,6 +430,498 @@ impl BtleplugTransport {
             BleWriteMode::WithoutResponse
         }
     }
+    fn extract_characteristic_candidates(
+        chars: std::collections::BTreeSet<Characteristic>,
+    ) -> Vec<(Characteristic, BleCharacteristicCandidate)> {
+        chars
+            .into_iter()
+            .filter_map(|c| {
+                let su = uuid_to_16(c.service_uuid.as_bytes())?;
+                let cu = uuid_to_16(c.uuid.as_bytes())?;
+                let props = BleCharacteristicProps {
+                    write: c.properties.contains(CharPropFlags::WRITE),
+                    write_without_response: c
+                        .properties
+                        .contains(CharPropFlags::WRITE_WITHOUT_RESPONSE),
+                    notify: c.properties.contains(CharPropFlags::NOTIFY),
+                };
+                Some((
+                    c,
+                    BleCharacteristicCandidate {
+                        service_uuid_16: su,
+                        char_uuid_16: cu,
+                        props,
+                    },
+                ))
+            })
+            .collect()
+    }
+
+    async fn connect_and_subscribe_peripheral(
+        target: &str,
+        lookup_timeout_ms: u64,
+        adapter_filter: Option<&str>,
+        max_payload: usize,
+        next_conn: &Arc<Mutex<u64>>,
+    ) -> Result<(Peripheral, Characteristic, BleAdapterSession), String> {
+        let (_adapter, p) =
+            Self::find_adapter_and_peripheral(target, lookup_timeout_ms, adapter_filter).await?;
+        let op_timeout = Duration::from_millis(lookup_timeout_ms);
+        if !p.is_connected().await.unwrap_or(false) {
+            tokio::time::timeout(op_timeout, p.connect())
+                .await
+                .map_err(|_| format!("ble connect timed out after {lookup_timeout_ms}ms"))?
+                .map_err(|e| format!("ble connect: {e}"))?;
+        }
+        let mut candidates = Self::extract_characteristic_candidates(p.characteristics());
+        let mut cand_refs: Vec<BleCharacteristicCandidate> =
+            candidates.iter().map(|(_, c)| *c).collect();
+        if discover_opendisplay_characteristic(&cand_refs).is_err() {
+            tokio::time::timeout(op_timeout, p.discover_services())
+                .await
+                .map_err(|_| {
+                    format!("ble discover_services timed out after {lookup_timeout_ms}ms")
+                })?
+                .map_err(|e| format!("ble discover_services: {e}"))?;
+            candidates = Self::extract_characteristic_candidates(p.characteristics());
+            cand_refs = candidates.iter().map(|(_, c)| *c).collect();
+        }
+        let disc = discover_opendisplay_characteristic(&cand_refs).map_err(|e| e.to_string())?;
+        let target_char = candidates
+            .into_iter()
+            .find(|(_, c)| {
+                c.service_uuid_16 == OPENDISPLAY_SERVICE_UUID_16
+                    && c.char_uuid_16 == OPENDISPLAY_CHAR_UUID_16
+            })
+            .map(|(ch, _)| ch)
+            .ok_or_else(|| "missing 0x2446 characteristic".to_string())?;
+
+        let cid = {
+            let mut nc = lock_unpoisoned(next_conn);
+            let id = BleConnectionId(*nc);
+            *nc += 1;
+            id
+        };
+        let mut sess = BleAdapterSession::new(
+            cid,
+            disc,
+            BleMtuLimits::from_att_mtu(Some(max_payload + 3), None, None),
+            false,
+            8,
+        );
+        sess.install_listener().map_err(|e| e.to_string())?;
+        tokio::time::timeout(op_timeout, p.subscribe(&target_char))
+            .await
+            .map_err(|_| format!("ble subscribe timed out after {lookup_timeout_ms}ms"))?
+            .map_err(|e| format!("ble subscribe: {e}"))?;
+        sess.finish_subscribe(Ok(())).map_err(|e| e.to_string())?;
+        Ok((p, target_char, sess))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_gatt_writer_task(
+        rt_handle: &tokio::runtime::Handle,
+        active: Arc<ActiveBtleplugLink>,
+        ch: Characteristic,
+        mut write_rx: mpsc::UnboundedReceiver<PendingWrite>,
+        queue: Arc<Mutex<BtleplugEventQueue>>,
+        metrics: Arc<Mutex<TransportMetrics>>,
+        origin_us: Arc<Mutex<u64>>,
+        clock: SystemAsyncClock,
+    ) {
+        let device_id = active.device_id;
+        let handle = active.handle;
+        let generation = active.generation;
+        rt_handle.spawn(async move {
+            while let Some(pw) = write_rx.recv().await {
+                let write_type = match pw.mode {
+                    BleWriteMode::WithResponse => WriteType::WithResponse,
+                    BleWriteMode::WithoutResponse => WriteType::WithoutResponse,
+                };
+                let res = active.peripheral.write(&ch, &pw.frame, write_type).await;
+                let rel_us =
+                    (clock.now_ms() * 1_000).saturating_sub(*lock_unpoisoned(&origin_us));
+                let cid = BleConnectionId(handle.0);
+                match res {
+                    Ok(()) => {
+                        lock_unpoisoned(&metrics).last_local_complete_us = Some(rel_us);
+                        let _ = lock_unpoisoned(&active.session).on_write_completed(cid, pw.token);
+                        lock_unpoisoned(&queue).push(CoordinatorEvent::WriteCompleted {
+                            device_id,
+                            handle,
+                            generation,
+                            write_id: pw.write_id,
+                        });
+                    }
+                    Err(e) => {
+                        let _ = lock_unpoisoned(&active.session).on_write_failed(cid, pw.token);
+                        lock_unpoisoned(&queue).push(CoordinatorEvent::WriteFailed {
+                            device_id,
+                            handle,
+                            generation,
+                            write_id: pw.write_id,
+                            reason: e.to_string(),
+                        });
+                    }
+                }
+            }
+        });
+    }
+
+    fn record_rx_notification_metrics(
+        metrics: &Arc<Mutex<TransportMetrics>>,
+        clock: &SystemAsyncClock,
+        origin_us: &Arc<Mutex<u64>>,
+        trace_origin_us: u64,
+        value: &[u8],
+    ) {
+        let rel_us = (clock.now_ms() * 1_000).saturating_sub(*lock_unpoisoned(origin_us));
+        Self::push_trace(
+            metrics,
+            clock,
+            trace_origin_us,
+            "rx",
+            opcode_label("rx", value),
+            value.len(),
+        );
+        if value.len() < 2 {
+            return;
+        }
+        let resp = u32::from(value[0]);
+        let op = u32::from(value[1]);
+        if resp == wire::RESP_ACK
+            && matches!(op, wire::CMD_DIRECT_WRITE_END | wire::CMD_PIPE_WRITE_END)
+        {
+            lock_unpoisoned(metrics).end_ack_us = Some(rel_us);
+        } else if matches!(op, wire::RESP_DIRECT_WRITE_REFRESH_SUCCESS) {
+            lock_unpoisoned(metrics).refresh_us = Some(rel_us);
+        }
+    }
+
+    fn retire_link_if_current(
+        link_slot: &Arc<Mutex<Option<Arc<ActiveBtleplugLink>>>>,
+        handle: ConnectionHandle,
+        generation: ConnectionGeneration,
+        reason: &'static str,
+    ) -> bool {
+        let mut g = lock_unpoisoned(link_slot);
+        let is_current = g
+            .as_ref()
+            .is_some_and(|l| l.handle == handle && l.generation == generation);
+        if !is_current {
+            return false;
+        }
+        let Some(active) = g.take() else {
+            return false;
+        };
+        let _ = lock_unpoisoned(&active.session).retire(reason);
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_notification_reader_task(
+        rt_handle: &tokio::runtime::Handle,
+        peripheral: Peripheral,
+        device_id: DeviceId,
+        handle: ConnectionHandle,
+        generation: ConnectionGeneration,
+        queue: Arc<Mutex<BtleplugEventQueue>>,
+        link_slot: Arc<Mutex<Option<Arc<ActiveBtleplugLink>>>>,
+        metrics: Arc<Mutex<TransportMetrics>>,
+        origin_us: Arc<Mutex<u64>>,
+        trace_origin_us: u64,
+        clock: SystemAsyncClock,
+    ) {
+        rt_handle.spawn(async move {
+            if let Ok(mut stream) = peripheral.notifications().await {
+                while let Some(n) =
+                    std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await
+                {
+                    if uuid_to_16(n.uuid.as_bytes()) != Some(OPENDISPLAY_CHAR_UUID_16) {
+                        continue;
+                    }
+                    Self::record_rx_notification_metrics(
+                        &metrics,
+                        &clock,
+                        &origin_us,
+                        trace_origin_us,
+                        &n.value,
+                    );
+                    let still_active = lock_unpoisoned(&link_slot)
+                        .as_ref()
+                        .is_some_and(|l| l.handle == handle && l.generation == generation);
+                    if !still_active {
+                        break;
+                    }
+                    lock_unpoisoned(&queue).push(CoordinatorEvent::Notification {
+                        device_id,
+                        handle,
+                        generation,
+                        frame: n.value,
+                    });
+                }
+            }
+            if Self::retire_link_if_current(
+                &link_slot,
+                handle,
+                generation,
+                "notification stream closed",
+            ) {
+                lock_unpoisoned(&queue).push(CoordinatorEvent::Disconnected {
+                    device_id,
+                    handle,
+                    generation,
+                });
+            }
+        });
+    }
+
+    fn dispatch_connect(
+        &self,
+        device_id: DeviceId,
+        route_id: crate::coordinator::types::RouteId,
+        generation: ConnectionGeneration,
+    ) {
+        let target = self.target_id.clone();
+        let adapter_filter = self.adapter_filter.clone();
+        let lookup_timeout_ms = self.lookup_timeout_ms;
+        let max_payload = self.max_payload;
+        let queue = Arc::clone(&self.queue);
+        let link_slot = Arc::clone(&self.link);
+        let cancelled_gen = Arc::clone(&self.cancelled_gen);
+        let next_conn = Arc::clone(&self.next_conn);
+        let metrics = Arc::clone(&self.metrics);
+        let trace_origin_us = self.trace_origin_us;
+        let origin_us = Arc::clone(&self.attempt_origin_us);
+        let clock = self.clock.clone();
+        let rt_handle = self.rt.handle().clone();
+
+        Self::push_trace(&metrics, &clock, trace_origin_us, "sys", "connect_start", 0);
+        self.rt.spawn(async move {
+            let connect_res = Self::connect_and_subscribe_peripheral(
+                &target,
+                lookup_timeout_ms,
+                adapter_filter.as_deref(),
+                max_payload,
+                &next_conn,
+            )
+            .await;
+            let (p, ch, sess) = match connect_res {
+                Ok(ok) => ok,
+                Err(reason) => {
+                    lock_unpoisoned(&queue).push(CoordinatorEvent::ConnectFailed {
+                        device_id,
+                        route_id,
+                        generation,
+                        kind: ConnectFailureKind::Transport,
+                        reason,
+                    });
+                    return;
+                }
+            };
+            if *lock_unpoisoned(&cancelled_gen) == Some(generation) {
+                let _ = p.disconnect().await;
+                return;
+            }
+            let handle = ConnectionHandle(sess.connection_id().0);
+            let (write_tx, write_rx) = mpsc::unbounded_channel::<PendingWrite>();
+            let active = Arc::new(ActiveBtleplugLink {
+                device_id,
+                handle,
+                generation,
+                peripheral: p.clone(),
+                session: Mutex::new(sess),
+                write_tx,
+            });
+            *lock_unpoisoned(&link_slot) = Some(Arc::clone(&active));
+
+            Self::spawn_gatt_writer_task(
+                &rt_handle,
+                active,
+                ch,
+                write_rx,
+                Arc::clone(&queue),
+                Arc::clone(&metrics),
+                Arc::clone(&origin_us),
+                clock.clone(),
+            );
+            Self::spawn_notification_reader_task(
+                &rt_handle,
+                p,
+                device_id,
+                handle,
+                generation,
+                Arc::clone(&queue),
+                link_slot,
+                Arc::clone(&metrics),
+                origin_us,
+                trace_origin_us,
+                clock.clone(),
+            );
+            Self::push_trace(&metrics, &clock, trace_origin_us, "sys", "connected", 0);
+            lock_unpoisoned(&queue).push(CoordinatorEvent::Connected {
+                device_id,
+                route_id,
+                handle,
+                generation,
+            });
+        });
+    }
+
+    fn dispatch_disconnect(&self, device_id: DeviceId, generation: ConnectionGeneration) {
+        *lock_unpoisoned(&self.cancelled_gen) = Some(generation);
+        let taken = {
+            let mut g = lock_unpoisoned(&self.link);
+            if g.as_ref()
+                .is_some_and(|l| l.device_id == device_id && l.generation == generation)
+            {
+                g.take()
+            } else {
+                None
+            }
+        };
+        let Some(active) = taken else {
+            return;
+        };
+        let _ = lock_unpoisoned(&active.session).retire("disconnected");
+        let p = active.peripheral.clone();
+        let queue = Arc::clone(&self.queue);
+        let handle = active.handle;
+        self.rt.spawn(async move {
+            let _ = p.disconnect().await;
+            lock_unpoisoned(&queue).push(CoordinatorEvent::Disconnected {
+                device_id,
+                handle,
+                generation,
+            });
+        });
+    }
+
+    fn dispatch_retire_receive_path(
+        &self,
+        device_id: DeviceId,
+        handle: ConnectionHandle,
+        generation: ConnectionGeneration,
+    ) {
+        let taken = {
+            let mut g = lock_unpoisoned(&self.link);
+            if g.as_ref().is_some_and(|l| {
+                l.device_id == device_id && l.handle == handle && l.generation == generation
+            }) {
+                g.take()
+            } else {
+                None
+            }
+        };
+        let Some(active) = taken else {
+            return;
+        };
+        let _ = lock_unpoisoned(&active.session).retire("retired");
+        let p = active.peripheral.clone();
+        self.rt.spawn(async move {
+            let _ = p.disconnect().await;
+        });
+    }
+
+    fn record_tx_image_metrics(&self, frame: &[u8], now_ms: u64) {
+        let rel_us =
+            (now_ms * 1_000).saturating_sub(*lock_unpoisoned(&self.attempt_origin_us));
+        Self::push_trace(
+            &self.metrics,
+            &self.clock,
+            self.trace_origin_us,
+            "tx",
+            opcode_label("tx", frame),
+            frame.len(),
+        );
+        let op = frame.get(1).copied().map(u32::from).unwrap_or(0);
+        let is_image = matches!(
+            op,
+            wire::CMD_DIRECT_WRITE_START
+                | wire::CMD_PARTIAL_WRITE_START
+                | wire::CMD_DIRECT_WRITE_DATA
+                | wire::CMD_DIRECT_WRITE_END
+                | wire::CMD_PIPE_WRITE_START
+                | wire::CMD_PIPE_WRITE_DATA
+                | wire::CMD_PIPE_WRITE_END
+        );
+        if !is_image {
+            return;
+        }
+        let mut m = lock_unpoisoned(&self.metrics);
+        m.image_writes += 1;
+        m.encoded_bytes += frame.len();
+        if m.first_write_us.is_none() {
+            m.first_write_us = Some(rel_us);
+        }
+        if matches!(op, wire::CMD_DIRECT_WRITE_DATA | wire::CMD_PIPE_WRITE_DATA) {
+            m.last_data_submit_us = Some(rel_us);
+        }
+    }
+
+    fn dispatch_transmit(
+        &self,
+        device_id: DeviceId,
+        handle: ConnectionHandle,
+        generation: ConnectionGeneration,
+        write_id: WriteId,
+        frame: Vec<u8>,
+        now_ms: u64,
+    ) {
+        self.record_tx_image_metrics(&frame, now_ms);
+        let active_opt = lock_unpoisoned(&self.link).clone();
+        let Some(active) = active_opt.filter(|l| {
+            l.device_id == device_id && l.handle == handle && l.generation == generation
+        }) else {
+            lock_unpoisoned(&self.queue).push(CoordinatorEvent::WriteFailed {
+                device_id,
+                handle,
+                generation,
+                write_id,
+                reason: "BLE link not connected".to_string(),
+            });
+            return;
+        };
+
+        let begin_res = {
+            let mut sess = lock_unpoisoned(&active.session);
+            let mode = Self::select_write_mode(sess.props(), &frame);
+            sess.begin_write(mode, &frame).map(|token| (mode, token))
+        };
+        let (mode, token) = match begin_res {
+            Ok(pair) => pair,
+            Err(e) => {
+                lock_unpoisoned(&self.queue).push(CoordinatorEvent::WriteFailed {
+                    device_id,
+                    handle,
+                    generation,
+                    write_id,
+                    reason: e.to_string(),
+                });
+                return;
+            }
+        };
+        if active
+            .write_tx
+            .send(PendingWrite {
+                write_id,
+                token,
+                mode,
+                frame,
+            })
+            .is_err()
+        {
+            let _ = lock_unpoisoned(&active.session)
+                .on_write_failed(BleConnectionId(handle.0), token);
+            lock_unpoisoned(&self.queue).push(CoordinatorEvent::WriteFailed {
+                device_id,
+                handle,
+                generation,
+                write_id,
+                reason: "BLE writer closed".to_string(),
+            });
+        }
+    }
 }
 
 impl AsyncTransport for BtleplugTransport {
@@ -434,331 +933,7 @@ impl AsyncTransport for BtleplugTransport {
                     route_id,
                     generation,
                     ..
-                } => {
-                    let target = self.target_id.clone();
-                    let adapter_filter = self.adapter_filter.clone();
-                    let lookup_timeout_ms = self.lookup_timeout_ms;
-                    let max_payload = self.max_payload;
-                    let queue = Arc::clone(&self.queue);
-                    let link_slot = Arc::clone(&self.link);
-                    let cancelled_gen = Arc::clone(&self.cancelled_gen);
-                    let next_conn = Arc::clone(&self.next_conn);
-                    let metrics = Arc::clone(&self.metrics);
-                    let trace_origin_us = self.trace_origin_us;
-                    let origin_us = Arc::clone(&self.attempt_origin_us);
-                    let clock = self.clock.clone();
-                    let rt_handle = self.rt.handle().clone();
-
-                    Self::push_trace(&metrics, &clock, trace_origin_us, "sys", "connect_start", 0);
-                    self.rt.spawn(async move {
-                        let connect_res: Result<
-                            (Peripheral, Characteristic, BleAdapterSession),
-                            String,
-                        > = async {
-                            let (_adapter, p) = Self::find_adapter_and_peripheral(
-                                &target,
-                                lookup_timeout_ms,
-                                adapter_filter.as_deref(),
-                            )
-                            .await?;
-                            let op_timeout = Duration::from_millis(lookup_timeout_ms);
-                            if !p.is_connected().await.unwrap_or(false) {
-                                tokio::time::timeout(op_timeout, p.connect())
-                                    .await
-                                    .map_err(|_| {
-                                        format!(
-                                            "ble connect timed out after {lookup_timeout_ms}ms"
-                                        )
-                                    })?
-                                    .map_err(|e| format!("ble connect: {e}"))?;
-                            }
-                            let extract_candidates = |chars: std::collections::BTreeSet<Characteristic>| -> Vec<(Characteristic, BleCharacteristicCandidate)> {
-                                chars
-                                    .into_iter()
-                                    .filter_map(|c| {
-                                        let su = uuid_to_16(c.service_uuid.as_bytes())?;
-                                        let cu = uuid_to_16(c.uuid.as_bytes())?;
-                                        Some((
-                                            c.clone(),
-                                            BleCharacteristicCandidate {
-                                                service_uuid_16: su,
-                                                char_uuid_16: cu,
-                                                props: BleCharacteristicProps {
-                                                    write: c
-                                                        .properties
-                                                        .contains(CharPropFlags::WRITE),
-                                                    write_without_response: c.properties.contains(
-                                                        CharPropFlags::WRITE_WITHOUT_RESPONSE,
-                                                    ),
-                                                    notify: c
-                                                        .properties
-                                                        .contains(CharPropFlags::NOTIFY),
-                                                },
-                                            },
-                                        ))
-                                    })
-                                    .collect()
-                            };
-                            let mut candidates = extract_candidates(p.characteristics());
-                            let mut cand_refs: Vec<BleCharacteristicCandidate> =
-                                candidates.iter().map(|(_, c)| *c).collect();
-                            if discover_opendisplay_characteristic(&cand_refs).is_err() {
-                                tokio::time::timeout(op_timeout, p.discover_services())
-                                    .await
-                                    .map_err(|_| {
-                                        format!(
-                                            "ble discover_services timed out after {lookup_timeout_ms}ms"
-                                        )
-                                    })?
-                                    .map_err(|e| format!("ble discover_services: {e}"))?;
-                                candidates = extract_candidates(p.characteristics());
-                                cand_refs = candidates.iter().map(|(_, c)| *c).collect();
-                            }
-                            let disc = discover_opendisplay_characteristic(&cand_refs)
-                                .map_err(|e| e.to_string())?;
-                            let target_char = candidates
-                                .into_iter()
-                                .find(|(_, c)| {
-                                    c.service_uuid_16 == OPENDISPLAY_SERVICE_UUID_16
-                                        && c.char_uuid_16 == OPENDISPLAY_CHAR_UUID_16
-                                })
-                                .map(|(ch, _)| ch)
-                                .ok_or_else(|| "missing 0x2446 characteristic".to_string())?;
-
-                            let cid = {
-                                let mut nc = next_conn.lock().unwrap();
-                                let id = BleConnectionId(*nc);
-                                *nc += 1;
-                                id
-                            };
-                            let att_mtu = max_payload + 3;
-                            let mut sess = BleAdapterSession::new(
-                                cid,
-                                disc,
-                                BleMtuLimits::from_att_mtu(Some(att_mtu), None, None),
-                                false,
-                                8,
-                            );
-                            sess.install_listener().map_err(|e| e.to_string())?;
-                            tokio::time::timeout(op_timeout, p.subscribe(&target_char))
-                                .await
-                                .map_err(|_| {
-                                    format!("ble subscribe timed out after {lookup_timeout_ms}ms")
-                                })?
-                                .map_err(|e| format!("ble subscribe: {e}"))?;
-                            sess.finish_subscribe(Ok(())).map_err(|e| e.to_string())?;
-                            Ok((p, target_char, sess))
-                        }
-                        .await;
-
-                        match connect_res {
-                            Ok((p, ch, sess)) => {
-                                if *cancelled_gen.lock().unwrap() == Some(generation) {
-                                    let _ = p.disconnect().await;
-                                    return;
-                                }
-                                let h = ConnectionHandle(sess.connection_id().0);
-                                let (write_tx, mut write_rx) =
-                                    mpsc::unbounded_channel::<PendingWrite>();
-                                let active = Arc::new(ActiveBtleplugLink {
-                                    device_id,
-                                    handle: h,
-                                    generation,
-                                    peripheral: p.clone(),
-                                    session: Mutex::new(sess),
-                                    write_tx,
-                                });
-                                *link_slot.lock().unwrap() = Some(Arc::clone(&active));
-
-                                // Ordered GATT writer task for this connection.
-                                let active_w = Arc::clone(&active);
-                                let queue_w = Arc::clone(&queue);
-                                let metrics_w = Arc::clone(&metrics);
-                                let origin_w = Arc::clone(&origin_us);
-                                let clock_w = clock.clone();
-                                let ch_w = ch.clone();
-                                rt_handle.spawn(async move {
-                                    while let Some(pw) = write_rx.recv().await {
-                                        let write_type = match pw.mode {
-                                            BleWriteMode::WithResponse => WriteType::WithResponse,
-                                            BleWriteMode::WithoutResponse => {
-                                                WriteType::WithoutResponse
-                                            }
-                                        };
-                                        let res = active_w
-                                            .peripheral
-                                            .write(&ch_w, &pw.frame, write_type)
-                                            .await;
-                                        let rel_us = (clock_w.now_ms() * 1_000)
-                                            .saturating_sub(*origin_w.lock().unwrap());
-                                        let cid = active_w.handle.0;
-                                        match res {
-                                            Ok(()) => {
-                                                metrics_w.lock().unwrap().last_local_complete_us =
-                                                    Some(rel_us);
-                                                let _ = active_w
-                                                    .session
-                                                    .lock()
-                                                    .unwrap()
-                                                    .on_write_completed(
-                                                        BleConnectionId(cid),
-                                                        pw.token,
-                                                    );
-                                                queue_w.lock().unwrap().push(
-                                                    CoordinatorEvent::WriteCompleted {
-                                                        device_id,
-                                                        handle: h,
-                                                        generation,
-                                                        write_id: pw.write_id,
-                                                    },
-                                                );
-                                            }
-                                            Err(e) => {
-                                                let _ = active_w
-                                                    .session
-                                                    .lock()
-                                                    .unwrap()
-                                                    .on_write_failed(
-                                                        BleConnectionId(cid),
-                                                        pw.token,
-                                                    );
-                                                queue_w.lock().unwrap().push(
-                                                    CoordinatorEvent::WriteFailed {
-                                                        device_id,
-                                                        handle: h,
-                                                        generation,
-                                                        write_id: pw.write_id,
-                                                        reason: e.to_string(),
-                                                    },
-                                                );
-                                            }
-                                        }
-                                    }
-                                });
-
-                                // Notification reader task for this connection.
-                                let q_notif = Arc::clone(&queue);
-                                let link_notif = Arc::clone(&link_slot);
-                                let metrics_n = Arc::clone(&metrics);
-                                let origin_n = Arc::clone(&origin_us);
-                                let clock_n = clock.clone();
-                                rt_handle.spawn(async move {
-                                    if let Ok(mut stream) = p.notifications().await {
-                                        while let Some(n) =
-                                            std::future::poll_fn(|cx| stream.as_mut().poll_next(cx))
-                                                .await
-                                        {
-                                            if uuid_to_16(n.uuid.as_bytes())
-                                                == Some(OPENDISPLAY_CHAR_UUID_16)
-                                            {
-                                                let rel_us = (clock_n.now_ms() * 1_000)
-                                                    .saturating_sub(*origin_n.lock().unwrap());
-                                                Self::push_trace(
-                                                    &metrics_n,
-                                                    &clock_n,
-                                                    trace_origin_us,
-                                                    "rx",
-                                                    opcode_label("rx", &n.value),
-                                                    n.value.len(),
-                                                );
-                                                if n.value.len() >= 2 {
-                                                    let resp = u32::from(n.value[0]);
-                                                    let op = u32::from(n.value[1]);
-                                                    if resp == wire::RESP_ACK
-                                                        && matches!(
-                                                            op,
-                                                            wire::CMD_DIRECT_WRITE_END
-                                                                | wire::CMD_PIPE_WRITE_END
-                                                        )
-                                                    {
-                                                        metrics_n.lock().unwrap().end_ack_us =
-                                                            Some(rel_us);
-                                                    } else if matches!(
-                                                        op,
-                                                        wire::RESP_DIRECT_WRITE_REFRESH_SUCCESS
-                                                    ) {
-                                                        metrics_n.lock().unwrap().refresh_us =
-                                                            Some(rel_us);
-                                                    }
-                                                }
-                                                let still_active = link_notif
-                                                    .lock()
-                                                    .unwrap()
-                                                    .as_ref()
-                                                    .is_some_and(|l| {
-                                                        l.handle == h && l.generation == generation
-                                                    });
-                                                if !still_active {
-                                                    break;
-                                                }
-                                                q_notif.lock().unwrap().push(
-                                                    CoordinatorEvent::Notification {
-                                                        device_id,
-                                                        handle: h,
-                                                        generation,
-                                                        frame: n.value,
-                                                    },
-                                                );
-                                            }
-                                        }
-                                    }
-                                    let retired = {
-                                        let mut g = link_notif.lock().unwrap();
-                                        if g.as_ref().is_some_and(|l| {
-                                            l.handle == h && l.generation == generation
-                                        }) {
-                                            if let Some(a) = g.take() {
-                                                let _ = a
-                                                    .session
-                                                    .lock()
-                                                    .unwrap()
-                                                    .retire("notification stream closed");
-                                                true
-                                            } else {
-                                                false
-                                            }
-                                        } else {
-                                            false
-                                        }
-                                    };
-                                    if retired {
-                                        q_notif.lock().unwrap().push(
-                                            CoordinatorEvent::Disconnected {
-                                                device_id,
-                                                handle: h,
-                                                generation,
-                                            },
-                                        );
-                                    }
-                                });
-
-                                Self::push_trace(
-                                    &metrics,
-                                    &clock,
-                                    trace_origin_us,
-                                    "sys",
-                                    "connected",
-                                    0,
-                                );
-                                queue.lock().unwrap().push(CoordinatorEvent::Connected {
-                                    device_id,
-                                    route_id,
-                                    handle: h,
-                                    generation,
-                                });
-                            }
-                            Err(reason) => {
-                                queue.lock().unwrap().push(CoordinatorEvent::ConnectFailed {
-                                    device_id,
-                                    route_id,
-                                    generation,
-                                    kind: ConnectFailureKind::Transport,
-                                    reason,
-                                });
-                            }
-                        }
-                    });
-                }
+                } => self.dispatch_connect(device_id, route_id, generation),
                 CoordinatorEffect::Disconnect {
                     device_id,
                     generation,
@@ -768,51 +943,12 @@ impl AsyncTransport for BtleplugTransport {
                     device_id,
                     generation,
                     ..
-                } => {
-                    *self.cancelled_gen.lock().unwrap() = Some(generation);
-                    let taken = {
-                        let mut g = self.link.lock().unwrap();
-                        if g.as_ref()
-                            .is_some_and(|l| l.device_id == device_id && l.generation == generation)
-                        {
-                            g.take()
-                        } else {
-                            None
-                        }
-                    };
-                    if let Some(active) = taken {
-                        let _ = active.session.lock().unwrap().retire("disconnected");
-                        let p = active.peripheral.clone();
-                        let queue = Arc::clone(&self.queue);
-                        let h = active.handle;
-                        self.rt.spawn(async move {
-                            let _ = p.disconnect().await;
-                            queue.lock().unwrap().push(CoordinatorEvent::Disconnected {
-                                device_id,
-                                handle: h,
-                                generation,
-                            });
-                        });
-                    }
-                }
+                } => self.dispatch_disconnect(device_id, generation),
                 CoordinatorEffect::RetireReceivePath {
                     device_id,
                     handle,
                     generation,
-                } => {
-                    let mut g = self.link.lock().unwrap();
-                    if g.as_ref().is_some_and(|l| {
-                        l.device_id == device_id && l.handle == handle && l.generation == generation
-                    }) {
-                        if let Some(active) = g.take() {
-                            let _ = active.session.lock().unwrap().retire("retired");
-                            let p = active.peripheral.clone();
-                            self.rt.spawn(async move {
-                                let _ = p.disconnect().await;
-                            });
-                        }
-                    }
-                }
+                } => self.dispatch_retire_receive_path(device_id, handle, generation),
                 CoordinatorEffect::Transmit {
                     device_id,
                     handle,
@@ -820,105 +956,7 @@ impl AsyncTransport for BtleplugTransport {
                     write_id,
                     frame,
                     ..
-                } => {
-                    let rel_us =
-                        (now_ms * 1_000).saturating_sub(*self.attempt_origin_us.lock().unwrap());
-                    Self::push_trace(
-                        &self.metrics,
-                        &self.clock,
-                        self.trace_origin_us,
-                        "tx",
-                        opcode_label("tx", &frame),
-                        frame.len(),
-                    );
-                    let op = frame.get(1).copied().map(u32::from).unwrap_or(0);
-                    let is_image = matches!(
-                        op,
-                        wire::CMD_DIRECT_WRITE_START
-                            | wire::CMD_PARTIAL_WRITE_START
-                            | wire::CMD_DIRECT_WRITE_DATA
-                            | wire::CMD_DIRECT_WRITE_END
-                            | wire::CMD_PIPE_WRITE_START
-                            | wire::CMD_PIPE_WRITE_DATA
-                            | wire::CMD_PIPE_WRITE_END
-                    );
-                    if is_image {
-                        let mut m = self.metrics.lock().unwrap();
-                        m.image_writes += 1;
-                        m.encoded_bytes += frame.len();
-                        if m.first_write_us.is_none() {
-                            m.first_write_us = Some(rel_us);
-                        }
-                        if matches!(op, wire::CMD_DIRECT_WRITE_DATA | wire::CMD_PIPE_WRITE_DATA) {
-                            m.last_data_submit_us = Some(rel_us);
-                        }
-                    }
-
-                    let active_opt = self.link.lock().unwrap().clone();
-                    let Some(active) = active_opt.filter(|l| {
-                        l.device_id == device_id && l.handle == handle && l.generation == generation
-                    }) else {
-                        self.queue
-                            .lock()
-                            .unwrap()
-                            .push(CoordinatorEvent::WriteFailed {
-                                device_id,
-                                handle,
-                                generation,
-                                write_id,
-                                reason: "BLE link not connected".to_string(),
-                            });
-                        continue;
-                    };
-
-                    let begin_res = {
-                        let mut sess = active.session.lock().unwrap();
-                        let mode = Self::select_write_mode(sess.props(), &frame);
-                        sess.begin_write(mode, &frame).map(|token| (mode, token))
-                    };
-                    match begin_res {
-                        Ok((mode, token)) => {
-                            if active
-                                .write_tx
-                                .send(PendingWrite {
-                                    write_id,
-                                    token,
-                                    mode,
-                                    frame,
-                                })
-                                .is_err()
-                            {
-                                let _ = active
-                                    .session
-                                    .lock()
-                                    .unwrap()
-                                    .on_write_failed(BleConnectionId(handle.0), token);
-                                self.queue
-                                    .lock()
-                                    .unwrap()
-                                    .push(CoordinatorEvent::WriteFailed {
-                                        device_id,
-                                        handle,
-                                        generation,
-                                        write_id,
-                                        reason: "BLE writer closed".to_string(),
-                                    });
-                            }
-                        }
-                        Err(e) => {
-                            self.queue
-                                .lock()
-                                .unwrap()
-                                .push(CoordinatorEvent::WriteFailed {
-                                    device_id,
-                                    handle,
-                                    generation,
-                                    write_id,
-                                    reason: e.to_string(),
-                                });
-                        }
-                    }
-                }
+                } => self.dispatch_transmit(device_id, handle, generation, write_id, frame, now_ms),
                 _ => {}
             }
         }
@@ -926,7 +964,7 @@ impl AsyncTransport for BtleplugTransport {
 
     async fn next_event(&mut self) -> Option<CoordinatorEvent> {
         std::future::poll_fn(|cx| {
-            let mut q = self.queue.lock().unwrap();
+            let mut q = lock_unpoisoned(&self.queue);
             if let Some(ev) = q.events.pop_front() {
                 return Poll::Ready(Some(ev));
             }
