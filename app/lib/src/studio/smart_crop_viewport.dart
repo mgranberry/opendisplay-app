@@ -25,10 +25,14 @@ class SmartCropStudioPanel extends StatelessWidget {
     super.key,
     required this.controller,
     this.viewportHeight = 250,
+    this.onPointerDragStateChanged,
+    this.transferStatusWidget,
   });
 
   final SmartCropController controller;
   final double viewportHeight;
+  final ValueChanged<bool>? onPointerDragStateChanged;
+  final Widget? transferStatusWidget;
 
   @override
   Widget build(BuildContext context) {
@@ -57,14 +61,25 @@ class SmartCropStudioPanel extends StatelessWidget {
                     SmartCropViewport(
                       controller: controller,
                       height: viewportHeight,
+                      onPointerDragStateChanged: onPointerDragStateChanged,
                     ),
                     const SizedBox(height: 12),
                     if (isDesktop)
-                      _DesktopRotationControls(controller: controller)
+                      _DesktopRotationControls(
+                        controller: controller,
+                        onPointerDragStateChanged: onPointerDragStateChanged,
+                      )
                     else
-                      _MobileSelectAndRotateControls(controller: controller),
+                      _MobileSelectAndRotateControls(
+                        controller: controller,
+                        onPointerDragStateChanged: onPointerDragStateChanged,
+                      ),
                     const SizedBox(height: 12),
-                    _FlickToSendBar(controller: controller),
+                    _FlickToSendBar(
+                      controller: controller,
+                      onPointerDragStateChanged: onPointerDragStateChanged,
+                      transferStatusWidget: transferStatusWidget,
+                    ),
                   ],
                 ),
               ),
@@ -72,6 +87,71 @@ class SmartCropStudioPanel extends StatelessWidget {
           },
         );
       },
+    );
+  }
+}
+
+/// Pointer-counted [Listener] that locks an ancestor scroll view immediately on
+/// `onPointerDown` (before the gesture arena resolves) and unlocks cleanly on
+/// `onPointerUp`, `onPointerCancel`, or disposal.
+class _PointerScrollLock extends StatefulWidget {
+  const _PointerScrollLock({
+    required this.child,
+    this.onDragStateChanged,
+    this.onPointerUp,
+    this.onPointerCancel,
+  });
+
+  final Widget child;
+  final ValueChanged<bool>? onDragStateChanged;
+  final VoidCallback? onPointerUp;
+  final VoidCallback? onPointerCancel;
+
+  @override
+  State<_PointerScrollLock> createState() => _PointerScrollLockState();
+}
+
+class _PointerScrollLockState extends State<_PointerScrollLock> {
+  final Set<int> _activePointers = <int>{};
+
+  void _onPointerDown(PointerDownEvent event) {
+    final wasEmpty = _activePointers.isEmpty;
+    _activePointers.add(event.pointer);
+    if (wasEmpty) {
+      widget.onDragStateChanged?.call(true);
+    }
+  }
+
+  void _onPointerUp(PointerUpEvent event) {
+    if (_activePointers.remove(event.pointer) && _activePointers.isEmpty) {
+      widget.onDragStateChanged?.call(false);
+      widget.onPointerUp?.call();
+    }
+  }
+
+  void _onPointerCancel(PointerCancelEvent event) {
+    if (_activePointers.remove(event.pointer) && _activePointers.isEmpty) {
+      widget.onDragStateChanged?.call(false);
+      widget.onPointerCancel?.call();
+    }
+  }
+
+  @override
+  void dispose() {
+    if (_activePointers.isNotEmpty) {
+      _activePointers.clear();
+      widget.onDragStateChanged?.call(false);
+    }
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Listener(
+      onPointerDown: _onPointerDown,
+      onPointerUp: _onPointerUp,
+      onPointerCancel: _onPointerCancel,
+      child: widget.child,
     );
   }
 }
@@ -220,94 +300,23 @@ class _SmartCropViewportState extends State<SmartCropViewport> {
     required double dy,
     required double minSize,
   }) {
+    final corner = switch (handle) {
+      _DragHandle.topLeft => SmartCropCornerHandle.topLeft,
+      _DragHandle.topRight => SmartCropCornerHandle.topRight,
+      _DragHandle.bottomLeft => SmartCropCornerHandle.bottomLeft,
+      _DragHandle.bottomRight => SmartCropCornerHandle.bottomRight,
+      _DragHandle.interior || _DragHandle.none => null,
+    };
+    if (corner == null) return start;
     final ctrl = widget.controller;
-    final targetAspect = ctrl.effectiveAspectRatio;
-    final double? normAspect;
-    if (targetAspect != null &&
-        ctrl.orientedWidth > 0 &&
-        ctrl.orientedHeight > 0) {
-      final srcAspect = ctrl.orientedWidth / ctrl.orientedHeight;
-      normAspect = targetAspect / srcAspect;
-    } else {
-      normAspect = null;
-    }
-
-    double w;
-    double h;
-    double x;
-    double y;
-
-    switch (handle) {
-      case _DragHandle.topLeft:
-        x = (start.x + dx).clamp(0.0, start.right - minSize);
-        y = (start.y + dy).clamp(0.0, start.bottom - minSize);
-        w = start.right - x;
-        h = start.bottom - y;
-        if (normAspect != null) {
-          if (w / h > normAspect) {
-            w = h * normAspect;
-          } else {
-            h = w / normAspect;
-          }
-          x = (start.right - w).clamp(0.0, start.right - minSize);
-          y = (start.bottom - h).clamp(0.0, start.bottom - minSize);
-          w = start.right - x;
-          h = start.bottom - y;
-        }
-      case _DragHandle.topRight:
-        final newRight = (start.right + dx).clamp(start.x + minSize, 1.0);
-        y = (start.y + dy).clamp(0.0, start.bottom - minSize);
-        w = newRight - start.x;
-        h = start.bottom - y;
-        x = start.x;
-        if (normAspect != null) {
-          if (w / h > normAspect) {
-            w = h * normAspect;
-          } else {
-            h = w / normAspect;
-          }
-          y = (start.bottom - h).clamp(0.0, start.bottom - minSize);
-          w = w.clamp(minSize, 1.0 - start.x);
-          h = start.bottom - y;
-        }
-      case _DragHandle.bottomLeft:
-        x = (start.x + dx).clamp(0.0, start.right - minSize);
-        final newBottom = (start.bottom + dy).clamp(start.y + minSize, 1.0);
-        w = start.right - x;
-        h = newBottom - start.y;
-        y = start.y;
-        if (normAspect != null) {
-          if (w / h > normAspect) {
-            w = h * normAspect;
-          } else {
-            h = w / normAspect;
-          }
-          x = (start.right - w).clamp(0.0, start.right - minSize);
-          h = h.clamp(minSize, 1.0 - start.y);
-          w = start.right - x;
-        }
-      case _DragHandle.bottomRight:
-        final newRight = (start.right + dx).clamp(start.x + minSize, 1.0);
-        final newBottom = (start.bottom + dy).clamp(start.y + minSize, 1.0);
-        w = newRight - start.x;
-        h = newBottom - start.y;
-        x = start.x;
-        y = start.y;
-        if (normAspect != null) {
-          if (w / h > normAspect) {
-            w = h * normAspect;
-          } else {
-            h = w / normAspect;
-          }
-          w = w.clamp(minSize, 1.0 - start.x);
-          h = h.clamp(minSize, 1.0 - start.y);
-        }
-      case _DragHandle.interior:
-      case _DragHandle.none:
-        return start;
-    }
-
-    return SmartCropRect(x: x, y: y, width: w, height: h).clamped(
+    return constrainAspectLockedCornerRect(
+      handle: corner,
+      start: start,
+      dx: dx,
+      dy: dy,
+      srcWidth: ctrl.orientedWidth,
+      srcHeight: ctrl.orientedHeight,
+      targetAspectRatio: ctrl.effectiveAspectRatio,
       minExtent: minSize,
     );
   }
@@ -348,8 +357,10 @@ class _SmartCropViewportState extends State<SmartCropViewport> {
 
   void _onPanEnd(DragEndDetails details) {
     final committed = _draftCropRect;
-    _activeHandle = _DragHandle.none;
-    _draftCropRect = null;
+    setState(() {
+      _activeHandle = _DragHandle.none;
+      _draftCropRect = null;
+    });
     if (committed != null) {
       unawaited(widget.controller.setManualCropRect(committed));
     }
@@ -369,68 +380,77 @@ class _SmartCropViewportState extends State<SmartCropViewport> {
     final transform = ctrl.transform;
     final displayedCrop = _draftCropRect ?? transform.cropRect;
 
-    return Column(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Listener(
-          onPointerDown: (_) => widget.onPointerDragStateChanged?.call(true),
-          onPointerUp: (_) => widget.onPointerDragStateChanged?.call(false),
-          onPointerCancel: (_) => widget.onPointerDragStateChanged?.call(false),
-          child: Container(
-            key: const ValueKey('smart_crop_viewport'),
-            height: widget.height,
-            decoration: BoxDecoration(
-              color: const Color(0xFF23201E),
-              borderRadius: BorderRadius.circular(12),
-            ),
-            clipBehavior: Clip.antiAlias,
-            child: LayoutBuilder(
-              builder: (context, constraints) {
-                final size = Size(constraints.maxWidth, constraints.maxHeight);
-                final imgRect = _imageDisplayRect(size);
+    return SizedBox(
+      height: widget.height,
+      child: Column(
+        children: [
+          Expanded(
+            child: _PointerScrollLock(
+              onDragStateChanged: widget.onPointerDragStateChanged,
+              child: Container(
+                key: const ValueKey('smart_crop_viewport'),
+                decoration: BoxDecoration(
+                  color: const Color(0xFF23201E),
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                clipBehavior: Clip.antiAlias,
+                child: LayoutBuilder(
+                  builder: (context, constraints) {
+                    final size = Size(
+                      constraints.maxWidth,
+                      constraints.maxHeight,
+                    );
+                    final imgRect = _imageDisplayRect(size);
 
-                return Stack(
-                  fit: StackFit.expand,
-                  children: [
-                    GestureDetector(
-                      behavior: HitTestBehavior.opaque,
-                      onPanStart: (d) => _onPanStart(d, size),
-                      onPanUpdate: (d) => _onPanUpdate(d, size),
-                      onPanEnd: _onPanEnd,
-                      onPanCancel: _onPanCancel,
-                      child: CustomPaint(
-                        painter: _CropViewportPainter(
-                          image: ctrl.orientedSourceImage,
-                          imageRect: imgRect,
-                          cropRect: displayedCrop,
-                          saliency: ctrl.latestSaliency,
-                          showCropGuides:
-                              transform.fitMode == SmartCropFitMode.cover,
-                        ),
-                      ),
-                    ),
-                    if (ctrl.previewBusy)
-                      const Positioned(
-                        top: 10,
-                        right: 10,
-                        child: SizedBox(
-                          width: 18,
-                          height: 18,
-                          child: CircularProgressIndicator(
-                            strokeWidth: 2,
-                            color: Colors.white,
+                    return Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        GestureDetector(
+                          behavior: HitTestBehavior.opaque,
+                          onPanStart: (d) => _onPanStart(d, size),
+                          onPanUpdate: (d) => _onPanUpdate(d, size),
+                          onPanEnd: _onPanEnd,
+                          onPanCancel: _onPanCancel,
+                          child: Listener(
+                            onPointerCancel: (_) => _onPanCancel(),
+                            child: CustomPaint(
+                              painter: _CropViewportPainter(
+                                image: ctrl.orientedSourceImage,
+                                imageRect: imgRect,
+                                cropRect: displayedCrop,
+                                saliency: ctrl.latestSaliency,
+                                showCropGuides:
+                                    transform.fitMode == SmartCropFitMode.cover,
+                                pendingRotationDeltaDeg:
+                                    ctrl.pendingRotationDeltaDeg,
+                              ),
+                            ),
                           ),
                         ),
-                      ),
-                  ],
-                );
-              },
+                        if (ctrl.previewBusy)
+                          const Positioned(
+                            top: 10,
+                            right: 10,
+                            child: SizedBox(
+                              width: 18,
+                              height: 18,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: Colors.white,
+                              ),
+                            ),
+                          ),
+                      ],
+                    );
+                  },
+                ),
+              ),
             ),
           ),
-        ),
-        const SizedBox(height: 8),
-        Center(child: _FloatingCropPillBar(controller: ctrl)),
-      ],
+          const SizedBox(height: 6),
+          Center(child: _FloatingCropPillBar(controller: ctrl)),
+        ],
+      ),
     );
   }
 }
@@ -442,6 +462,7 @@ class _CropViewportPainter extends CustomPainter {
     required this.cropRect,
     required this.saliency,
     required this.showCropGuides,
+    required this.pendingRotationDeltaDeg,
   });
 
   final ui.Image? image;
@@ -449,10 +470,20 @@ class _CropViewportPainter extends CustomPainter {
   final SmartCropRect cropRect;
   final SaliencyResult? saliency;
   final bool showCropGuides;
+  final double pendingRotationDeltaDeg;
 
   @override
   void paint(Canvas canvas, Size size) {
     if (image != null) {
+      final hasLiveRot = pendingRotationDeltaDeg.abs() > 0.05;
+      if (hasLiveRot) {
+        canvas.save();
+        canvas.clipRect(Offset.zero & size);
+        final center = imageRect.center;
+        canvas.translate(center.dx, center.dy);
+        canvas.rotate(pendingRotationDeltaDeg * math.pi / 180.0);
+        canvas.translate(-center.dx, -center.dy);
+      }
       paintImage(
         canvas: canvas,
         rect: imageRect,
@@ -460,6 +491,9 @@ class _CropViewportPainter extends CustomPainter {
         fit: BoxFit.fill,
         filterQuality: FilterQuality.medium,
       );
+      if (hasLiveRot) {
+        canvas.restore();
+      }
     } else {
       // Subtle paper placeholder grid when no decoded ui.Image is loaded yet.
       canvas.drawRect(
@@ -575,7 +609,9 @@ class _CropViewportPainter extends CustomPainter {
       oldDelegate.image != image ||
       oldDelegate.imageRect != imageRect ||
       oldDelegate.cropRect != cropRect ||
-      oldDelegate.showCropGuides != showCropGuides;
+      oldDelegate.showCropGuides != showCropGuides ||
+      (oldDelegate.pendingRotationDeltaDeg - pendingRotationDeltaDeg).abs() >
+          0.05;
 }
 
 /// Floating translucent dark pill bar (`Crop`, `Panel / 4:3 / 16:9 / 1:1`,
@@ -716,9 +752,13 @@ class _BarAction extends StatelessWidget {
 /// Left (`Rotate 90°`, `Rotate 180°`), Center (Radial `-180°..+180°` dial),
 /// Right (`Fit to Screen`, `Crop 4:3`).
 class _MobileSelectAndRotateControls extends StatelessWidget {
-  const _MobileSelectAndRotateControls({required this.controller});
+  const _MobileSelectAndRotateControls({
+    required this.controller,
+    this.onPointerDragStateChanged,
+  });
 
   final SmartCropController controller;
+  final ValueChanged<bool>? onPointerDragStateChanged;
 
   @override
   Widget build(BuildContext context) {
@@ -747,10 +787,15 @@ class _MobileSelectAndRotateControls extends StatelessWidget {
           ),
         ),
         const SizedBox(width: 10),
-        RadialRotationDial(
-          angleDeg: t.rotationDeg,
-          onChanged: (deg) => unawaited(controller.setRotationDeg(deg)),
-          size: 118,
+        _PointerScrollLock(
+          onDragStateChanged: onPointerDragStateChanged,
+          onPointerUp: () => unawaited(controller.commitDraftRotationDeg()),
+          onPointerCancel: controller.cancelDraftRotationDeg,
+          child: RadialRotationDial(
+            angleDeg: controller.displayRotationDeg,
+            onChanged: controller.setDraftRotationDeg,
+            size: 118,
+          ),
         ),
         const SizedBox(width: 10),
         Expanded(
@@ -852,19 +897,28 @@ class _SquareActionCard extends StatelessWidget {
 /// Desktop Column 1 (`Rotation Controls`): circular radial dial + 4-button
 /// stack (`Rotate 90° CCW`, `Rotate 90° CW`, `Rotate 180°`, `Straighten`).
 class _DesktopRotationControls extends StatelessWidget {
-  const _DesktopRotationControls({required this.controller});
+  const _DesktopRotationControls({
+    required this.controller,
+    this.onPointerDragStateChanged,
+  });
 
   final SmartCropController controller;
+  final ValueChanged<bool>? onPointerDragStateChanged;
 
   @override
   Widget build(BuildContext context) {
     return Row(
       crossAxisAlignment: CrossAxisAlignment.center,
       children: [
-        RadialRotationDial(
-          angleDeg: controller.transform.rotationDeg,
-          onChanged: (deg) => unawaited(controller.setRotationDeg(deg)),
-          size: 126,
+        _PointerScrollLock(
+          onDragStateChanged: onPointerDragStateChanged,
+          onPointerUp: () => unawaited(controller.commitDraftRotationDeg()),
+          onPointerCancel: controller.cancelDraftRotationDeg,
+          child: RadialRotationDial(
+            angleDeg: controller.displayRotationDeg,
+            onChanged: controller.setDraftRotationDeg,
+            size: 126,
+          ),
         ),
         const SizedBox(width: 14),
         Expanded(
@@ -911,9 +965,15 @@ class _DesktopRotationControls extends StatelessWidget {
 /// Upward flick-to-send surface routing through the normal upload queue with
 /// Pipe downgrade notice, live progress bar, and error surfacing (`OD-56`).
 class _FlickToSendBar extends StatefulWidget {
-  const _FlickToSendBar({required this.controller});
+  const _FlickToSendBar({
+    required this.controller,
+    this.onPointerDragStateChanged,
+    this.transferStatusWidget,
+  });
 
   final SmartCropController controller;
+  final ValueChanged<bool>? onPointerDragStateChanged;
+  final Widget? transferStatusWidget;
 
   @override
   State<_FlickToSendBar> createState() => _FlickToSendBarState();
@@ -930,124 +990,133 @@ class _FlickToSendBarState extends State<_FlickToSendBar> {
     final isBusy =
         progress.stage == SmartCropTransferStage.queued ||
         progress.stage == SmartCropTransferStage.sending;
+    final externalStatus = widget.transferStatusWidget;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
       children: [
-        GestureDetector(
-          key: const ValueKey('flick_to_send_gesture_zone'),
-          behavior: HitTestBehavior.opaque,
-          onVerticalDragStart: (_) => _dragDy = 0.0,
-          onVerticalDragUpdate: (d) => _dragDy += d.delta.dy,
-          onVerticalDragEnd: (details) {
-            final velocityY = details.primaryVelocity ?? 0.0;
-            // Upward flick (fast upward velocity or >= 36 px upward drag).
-            if (velocityY < -280.0 || _dragDy <= -36.0) {
-              unawaited(ctrl.flickSend());
-            }
-            _dragDy = 0.0;
-          },
-          onTap: isBusy ? null : () => unawaited(ctrl.flickSend()),
-          child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-            decoration: BoxDecoration(
-              color: StudioColors.terracotta,
-              borderRadius: BorderRadius.circular(StudioRadii.control),
-            ),
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                Icon(
-                  isBusy
-                      ? Icons.sync_rounded
-                      : Icons.swipe_up_rounded,
-                  color: Colors.white,
-                  size: 18,
-                ),
-                const SizedBox(width: 8),
-                Flexible(
-                  child: Text(
-                    isBusy
-                        ? (progress.message ?? 'Sending to ${device.displayName}…')
-                        : 'Flick Up to Send · ${device.supportsPipe ? 'Pipe' : 'Standard'}',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      fontSize: 13.5,
-                      fontWeight: FontWeight.w600,
-                      color: Colors.white,
+        _PointerScrollLock(
+          onDragStateChanged: widget.onPointerDragStateChanged,
+          child: GestureDetector(
+            key: const ValueKey('flick_to_send_gesture_zone'),
+            behavior: HitTestBehavior.opaque,
+            onVerticalDragStart: (_) => _dragDy = 0.0,
+            onVerticalDragUpdate: (d) => _dragDy += d.delta.dy,
+            onVerticalDragEnd: (details) {
+              final velocityY = details.primaryVelocity ?? 0.0;
+              // Upward flick (fast upward velocity or >= 36 px upward drag).
+              if (velocityY < -280.0 || _dragDy <= -36.0) {
+                unawaited(ctrl.flickSend());
+              }
+              _dragDy = 0.0;
+            },
+            onVerticalDragCancel: () => _dragDy = 0.0,
+            onTap: isBusy ? null : () => unawaited(ctrl.flickSend()),
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+              decoration: BoxDecoration(
+                color: StudioColors.terracotta,
+                borderRadius: BorderRadius.circular(StudioRadii.control),
+              ),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  Icon(
+                    isBusy ? Icons.sync_rounded : Icons.swipe_up_rounded,
+                    color: Colors.white,
+                    size: 18,
+                  ),
+                  const SizedBox(width: 8),
+                  Flexible(
+                    child: Text(
+                      isBusy
+                          ? (progress.message ??
+                                'Sending to ${device.displayName}…')
+                          : 'Flick Up to Send · ${device.supportsPipe ? 'Pipe' : 'Standard'}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w600,
+                        color: Colors.white,
+                      ),
                     ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
           ),
         ),
-        if (isBusy) ...[
+        if (externalStatus != null) ...[
           const SizedBox(height: 8),
-          LinearProgressIndicator(
-            key: const ValueKey('flick_send_progress_bar'),
-            value: progress.fraction > 0 ? progress.fraction : null,
-            color: StudioColors.terracotta,
-            backgroundColor: StudioColors.hairline,
-          ),
-        ],
-        if (progress.downgradedNotice != null) ...[
-          const SizedBox(height: 8),
-          Container(
-            key: const ValueKey('flick_send_downgrade_banner'),
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
-            decoration: BoxDecoration(
-              color: StudioColors.terracottaSoft,
-              borderRadius: BorderRadius.circular(8),
-              border: Border.all(color: StudioColors.terracotta),
+          externalStatus,
+        ] else ...[
+          if (isBusy) ...[
+            const SizedBox(height: 8),
+            LinearProgressIndicator(
+              key: const ValueKey('flick_send_progress_bar'),
+              value: progress.fraction > 0 ? progress.fraction : null,
+              color: StudioColors.terracotta,
+              backgroundColor: StudioColors.hairline,
             ),
-            child: Row(
-              children: [
-                const Icon(
-                  Icons.info_outline_rounded,
-                  size: 15,
-                  color: StudioColors.terracotta,
-                ),
-                const SizedBox(width: 6),
-                Expanded(
-                  child: Text(
-                    progress.downgradedNotice!,
-                    style: const TextStyle(
-                      fontSize: 12,
-                      color: StudioColors.charcoal,
+          ],
+          if (progress.downgradedNotice != null) ...[
+            const SizedBox(height: 8),
+            Container(
+              key: const ValueKey('flick_send_downgrade_banner'),
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+              decoration: BoxDecoration(
+                color: StudioColors.terracottaSoft,
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: StudioColors.terracotta),
+              ),
+              child: Row(
+                children: [
+                  const Icon(
+                    Icons.info_outline_rounded,
+                    size: 15,
+                    color: StudioColors.terracotta,
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      progress.downgradedNotice!,
+                      style: const TextStyle(
+                        fontSize: 12,
+                        color: StudioColors.charcoal,
+                      ),
                     ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
-          ),
-        ],
-        if (progress.stage == SmartCropTransferStage.completed &&
-            progress.message != null) ...[
-          const SizedBox(height: 6),
-          Text(
-            progress.message!,
-            key: const ValueKey('flick_send_completed_status'),
-            style: const TextStyle(
-              fontSize: 12,
-              fontWeight: FontWeight.w500,
-              color: StudioColors.sageSuccess,
+          ],
+          if (progress.stage == SmartCropTransferStage.completed &&
+              progress.message != null) ...[
+            const SizedBox(height: 6),
+            Text(
+              progress.message!,
+              key: const ValueKey('flick_send_completed_status'),
+              style: const TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w500,
+                color: StudioColors.sageSuccess,
+              ),
             ),
-          ),
-        ],
-        if (ctrl.sendError != null) ...[
-          const SizedBox(height: 6),
-          Text(
-            ctrl.sendError!,
-            key: const ValueKey('flick_send_error_text'),
-            style: const TextStyle(
-              fontSize: 12,
-              fontWeight: FontWeight.w500,
-              color: StudioColors.crimsonAccent,
+          ],
+          if (ctrl.sendError != null) ...[
+            const SizedBox(height: 6),
+            Text(
+              ctrl.sendError!,
+              key: const ValueKey('flick_send_error_text'),
+              style: const TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w500,
+                color: StudioColors.crimsonAccent,
+              ),
             ),
-          ),
+          ],
         ],
       ],
     );

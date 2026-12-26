@@ -492,6 +492,8 @@ class _InteractiveSmartCropRoute extends StatefulWidget {
 class _InteractiveSmartCropRouteState
     extends State<_InteractiveSmartCropRoute> {
   late final SmartCropController _cropController;
+  bool _scrollLocked = false;
+  (String, BigInt)? _dismissedReport;
 
   @override
   void initState() {
@@ -543,6 +545,16 @@ class _InteractiveSmartCropRouteState
           refreshModeOverride: payload.refreshIntent,
         );
         if (report == null) {
+          final latest = panel.deviceKey != null
+              ? ed.ble.reportForDevice(panel.deviceKey!)
+              : null;
+          if (latest?.outcome == 'cancelled') {
+            return SmartCropUploadOutcome(
+              usedPipe: payload.preferPipe,
+              downgradedNotice: payload.downgradeReason,
+              summaryMessage: 'Upload cancelled',
+            );
+          }
           throw StateError('Upload failed');
         }
         if (report.outcome == 'cancelled') {
@@ -619,6 +631,49 @@ class _InteractiveSmartCropRouteState
     super.dispose();
   }
 
+  void _handlePointerDragStateChanged(bool dragging) {
+    if (_scrollLocked == dragging || !mounted) return;
+    setState(() => _scrollLocked = dragging);
+  }
+
+  Widget _buildTransferStatus() {
+    return ListenableBuilder(
+      listenable: widget.editorController.ble,
+      builder: (context, _) {
+        final ble = widget.editorController.ble;
+        final panel = widget.editorController.selectedPanel;
+        final deviceKey = panel.deviceKey;
+        if (deviceKey == null) return const SizedBox.shrink();
+        final isUploading = ble.isUploadingDevice(deviceKey);
+        final rawReport = ble.reportForDevice(deviceKey);
+        final report =
+            (rawReport != null &&
+                _dismissedReport == (deviceKey, rawReport.jobId))
+            ? null
+            : rawReport;
+        final snapshot = TransferStatusSnapshot.fromBle(
+          progress: ble.progressForDevice(deviceKey),
+          isUploading: isUploading,
+          report: report,
+          displayName: panel.name,
+        );
+        if (snapshot.isIdle) return const SizedBox.shrink();
+        return TransferStatusPanel.compactInline(
+          snapshot: snapshot,
+          onCancel: isUploading ? () => unawaited(ble.cancelUpload()) : null,
+          onDismiss: !isUploading && report != null
+              ? () {
+                  if (report.outcome == 'uncertain') {
+                    ble.acknowledgeUncertainUpload(deviceKey);
+                  }
+                  setState(() => _dismissedReport = (deviceKey, report.jobId));
+                }
+              : null,
+        );
+      },
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -638,37 +693,13 @@ class _InteractiveSmartCropRouteState
         ],
       ),
       body: SingleChildScrollView(
+        key: const ValueKey('smart_crop_route_scroll'),
+        physics: _scrollLocked ? const NeverScrollableScrollPhysics() : null,
         padding: const EdgeInsets.all(16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            SmartCropStudioPanel(controller: _cropController),
-            const SizedBox(height: 10),
-            ListenableBuilder(
-              listenable: widget.editorController.ble,
-              builder: (context, _) {
-                final ble = widget.editorController.ble;
-                final panel = widget.editorController.selectedPanel;
-                final deviceKey = panel.deviceKey;
-                if (deviceKey == null) return const SizedBox.shrink();
-                final isUploading = ble.isUploadingDevice(deviceKey);
-                final snapshot = TransferStatusSnapshot.fromBle(
-                  progress: ble.progressForDevice(deviceKey),
-                  isUploading: isUploading,
-                  report: ble.reportForDevice(deviceKey),
-                  displayName: panel.name,
-                );
-                if (snapshot.isIdle) return const SizedBox.shrink();
-                return TransferStatusPanel.compactInline(
-                  snapshot: snapshot,
-                  onCancel: isUploading
-                      ? () => unawaited(ble.cancelUpload())
-                      : null,
-                );
-              },
-            ),
-          ],
+        child: SmartCropStudioPanel(
+          controller: _cropController,
+          onPointerDragStateChanged: _handlePointerDragStateChanged,
+          transferStatusWidget: _buildTransferStatus(),
         ),
       ),
     );

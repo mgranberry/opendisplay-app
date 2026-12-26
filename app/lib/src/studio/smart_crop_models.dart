@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 
@@ -106,6 +107,117 @@ class SmartCropRect {
     (y * 1e5).round(),
     (width * 1e5).round(),
     (height * 1e5).round(),
+  );
+}
+
+/// Interactive crop corner handle used by [constrainAspectLockedCornerRect].
+enum SmartCropCornerHandle { topLeft, topRight, bottomLeft, bottomRight }
+
+/// Computes an aspect-locked (or free) crop rectangle when dragging a corner
+/// [handle] from [start] by normalized deltas `(dx, dy)` in `[0..1]` source
+/// space.
+///
+/// When [targetAspectRatio] is non-null and `srcWidth > 0 && srcHeight > 0`,
+/// enforces `normW / normH == targetAspectRatio / (srcWidth / srcHeight)`
+/// while pinning the opposite corner and staying inside `[0..1] × [0..1]`.
+SmartCropRect constrainAspectLockedCornerRect({
+  required SmartCropCornerHandle handle,
+  required SmartCropRect start,
+  required double dx,
+  required double dy,
+  required int srcWidth,
+  required int srcHeight,
+  double? targetAspectRatio,
+  double minExtent = 0.12,
+}) {
+  final double anchorX;
+  final double anchorY;
+  final double maxW;
+  final double maxH;
+  final double rawW;
+  final double rawH;
+
+  switch (handle) {
+    case SmartCropCornerHandle.topLeft:
+      anchorX = start.right;
+      anchorY = start.bottom;
+      maxW = anchorX;
+      maxH = anchorY;
+      rawW = (anchorX - (start.x + dx)).clamp(0.0, maxW);
+      rawH = (anchorY - (start.y + dy)).clamp(0.0, maxH);
+    case SmartCropCornerHandle.topRight:
+      anchorX = start.x;
+      anchorY = start.bottom;
+      maxW = 1.0 - anchorX;
+      maxH = anchorY;
+      rawW = ((start.right + dx) - anchorX).clamp(0.0, maxW);
+      rawH = (anchorY - (start.y + dy)).clamp(0.0, maxH);
+    case SmartCropCornerHandle.bottomLeft:
+      anchorX = start.right;
+      anchorY = start.y;
+      maxW = anchorX;
+      maxH = 1.0 - anchorY;
+      rawW = (anchorX - (start.x + dx)).clamp(0.0, maxW);
+      rawH = ((start.bottom + dy) - anchorY).clamp(0.0, maxH);
+    case SmartCropCornerHandle.bottomRight:
+      anchorX = start.x;
+      anchorY = start.y;
+      maxW = 1.0 - anchorX;
+      maxH = 1.0 - anchorY;
+      rawW = ((start.right + dx) - anchorX).clamp(0.0, maxW);
+      rawH = ((start.bottom + dy) - anchorY).clamp(0.0, maxH);
+  }
+
+  final double? normAspect =
+      (targetAspectRatio != null &&
+          targetAspectRatio > 0 &&
+          srcWidth > 0 &&
+          srcHeight > 0)
+      ? targetAspectRatio / (srcWidth / srcHeight)
+      : null;
+
+  double w;
+  double h;
+  if (normAspect != null) {
+    final fitMaxW = math.min(maxW, maxH * normAspect);
+    final minWGoal = normAspect >= 1.0 ? minExtent * normAspect : minExtent;
+    final effectiveMinW = math.min(minWGoal, fitMaxW);
+    if (rawW / math.max(rawH, 1e-6) > normAspect) {
+      w = rawH * normAspect;
+    } else {
+      w = rawW;
+    }
+    w = w.clamp(effectiveMinW, fitMaxW);
+    h = w / normAspect;
+  } else {
+    final effMinW = math.min(minExtent, maxW);
+    final effMinH = math.min(minExtent, maxH);
+    w = rawW.clamp(effMinW, maxW);
+    h = rawH.clamp(effMinH, maxH);
+  }
+
+  final double x;
+  final double y;
+  switch (handle) {
+    case SmartCropCornerHandle.topLeft:
+      x = anchorX - w;
+      y = anchorY - h;
+    case SmartCropCornerHandle.topRight:
+      x = anchorX;
+      y = anchorY - h;
+    case SmartCropCornerHandle.bottomLeft:
+      x = anchorX - w;
+      y = anchorY;
+    case SmartCropCornerHandle.bottomRight:
+      x = anchorX;
+      y = anchorY;
+  }
+
+  return SmartCropRect(
+    x: x.clamp(0.0, (1.0 - w).clamp(0.0, 1.0)),
+    y: y.clamp(0.0, (1.0 - h).clamp(0.0, 1.0)),
+    width: w.clamp(0.0, 1.0),
+    height: h.clamp(0.0, 1.0),
   );
 }
 
