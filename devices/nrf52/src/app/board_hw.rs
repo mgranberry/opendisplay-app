@@ -118,11 +118,20 @@ pub(crate) fn init_watchdog(
     Watchdog::try_new(wdt, wdt_cfg).map_err(|_| ())
 }
 
-/// Clear any stale POWER/CLOCK interrupts left enabled by the UF2 bootloader
-/// before MPSL enables the shared CLOCK_POWER IRQ.
-pub(crate) fn clear_bootloader_power_irqs() {
+/// Log early boot clock/power state and clear any stale POWER/CLOCK interrupts left enabled
+/// by the UF2 bootloader before MPSL enables the shared CLOCK_POWER IRQ.
+pub(crate) fn clear_bootloader_power_irqs(boot_usb: bool) {
     let pwr = embassy_nrf::pac::POWER;
     let clk = embassy_nrf::pac::CLOCK;
+    usb_println!(
+        "stage 1: mpsl vddh={} usb={} pwr_int={:#x} clk_int={:#x} lf={:#x} hf={:#x}",
+        od_nrf::power::is_high_voltage_vddh(),
+        boot_usb,
+        pwr.intenset().read().0,
+        clk.intenset().read().0,
+        clk.lfclkstat().read().0,
+        clk.hfclkstat().read().0
+    );
     pwr.intenclr().write(|w| w.0 = u32::MAX);
     pwr.events_usbdetected().write_value(0);
     pwr.events_usbremoved().write_value(0);
@@ -665,7 +674,9 @@ pub(crate) struct WiredBoard {
 }
 
 /// Synchronously resolve FlexTLV display bus, rail/charger/latch, pin pool, SPIM2,
-/// `DormantSaadc`, and digital button tasks.
+/// `DormantSaadc`, and digital button tasks. Marked `#[inline(never)]` so boot-only
+/// pin-pool stack slots stay out of `embassy_main_task`'s runtime poll frame.
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn wire_board_hardware(
     spawner: Spawner,

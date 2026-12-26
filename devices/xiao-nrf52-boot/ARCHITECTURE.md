@@ -47,7 +47,7 @@ flowchart LR
 | 1. Peripheral init | `embassy_nrf::init`, `Nvmc::new`, `Qspi::new` with `DeepPowerDownConfig { enter_time: 1, exit_time: 2 }` | QSPI configured at 16 MHz Mode0, 24-bit addressing, 2 MiB capacity. |
 | 2. QSPI wake | Send JEDEC `0xAB` (Release from Deep Power-Down) + `delay(3200)` (>30 µs `tRES1` at 64 MHz) | Ensures `P25Q16H` responds even if left in DPD by the previous boot or app drop. |
 | 3. Swap / Revert | `BootLoader::<4096>::prepare(from_linkerfile_blocking(&nvmc, &dfu, &nvmc))` | No-op on `Boot`; power-fail-safe 4 KiB page swap on `Swap` (`DFU` <-> `ACTIVE`, marks `Revert`); swaps back on `Revert` if trial image did not confirm. |
-| 4. QSPI teardown & jump | `drop(dfu)` then `unsafe { bl.load(0x0000_3000) }` | Stops QSPI peripheral and parks `P25Q16H` in DPD before transferring control; app re-wakes with `0xAB` in [../nrf52/src/main.rs](../nrf52/src/main.rs#L398-L401). |
+| 4. QSPI teardown & jump | `drop(dfu)` then `unsafe { bl.load(0x0000_3000) }` | Stops QSPI peripheral and parks `P25Q16H` in DPD before transferring control; app re-wakes with `0xAB` via `init_qspi_dfu` in [../nrf52/src/app/board_hw.rs](../nrf52/src/app/board_hw.rs). |
 | Fault / Panic | `SCB::sys_reset()` | Re-enters bootloader; `embassy-boot` resumes interrupted swap/revert safely. |
 
 ## Invariants & Verification Evidence
@@ -55,7 +55,7 @@ flowchart LR
 | Invariant | Enforcement | Evidence / Gaps |
 | --- | --- | --- |
 | External QSPI `DFU` (`896 KiB`) equals `ACTIVE (892 KiB) + 4 KiB` swap margin | [memory.x](memory.x#L15-L29) | Static linker addresses (`0x0000_0000..0x000E_0000` vs `892K`). |
-| Partition map and QSPI pinout (`P0.20..P0.25`) match `od-device-xiao-nrf52` | [memory.x](memory.x), [src/main.rs](src/main.rs#L39-L41) vs [../xiao-nrf52/memory.x](../xiao-nrf52/memory.x), [../nrf52/src/main.rs](../nrf52/src/main.rs#L395-L397) | Manual lockstep contract. Gap: no build-time cross-crate check verifying symbol or pin equality. |
+| Partition map and QSPI pinout (`P0.20..P0.25`) match `od-device-xiao-nrf52` | [memory.x](memory.x), [src/main.rs](src/main.rs#L39-L41) vs [../xiao-nrf52/memory.x](../xiao-nrf52/memory.x), `HW_RESERVED_PINS` / `init_qspi_dfu` in [../nrf52/src/app/board_hw.rs](../nrf52/src/app/board_hw.rs) | Manual lockstep contract. Gap: no build-time cross-crate check verifying symbol or pin equality. |
 | QSPI peripheral is stopped and flash parked in DPD before jumping to app | Explicit `drop(dfu)` before `bl.load(active_offset)` ([src/main.rs](src/main.rs#L52-L56)) | Structural order in `main()`. |
 | Upper QSPI NOR (`0x000E_0000..0x0020_0000`, including OpenThread settings at `0x001F_F000`) is untouched | `__bootloader_dfu_end = 0x000E_0000` ([memory.x](memory.x#L28-L29)) | Linker symbol bound. |
 | Bootloader binary fits in `8 KiB` `FLASH` and sets VTOR | `FLASH LENGTH = 8K`, `cortex-m-rt/set-vtor`, `opt-level = "z"`, `lto = "fat"` ([Cargo.toml](Cargo.toml#L9-L20)) | Linker overflow fails the build. |

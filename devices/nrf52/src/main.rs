@@ -190,7 +190,7 @@ async fn main(spawner: Spawner) {
         od_nrf::power::drive_pin_level(30, true);
         od_nrf::power::drive_pin_level(6, false);
     }
-    app::board_hw::clear_bootloader_power_irqs();
+    app::board_hw::clear_bootloader_power_irqs(boot_usb);
     Timer::after_millis(100).await;
 
     let mpsl_p =
