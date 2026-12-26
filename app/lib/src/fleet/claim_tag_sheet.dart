@@ -51,6 +51,14 @@ class _AddAndClaimTagSheetState extends State<AddAndClaimTagSheet> {
   }
 
   @override
+  void didUpdateWidget(covariant AddAndClaimTagSheet oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.fleet, widget.fleet)) {
+      _controller.syncFleet(widget.fleet);
+    }
+  }
+
+  @override
   void dispose() {
     _controller.dispose();
     super.dispose();

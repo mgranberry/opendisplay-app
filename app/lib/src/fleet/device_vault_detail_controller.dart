@@ -35,8 +35,8 @@ final class VaultActionImportError extends VaultActionState {
 class DeviceVaultDetailController extends ChangeNotifier {
   DeviceVaultDetailController({required this.fleet, required this.entry});
 
-  final FleetController fleet;
-  final FleetTagEntry entry;
+  FleetController fleet;
+  FleetTagEntry entry;
 
   final TextEditingController importHexController = TextEditingController();
 
@@ -48,6 +48,24 @@ class DeviceVaultDetailController extends ChangeNotifier {
   VaultActionState get actionState => _actionState;
   bool get isBusy => _actionState is VaultActionBusy;
   bool get showImportBox => _showImportBox;
+
+  void syncWidget({
+    required FleetController fleet,
+    required FleetTagEntry entry,
+  }) {
+    final targetChanged = entry.hardwareKey != this.entry.hardwareKey;
+    this.fleet = fleet;
+    this.entry = entry;
+    if (targetChanged) {
+      _opGeneration++;
+      _actionState = const VaultActionIdle();
+      _showImportBox = false;
+      if (!_disposed) {
+        importHexController.clear();
+        notifyListeners();
+      }
+    }
+  }
 
   void toggleImportBox() {
     if (isBusy) return;
@@ -62,6 +80,7 @@ class DeviceVaultDetailController extends ChangeNotifier {
     Future<FleetClaimOutcome> Function() action, {
     ValueChanged<FleetTagEntry>? onClaimSucceeded,
   }) async {
+    if (_disposed || isBusy) return;
     final gen = ++_opGeneration;
     _actionState = const VaultActionBusy();
     _notifyIfAlive();
@@ -81,6 +100,7 @@ class DeviceVaultDetailController extends ChangeNotifier {
   }
 
   Future<bool> copyKeyForHomeAssistant(String hw, int slot) async {
+    if (_disposed || isBusy) return false;
     final gen = ++_opGeneration;
     _actionState = const VaultActionBusy();
     _notifyIfAlive();
@@ -105,7 +125,9 @@ class DeviceVaultDetailController extends ChangeNotifier {
     String hw, {
     ValueChanged<FleetTagEntry>? onClaimSucceeded,
   }) async {
-    final validationError = fleet.validateKeyInput(importHexController.text);
+    if (_disposed || isBusy) return;
+    final rawKey = importHexController.text;
+    final validationError = fleet.validateKeyInput(rawKey);
     if (validationError != null) {
       _actionState = VaultActionImportError(validationError);
       _notifyIfAlive();
@@ -118,11 +140,11 @@ class DeviceVaultDetailController extends ChangeNotifier {
     try {
       await fleet.importDeviceKeyHex(
         deviceKey: hw,
-        keyHex: importHexController.text,
+        keyHex: rawKey,
         displayName: entry.displayName,
       );
-      importHexController.clear();
       if (_disposed || gen != _opGeneration) return;
+      importHexController.clear();
       onClaimSucceeded?.call(entry);
       _showImportBox = false;
       _actionState = const VaultActionFeedback(
@@ -147,6 +169,7 @@ class DeviceVaultDetailController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    importHexController.clear();
     importHexController.dispose();
     super.dispose();
   }

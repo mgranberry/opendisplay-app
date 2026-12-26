@@ -36,7 +36,7 @@ final class ClaimImportError extends ClaimImportState {
 class ClaimTagSheetController extends ChangeNotifier {
   ClaimTagSheetController({required this.fleet});
 
-  final FleetController fleet;
+  FleetController fleet;
 
   final TextEditingController hwIdController = TextEditingController();
   final TextEditingController nameController = TextEditingController();
@@ -50,6 +50,10 @@ class ClaimTagSheetController extends ChangeNotifier {
   ClaimSheetTab get tab => _tab;
   ClaimImportState get importState => _importState;
   bool get isImportBusy => _importState is ClaimImportBusy;
+
+  void syncFleet(FleetController next) {
+    fleet = next;
+  }
 
   void selectTab(ClaimSheetTab next) {
     if (_tab == next && _importState is ClaimImportIdle) return;
@@ -89,6 +93,7 @@ class ClaimTagSheetController extends ChangeNotifier {
     required List<FleetTagEntry> candidates,
     ValueChanged<FleetTagEntry>? onClaimSucceeded,
   }) async {
+    if (_disposed || isImportBusy) return;
     final hwRaw = hwIdController.text.trim();
     if (fleet.canonicalizeTargetId(hwRaw).isEmpty) {
       _importState = const ClaimImportError(
@@ -97,7 +102,8 @@ class ClaimTagSheetController extends ChangeNotifier {
       _notifyIfAlive();
       return;
     }
-    final keyValidation = fleet.validateKeyInput(keyHexController.text);
+    final rawKey = keyHexController.text;
+    final keyValidation = fleet.validateKeyInput(rawKey);
     if (keyValidation != null) {
       _importState = ClaimImportError(keyValidation);
       _notifyIfAlive();
@@ -111,12 +117,12 @@ class ClaimTagSheetController extends ChangeNotifier {
       final nameText = nameController.text.trim();
       final imported = await fleet.importDeviceKeyHex(
         deviceKey: hwRaw,
-        keyHex: keyHexController.text,
+        keyHex: rawKey,
         displayName: nameText.isEmpty ? null : nameText,
       );
+      if (_disposed || gen != _opGeneration) return;
       // Clear plaintext key immediately so it does not linger in controller state.
       keyHexController.clear();
-      if (_disposed || gen != _opGeneration) return;
       for (final candidate in candidates) {
         if (candidate.hardwareKey == imported.hardwareKey) {
           onClaimSucceeded?.call(candidate);
@@ -146,6 +152,7 @@ class ClaimTagSheetController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    keyHexController.clear();
     hwIdController.dispose();
     nameController.dispose();
     keyHexController.dispose();

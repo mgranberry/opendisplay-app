@@ -32,6 +32,15 @@ class _DeviceVaultDetailSheetState extends State<DeviceVaultDetailSheet> {
   }
 
   @override
+  void didUpdateWidget(covariant DeviceVaultDetailSheet oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.fleet, widget.fleet) ||
+        !identical(oldWidget.entry, widget.entry)) {
+      _controller.syncWidget(fleet: widget.fleet, entry: widget.entry);
+    }
+  }
+
+  @override
   void dispose() {
     _controller.dispose();
     super.dispose();
