@@ -142,10 +142,12 @@ class SmartCropViewport extends StatefulWidget {
     super.key,
     required this.controller,
     this.height = 250,
+    this.onPointerDragStateChanged,
   });
 
   final SmartCropController controller;
   final double height;
+  final ValueChanged<bool>? onPointerDragStateChanged;
 
   @override
   State<SmartCropViewport> createState() => _SmartCropViewportState();
@@ -156,9 +158,10 @@ enum _DragHandle { none, topLeft, topRight, bottomLeft, bottomRight, interior }
 class _SmartCropViewportState extends State<SmartCropViewport> {
   _DragHandle _activeHandle = _DragHandle.none;
   SmartCropRect _dragStartRect = SmartCropRect.full;
+  SmartCropRect? _draftCropRect;
   Offset _dragStartPos = Offset.zero;
 
-  static const double _handleHitRadius = 24.0;
+  static const double _handleHitRadius = 38.0;
 
   Rect _imageDisplayRect(Size viewportSize) {
     final ctrl = widget.controller;
@@ -210,6 +213,105 @@ class _SmartCropViewportState extends State<SmartCropViewport> {
     _dragStartPos = details.localPosition;
   }
 
+  SmartCropRect _constrainCornerRect({
+    required _DragHandle handle,
+    required SmartCropRect start,
+    required double dx,
+    required double dy,
+    required double minSize,
+  }) {
+    final ctrl = widget.controller;
+    final targetAspect = ctrl.effectiveAspectRatio;
+    final double? normAspect;
+    if (targetAspect != null &&
+        ctrl.orientedWidth > 0 &&
+        ctrl.orientedHeight > 0) {
+      final srcAspect = ctrl.orientedWidth / ctrl.orientedHeight;
+      normAspect = targetAspect / srcAspect;
+    } else {
+      normAspect = null;
+    }
+
+    double w;
+    double h;
+    double x;
+    double y;
+
+    switch (handle) {
+      case _DragHandle.topLeft:
+        x = (start.x + dx).clamp(0.0, start.right - minSize);
+        y = (start.y + dy).clamp(0.0, start.bottom - minSize);
+        w = start.right - x;
+        h = start.bottom - y;
+        if (normAspect != null) {
+          if (w / h > normAspect) {
+            w = h * normAspect;
+          } else {
+            h = w / normAspect;
+          }
+          x = (start.right - w).clamp(0.0, start.right - minSize);
+          y = (start.bottom - h).clamp(0.0, start.bottom - minSize);
+          w = start.right - x;
+          h = start.bottom - y;
+        }
+      case _DragHandle.topRight:
+        final newRight = (start.right + dx).clamp(start.x + minSize, 1.0);
+        y = (start.y + dy).clamp(0.0, start.bottom - minSize);
+        w = newRight - start.x;
+        h = start.bottom - y;
+        x = start.x;
+        if (normAspect != null) {
+          if (w / h > normAspect) {
+            w = h * normAspect;
+          } else {
+            h = w / normAspect;
+          }
+          y = (start.bottom - h).clamp(0.0, start.bottom - minSize);
+          w = w.clamp(minSize, 1.0 - start.x);
+          h = start.bottom - y;
+        }
+      case _DragHandle.bottomLeft:
+        x = (start.x + dx).clamp(0.0, start.right - minSize);
+        final newBottom = (start.bottom + dy).clamp(start.y + minSize, 1.0);
+        w = start.right - x;
+        h = newBottom - start.y;
+        y = start.y;
+        if (normAspect != null) {
+          if (w / h > normAspect) {
+            w = h * normAspect;
+          } else {
+            h = w / normAspect;
+          }
+          x = (start.right - w).clamp(0.0, start.right - minSize);
+          h = h.clamp(minSize, 1.0 - start.y);
+          w = start.right - x;
+        }
+      case _DragHandle.bottomRight:
+        final newRight = (start.right + dx).clamp(start.x + minSize, 1.0);
+        final newBottom = (start.bottom + dy).clamp(start.y + minSize, 1.0);
+        w = newRight - start.x;
+        h = newBottom - start.y;
+        x = start.x;
+        y = start.y;
+        if (normAspect != null) {
+          if (w / h > normAspect) {
+            w = h * normAspect;
+          } else {
+            h = w / normAspect;
+          }
+          w = w.clamp(minSize, 1.0 - start.x);
+          h = h.clamp(minSize, 1.0 - start.y);
+        }
+      case _DragHandle.interior:
+      case _DragHandle.none:
+        return start;
+    }
+
+    return SmartCropRect(x: x, y: y, width: w, height: h).clamped(
+      minExtent: minSize,
+    );
+  }
+
   void _onPanUpdate(DragUpdateDetails details, Size viewportSize) {
     if (_activeHandle == _DragHandle.none) return;
     final imgRect = _imageDisplayRect(viewportSize);
@@ -220,124 +322,115 @@ class _SmartCropViewportState extends State<SmartCropViewport> {
     final start = _dragStartRect;
 
     const minSize = 0.12;
-    SmartCropRect next;
-    switch (_activeHandle) {
-      case _DragHandle.interior:
-        next = SmartCropRect(
-          x: (start.x + dx).clamp(0.0, 1.0 - start.width),
-          y: (start.y + dy).clamp(0.0, 1.0 - start.height),
-          width: start.width,
-          height: start.height,
-        );
-      case _DragHandle.topLeft:
-        final newX = (start.x + dx).clamp(0.0, start.right - minSize);
-        final newY = (start.y + dy).clamp(0.0, start.bottom - minSize);
-        next = SmartCropRect(
-          x: newX,
-          y: newY,
-          width: start.right - newX,
-          height: start.bottom - newY,
-        );
-      case _DragHandle.topRight:
-        final newRight = (start.right + dx).clamp(start.x + minSize, 1.0);
-        final newY = (start.y + dy).clamp(0.0, start.bottom - minSize);
-        next = SmartCropRect(
-          x: start.x,
-          y: newY,
-          width: newRight - start.x,
-          height: start.bottom - newY,
-        );
-      case _DragHandle.bottomLeft:
-        final newX = (start.x + dx).clamp(0.0, start.right - minSize);
-        final newBottom = (start.bottom + dy).clamp(start.y + minSize, 1.0);
-        next = SmartCropRect(
-          x: newX,
-          y: start.y,
-          width: start.right - newX,
-          height: newBottom - start.y,
-        );
-      case _DragHandle.bottomRight:
-        final newRight = (start.right + dx).clamp(start.x + minSize, 1.0);
-        final newBottom = (start.bottom + dy).clamp(start.y + minSize, 1.0);
-        next = SmartCropRect(
-          x: start.x,
-          y: start.y,
-          width: newRight - start.x,
-          height: newBottom - start.y,
-        );
-      case _DragHandle.none:
-        return;
+    final SmartCropRect next;
+    if (_activeHandle == _DragHandle.interior) {
+      next = SmartCropRect(
+        x: (start.x + dx).clamp(0.0, 1.0 - start.width),
+        y: (start.y + dy).clamp(0.0, 1.0 - start.height),
+        width: start.width,
+        height: start.height,
+      );
+    } else {
+      next = _constrainCornerRect(
+        handle: _activeHandle,
+        start: start,
+        dx: dx,
+        dy: dy,
+        minSize: minSize,
+      );
     }
 
-    unawaited(widget.controller.setManualCropRect(next));
+    // Zero FFI inside onPanUpdate: repaint local draft overlay at 60–120 fps.
+    setState(() {
+      _draftCropRect = next;
+    });
   }
 
   void _onPanEnd(DragEndDetails details) {
+    final committed = _draftCropRect;
     _activeHandle = _DragHandle.none;
+    _draftCropRect = null;
+    if (committed != null) {
+      unawaited(widget.controller.setManualCropRect(committed));
+    }
+  }
+
+  void _onPanCancel() {
+    if (_activeHandle == _DragHandle.none && _draftCropRect == null) return;
+    setState(() {
+      _activeHandle = _DragHandle.none;
+      _draftCropRect = null;
+    });
   }
 
   @override
   Widget build(BuildContext context) {
     final ctrl = widget.controller;
     final transform = ctrl.transform;
+    final displayedCrop = _draftCropRect ?? transform.cropRect;
 
-    return Container(
-      key: const ValueKey('smart_crop_viewport'),
-      height: widget.height,
-      decoration: BoxDecoration(
-        color: const Color(0xFF23201E),
-        borderRadius: BorderRadius.circular(12),
-      ),
-      clipBehavior: Clip.antiAlias,
-      child: LayoutBuilder(
-        builder: (context, constraints) {
-          final size = Size(constraints.maxWidth, constraints.maxHeight);
-          final imgRect = _imageDisplayRect(size);
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Listener(
+          onPointerDown: (_) => widget.onPointerDragStateChanged?.call(true),
+          onPointerUp: (_) => widget.onPointerDragStateChanged?.call(false),
+          onPointerCancel: (_) => widget.onPointerDragStateChanged?.call(false),
+          child: Container(
+            key: const ValueKey('smart_crop_viewport'),
+            height: widget.height,
+            decoration: BoxDecoration(
+              color: const Color(0xFF23201E),
+              borderRadius: BorderRadius.circular(12),
+            ),
+            clipBehavior: Clip.antiAlias,
+            child: LayoutBuilder(
+              builder: (context, constraints) {
+                final size = Size(constraints.maxWidth, constraints.maxHeight);
+                final imgRect = _imageDisplayRect(size);
 
-          return Stack(
-            fit: StackFit.expand,
-            children: [
-              GestureDetector(
-                behavior: HitTestBehavior.opaque,
-                onPanStart: (d) => _onPanStart(d, size),
-                onPanUpdate: (d) => _onPanUpdate(d, size),
-                onPanEnd: _onPanEnd,
-                child: CustomPaint(
-                  painter: _CropViewportPainter(
-                    image: ctrl.orientedSourceImage,
-                    imageRect: imgRect,
-                    cropRect: transform.cropRect,
-                    saliency: ctrl.latestSaliency,
-                    showCropGuides: transform.fitMode == SmartCropFitMode.cover,
-                  ),
-                ),
-              ),
-              if (ctrl.previewBusy)
-                const Positioned(
-                  top: 10,
-                  right: 10,
-                  child: SizedBox(
-                    width: 18,
-                    height: 18,
-                    child: CircularProgressIndicator(
-                      strokeWidth: 2,
-                      color: Colors.white,
+                return Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onPanStart: (d) => _onPanStart(d, size),
+                      onPanUpdate: (d) => _onPanUpdate(d, size),
+                      onPanEnd: _onPanEnd,
+                      onPanCancel: _onPanCancel,
+                      child: CustomPaint(
+                        painter: _CropViewportPainter(
+                          image: ctrl.orientedSourceImage,
+                          imageRect: imgRect,
+                          cropRect: displayedCrop,
+                          saliency: ctrl.latestSaliency,
+                          showCropGuides:
+                              transform.fitMode == SmartCropFitMode.cover,
+                        ),
+                      ),
                     ),
-                  ),
-                ),
-              // Floating translucent dark bottom pill bar (Desktop & Mobile).
-              Positioned(
-                left: 10,
-                right: 10,
-                bottom: 10,
-                child: Center(
-                  child: _FloatingCropPillBar(controller: ctrl),
-                ),
-              ),
-            ],
-          );
-        },
-      ),
+                    if (ctrl.previewBusy)
+                      const Positioned(
+                        top: 10,
+                        right: 10,
+                        child: SizedBox(
+                          width: 18,
+                          height: 18,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            color: Colors.white,
+                          ),
+                        ),
+                      ),
+                  ],
+                );
+              },
+            ),
+          ),
+        ),
+        const SizedBox(height: 8),
+        Center(child: _FloatingCropPillBar(controller: ctrl)),
+      ],
     );
   }
 }

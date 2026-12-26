@@ -12,6 +12,8 @@ import '../studio/smart_crop_models.dart';
 import '../studio/smart_crop_viewport.dart';
 import '../theme/studio_theme.dart';
 import '../widgets/display_badges.dart';
+import '../widgets/transfer_status_panel.dart';
+import '../widgets/transfer_status_view.dart';
 import 'photo_editor_controller.dart';
 
 /// Compact 4-tab drawer below the Photo Editor canvas & action strip:
@@ -532,14 +534,6 @@ class _InteractiveSmartCropRouteState
       saturation: ed.saturation,
       autoContrast: ed.autoContrast,
       onSend: (payload, onProgress) async {
-        onProgress(
-          SmartCropTransferProgress(
-            stage: SmartCropTransferStage.sending,
-            fraction: 0.35,
-            message: 'Uploading exact ${payload.frame.width}×${payload.frame.height} frame…',
-            downgradedNotice: payload.downgradeReason,
-          ),
-        );
         final report = await ed.sendPreCroppedFrame(
           width: payload.frame.width,
           height: payload.frame.height,
@@ -548,8 +542,18 @@ class _InteractiveSmartCropRouteState
           fingerprintHex: payload.frame.fingerprintHex,
           refreshModeOverride: payload.refreshIntent,
         );
-        if (report == null || report.outcome != 'completed') {
-          throw StateError(report?.error ?? 'Upload ${report?.outcome ?? "failed"}');
+        if (report == null) {
+          throw StateError('Upload failed');
+        }
+        if (report.outcome == 'cancelled') {
+          return SmartCropUploadOutcome(
+            usedPipe: payload.preferPipe,
+            downgradedNotice: payload.downgradeReason,
+            summaryMessage: 'Upload cancelled',
+          );
+        }
+        if (report.outcome != 'completed') {
+          throw StateError(report.error ?? 'Upload ${report.outcome}');
         }
         return SmartCropUploadOutcome(
           usedPipe: payload.preferPipe,
@@ -635,7 +639,37 @@ class _InteractiveSmartCropRouteState
       ),
       body: SingleChildScrollView(
         padding: const EdgeInsets.all(16),
-        child: SmartCropStudioPanel(controller: _cropController),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            SmartCropStudioPanel(controller: _cropController),
+            const SizedBox(height: 10),
+            ListenableBuilder(
+              listenable: widget.editorController.ble,
+              builder: (context, _) {
+                final ble = widget.editorController.ble;
+                final panel = widget.editorController.selectedPanel;
+                final deviceKey = panel.deviceKey;
+                if (deviceKey == null) return const SizedBox.shrink();
+                final isUploading = ble.isUploadingDevice(deviceKey);
+                final snapshot = TransferStatusSnapshot.fromBle(
+                  progress: ble.progressForDevice(deviceKey),
+                  isUploading: isUploading,
+                  report: ble.reportForDevice(deviceKey),
+                  displayName: panel.name,
+                );
+                if (snapshot.isIdle) return const SizedBox.shrink();
+                return TransferStatusPanel.compactInline(
+                  snapshot: snapshot,
+                  onCancel: isUploading
+                      ? () => unawaited(ble.cancelUpload())
+                      : null,
+                );
+              },
+            ),
+          ],
+        ),
       ),
     );
   }

@@ -111,6 +111,8 @@ class SmartCropController extends ChangeNotifier {
 
   // Generation-fenced exact-size cropped + dithered frame.
   int _generation = 0;
+  bool _renderInFlight = false;
+  bool _renderPending = false;
   bool _previewBusy = false;
   String? _previewError;
   SmartCropRenderedFrame? _renderedFrame;
@@ -493,6 +495,7 @@ class SmartCropController extends ChangeNotifier {
     final raw = _rawRgba;
     if (raw == null || _rawWidth <= 0 || _rawHeight <= 0) return;
 
+    final orientedGen = ++_orientedGeneration;
     final oriented = await _cropBridge.prepareOrientedSource(
       srcWidth: _rawWidth,
       srcHeight: _rawHeight,
@@ -503,12 +506,11 @@ class SmartCropController extends ChangeNotifier {
       flipVertical: _transform.flipVertical,
       userRotationDeg: _transform.rotationDeg,
     );
-    if (_disposed) return;
+    if (_disposed || orientedGen != _orientedGeneration) return;
     _orientedWidth = oriented.width;
     _orientedHeight = oriented.height;
     _orientedRgba = oriented.rgba;
 
-    final orientedGen = ++_orientedGeneration;
     _orientedSourceSlot.update(
       pixels: oriented.rgba,
       width: oriented.width,
@@ -555,78 +557,93 @@ class SmartCropController extends ChangeNotifier {
   }
 
   Future<void> _renderExactPanelPreview() async {
-    final oriented = _orientedRgba;
-    if (_disposed || oriented == null) return;
+    if (_disposed || _orientedRgba == null) return;
 
-    final targetW = _device.panelWidth;
-    final targetH = _device.panelHeight;
-    final deviceId = _device.deviceId;
-    final schemeWire = _device.colorSchemeWire;
-    final paletteName = _device.paletteName;
+    if (_renderInFlight) {
+      _renderPending = true;
+      return;
+    }
 
-    final croppedRgba = await _cropBridge.cropAndResizeToExactPanel(
-      srcWidth: _orientedWidth,
-      srcHeight: _orientedHeight,
-      srcRgba: oriented,
-      targetWidth: targetW,
-      targetHeight: targetH,
-      cropRect: _transform.cropRect,
-      fitMode: _transform.fitMode,
-      aspectPreset: _transform.aspectPreset,
-    );
-    if (_disposed) return;
-
-    final gen = ++_generation;
-    _previewBusy = true;
-    _previewError = null;
-    _safeNotify();
-
+    _renderInFlight = true;
     try {
-      final resp = await _renderRgba(
-        frb.PreviewRequest(
-          generation: BigInt.from(gen),
-          width: targetW,
-          height: targetH,
-          rgba: croppedRgba,
-          colorSchemeWire: schemeWire,
-          paletteName: paletteName,
-          algorithm: _algorithm,
-          exposure: _exposure,
-          contrast: _contrast,
-          autoContrast: _autoContrast,
-          saturation: _saturation,
-          toneMapKnee: _toneMapKnee,
-          refineDithering: false,
-        ),
-      );
-      if (_disposed || gen != _generation) return;
+      do {
+        _renderPending = false;
+        final oriented = _orientedRgba;
+        if (_disposed || oriented == null) break;
 
-      _renderedFrame = SmartCropRenderedFrame(
-        generation: gen,
-        deviceId: deviceId,
-        width: resp.width,
-        height: resp.height,
-        colorSchemeWire: schemeWire,
-        croppedRgba: croppedRgba,
-        previewRgba: resp.previewRgba,
-        canonicalPixels: resp.canonicalPixels,
-        fingerprintHex: resp.fingerprintHex,
-      );
-      _previewSlot.update(
-        pixels: resp.previewRgba,
-        width: resp.width,
-        height: resp.height,
-        generation: BigInt.from(gen),
-        currentSourceGeneration: () => BigInt.from(_generation),
-      );
-      _previewBusy = false;
-      _previewError = null;
-      _safeNotify();
-    } catch (err) {
-      if (_disposed || gen != _generation) return;
-      _previewBusy = false;
-      _previewError = err.toString();
-      _safeNotify();
+        final gen = ++_generation;
+        final targetW = _device.panelWidth;
+        final targetH = _device.panelHeight;
+        final deviceId = _device.deviceId;
+        final schemeWire = _device.colorSchemeWire;
+        final paletteName = _device.paletteName;
+
+        _previewBusy = true;
+        _previewError = null;
+        _safeNotify();
+
+        final croppedRgba = await _cropBridge.cropAndResizeToExactPanel(
+          srcWidth: _orientedWidth,
+          srcHeight: _orientedHeight,
+          srcRgba: oriented,
+          targetWidth: targetW,
+          targetHeight: targetH,
+          cropRect: _transform.cropRect,
+          fitMode: _transform.fitMode,
+          aspectPreset: _transform.aspectPreset,
+        );
+        if (_disposed || gen != _generation || _renderPending) continue;
+
+        try {
+          final resp = await _renderRgba(
+            frb.PreviewRequest(
+              generation: BigInt.from(gen),
+              width: targetW,
+              height: targetH,
+              rgba: croppedRgba,
+              colorSchemeWire: schemeWire,
+              paletteName: paletteName,
+              algorithm: _algorithm,
+              exposure: _exposure,
+              contrast: _contrast,
+              autoContrast: _autoContrast,
+              saturation: _saturation,
+              toneMapKnee: _toneMapKnee,
+              refineDithering: false,
+            ),
+          );
+          if (_disposed || gen != _generation || _renderPending) continue;
+
+          _renderedFrame = SmartCropRenderedFrame(
+            generation: gen,
+            deviceId: deviceId,
+            width: resp.width,
+            height: resp.height,
+            colorSchemeWire: schemeWire,
+            croppedRgba: croppedRgba,
+            previewRgba: resp.previewRgba,
+            canonicalPixels: resp.canonicalPixels,
+            fingerprintHex: resp.fingerprintHex,
+          );
+          _previewSlot.update(
+            pixels: resp.previewRgba,
+            width: resp.width,
+            height: resp.height,
+            generation: BigInt.from(gen),
+            currentSourceGeneration: () => BigInt.from(_generation),
+          );
+          _previewBusy = false;
+          _previewError = null;
+          _safeNotify();
+        } catch (err) {
+          if (_disposed || gen != _generation || _renderPending) continue;
+          _previewBusy = false;
+          _previewError = err.toString();
+          _safeNotify();
+        }
+      } while (_renderPending && !_disposed);
+    } finally {
+      _renderInFlight = false;
     }
   }
 
