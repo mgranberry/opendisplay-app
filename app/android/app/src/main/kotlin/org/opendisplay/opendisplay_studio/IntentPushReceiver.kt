@@ -17,6 +17,7 @@ import java.io.IOException
 import java.io.InputStream
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.Semaphore
 import java.util.concurrent.SynchronousQueue
@@ -47,33 +48,163 @@ import java.util.concurrent.atomic.AtomicReference
  */
 class IntentPushReceiver : BroadcastReceiver() {
     companion object {
-        private const val MAX_OVERFLOW_INTAKE_THREADS = 16
-
-        private val workerSeq = AtomicInteger(1)
-        private val intakeGate = IntakeAdmissionGate(
-            maxConcurrent = IntentPushContract.MAX_CONCURRENT_INTAKE_READS,
-        )
+        private const val MAX_OVERFLOW_PROVIDER_THREADS = 16
+        private const val MAX_ODL_INTAKE_THREADS = 4
+        private const val MAX_ODL_QUEUE_CAPACITY = 16
 
         /**
-         * Bounded overflow thread pool so a wedged Binder IPC call in
-         * `ContentResolver.getType()` or `openAssetFileDescriptor()` cannot
-         * permanently starve all [IntentPushContract.MAX_CONCURRENT_INTAKE_READS]
-         * active intake slots after the 5 s watchdog fires (`P1-4`), while
-         * still capping total zombie threads at [MAX_OVERFLOW_INTAKE_THREADS].
+         * Isolated intake lanes (`OD-59` R3 P1-1):
+         * - [PROVIDER_IMAGE] runs on a dedicated content-provider pool with its
+         *   own admission gate so wedged Binder IPC calls can never exhaust
+         *   pure-memory ODL intake.
+         * - [ODL_MEMORY_ONLY] runs on a separate non-provider executor that
+         *   never touches `ContentResolver`.
          */
-        private val ioExecutor = ThreadPoolExecutor(
-            IntentPushContract.MAX_CONCURRENT_INTAKE_READS,
-            MAX_OVERFLOW_INTAKE_THREADS,
-            30L,
-            TimeUnit.SECONDS,
-            SynchronousQueue(),
-        ) { runnable ->
-            Thread(runnable, "od-intent-push-io-${workerSeq.getAndIncrement()}").apply {
-                isDaemon = true
-            }
-        }.apply {
-            allowCoreThreadTimeOut(true)
+        internal enum class IntakeLane {
+            PROVIDER_IMAGE,
+            ODL_MEMORY_ONLY,
         }
+
+        internal fun classifyIntakeLane(
+            action: String?,
+            localeActionType: String? = null,
+        ): IntakeLane = when (action) {
+            IntentPushContract.ACTION_PUSH_IMAGE -> IntakeLane.PROVIDER_IMAGE
+            IntentPushContract.ACTION_PUSH_ODL -> IntakeLane.ODL_MEMORY_ONLY
+            IntentPushContract.ACTION_LOCALE_FIRE_SETTING -> {
+                val normalized = localeActionType?.trim()?.lowercase()
+                if (normalized == IntentPushContract.ACTION_TYPE_IMAGE) {
+                    IntakeLane.PROVIDER_IMAGE
+                } else {
+                    IntakeLane.ODL_MEMORY_ONLY
+                }
+            }
+            else -> IntakeLane.ODL_MEMORY_ONLY
+        }
+
+        internal fun classifyIntentLane(intent: Intent): IntakeLane {
+            val action = intent.action
+            if (action != IntentPushContract.ACTION_LOCALE_FIRE_SETTING) {
+                return classifyIntakeLane(action)
+            }
+            val bundle = getBundleExtraSafe(intent, IntentPushContract.EXTRA_LOCALE_BUNDLE)
+            val actionType = bundle?.let {
+                getBundleStringSafe(it, IntentPushContract.KEY_ACTION_TYPE)
+            }
+            return classifyIntakeLane(action, actionType)
+        }
+
+        /**
+         * Dual-lane intake router isolating external `ContentResolver` image
+         * reads from pure-memory ODL pushes (`OD-59` R3 P1-1).
+         */
+        internal class IntakeLaneRouter(
+            maxProviderConcurrent: Int = IntentPushContract.MAX_CONCURRENT_INTAKE_READS,
+            maxProviderOverflowThreads: Int = MAX_OVERFLOW_PROVIDER_THREADS,
+            maxOdlConcurrent: Int = IntentPushContract.MAX_CONCURRENT_INTAKE_READS,
+            maxOdlThreads: Int = MAX_ODL_INTAKE_THREADS,
+            maxOdlQueueCapacity: Int = MAX_ODL_QUEUE_CAPACITY,
+        ) {
+            private val providerWorkerSeq = AtomicInteger(1)
+            private val odlWorkerSeq = AtomicInteger(1)
+
+            internal val providerGate = IntakeAdmissionGate(maxProviderConcurrent)
+            internal val odlGate = IntakeAdmissionGate(maxOdlConcurrent)
+
+            private val providerExecutor = ThreadPoolExecutor(
+                maxProviderConcurrent,
+                maxProviderOverflowThreads,
+                30L,
+                TimeUnit.SECONDS,
+                SynchronousQueue(),
+            ) { runnable ->
+                Thread(
+                    runnable,
+                    "od-intent-push-provider-${providerWorkerSeq.getAndIncrement()}",
+                ).apply { isDaemon = true }
+            }.apply {
+                allowCoreThreadTimeOut(true)
+            }
+
+            private val odlExecutor = ThreadPoolExecutor(
+                maxOdlThreads,
+                maxOdlThreads,
+                30L,
+                TimeUnit.SECONDS,
+                LinkedBlockingQueue(maxOdlQueueCapacity),
+            ) { runnable ->
+                Thread(
+                    runnable,
+                    "od-intent-push-odl-${odlWorkerSeq.getAndIncrement()}",
+                ).apply { isDaemon = true }
+            }.apply {
+                allowCoreThreadTimeOut(true)
+            }
+
+            fun submit(
+                lane: IntakeLane,
+                onRejected: (status: String, error: String) -> Unit,
+                onBeforeExecuteFailed: (() -> Unit)? = null,
+                work: (releasePermitOnce: () -> Unit) -> Unit,
+            ): Boolean {
+                val gate = when (lane) {
+                    IntakeLane.PROVIDER_IMAGE -> providerGate
+                    IntakeLane.ODL_MEMORY_ONLY -> odlGate
+                }
+                val executor = when (lane) {
+                    IntakeLane.PROVIDER_IMAGE -> providerExecutor
+                    IntakeLane.ODL_MEMORY_ONLY -> odlExecutor
+                }
+                val permit = gate.tryAcquirePermit()
+                if (permit == null) {
+                    onRejected(
+                        "busy",
+                        if (lane == IntakeLane.PROVIDER_IMAGE) {
+                            "Too many concurrent content-provider image reads in progress"
+                        } else {
+                            "Too many concurrent ODL intent pushes in progress"
+                        },
+                    )
+                    return false
+                }
+                val releaseOnce = { permit.releaseOnce() }
+                return try {
+                    executor.execute {
+                        try {
+                            work(releaseOnce)
+                        } catch (_: Throwable) {
+                            // Never allow an uncaught worker exception to terminate the process.
+                        } finally {
+                            releaseOnce()
+                        }
+                    }
+                    true
+                } catch (_: RejectedExecutionException) {
+                    releaseOnce()
+                    onBeforeExecuteFailed?.invoke()
+                    onRejected(
+                        "busy",
+                        if (lane == IntakeLane.PROVIDER_IMAGE) {
+                            "Content-provider image intake worker pool is saturated"
+                        } else {
+                            "ODL intent push worker pool is saturated"
+                        },
+                    )
+                    false
+                } catch (_: Throwable) {
+                    releaseOnce()
+                    onBeforeExecuteFailed?.invoke()
+                    false
+                }
+            }
+
+            fun shutdownNow() {
+                providerExecutor.shutdownNow()
+                odlExecutor.shutdownNow()
+            }
+        }
+
+        private val intakeRouter = IntakeLaneRouter()
 
         private val deadlineScheduler = Executors.newSingleThreadScheduledExecutor { runnable ->
             Thread(runnable, "od-intent-push-watchdog").apply { isDaemon = true }
@@ -151,9 +282,8 @@ class IntentPushReceiver : BroadcastReceiver() {
 
         /**
          * Bounded intake entry point for direct [MainActivity] intent pushes
-         * (`P1-4`), routing through the same [intakeGate], bounded overflow
-         * executor, and 5 s watchdog as [IntentPushReceiver.onReceive] instead
-         * of bypassing admission onto `MainActivity.ioExecutor`.
+         * (`P1-4` / R3 `P1-1`), routing through [intakeRouter] so pure-memory
+         * ODL pushes are isolated from blocked content-provider image reads.
          */
         internal fun submitDirectIntent(context: Context, intent: Intent) {
             val action = intent.action ?: return
@@ -163,41 +293,24 @@ class IntentPushReceiver : BroadcastReceiver() {
             ) {
                 return
             }
-            val permit = intakeGate.tryAcquirePermit()
-            if (permit == null) {
-                IntentPushContract.sendResult(
-                    receiver = getResultReceiverCompat(intent),
-                    ok = false,
-                    status = "busy",
-                    error = "Too many concurrent intent push reads in progress",
-                )
-                return
-            }
+            val lane = classifyIntentLane(intent)
             val appContext = context.applicationContext
-            try {
-                ioExecutor.execute {
-                    try {
-                        handleIncomingIntent(
-                            context = appContext,
-                            intent = intent,
-                            onComplete = { permit.releaseOnce() },
-                        )
-                    } catch (_: Throwable) {
-                        // Never allow an uncaught worker exception to terminate the process.
-                    } finally {
-                        permit.releaseOnce()
-                    }
-                }
-            } catch (_: RejectedExecutionException) {
-                permit.releaseOnce()
-                IntentPushContract.sendResult(
-                    receiver = getResultReceiverCompat(intent),
-                    ok = false,
-                    status = "busy",
-                    error = "Intent push intake worker pool is saturated",
+            intakeRouter.submit(
+                lane = lane,
+                onRejected = { status, error ->
+                    IntentPushContract.sendResult(
+                        receiver = getResultReceiverCompat(intent),
+                        ok = false,
+                        status = status,
+                        error = error,
+                    )
+                },
+            ) { releasePermitOnce ->
+                handleIncomingIntent(
+                    context = appContext,
+                    intent = intent,
+                    onComplete = releasePermitOnce,
                 )
-            } catch (_: Throwable) {
-                permit.releaseOnce()
             }
         }
 
@@ -669,6 +782,7 @@ class IntentPushReceiver : BroadcastReceiver() {
             when (IntentPushQueue.enqueue(request, reservationToken)) {
                 IntentPushEnqueueResult.ENQUEUED_LIVE_ENGINE -> Unit
                 IntentPushEnqueueResult.REJECTED_BUDGET_EXCEEDED -> Unit
+                IntentPushEnqueueResult.REJECTED_FENCE_BROKEN -> Unit
                 IntentPushEnqueueResult.ENQUEUED_NEEDS_HEADLESS -> {
                     val startError = IntentPushBackgroundService.startForQueuedWork(context)
                     if (startError != null) {
@@ -870,53 +984,47 @@ class IntentPushReceiver : BroadcastReceiver() {
             return
         }
 
-        val permit = intakeGate.tryAcquirePermit()
-        if (permit == null) {
-            IntentPushContract.sendResult(
-                receiver = getResultReceiverCompat(intent),
-                ok = false,
-                status = "busy",
-                error = "Too many concurrent intent push reads in progress",
-            )
-            return
-        }
-
+        val lane = classifyIntentLane(intent)
         val pendingResult = goAsync()
         val finished = AtomicBoolean(false)
-        val finishAndReleaseOnce = {
+        val finishPendingResultOnce = {
             if (finished.compareAndSet(false, true)) {
                 try {
                     pendingResult.finish()
                 } catch (_: Throwable) {
                 }
             }
-            permit.releaseOnce()
         }
         val appContext = context.applicationContext
-        try {
-            ioExecutor.execute {
-                try {
-                    handleIncomingIntent(
-                        context = appContext,
-                        intent = intent,
-                        onComplete = finishAndReleaseOnce,
-                    )
-                } catch (_: Throwable) {
-                    // Never allow an uncaught worker exception to terminate the process.
-                } finally {
-                    finishAndReleaseOnce()
-                }
+        val accepted = intakeRouter.submit(
+            lane = lane,
+            onRejected = { status, error ->
+                finishPendingResultOnce()
+                IntentPushContract.sendResult(
+                    receiver = getResultReceiverCompat(intent),
+                    ok = false,
+                    status = status,
+                    error = error,
+                )
+            },
+            onBeforeExecuteFailed = finishPendingResultOnce,
+        ) { releasePermitOnce ->
+            val finishAndReleaseOnce = {
+                finishPendingResultOnce()
+                releasePermitOnce()
             }
-        } catch (_: RejectedExecutionException) {
-            finishAndReleaseOnce()
-            IntentPushContract.sendResult(
-                receiver = getResultReceiverCompat(intent),
-                ok = false,
-                status = "busy",
-                error = "Intent push intake worker pool is saturated",
-            )
-        } catch (_: Throwable) {
-            finishAndReleaseOnce()
+            try {
+                handleIncomingIntent(
+                    context = appContext,
+                    intent = intent,
+                    onComplete = finishAndReleaseOnce,
+                )
+            } finally {
+                finishAndReleaseOnce()
+            }
+        }
+        if (!accepted) {
+            finishPendingResultOnce()
         }
     }
 }

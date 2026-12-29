@@ -169,6 +169,7 @@ class _HaConnectionDialogState extends State<HaConnectionDialog> {
 
     final savedConfig = widget.controller.config;
     final hasSavedToken = savedConfig?.token.isNotEmpty ?? false;
+    final usingCachedToken = _tokenController.text.trim().isEmpty;
     final resolvedToken = resolveHaTokenForTargetUrl(
       targetBaseUrl: validation.normalizedUrl!,
       enteredToken: _tokenController.text,
@@ -201,6 +202,7 @@ class _HaConnectionDialogState extends State<HaConnectionDialog> {
             ? null
             : widget.controller.selectedDeviceId,
       ),
+      usingCachedToken: usingCachedToken,
     );
     if (!mounted) return;
     if (ok) {

@@ -440,4 +440,171 @@ class IntentPushHardeningTest {
                 is IntentPushReceiver.Companion.ClaimResult.AlreadyCompleted,
         )
     }
+
+    @Test
+    fun r3_p1_1_blockedContentProvidersNeverStarveOdlIntakeLane() {
+        // Verify lane classification routes pure-memory ODL off the provider pool.
+        assertEquals(
+            IntentPushReceiver.Companion.IntakeLane.PROVIDER_IMAGE,
+            IntentPushReceiver.classifyIntakeLane(IntentPushContract.ACTION_PUSH_IMAGE),
+        )
+        assertEquals(
+            IntentPushReceiver.Companion.IntakeLane.ODL_MEMORY_ONLY,
+            IntentPushReceiver.classifyIntakeLane(IntentPushContract.ACTION_PUSH_ODL),
+        )
+        assertEquals(
+            IntentPushReceiver.Companion.IntakeLane.PROVIDER_IMAGE,
+            IntentPushReceiver.classifyIntakeLane(
+                IntentPushContract.ACTION_LOCALE_FIRE_SETTING,
+                IntentPushContract.ACTION_TYPE_IMAGE,
+            ),
+        )
+        assertEquals(
+            IntentPushReceiver.Companion.IntakeLane.ODL_MEMORY_ONLY,
+            IntentPushReceiver.classifyIntakeLane(
+                IntentPushContract.ACTION_LOCALE_FIRE_SETTING,
+                IntentPushContract.ACTION_TYPE_ODL,
+            ),
+        )
+
+        val router = IntentPushReceiver.Companion.IntakeLaneRouter(
+            maxProviderConcurrent = 2,
+            maxProviderOverflowThreads = 4,
+            maxOdlConcurrent = 2,
+            maxOdlThreads = 2,
+        )
+        val unblockProviders = java.util.concurrent.CountDownLatch(1)
+        val providersEntered = java.util.concurrent.CountDownLatch(4)
+        try {
+            // Saturate ALL 4 overflow provider threads across 2 batches of 2
+            // (simulating blocked Binder calls whose 5s watchdog released permits).
+            for (batch in 1..2) {
+                val batchReleases = java.util.concurrent.CopyOnWriteArrayList<() -> Unit>()
+                val batchStarted = java.util.concurrent.CountDownLatch(2)
+                for (i in 1..2) {
+                    val accepted = router.submit(
+                        lane = IntentPushReceiver.Companion.IntakeLane.PROVIDER_IMAGE,
+                        onRejected = { _, _ -> },
+                    ) { releasePermitOnce ->
+                        batchReleases.add(releasePermitOnce)
+                        batchStarted.countDown()
+                        providersEntered.countDown()
+                        try {
+                            unblockProviders.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                        } catch (_: InterruptedException) {
+                        }
+                    }
+                    assertTrue("Provider batch $batch item $i should be accepted", accepted)
+                }
+                assertTrue(batchStarted.await(2, java.util.concurrent.TimeUnit.SECONDS))
+                // Simulate watchdog releasing admission permits while threads stay wedged.
+                for (release in batchReleases) {
+                    release()
+                }
+            }
+            assertTrue(providersEntered.await(2, java.util.concurrent.TimeUnit.SECONDS))
+
+            // Provider pool is now 100% saturated -> 5th provider request is rejected as busy.
+            var providerRejectedStatus: String? = null
+            val fifthProviderAccepted = router.submit(
+                lane = IntentPushReceiver.Companion.IntakeLane.PROVIDER_IMAGE,
+                onRejected = { status, _ -> providerRejectedStatus = status },
+            ) { _ -> }
+            assertFalse(fifthProviderAccepted)
+            assertEquals("busy", providerRejectedStatus)
+
+            // Pure-memory ODL requests MUST STILL succeed immediately on the dedicated ODL lane!
+            val odlCompleted = java.util.concurrent.CountDownLatch(3)
+            for (i in 1..3) {
+                val odlAccepted = router.submit(
+                    lane = IntentPushReceiver.Companion.IntakeLane.ODL_MEMORY_ONLY,
+                    onRejected = { status, err ->
+                        throw AssertionError("ODL request $i unexpectedly rejected: $status ($err)")
+                    },
+                ) { releasePermitOnce ->
+                    odlCompleted.countDown()
+                    releasePermitOnce()
+                }
+                assertTrue("ODL request $i must be accepted while providers are wedged", odlAccepted)
+            }
+            assertTrue(
+                "ODL requests must complete immediately despite saturated provider pool",
+                odlCompleted.await(2, java.util.concurrent.TimeUnit.SECONDS),
+            )
+        } finally {
+            unblockProviders.countDown()
+            router.shutdownNow()
+        }
+    }
+
+    @Test
+    fun r3_p1_2_unacknowledgedCancelAndShutdownNeverPromotesWaitingForegroundEngine() {
+        val headlessMessenger = CapturingBinaryMessenger()
+        val foregroundMessenger = CapturingBinaryMessenger()
+        val lateForegroundMessenger = CapturingBinaryMessenger()
+
+        val headlessChannel = MethodChannel(headlessMessenger, IntentPushContract.CHANNEL_NAME)
+        val foregroundChannel = MethodChannel(foregroundMessenger, IntentPushContract.CHANNEL_NAME)
+        val lateForegroundChannel = MethodChannel(lateForegroundMessenger, IntentPushContract.CHANNEL_NAME)
+
+        IntentPushQueue.attachChannel(
+            channel = headlessChannel,
+            isHeadless = true,
+            onHeadlessIdle = {},
+        )
+
+        val req1 = QueuedIntentPushRequest(
+            method = "pushOdl",
+            arguments = mapOf("device_id" to "tag-1"),
+            payloadBytes = 512,
+        )
+        val req2 = QueuedIntentPushRequest(
+            method = "pushImage",
+            arguments = mapOf("device_id" to "tag-2"),
+            payloadBytes = 2048,
+        )
+        IntentPushQueue.enqueue(req1)
+        IntentPushQueue.enqueue(req2)
+        IntentPushQueue.markDartReady(headlessChannel)
+
+        assertEquals(listOf("pushOdl"), headlessMessenger.dispatchedMethods)
+        assertTrue(IntentPushQueue.hasInFlightRequest())
+        assertFalse(IntentPushQueue.isTransferFenceBroken())
+
+        // Foreground engine attaches while req1 is in-flight on headless -> parked.
+        IntentPushQueue.attachChannel(channel = foregroundChannel, isHeadless = false)
+        IntentPushQueue.markDartReady(foregroundChannel)
+        assertTrue(foregroundMessenger.dispatchedMethods.isEmpty())
+
+        // Headless force-teardown occurs WITHOUT physical cancellation/close ack
+        // (e.g. cancelAndShutdown channel error or 10s grace window expiry).
+        IntentPushQueue.detachChannel(
+            channel = headlessChannel,
+            strandedStatus = "timeout",
+            strandedError = "Headless engine did not acknowledge ble.close()",
+            cancellationAcknowledged = false,
+        )
+
+        // Fence MUST be broken, inFlightRequest MUST NOT be cleared, and waiting
+        // foreground engine MUST NEVER be promoted onto the physical BLE radio!
+        assertTrue(IntentPushQueue.isTransferFenceBroken())
+        assertTrue(IntentPushQueue.hasInFlightRequest())
+        assertTrue(foregroundMessenger.dispatchedMethods.isEmpty())
+
+        // Subsequent pushes MUST fail closed with REJECTED_FENCE_BROKEN.
+        val req3 = QueuedIntentPushRequest(
+            method = "pushOdl",
+            arguments = mapOf("device_id" to "tag-3"),
+            payloadBytes = 256,
+        )
+        assertEquals(
+            IntentPushEnqueueResult.REJECTED_FENCE_BROKEN,
+            IntentPushQueue.enqueue(req3),
+        )
+
+        // Even attaching a brand-new foreground engine cannot bypass the broken fence.
+        IntentPushQueue.attachChannel(channel = lateForegroundChannel, isHeadless = false)
+        IntentPushQueue.markDartReady(lateForegroundChannel)
+        assertTrue(lateForegroundMessenger.dispatchedMethods.isEmpty())
+    }
 }

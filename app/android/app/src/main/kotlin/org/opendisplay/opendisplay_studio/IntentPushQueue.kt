@@ -29,6 +29,12 @@ enum class IntentPushEnqueueResult {
 
     /** Rejected before queueing because item-count or aggregate byte budget is full. */
     REJECTED_BUDGET_EXCEEDED,
+
+    /**
+     * Rejected fail-closed because a prior headless transfer failed to
+     * acknowledge physical BLE cancellation/close (`OD-59` R3 P1-2).
+     */
+    REJECTED_FENCE_BROKEN,
 }
 
 /**
@@ -69,6 +75,9 @@ object IntentPushQueue {
     private var inFlightRequest: QueuedIntentPushRequest? = null
     private var activeDispatchToken: Long = 0L
     private var nextReservationToken: Long = 1L
+    private var transferFenceBroken: Boolean = false
+    private var transferFenceBrokenReason: String? = null
+    private var strandedInFlightNotified: Boolean = false
 
     private var queuedBytes: Int = 0
     private var inFlightBytes: Int = 0
@@ -87,6 +96,14 @@ object IntentPushQueue {
 
     fun hasPendingWork(): Boolean = synchronized(lock) {
         pending.isNotEmpty() || inFlightRequest != null
+    }
+
+    fun hasInFlightRequest(): Boolean = synchronized(lock) {
+        inFlightRequest != null
+    }
+
+    fun isTransferFenceBroken(): Boolean = synchronized(lock) {
+        transferFenceBroken
     }
 
     fun totalBufferedBytes(): Int = synchronized(lock) {
@@ -160,10 +177,12 @@ object IntentPushQueue {
                 return
             }
 
-            // If another engine currently has an in-flight physical transfer,
-            // park the replacement channel in draining handoff state rather than
-            // abandoning the active transfer and allowing overlapping BLE I/O.
-            if (attachedChannel != null && inFlightRequest != null) {
+            // If another engine currently has an in-flight physical transfer OR
+            // the physical BLE transfer fence was broken by an unacknowledged
+            // forced teardown, park the replacement channel in pending state
+            // rather than abandoning the active transfer or promoting a second
+            // engine onto the same physical BLE radio (`OD-59` R3 P1-2).
+            if (transferFenceBroken || (attachedChannel != null && inFlightRequest != null)) {
                 pendingChannel = channel
                 pendingIsHeadless = isHeadless
                 pendingOnHeadlessIdle = if (isHeadless) onHeadlessIdle else null
@@ -194,13 +213,22 @@ object IntentPushQueue {
      * Detaches [channel] ONLY if it is the currently attached or pending-handoff
      * channel. Requires a non-null [MethodChannel] so headless teardown can never
      * detach an unrelated foreground engine.
+     *
+     * When [cancellationAcknowledged] is `false` while an [inFlightRequest] is
+     * still active (e.g. forced timeout teardown or `cancelAndShutdown` channel
+     * error without Dart confirming `ble.close()`), the queue latches
+     * [transferFenceBroken], preserves [inFlightRequest], fails queued requests
+     * fail-closed, and NEVER promotes a waiting foreground engine onto the same
+     * physical BLE radio (`OD-59` R3 P1-2).
      */
     fun detachChannel(
         channel: MethodChannel,
         strandedStatus: String = "engine_detached",
         strandedError: String = "Flutter engine detached while push was in flight",
+        cancellationAcknowledged: Boolean = true,
     ) {
         var stranded: QueuedIntentPushRequest? = null
+        var failedQueued: List<QueuedIntentPushRequest> = emptyList()
         var shouldDrainPromoted = false
         var promotedIdleCallback: (() -> Unit)? = null
 
@@ -216,34 +244,62 @@ object IntentPushQueue {
                 return
             }
 
-            stranded = inFlightRequest
-            inFlightRequest = null
-            inFlightBytes = 0
             activeDispatchToken += 1L
 
-            val nextCh = pendingChannel
-            if (nextCh != null) {
-                attachedChannel = nextCh
-                attachedIsHeadless = pendingIsHeadless
-                onHeadlessIdleCallback = pendingOnHeadlessIdle
-                dartReady = pendingDartReady
-                pendingChannel = null
-                pendingIsHeadless = false
-                pendingOnHeadlessIdle = null
-                pendingDartReady = false
-
-                if (dartReady) {
-                    if (pending.isNotEmpty()) {
-                        shouldDrainPromoted = true
-                    } else if (attachedIsHeadless) {
-                        promotedIdleCallback = onHeadlessIdleCallback
-                    }
+            if (inFlightRequest != null && !cancellationAcknowledged) {
+                transferFenceBroken = true
+                transferFenceBrokenReason = strandedError
+                if (!strandedInFlightNotified) {
+                    strandedInFlightNotified = true
+                    stranded = inFlightRequest
                 }
-            } else {
+                // Detach the dead channel, but do NOT clear inFlightRequest and
+                // do NOT promote pendingChannel onto the physical BLE radio.
                 attachedChannel = null
                 attachedIsHeadless = false
                 onHeadlessIdleCallback = null
                 dartReady = false
+
+                if (pending.isNotEmpty()) {
+                    val drained = ArrayList<QueuedIntentPushRequest>(pending.size)
+                    while (pending.isNotEmpty()) {
+                        val item = pending.removeFirst()
+                        queuedBytes = (queuedBytes - item.payloadBytes.coerceAtLeast(0))
+                            .coerceAtLeast(0)
+                        drained.add(item)
+                    }
+                    failedQueued = drained
+                }
+            } else {
+                stranded = inFlightRequest
+                inFlightRequest = null
+                inFlightBytes = 0
+                strandedInFlightNotified = false
+
+                val nextCh = pendingChannel
+                if (!transferFenceBroken && nextCh != null) {
+                    attachedChannel = nextCh
+                    attachedIsHeadless = pendingIsHeadless
+                    onHeadlessIdleCallback = pendingOnHeadlessIdle
+                    dartReady = pendingDartReady
+                    pendingChannel = null
+                    pendingIsHeadless = false
+                    pendingOnHeadlessIdle = null
+                    pendingDartReady = false
+
+                    if (dartReady) {
+                        if (pending.isNotEmpty()) {
+                            shouldDrainPromoted = true
+                        } else if (attachedIsHeadless) {
+                            promotedIdleCallback = onHeadlessIdleCallback
+                        }
+                    }
+                } else {
+                    attachedChannel = null
+                    attachedIsHeadless = false
+                    onHeadlessIdleCallback = null
+                    dartReady = false
+                }
             }
         }
 
@@ -252,6 +308,14 @@ object IntentPushQueue {
                 receiver = stranded!!.resultReceiver,
                 ok = false,
                 status = strandedStatus,
+                error = strandedError,
+            )
+        }
+        for (req in failedQueued) {
+            IntentPushContract.sendResult(
+                receiver = req.resultReceiver,
+                ok = false,
+                status = "transfer_fence_broken",
                 error = strandedError,
             )
         }
@@ -272,6 +336,7 @@ object IntentPushQueue {
             }
             if (attachedChannel !== channel) return
             dartReady = true
+            if (transferFenceBroken) return
             if (inFlightRequest == null && pending.isNotEmpty()) {
                 shouldDrain = true
             } else if (inFlightRequest == null && pending.isEmpty() && attachedIsHeadless) {
@@ -297,6 +362,7 @@ object IntentPushQueue {
     ): IntentPushEnqueueResult {
         val result: IntentPushEnqueueResult
         val shouldDispatchNow: Boolean
+        var fenceReason: String? = null
 
         synchronized(lock) {
             if (reservationToken != null) {
@@ -306,30 +372,44 @@ object IntentPushQueue {
                 }
             }
 
-            val reqBytes = request.payloadBytes.coerceAtLeast(0)
-            if (pending.size >= IntentPushContract.MAX_QUEUED_REQUESTS ||
-                queuedBytes + inFlightBytes + reservedBytes + reqBytes >
-                IntentPushContract.MAX_TOTAL_BUFFERED_BYTES
-            ) {
-                result = IntentPushEnqueueResult.REJECTED_BUDGET_EXCEEDED
+            if (transferFenceBroken) {
+                result = IntentPushEnqueueResult.REJECTED_FENCE_BROKEN
                 shouldDispatchNow = false
+                fenceReason = transferFenceBrokenReason
             } else {
-                pending.addLast(request)
-                queuedBytes += reqBytes
-                val hasEngine = attachedChannel != null || pendingChannel != null
-                result = if (hasEngine) {
-                    IntentPushEnqueueResult.ENQUEUED_LIVE_ENGINE
+                val reqBytes = request.payloadBytes.coerceAtLeast(0)
+                if (pending.size >= IntentPushContract.MAX_QUEUED_REQUESTS ||
+                    queuedBytes + inFlightBytes + reservedBytes + reqBytes >
+                    IntentPushContract.MAX_TOTAL_BUFFERED_BYTES
+                ) {
+                    result = IntentPushEnqueueResult.REJECTED_BUDGET_EXCEEDED
+                    shouldDispatchNow = false
                 } else {
-                    IntentPushEnqueueResult.ENQUEUED_NEEDS_HEADLESS
+                    pending.addLast(request)
+                    queuedBytes += reqBytes
+                    val hasEngine = attachedChannel != null || pendingChannel != null
+                    result = if (hasEngine) {
+                        IntentPushEnqueueResult.ENQUEUED_LIVE_ENGINE
+                    } else {
+                        IntentPushEnqueueResult.ENQUEUED_NEEDS_HEADLESS
+                    }
+                    shouldDispatchNow = attachedChannel != null &&
+                        pendingChannel == null &&
+                        dartReady &&
+                        inFlightRequest == null
                 }
-                shouldDispatchNow = attachedChannel != null &&
-                    pendingChannel == null &&
-                    dartReady &&
-                    inFlightRequest == null
             }
         }
 
-        if (result == IntentPushEnqueueResult.REJECTED_BUDGET_EXCEEDED) {
+        if (result == IntentPushEnqueueResult.REJECTED_FENCE_BROKEN) {
+            IntentPushContract.sendResult(
+                receiver = request.resultReceiver,
+                ok = false,
+                status = "transfer_fence_broken",
+                error = fenceReason
+                    ?: "Previous headless BLE transfer did not acknowledge cancellation",
+            )
+        } else if (result == IntentPushEnqueueResult.REJECTED_BUDGET_EXCEEDED) {
             IntentPushContract.sendResult(
                 receiver = request.resultReceiver,
                 ok = false,
@@ -403,7 +483,8 @@ object IntentPushQueue {
         val token: Long
         synchronized(lock) {
             val active = attachedChannel
-            if (active == null ||
+            if (transferFenceBroken ||
+                active == null ||
                 pendingChannel != null ||
                 !dartReady ||
                 inFlightRequest != null ||
@@ -493,7 +574,7 @@ object IntentPushQueue {
         var hasMore = false
         var idleCallback: (() -> Unit)? = null
         synchronized(lock) {
-            if (inFlightRequest != null) return
+            if (transferFenceBroken || inFlightRequest != null) return
 
             // If a replacement engine is waiting for the old engine to drain:
             // - If the old engine is headless, invoke its idle callback so Dart
@@ -552,6 +633,9 @@ object IntentPushQueue {
         inFlightRequest = null
         activeDispatchToken = 0L
         nextReservationToken = 1L
+        transferFenceBroken = false
+        transferFenceBrokenReason = null
+        strandedInFlightNotified = false
         queuedBytes = 0
         inFlightBytes = 0
         reservedBytes = 0

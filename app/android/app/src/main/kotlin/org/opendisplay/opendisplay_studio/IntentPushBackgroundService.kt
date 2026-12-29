@@ -89,6 +89,7 @@ class IntentPushBackgroundService : Service() {
                 failStatus = pendingFailStatus ?: "timeout",
                 failError = pendingFailError
                     ?: "Headless intent push did not acknowledge cancellation within ${SHUTDOWN_DRAIN_GRACE_MS / 1000}s",
+                cancellationAcknowledged = false,
             )
         }
     }
@@ -115,7 +116,11 @@ class IntentPushBackgroundService : Service() {
         }
 
         if (IntentPushQueue.hasLiveForegroundEngine() || !IntentPushQueue.hasPendingWork()) {
-            teardownAndStop(failStatus = null, failError = null)
+            teardownAndStop(
+                failStatus = null,
+                failError = null,
+                cancellationAcknowledged = true,
+            )
             return START_NOT_STICKY
         }
 
@@ -180,6 +185,7 @@ class IntentPushBackgroundService : Service() {
                                 teardownAndStop(
                                     failStatus = pendingFailStatus,
                                     failError = pendingFailError,
+                                    cancellationAcknowledged = true,
                                 )
                             }
                         }
@@ -198,6 +204,7 @@ class IntentPushBackgroundService : Service() {
             teardownAndStop(
                 failStatus = "headless_launch_failed",
                 failError = err.message ?: "Failed to start headless Flutter engine",
+                cancellationAcknowledged = false,
             )
         }
     }
@@ -207,15 +214,23 @@ class IntentPushBackgroundService : Service() {
         try {
             channel.invokeMethod("shutdown", null)
         } catch (_: Exception) {
-            teardownAndStop(failStatus = null, failError = null)
+            teardownAndStop(
+                failStatus = null,
+                failError = null,
+                cancellationAcknowledged = false,
+            )
         }
     }
 
     /**
-     * Two-phase timeout shutdown (`P1-3`): notifies Dart to cancel any active
-     * physical BLE transfer and await `ble.close()` BEFORE tearing down the
-     * engine or detaching from [IntentPushQueue] (so a waiting foreground
-     * engine is never promoted while headless BLE I/O is still active).
+     * Two-phase timeout shutdown (`P1-3` / R3 `P1-2`): notifies Dart to cancel
+     * any active physical BLE transfer and await `ble.close()` BEFORE tearing
+     * down the engine or detaching from [IntentPushQueue]. If Dart fails to
+     * acknowledge cancellation or the grace window expires before
+     * `finishHeadlessRun`, [teardownAndStop] detaches with
+     * `cancellationAcknowledged = false` so [IntentPushQueue] latches
+     * `transferFenceBroken` and NEVER promotes a waiting foreground engine onto
+     * the same physical BLE radio.
      */
     private fun requestCancelAndShutdown(failStatus: String, failError: String) {
         if (destroyed || teardownCompleted || shutdownInProgress) return
@@ -226,7 +241,11 @@ class IntentPushBackgroundService : Service() {
 
         val ch = intentPushChannel
         if (ch == null) {
-            teardownAndStop(failStatus = failStatus, failError = failError)
+            teardownAndStop(
+                failStatus = failStatus,
+                failError = failError,
+                cancellationAcknowledged = false,
+            )
             return
         }
 
@@ -247,20 +266,36 @@ class IntentPushBackgroundService : Service() {
                         errorMessage: String?,
                         errorDetails: Any?,
                     ) {
-                        teardownAndStop(failStatus = failStatus, failError = failError)
+                        teardownAndStop(
+                            failStatus = failStatus,
+                            failError = failError,
+                            cancellationAcknowledged = false,
+                        )
                     }
 
                     override fun notImplemented() {
-                        teardownAndStop(failStatus = failStatus, failError = failError)
+                        teardownAndStop(
+                            failStatus = failStatus,
+                            failError = failError,
+                            cancellationAcknowledged = false,
+                        )
                     }
                 },
             )
         } catch (_: Throwable) {
-            teardownAndStop(failStatus = failStatus, failError = failError)
+            teardownAndStop(
+                failStatus = failStatus,
+                failError = failError,
+                cancellationAcknowledged = false,
+            )
         }
     }
 
-    private fun teardownAndStop(failStatus: String?, failError: String?) {
+    private fun teardownAndStop(
+        failStatus: String?,
+        failError: String?,
+        cancellationAcknowledged: Boolean,
+    ) {
         mainHandler.removeCallbacks(timeoutRunnable)
         mainHandler.removeCallbacks(forceTeardownRunnable)
         val wasOwned = ownsHeadlessQueue
@@ -302,6 +337,7 @@ class IntentPushBackgroundService : Service() {
                     channel = ch,
                     strandedStatus = failStatus ?: "engine_detached",
                     strandedError = failError ?: "Flutter engine detached while push was in flight",
+                    cancellationAcknowledged = cancellationAcknowledged,
                 )
             }
 
@@ -327,6 +363,7 @@ class IntentPushBackgroundService : Service() {
                 channel = ch,
                 strandedStatus = failStatus ?: "engine_detached",
                 strandedError = failError ?: "Flutter engine detached while push was in flight",
+                cancellationAcknowledged = cancellationAcknowledged,
             )
         }
         if (wasOwned && failStatus != null && failError != null) {
@@ -430,6 +467,7 @@ class IntentPushBackgroundService : Service() {
         teardownAndStop(
             failStatus = "service_destroyed",
             failError = "Headless intent push service was destroyed before completion",
+            cancellationAcknowledged = false,
         )
         ioExecutor.shutdownNow()
         super.onDestroy()

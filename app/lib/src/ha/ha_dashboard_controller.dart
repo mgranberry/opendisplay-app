@@ -216,11 +216,35 @@ class HaDashboardController extends ChangeNotifier {
     await refreshPreview();
   }
 
+  static bool _sameCredential(HaConnectionConfig a, HaConnectionConfig b) {
+    return a.baseUrl.trim() == b.baseUrl.trim() && a.token == b.token;
+  }
+
+  void _failClosedRevokedCredential() {
+    _config = null;
+    _entities = const [];
+    _entityById = const {};
+    _discoveredDevices = const [];
+    _connectionStatus = const HaConnectionFailed(
+      message:
+          'Saved Home Assistant token was forgotten or changed in another tab. '
+          'Re-enter your Long-Lived Access Token to reconnect.',
+    );
+    _safeNotify();
+  }
+
   /// Connects to Home Assistant, verifies `/api/`, loads `/api/states`, and
   /// auto-discovers OpenDisplay `device_id`s via `/api/template`.
+  ///
+  /// When [usingCachedToken] is `true` (e.g. reconnecting from the connection
+  /// dialog with a blank token field), verifies against durable storage before
+  /// connecting and persists conditionally via
+  /// [HaConnectionStore.updateDefaultDeviceIdIfCredentialMatches] so another
+  /// tab's "Forget Token" is never resurrected (`FE-3`).
   Future<bool> connectAndRefresh(
     HaConnectionConfig nextConfig, {
     bool persist = true,
+    bool usingCachedToken = false,
   }) async {
     if (_disposed) return false;
     final validation = validateHaBaseUrl(nextConfig.baseUrl);
@@ -241,6 +265,20 @@ class HaDashboardController extends ChangeNotifier {
 
     final epoch = ++_connectionEpoch;
     final normalized = nextConfig.copyWith(baseUrl: validation.normalizedUrl);
+
+    if (usingCachedToken) {
+      HaConnectionConfig? persisted;
+      await _runSerializedStoreOp(() async {
+        if (_disposed || epoch != _connectionEpoch) return;
+        persisted = await _store.load();
+      });
+      if (_disposed || epoch != _connectionEpoch) return false;
+      if (persisted == null || !_sameCredential(persisted!, normalized)) {
+        _failClosedRevokedCredential();
+        return false;
+      }
+    }
+
     _config = normalized;
     _connectionStatus = const HaConnecting();
     _safeNotify();
@@ -271,10 +309,26 @@ class HaDashboardController extends ChangeNotifier {
       );
       _config = updatedConfig;
       if (persist) {
-        await _runSerializedStoreOp(() async {
-          if (_disposed || epoch != _connectionEpoch) return;
-          await _store.save(updatedConfig);
-        });
+        if (usingCachedToken) {
+          var outcome = HaMetadataUpdateOutcome.credentialRevokedOrChanged;
+          await _runSerializedStoreOp(() async {
+            if (_disposed || epoch != _connectionEpoch) return;
+            outcome = await _store.updateDefaultDeviceIdIfCredentialMatches(
+              expectedCredential: normalized,
+              nextDefaultDeviceId: updatedConfig.defaultHaDeviceId,
+            );
+          });
+          if (_disposed || epoch != _connectionEpoch) return false;
+          if (outcome == HaMetadataUpdateOutcome.credentialRevokedOrChanged) {
+            _failClosedRevokedCredential();
+            return false;
+          }
+        } else {
+          await _runSerializedStoreOp(() async {
+            if (_disposed || epoch != _connectionEpoch) return;
+            await _store.save(updatedConfig);
+          });
+        }
       }
       if (_disposed || epoch != _connectionEpoch) return false;
 

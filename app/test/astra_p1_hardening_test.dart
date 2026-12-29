@@ -758,4 +758,301 @@ void main() {
       expect(tabB.connectionStatus, isA<HaDisconnected>());
     });
   });
+
+  group(
+    'Astra R3 P1-3: Single-tab back-to-back saveSnapshot serialization',
+    () {
+      test('back-to-back save() calls (pending -> in_flight) never trigger onMergedSnapshot or self-conflict', () async {
+        final kv = InMemoryWebBlobKvStore();
+        var mergeNotifications = 0;
+        final store = IndexedDbPlaylistStateStore(
+          kvStore: kv,
+          onMergedSnapshot: (_) => mergeNotifications++,
+        );
+        await store.hydrate();
+
+        final playlist = PlaylistDefinition(
+          id: 'pl-1',
+          name: 'Living Room',
+          assetIds: const ['a1', 'a2'],
+          playbackMode: PlaylistPlaybackMode.ordered,
+          interval: const Duration(minutes: 15),
+          targetIds: const ['tag-1'],
+        );
+        final lanePending = ScheduleLaneState(
+          laneId: 'group:pl-1',
+          playlistId: 'pl-1',
+          targetIds: const ['tag-1'],
+          status: PlaylistRunState.playing,
+          activeSlot: ActiveSlotState(
+            slotId: 1,
+            assetId: 'a1',
+            slotStartedAtUtc: DateTime.utc(2026, 1, 1, 12, 0),
+            trigger: SlotTrigger.scheduled,
+            targetStates: const {
+              'tag-1': SlotTargetState(phase: SlotTargetPhase.pending),
+            },
+          ),
+        );
+        final laneInFlight = lanePending.copyWith(
+          activeSlot: lanePending.activeSlot!.copyWith(
+            targetStates: const {
+              'tag-1': SlotTargetState(
+                phase: SlotTargetPhase.inFlight,
+                attemptId: 1,
+                attemptCount: 1,
+              ),
+            },
+          ),
+        );
+
+        final snapPending = PlaylistSchedulerSnapshot(
+          nextSlotId: 2,
+          nextAttemptId: 1,
+          lanes: {'group:pl-1': lanePending},
+          playlists: {'pl-1': playlist},
+        );
+        final snapInFlight = PlaylistSchedulerSnapshot(
+          nextSlotId: 2,
+          nextAttemptId: 2,
+          lanes: {'group:pl-1': laneInFlight},
+          playlists: {'pl-1': playlist},
+        );
+
+        // Simulate PlaylistScheduler dispatching a slot: two synchronous saves
+        // back-to-back before the first IndexedDB write settles.
+        store.save(snapPending);
+        store.save(snapInFlight);
+        await store.flush();
+
+        // Must NOT mistake its own previous write for a cross-tab conflict!
+        expect(mergeNotifications, 0);
+        expect(store.revision, 2);
+
+        final persisted = await IndexedDbPlaylistStateStore(kvStore: kv)
+            .hydrate();
+        expect(persisted, isNotNull);
+        expect(
+          persisted!
+              .lanes['group:pl-1']
+              ?.activeSlot
+              ?.targetStates['tag-1']
+              ?.phase,
+          SlotTargetPhase.inFlight,
+        );
+      });
+    },
+  );
+
+  group('Astra R3 P1-4: Cross-tab playlist asset removal, settings & lane pause merge', () {
+    test('preserves remote asset removal, remote setting edit, and remote lane pause on concurrent save', () async {
+      final sharedKv = InMemoryWebBlobKvStore();
+      var clock = 1000;
+      int nextClock() => clock += 100;
+
+      final storeA = IndexedDbPlaylistStateStore(
+        kvStore: sharedKv,
+        clockMs: nextClock,
+      );
+      final storeB = IndexedDbPlaylistStateStore(
+        kvStore: sharedKv,
+        clockMs: nextClock,
+      );
+      await storeA.hydrate();
+
+      final basePlaylist = PlaylistDefinition(
+        id: 'pl-shared',
+        name: 'Original Name',
+        assetIds: const ['asset-x', 'asset-y'],
+        playbackMode: PlaylistPlaybackMode.ordered,
+        interval: const Duration(minutes: 10),
+        targetIds: const ['tag-1'],
+      );
+      final baseLane = ScheduleLaneState(
+        laneId: 'group:pl-shared',
+        playlistId: 'pl-shared',
+        targetIds: const ['tag-1'],
+        status: PlaylistRunState.playing,
+      );
+      final baseSnap = PlaylistSchedulerSnapshot(
+        nextSlotId: 1,
+        nextAttemptId: 1,
+        lanes: {'group:pl-shared': baseLane},
+        playlists: {'pl-shared': basePlaylist},
+      );
+      storeA.save(baseSnap);
+      await storeA.flush();
+
+      // Both tabs hydrate the identical base snapshot.
+      await storeB.hydrate();
+
+      // Tab A removes `asset-x`, changes interval to 30m, and PAUSES the lane.
+      final tabAPlaylist = basePlaylist.copyWith(
+        assetIds: const ['asset-y'],
+        interval: const Duration(minutes: 30),
+      );
+      final tabALane = baseLane.copyWith(status: PlaylistRunState.paused);
+      storeA.save(
+        PlaylistSchedulerSnapshot(
+          nextSlotId: 1,
+          nextAttemptId: 1,
+          lanes: {'group:pl-shared': tabALane},
+          playlists: {'pl-shared': tabAPlaylist},
+        ),
+      );
+      await storeA.flush();
+
+      // Stale Tab B renames the playlist while still holding `[asset-x, asset-y]`,
+      // the old 10m interval, and the old `playing` lane state.
+      final tabBPlaylist = basePlaylist.copyWith(name: 'Renamed by Tab B');
+      storeB.save(
+        PlaylistSchedulerSnapshot(
+          nextSlotId: 1,
+          nextAttemptId: 1,
+          lanes: {'group:pl-shared': baseLane},
+          playlists: {'pl-shared': tabBPlaylist},
+        ),
+      );
+      await storeB.flush();
+
+      // Fresh reload verifies ALL three remote changes survived alongside Tab B's rename:
+      // 1) `asset-x` remains removed (not resurrected!)
+      // 2) Tab A's 30m interval is preserved alongside Tab B's new name
+      // 3) Tab A's lane pause is preserved (not undone by Tab B's stale playing lane!)
+      final verifier = IndexedDbPlaylistStateStore(kvStore: sharedKv);
+      final merged = await verifier.hydrate();
+      expect(merged, isNotNull);
+      final mergedPl = merged!.playlists['pl-shared']!;
+      expect(mergedPl.assetIds, const ['asset-y']);
+      expect(mergedPl.name, 'Renamed by Tab B');
+      expect(mergedPl.interval, const Duration(minutes: 30));
+      expect(merged.lanes['group:pl-shared']?.status, PlaylistRunState.paused);
+    });
+  });
+
+  group('Astra R3 P1-5: Reconnecting with cached credential never resurrects forgotten token', () {
+    testWidgets(
+      'Tab B HaConnectionDialog reconnecting with blank token after Tab A Forget Token fails closed',
+      (tester) async {
+        final contactedUrls = <String>[];
+        final mockHttp = MockClient((req) async {
+          contactedUrls.add(req.url.toString());
+          if (req.url.path == '/api/') {
+            return http.Response('{"message":"API running."}', 200);
+          }
+          if (req.url.path == '/api/states') {
+            return http.Response('[]', 200);
+          }
+          return http.Response('[]', 200);
+        });
+
+        final sharedKv = InMemoryWebBlobKvStore();
+        final storeA = StudioHaConnectionStore(kvStore: sharedKv);
+        final storeB = StudioHaConnectionStore(kvStore: sharedKv);
+
+        const initialCfg = HaConnectionConfig(
+          baseUrl: 'http://ha.local:8123',
+          token: RedactedHaToken('secret-cached-llat'),
+        );
+        await tester.runAsync(() => storeA.save(initialCfg));
+
+        final tabA = HaDashboardController(
+          store: storeA,
+          client: HaRestClient(client: mockHttp),
+          renderPreview: _stubPreviewRenderer,
+          autoLoad: false,
+        );
+        final tabB = HaDashboardController(
+          store: storeB,
+          client: HaRestClient(client: mockHttp),
+          renderPreview: _stubPreviewRenderer,
+          autoLoad: false,
+        );
+        addTearDown(() {
+          tabA.dispose();
+          tabB.dispose();
+        });
+
+        await tester.runAsync(() async {
+          await tabA.initialize();
+          await tabB.initialize();
+        });
+        expect(tabB.config?.token.toLocalStorageSecret(), 'secret-cached-llat');
+        contactedUrls.clear();
+
+        // Tab A forgets the token -> deletes ha_connection_v1 from IndexedDB.
+        await tester.runAsync(() => tabA.disconnectAndForget());
+        expect(await tester.runAsync(() => storeA.load()), isNull);
+
+        // Tab B opens HaConnectionDialog and clicks Connect without entering a new token.
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(body: HaConnectionDialog(controller: tabB)),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byKey(const ValueKey('ha_connect_submit_btn')));
+        await tester.pumpAndSettle();
+
+        // Must fail closed, clear Tab B's cached config, NEVER contact HA with the
+        // revoked token, and NEVER resurrect ha_connection_v1 in IndexedDB!
+        expect(contactedUrls, isEmpty);
+        expect(tabB.config, isNull);
+        expect(tabB.connectionStatus, isA<HaConnectionFailed>());
+        expect(await tester.runAsync(() => storeA.load()), isNull);
+        expect(find.textContaining('forgotten or changed'), findsOneWidget);
+      },
+    );
+
+    test('in-flight cached-token reconnect fails closed if Tab A forgets token mid-request', () async {
+      final verifyGate = Completer<void>();
+      final mockHttp = MockClient((req) async {
+        if (req.url.path == '/api/') {
+          await verifyGate.future;
+          return http.Response('{"message":"API running."}', 200);
+        }
+        if (req.url.path == '/api/states') {
+          return http.Response('[]', 200);
+        }
+        return http.Response('[]', 200);
+      });
+
+      final sharedKv = InMemoryWebBlobKvStore();
+      final storeA = StudioHaConnectionStore(kvStore: sharedKv);
+      final storeB = StudioHaConnectionStore(kvStore: sharedKv);
+
+      const initialCfg = HaConnectionConfig(
+        baseUrl: 'http://ha.local:8123',
+        token: RedactedHaToken('mid-flight-forgotten-llat'),
+      );
+      await storeA.save(initialCfg);
+
+      final tabB = HaDashboardController(
+        store: storeB,
+        client: HaRestClient(client: mockHttp),
+        renderPreview: _stubPreviewRenderer,
+        autoLoad: false,
+      );
+      addTearDown(tabB.dispose);
+
+      // Tab B starts cached-token reconnect while credential still exists.
+      final reconnectFuture = tabB.connectAndRefresh(
+        initialCfg,
+        persist: true,
+        usingCachedToken: true,
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+
+      // Tab A deletes the stored credential while Tab B's /api/ is in flight.
+      await storeA.clear();
+      verifyGate.complete();
+
+      final ok = await reconnectFuture;
+      expect(ok, isFalse);
+      expect(tabB.config, isNull);
+      expect(tabB.connectionStatus, isA<HaConnectionFailed>());
+      expect(await storeA.load(), isNull);
+    });
+  });
 }
