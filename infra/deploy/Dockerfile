@@ -1,13 +1,17 @@
 # syntax=docker/dockerfile:1.7
 # Hardened non-root (UID 1000) multi-stage container serving OpenDisplay Studio Web.
-# Build from the repository root after `cd app && flutter build web --release`:
+# Build from the repository root after compiling both the FRB WASM bridge and Flutter Web:
+#   cd app && flutter pub get && flutter_rust_bridge_codegen build-web --release && flutter build web --release --no-pub
 #   docker build -f infra/deploy/Dockerfile -t opendisplay-studio-web .
+# Note: `flutter build web` alone omits `pkg/od_bridge_bg.wasm` and is only for local
+# Dart-only UI smoke checks; production containers require the compiled FRB WASM bundle.
 
 FROM alpine:3.21 AS web-assets
 ARG WEB_BUILD_DIR=app/build/web
 WORKDIR /stage
 COPY ${WEB_BUILD_DIR}/ /stage/web/
 RUN test -f /stage/web/index.html \
+    && test -f /stage/web/pkg/od_bridge_bg.wasm \
     && find /stage/web -type d -exec chmod 0755 {} + \
     && find /stage/web -type f -exec chmod 0644 {} +
 

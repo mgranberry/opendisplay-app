@@ -26,19 +26,21 @@ jobs:
           persist-credentials: false
 
       - name: Set up Rust stable toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy, rustfmt, llvm-tools-preview
           targets: thumbv7em-none-eabihf, wasm32-unknown-unknown
 
       - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@cargo-llvm-cov
+        uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2
+        with:
+          tool: cargo-llvm-cov
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.13"
           cache: pip
@@ -51,7 +53,7 @@ jobs:
 
       - name: Cache pinned py-opendisplay shadow reference
         id: py-opendisplay-cache
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: /tmp/py-opendisplay
           key: py-opendisplay-f4065cf7c32de2af4cd5fc618ab8c6f3762e683a
@@ -110,7 +112,12 @@ jobs:
         working-directory: app
         run: flutter test --no-pub
 
-      - name: Build Flutter Web bundle
+      - name: Build Flutter Web bundle (Dart/Flutter UI smoke check)
+        # Note: CI runs `flutter build web` as a Dart/Flutter compilation smoke check
+        # (`rust-quality` checks `od-bridge` for `wasm32-unknown-unknown`). Production
+        # Web containers require `flutter_rust_bridge_codegen build-web --release` to
+        # produce `build/web/pkg/od_bridge_bg.wasm` (built in release.yml and enforced
+        # by infra/deploy/Dockerfile).
         working-directory: app
         run: flutter build web --no-pub
 
@@ -145,18 +152,18 @@ jobs:
           persist-credentials: false
 
       - name: Set up Rust stable for nRF52
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: thumbv7em-none-eabihf
 
       - name: Set up Rust nightly for ESP32-C3 (xteink-x4)
-        uses: dtolnay/rust-toolchain@nightly
+        uses: dtolnay/rust-toolchain@433b34784f5b975f1a98afdfcd8723899f9db394 # nightly
         with:
           components: rust-src
           targets: riscv32imc-unknown-none-elf
 
       - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: |
             . -> target
@@ -166,14 +173,30 @@ jobs:
             devices/xiao-nrf52-boot -> devices/xiao-nrf52-boot/target
             devices/xteink-x4 -> devices/xteink-x4/target
 
+      - name: Verify patched nRF52 vendor crates are present
+        # devices/{nrf52,xiao-nrf52}/Cargo.toml patch crates.io `nrf-802154` and
+        # `openthread` to `../vendor/{nrf-802154,openthread}`. Fail fast with an
+        # actionable error if those patched crates are absent from a clean checkout.
+        run: |
+          set -euo pipefail
+          for crate in devices/vendor/nrf-802154 devices/vendor/openthread; do
+            if [ ! -f "$crate/Cargo.toml" ]; then
+              echo "error: missing $crate/Cargo.toml (referenced by [patch.crates-io] in devices/{nrf52,xiao-nrf52}/Cargo.toml; track in git or switch to a git dependency)" >&2
+              exit 1
+            fi
+          done
+
       - name: Build nRF52 firmware variants
+        # Internal-NVMC A/B `devices/nrf52` has a 444 KiB active FLASH slot and fits
+        # BLE-only (`default = ["ble", "ota-rodie"]`). Thread firmware exceeds 444 KiB
+        # and is built on `devices/xiao-nrf52` (892 KiB active slot + external QSPI DFU).
         run: |
           export BINDGEN_EXTRA_CLANG_ARGS="-ffreestanding -isystem $(clang -print-resource-dir)/include -include stdint.h"
           (cd devices/nrf52 && cargo +stable build --release --locked)
-          (cd devices/nrf52 && cargo +stable build --release --locked --features thread)
           (cd devices/nrf52-boot && cargo +stable build --release --locked)
 
       - name: Build XIAO nRF52 firmware variants
+        # Concurrent BLE+Thread QSPI-DFU firmware (`default = ["ble", "thread", "ota-rodie"]`).
         run: |
           export BINDGEN_EXTRA_CLANG_ARGS="-ffreestanding -isystem $(clang -print-resource-dir)/include -include stdint.h"
           (cd devices/xiao-nrf52 && cargo +stable build --release --locked)
@@ -204,14 +227,14 @@ jobs:
           persist-credentials: false
 
       - name: Set up Rust stable toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Cache Kani 0.68.0 toolchain and binaries
         id: kani-cache
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
             ~/.kani
