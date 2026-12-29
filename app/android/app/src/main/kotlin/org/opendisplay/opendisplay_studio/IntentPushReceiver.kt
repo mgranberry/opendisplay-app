@@ -297,19 +297,12 @@ class IntentPushReceiver : BroadcastReceiver() {
         ) {
             val deliveredToLiveEngine = IntentPushQueue.enqueue(request)
             if (!deliveredToLiveEngine) {
-                val appCtx = context.applicationContext
-                val launch = Intent(appCtx, MainActivity::class.java).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                    putExtra(IntentPushContract.EXTRA_WAKE_FOR_QUEUED_PUSH, true)
-                }
-                try {
-                    appCtx.startActivity(launch)
-                } catch (err: Exception) {
-                    IntentPushContract.sendResult(
-                        request.resultReceiver,
-                        ok = false,
-                        status = "wake_failed",
-                        error = err.message ?: "Unable to launch Studio activity for cold-start push",
+                val startError = IntentPushBackgroundService.startForQueuedWork(context)
+                if (startError != null) {
+                    IntentPushQueue.failPendingRequest(
+                        request = request,
+                        status = "background_restricted",
+                        error = startError,
                     )
                 }
             }

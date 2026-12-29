@@ -4,8 +4,10 @@ import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
 
 import '../ble/universal_ble_adapter.dart';
+import '../bridge/studio_bridge.dart';
 import '../intake/desktop_quick_input.dart';
 import '../intake/image_intake.dart';
 import '../rust/api.dart' as frb;
@@ -486,11 +488,13 @@ class AndroidIntentPushBridge {
     required this.onShowSnack,
     MethodChannel? channel,
     AndroidPushOdlRendererFn? odlRenderer,
+    VoidCallback? onShutdownRequested,
   }) : _ble = ble,
        _intake = intake,
        _lastSentStore = lastSentStore,
        _channel = channel ?? const MethodChannel(kAndroidIntentPushChannelName),
-       _odlRenderer = odlRenderer;
+       _odlRenderer = odlRenderer,
+       _onShutdownRequested = onShutdownRequested;
 
   /// Optional test hook so full-app widget tests can stub Rust ODL rendering
   /// without loading native FFI libraries.
@@ -503,6 +507,7 @@ class AndroidIntentPushBridge {
   final void Function(String message) onShowSnack;
   final MethodChannel _channel;
   final AndroidPushOdlRendererFn? _odlRenderer;
+  final VoidCallback? _onShutdownRequested;
 
   bool _started = false;
   bool _disposed = false;
@@ -534,6 +539,10 @@ class AndroidIntentPushBridge {
         'status': 'disposed',
         'error': 'Intent push bridge is disposed',
       });
+    }
+    if (call.method == 'shutdown') {
+      _onShutdownRequested?.call();
+      return Future<bool>.value(true);
     }
     final methodHint = switch (call.method) {
       'pushImage' => 'image',
@@ -821,6 +830,60 @@ class AndroidIntentPushBridge {
     _disposed = true;
     if (_started) {
       _channel.setMethodCallHandler(null);
+    }
+  }
+}
+
+/// Top-level headless Flutter entrypoint invoked by Android's
+/// `IntentPushBackgroundService` when an external Intent or Tasker `FIRE_SETTING`
+/// arrives while Studio UI is closed (`OD-59`).
+///
+/// Reuses [AndroidIntentPushBridge] + `BleBridgeController` with read-only
+/// device membership so background pushes execute without opening `MainActivity`.
+@pragma('vm:entry-point')
+Future<void> runHeadlessAndroidIntentPush() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  const channel = MethodChannel(kAndroidIntentPushChannelName);
+  final shutdown = Completer<void>();
+
+  try {
+    await ensureRustLibInitialized();
+    final ble = BleBridgeController(
+      driver: UniversalBlePlatformDriver(),
+      readOnlyMembership: true,
+    );
+    final intake = ImageIntakeController(driver: const NoopImageIntakeDriver());
+    final lastSentStore = LastSentPreviewStore();
+    final bridge = AndroidIntentPushBridge(
+      ble: ble,
+      intake: intake,
+      lastSentStore: lastSentStore,
+      onShowSnack: (_) {},
+      channel: channel,
+      onShutdownRequested: () {
+        if (!shutdown.isCompleted) shutdown.complete();
+      },
+    );
+
+    try {
+      await ble.loadRememberedDevices();
+      await ble.bind();
+      bridge.start();
+      await shutdown.future;
+    } finally {
+      bridge.dispose();
+      await ble.close(reason: 'headless_intent_push_finished');
+      ble.dispose();
+      intake.dispose();
+      lastSentStore.dispose();
+    }
+  } catch (err) {
+    debugPrint('[intent_push_headless] error: $err');
+  } finally {
+    try {
+      await channel.invokeMethod<bool>('finishHeadlessRun');
+    } catch (_) {
+      // Service may already be shutting down on safety timeout.
     }
   }
 }

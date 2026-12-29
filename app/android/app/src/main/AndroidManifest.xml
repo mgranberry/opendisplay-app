@@ -146,6 +146,12 @@
             </intent-filter>
         </receiver>
 
+        <!-- Headless foreground service executing cold-start intent/Tasker pushes without opening UI (OD-59) -->
+        <service
+            android:name=".IntentPushBackgroundService"
+            android:exported="false"
+            android:foregroundServiceType="connectedDevice|dataSync" />
+
         <!-- Tasker / MacroDroid / Locale plugin configuration Activity (OD-59) -->
         <activity
             android:name=".TaskerPluginEditActivity"
