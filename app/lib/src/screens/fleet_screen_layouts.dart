@@ -89,6 +89,9 @@ extension _FleetScreenLayouts on _FleetScreenState {
                 entry: entry,
                 ble: ble,
                 cardCallbacks: widget.cardCallbacks,
+                onOpenInStudio: widget.onSendPhotoToDisplay != null
+                    ? () => widget.onSendPhotoToDisplay!(entry.deviceKey)
+                    : null,
                 onOpenTelemetryVault: () =>
                     unawaited(_openDeviceVaultSheet(entry)),
               ),
@@ -206,6 +209,9 @@ extension _FleetScreenLayouts on _FleetScreenState {
                       ble: ble,
                       cardCallbacks: widget.cardCallbacks,
                       compactGrid: true,
+                      onOpenInStudio: widget.onSendPhotoToDisplay != null
+                          ? () => widget.onSendPhotoToDisplay!(entry.deviceKey)
+                          : null,
                       onOpenTelemetryVault: () =>
                           unawaited(_openDeviceVaultSheet(entry)),
                     );

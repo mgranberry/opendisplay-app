@@ -2,7 +2,9 @@
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../providers/studio_providers.dart';
 import '../theme/studio_theme.dart';
 import '../widgets/display_badges.dart';
 import 'fleet_models.dart';
@@ -231,6 +233,15 @@ class DeviceTelemetryChartsPanel extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final hasScope =
+        context.findAncestorWidgetOfExactType<UncontrolledProviderScope>() !=
+        null;
+    if (hasScope) {
+      final showCharts = ProviderScope.containerOf(
+        context,
+      ).read(studioAppPrefsProvider).showTelemetryCharts;
+      if (!showCharts) return const SizedBox.shrink();
+    }
     return ValueListenableBuilder<String>(
       valueListenable: studioTemperatureUnit,
       builder: (context, tempPref, _) {

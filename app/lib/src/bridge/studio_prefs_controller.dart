@@ -14,6 +14,7 @@ typedef SaveAppPrefsFn =
 const frb_prefs.StudioAppPrefs kDefaultStudioAppPrefs =
     frb_prefs.StudioAppPrefs(
       temperatureUnit: 'system',
+      clockFormat: 'system',
       defaultDitherMethod: 'atkinson',
       defaultDbsPasses: 2,
       defaultTonePreset: 'auto',
@@ -32,6 +33,7 @@ class StudioPrefsController extends ChangeNotifier {
        _savePrefs = savePrefs ?? _defaultSavePrefs,
        _prefs = initialPrefs {
     setStudioTemperatureUnit(_prefs.temperatureUnit);
+    setStudioClockFormat(_prefs.clockFormat);
   }
 
   static Future<frb_prefs.StudioAppPrefs> _defaultLoadPrefs() async {
@@ -56,6 +58,7 @@ class StudioPrefsController extends ChangeNotifier {
   bool _disposed = false;
 
   frb_prefs.StudioAppPrefs get prefs => _prefs;
+  String get clockFormat => _prefs.clockFormat;
   bool get isLoaded => _loaded;
   bool get isBusy => _busy;
   String? get lastError => _lastError;
@@ -71,6 +74,7 @@ class StudioPrefsController extends ChangeNotifier {
       _prefs = loaded;
       _loaded = true;
       setStudioTemperatureUnit(_prefs.temperatureUnit);
+      setStudioClockFormat(_prefs.clockFormat);
     } catch (err) {
       if (_disposed) return;
       _lastError = err.toString();
@@ -88,6 +92,7 @@ class StudioPrefsController extends ChangeNotifier {
     _prefs = next;
     _lastError = null;
     setStudioTemperatureUnit(_prefs.temperatureUnit);
+    setStudioClockFormat(_prefs.clockFormat);
     _safeNotify();
     try {
       final persisted = await _savePrefs(next);
@@ -95,11 +100,13 @@ class StudioPrefsController extends ChangeNotifier {
       _prefs = persisted;
       _loaded = true;
       setStudioTemperatureUnit(_prefs.temperatureUnit);
+      setStudioClockFormat(_prefs.clockFormat);
       _safeNotify();
     } catch (err) {
       if (_disposed) return;
       _prefs = previous;
       setStudioTemperatureUnit(_prefs.temperatureUnit);
+      setStudioClockFormat(_prefs.clockFormat);
       _lastError = err.toString();
       _safeNotify();
     }
@@ -108,6 +115,19 @@ class StudioPrefsController extends ChangeNotifier {
   Future<void> setTemperatureUnit(String unit) => update(
     frb_prefs.StudioAppPrefs(
       temperatureUnit: unit,
+      clockFormat: _prefs.clockFormat,
+      defaultDitherMethod: _prefs.defaultDitherMethod,
+      defaultDbsPasses: _prefs.defaultDbsPasses,
+      defaultTonePreset: _prefs.defaultTonePreset,
+      defaultFitMode: _prefs.defaultFitMode,
+      showTelemetryCharts: _prefs.showTelemetryCharts,
+    ),
+  );
+
+  Future<void> setClockFormat(String format) => update(
+    frb_prefs.StudioAppPrefs(
+      temperatureUnit: _prefs.temperatureUnit,
+      clockFormat: format,
       defaultDitherMethod: _prefs.defaultDitherMethod,
       defaultDbsPasses: _prefs.defaultDbsPasses,
       defaultTonePreset: _prefs.defaultTonePreset,
@@ -119,6 +139,7 @@ class StudioPrefsController extends ChangeNotifier {
   Future<void> setDefaultDitherMethod(String method) => update(
     frb_prefs.StudioAppPrefs(
       temperatureUnit: _prefs.temperatureUnit,
+      clockFormat: _prefs.clockFormat,
       defaultDitherMethod: method,
       defaultDbsPasses: _prefs.defaultDbsPasses,
       defaultTonePreset: _prefs.defaultTonePreset,
@@ -130,6 +151,7 @@ class StudioPrefsController extends ChangeNotifier {
   Future<void> setDefaultDbsPasses(int passes) => update(
     frb_prefs.StudioAppPrefs(
       temperatureUnit: _prefs.temperatureUnit,
+      clockFormat: _prefs.clockFormat,
       defaultDitherMethod: _prefs.defaultDitherMethod,
       defaultDbsPasses: passes.clamp(0, 20),
       defaultTonePreset: _prefs.defaultTonePreset,
@@ -138,9 +160,34 @@ class StudioPrefsController extends ChangeNotifier {
     ),
   );
 
+  Future<void> setDefaultTonePreset(String preset) => update(
+    frb_prefs.StudioAppPrefs(
+      temperatureUnit: _prefs.temperatureUnit,
+      clockFormat: _prefs.clockFormat,
+      defaultDitherMethod: _prefs.defaultDitherMethod,
+      defaultDbsPasses: _prefs.defaultDbsPasses,
+      defaultTonePreset: preset,
+      defaultFitMode: _prefs.defaultFitMode,
+      showTelemetryCharts: _prefs.showTelemetryCharts,
+    ),
+  );
+
+  Future<void> setDefaultFitMode(String fitMode) => update(
+    frb_prefs.StudioAppPrefs(
+      temperatureUnit: _prefs.temperatureUnit,
+      clockFormat: _prefs.clockFormat,
+      defaultDitherMethod: _prefs.defaultDitherMethod,
+      defaultDbsPasses: _prefs.defaultDbsPasses,
+      defaultTonePreset: _prefs.defaultTonePreset,
+      defaultFitMode: fitMode,
+      showTelemetryCharts: _prefs.showTelemetryCharts,
+    ),
+  );
+
   Future<void> setShowTelemetryCharts(bool show) => update(
     frb_prefs.StudioAppPrefs(
       temperatureUnit: _prefs.temperatureUnit,
+      clockFormat: _prefs.clockFormat,
       defaultDitherMethod: _prefs.defaultDitherMethod,
       defaultDbsPasses: _prefs.defaultDbsPasses,
       defaultTonePreset: _prefs.defaultTonePreset,

@@ -209,6 +209,7 @@ void main() {
       intake: intake,
       initialPrefs: const frb_prefs.StudioAppPrefs(
         temperatureUnit: 'system',
+        clockFormat: 'system',
         defaultDitherMethod: 'atkinson',
         defaultDbsPasses: 2,
         defaultTonePreset: 'crisp_bw',

@@ -841,7 +841,7 @@ void main() {
         find.byKey(const ValueKey('studio_settings_gear_button')),
       );
       await tester.pumpAndSettle();
-      expect(find.text('Studio Preferences (Rust SQLite)'), findsOneWidget);
+      expect(find.text('Appearance & Units'), findsOneWidget);
       expect(find.text('Android Widget Mirroring'), findsNothing);
       await tester.pageBack();
       await tester.pumpAndSettle();

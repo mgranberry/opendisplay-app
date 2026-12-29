@@ -2,6 +2,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'src/android/background_mirror_runner.dart';
 import 'src/android/mirror_rules.dart';
@@ -14,6 +15,7 @@ import 'src/bridge/studio_prefs_controller.dart';
 import 'src/intake/image_intake.dart';
 import 'src/mock/studio_mocks.dart';
 import 'src/platform/studio_platform_config.dart';
+import 'src/providers/studio_providers.dart';
 import 'src/screens/automate_screen.dart';
 import 'src/screens/display_screen_widgets.dart';
 import 'src/screens/settings_screen.dart';
@@ -73,25 +75,35 @@ class OpenDisplayStudioApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return MaterialApp(
-      title: 'OpenDisplay Studio',
-      debugShowCheckedModeBanner: false,
-      theme: buildStudioTheme(),
-      home: StudioShellPage(
-        platformConfig: platformConfig,
-        capabilities: capabilities,
-        initialDestination: initialDestination,
-        bridge: bridge,
-        bleController: bleController,
-        intakeController: intakeController,
-        mockStore: mockStore,
-        prefsController: prefsController,
-        lastSentPreviewStore: lastSentPreviewStore,
-        autoDiscoverOnBoot: autoDiscoverOnBoot,
-        quickSendDriver: quickSendDriver,
-        notificationMirrorDriver: notificationMirrorDriver,
-        widgetMirrorDriver: widgetMirrorDriver,
-        mirrorRuleStore: mirrorRuleStore,
+    final overrides = buildStudioProviderOverrides(
+      prefsController: prefsController,
+      bleController: bleController,
+      intakeController: intakeController,
+      lastSentPreviewStore: lastSentPreviewStore,
+    );
+    return ProviderScope(
+      key: ValueKey('studio_provider_scope_${overrides.length}'),
+      overrides: overrides,
+      child: MaterialApp(
+        title: 'OpenDisplay Studio',
+        debugShowCheckedModeBanner: false,
+        theme: buildStudioTheme(),
+        home: StudioShellPage(
+          platformConfig: platformConfig,
+          capabilities: capabilities,
+          initialDestination: initialDestination,
+          bridge: bridge,
+          bleController: bleController,
+          intakeController: intakeController,
+          mockStore: mockStore,
+          prefsController: prefsController,
+          lastSentPreviewStore: lastSentPreviewStore,
+          autoDiscoverOnBoot: autoDiscoverOnBoot,
+          quickSendDriver: quickSendDriver,
+          notificationMirrorDriver: notificationMirrorDriver,
+          widgetMirrorDriver: widgetMirrorDriver,
+          mirrorRuleStore: mirrorRuleStore,
+        ),
       ),
     );
   }
@@ -184,7 +196,7 @@ class _StudioShellPageState extends State<StudioShellPage>
 
   @override
   Widget build(BuildContext context) {
-    return ListenableBuilder(
+    final content = ListenableBuilder(
       listenable: _shell,
       builder: (context, _) {
         final cardCallbacks = DisplayCardViewCallbacks(
@@ -235,6 +247,14 @@ class _StudioShellPageState extends State<StudioShellPage>
               _buildDestinationBody(context, nav, cardCallbacks),
         );
       },
+    );
+    final hasScope =
+        context.findAncestorWidgetOfExactType<UncontrolledProviderScope>() !=
+        null;
+    if (hasScope) return content;
+    return ProviderScope(
+      overrides: buildStudioProviderOverrides(shell: _shell),
+      child: content,
     );
   }
 

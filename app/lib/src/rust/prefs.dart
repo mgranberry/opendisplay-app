@@ -12,6 +12,9 @@ class StudioAppPrefs {
   /// `"system"`, `"f"`, or `"c"`.
   final String temperatureUnit;
 
+  /// `"system"`, `"12h"`, or `"24h"`.
+  final String clockFormat;
+
   /// Default dither algorithm / method id (e.g. `"atkinson"`, `"burkes"`).
   final String defaultDitherMethod;
 
@@ -29,6 +32,7 @@ class StudioAppPrefs {
 
   const StudioAppPrefs({
     required this.temperatureUnit,
+    required this.clockFormat,
     required this.defaultDitherMethod,
     required this.defaultDbsPasses,
     required this.defaultTonePreset,
@@ -39,6 +43,7 @@ class StudioAppPrefs {
   @override
   int get hashCode =>
       temperatureUnit.hashCode ^
+      clockFormat.hashCode ^
       defaultDitherMethod.hashCode ^
       defaultDbsPasses.hashCode ^
       defaultTonePreset.hashCode ^
@@ -51,6 +56,7 @@ class StudioAppPrefs {
       other is StudioAppPrefs &&
           runtimeType == other.runtimeType &&
           temperatureUnit == other.temperatureUnit &&
+          clockFormat == other.clockFormat &&
           defaultDitherMethod == other.defaultDitherMethod &&
           defaultDbsPasses == other.defaultDbsPasses &&
           defaultTonePreset == other.defaultTonePreset &&

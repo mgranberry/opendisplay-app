@@ -91,6 +91,7 @@ Future<void> _defaultSavePreset({
   await frb.setAppPrefs(
     prefs: frb_prefs.StudioAppPrefs(
       temperatureUnit: current.temperatureUnit,
+      clockFormat: current.clockFormat,
       defaultDitherMethod: ditherMethodId,
       defaultDbsPasses: dbsPasses,
       defaultTonePreset: tonePresetId,

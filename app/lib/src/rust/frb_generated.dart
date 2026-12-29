@@ -4372,15 +4372,16 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   StudioAppPrefs dco_decode_studio_app_prefs(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 6)
-      throw Exception('unexpected arr length: expect 6 but see ${arr.length}');
+    if (arr.length != 7)
+      throw Exception('unexpected arr length: expect 7 but see ${arr.length}');
     return StudioAppPrefs(
       temperatureUnit: dco_decode_String(arr[0]),
-      defaultDitherMethod: dco_decode_String(arr[1]),
-      defaultDbsPasses: dco_decode_u_8(arr[2]),
-      defaultTonePreset: dco_decode_String(arr[3]),
-      defaultFitMode: dco_decode_String(arr[4]),
-      showTelemetryCharts: dco_decode_bool(arr[5]),
+      clockFormat: dco_decode_String(arr[1]),
+      defaultDitherMethod: dco_decode_String(arr[2]),
+      defaultDbsPasses: dco_decode_u_8(arr[3]),
+      defaultTonePreset: dco_decode_String(arr[4]),
+      defaultFitMode: dco_decode_String(arr[5]),
+      showTelemetryCharts: dco_decode_bool(arr[6]),
     );
   }
 
@@ -6214,6 +6215,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   StudioAppPrefs sse_decode_studio_app_prefs(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var var_temperatureUnit = sse_decode_String(deserializer);
+    var var_clockFormat = sse_decode_String(deserializer);
     var var_defaultDitherMethod = sse_decode_String(deserializer);
     var var_defaultDbsPasses = sse_decode_u_8(deserializer);
     var var_defaultTonePreset = sse_decode_String(deserializer);
@@ -6221,6 +6223,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_showTelemetryCharts = sse_decode_bool(deserializer);
     return StudioAppPrefs(
       temperatureUnit: var_temperatureUnit,
+      clockFormat: var_clockFormat,
       defaultDitherMethod: var_defaultDitherMethod,
       defaultDbsPasses: var_defaultDbsPasses,
       defaultTonePreset: var_defaultTonePreset,
@@ -7825,6 +7828,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_String(self.temperatureUnit, serializer);
+    sse_encode_String(self.clockFormat, serializer);
     sse_encode_String(self.defaultDitherMethod, serializer);
     sse_encode_u_8(self.defaultDbsPasses, serializer);
     sse_encode_String(self.defaultTonePreset, serializer);

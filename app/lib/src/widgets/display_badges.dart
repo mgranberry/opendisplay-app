@@ -429,3 +429,100 @@ String formatDeviceTemperature(
       : value.toStringAsFixed(fractionDigits);
   return '$formatted$unit';
 }
+
+/// ISO 3166-1 alpha-2 country codes that commonly default to 12-hour clocks
+/// when no explicit platform `alwaysUse24HourFormat` signal is supplied.
+const Set<String> kTwelveHourCountryCodes = {
+  'US',
+  'CA',
+  'AU',
+  'NZ',
+  'PH',
+  'IN',
+  'EG',
+  'SA',
+  'CO',
+  'MY',
+};
+
+/// Active clock format preference synced from Rust SQLite `app_prefs`:
+/// `'system'`, `'12h'`, or `'24h'`.
+final ValueNotifier<String> studioClockFormat = ValueNotifier<String>('system');
+
+/// Updates the process-wide clock format preference (`'system'`, `'12h'`, `'24h'`).
+void setStudioClockFormat(String format) {
+  final normalized = switch (format.trim().toLowerCase()) {
+    '12h' || '12' => '12h',
+    '24h' || '24' => '24h',
+    _ => 'system',
+  };
+  if (studioClockFormat.value != normalized) {
+    studioClockFormat.value = normalized;
+  }
+}
+
+/// Returns `true` when 24-hour clock formatting should be used according to
+/// [clockFormatOverride] / [studioClockFormat], [alwaysUse24HourFormat], or
+/// the system locale.
+bool prefers24HourClock({
+  String? countryCodeOverride,
+  String? clockFormatOverride,
+  bool? alwaysUse24HourFormat,
+}) {
+  final pref = (clockFormatOverride ?? studioClockFormat.value)
+      .trim()
+      .toLowerCase();
+  if (pref == '24h') return true;
+  if (pref == '12h') return false;
+  if (alwaysUse24HourFormat != null) return alwaysUse24HourFormat;
+  final code =
+      (countryCodeOverride ?? PlatformDispatcher.instance.locale.countryCode)
+          ?.trim()
+          .toUpperCase();
+  if (code == null || code.isEmpty) return true;
+  return !kTwelveHourCountryCodes.contains(code);
+}
+
+/// Formats a [DateTime] clock time (`HH:mm` or `h:mm AM/PM`) according to the
+/// active clock format preference or system locale.
+String formatClockTime(
+  DateTime timestamp, {
+  String? countryCodeOverride,
+  String? clockFormatOverride,
+  bool? alwaysUse24HourFormat,
+  bool includeSeconds = false,
+}) {
+  final use24h = prefers24HourClock(
+    countryCodeOverride: countryCodeOverride,
+    clockFormatOverride: clockFormatOverride,
+    alwaysUse24HourFormat: alwaysUse24HourFormat,
+  );
+  final minute = timestamp.minute.toString().padLeft(2, '0');
+  final secondSuffix = includeSeconds
+      ? ':${timestamp.second.toString().padLeft(2, '0')}'
+      : '';
+  if (use24h) {
+    final hour = timestamp.hour.toString().padLeft(2, '0');
+    return '$hour:$minute$secondSuffix';
+  }
+  final suffix = timestamp.hour >= 12 ? 'PM' : 'AM';
+  final hour12 = timestamp.hour % 12 == 0 ? 12 : timestamp.hour % 12;
+  return '$hour12:$minute$secondSuffix $suffix';
+}
+
+/// Formats a [DateTime] as a compact date + clock string (`M/D HH:mm` or
+/// `M/D h:mm AM/PM`).
+String formatClockDateTime(
+  DateTime timestamp, {
+  String? countryCodeOverride,
+  String? clockFormatOverride,
+  bool? alwaysUse24HourFormat,
+}) {
+  final time = formatClockTime(
+    timestamp,
+    countryCodeOverride: countryCodeOverride,
+    clockFormatOverride: clockFormatOverride,
+    alwaysUse24HourFormat: alwaysUse24HourFormat,
+  );
+  return '${timestamp.month}/${timestamp.day} $time';
+}

@@ -6,6 +6,7 @@ class _FleetTagCard extends StatelessWidget {
     required this.ble,
     required this.cardCallbacks,
     required this.onOpenTelemetryVault,
+    this.onOpenInStudio,
     this.compactGrid = false,
   });
 
@@ -13,6 +14,7 @@ class _FleetTagCard extends StatelessWidget {
   final BleBridgeController ble;
   final DisplayCardViewCallbacks cardCallbacks;
   final VoidCallback onOpenTelemetryVault;
+  final VoidCallback? onOpenInStudio;
   final bool compactGrid;
 
   @override
@@ -187,13 +189,22 @@ class _FleetTagCard extends StatelessWidget {
               ],
             ),
             if (compactGrid) const Spacer() else const SizedBox(height: 10),
-            // Action buttons matching Mockup 3 Screen 3 (`Update`, `Rotate`, `Settings` + `Telemetry & Vault`)
+            // Accurate per-card actions targeting entry.deviceKey (`OD-188`).
             Wrap(
               spacing: 8,
               runSpacing: 6,
               children: [
                 OutlinedButton.icon(
-                  onPressed: cardCallbacks.onSendToSelectedTag,
+                  key: ValueKey('open_in_studio_button_${entry.hardwareKey}'),
+                  onPressed: () {
+                    for (final tag in ble.visibleTags) {
+                      if (tag.deviceKey == entry.deviceKey) {
+                        ble.selectTag(tag);
+                        break;
+                      }
+                    }
+                    onOpenInStudio?.call();
+                  },
                   style: OutlinedButton.styleFrom(
                     visualDensity: VisualDensity.compact,
                     padding: const EdgeInsets.symmetric(
@@ -201,21 +212,11 @@ class _FleetTagCard extends StatelessWidget {
                       vertical: 6,
                     ),
                   ),
-                  icon: const Icon(Icons.refresh, size: 15),
-                  label: const Text('Update', style: TextStyle(fontSize: 12)),
-                ),
-                OutlinedButton.icon(
-                  onPressed: () =>
-                      unawaited(cardCallbacks.intake.rotateClockwise()),
-                  style: OutlinedButton.styleFrom(
-                    visualDensity: VisualDensity.compact,
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 10,
-                      vertical: 6,
-                    ),
+                  icon: const Icon(Icons.photo_outlined, size: 15),
+                  label: const Text(
+                    'Open in Studio',
+                    style: TextStyle(fontSize: 12),
                   ),
-                  icon: const Icon(Icons.rotate_right, size: 15),
-                  label: const Text('Rotate', style: TextStyle(fontSize: 12)),
                 ),
                 OutlinedButton.icon(
                   key: ValueKey('telemetry_vault_button_${entry.hardwareKey}'),
@@ -227,9 +228,31 @@ class _FleetTagCard extends StatelessWidget {
                       vertical: 6,
                     ),
                   ),
-                  icon: const Icon(Icons.settings_outlined, size: 15),
-                  label: const Text('Settings', style: TextStyle(fontSize: 12)),
+                  icon: const Icon(Icons.shield_outlined, size: 15),
+                  label: const Text(
+                    'Vault & Telemetry',
+                    style: TextStyle(fontSize: 12),
+                  ),
                 ),
+                if (entry.connected)
+                  OutlinedButton.icon(
+                    key: ValueKey('probe_tag_button_${entry.hardwareKey}'),
+                    onPressed: entry.isProbing
+                        ? null
+                        : () => unawaited(ble.probeTagByKey(entry.deviceKey)),
+                    style: OutlinedButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 6,
+                      ),
+                    ),
+                    icon: const Icon(Icons.refresh, size: 15),
+                    label: Text(
+                      entry.isProbing ? 'Probing...' : 'Probe',
+                      style: const TextStyle(fontSize: 12),
+                    ),
+                  ),
               ],
             ),
           ],

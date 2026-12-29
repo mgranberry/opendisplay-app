@@ -4416,6 +4416,7 @@ impl SseDecode for crate::prefs::StudioAppPrefs {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
         let mut var_temperatureUnit = <String>::sse_decode(deserializer);
+        let mut var_clockFormat = <String>::sse_decode(deserializer);
         let mut var_defaultDitherMethod = <String>::sse_decode(deserializer);
         let mut var_defaultDbsPasses = <u8>::sse_decode(deserializer);
         let mut var_defaultTonePreset = <String>::sse_decode(deserializer);
@@ -4423,6 +4424,7 @@ impl SseDecode for crate::prefs::StudioAppPrefs {
         let mut var_showTelemetryCharts = <bool>::sse_decode(deserializer);
         return crate::prefs::StudioAppPrefs {
             temperature_unit: var_temperatureUnit,
+            clock_format: var_clockFormat,
             default_dither_method: var_defaultDitherMethod,
             default_dbs_passes: var_defaultDbsPasses,
             default_tone_preset: var_defaultTonePreset,
@@ -5803,6 +5805,7 @@ impl flutter_rust_bridge::IntoDart for crate::prefs::StudioAppPrefs {
     fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
         [
             self.temperature_unit.into_into_dart().into_dart(),
+            self.clock_format.into_into_dart().into_dart(),
             self.default_dither_method.into_into_dart().into_dart(),
             self.default_dbs_passes.into_into_dart().into_dart(),
             self.default_tone_preset.into_into_dart().into_dart(),
@@ -7013,6 +7016,7 @@ impl SseEncode for crate::prefs::StudioAppPrefs {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
         <String>::sse_encode(self.temperature_unit, serializer);
+        <String>::sse_encode(self.clock_format, serializer);
         <String>::sse_encode(self.default_dither_method, serializer);
         <u8>::sse_encode(self.default_dbs_passes, serializer);
         <String>::sse_encode(self.default_tone_preset, serializer);

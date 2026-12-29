@@ -181,11 +181,13 @@ fn app_prefs_validate_and_persist_across_reopen() {
 
     let defaults = get_app_prefs().expect("default prefs");
     assert_eq!(defaults.temperature_unit, "system");
+    assert_eq!(defaults.clock_format, "system");
     assert_eq!(defaults.default_tone_preset, "auto");
     assert!(defaults.show_telemetry_charts);
 
     let updated = StudioAppPrefs {
         temperature_unit: "f".to_owned(),
+        clock_format: "24h".to_owned(),
         default_dither_method: "floyd_steinberg".to_owned(),
         default_dbs_passes: 4,
         default_tone_preset: "crisp_bw".to_owned(),
@@ -195,12 +197,18 @@ fn app_prefs_validate_and_persist_across_reopen() {
     let saved = set_app_prefs(updated.clone()).expect("save prefs");
     assert_eq!(saved, updated);
 
-    // Invalid unit fails closed without mutating stored preferences.
+    // Invalid unit or clock format fails closed without mutating stored preferences.
     let bad = StudioAppPrefs {
         temperature_unit: "kelvin".to_owned(),
         ..updated.clone()
     };
     assert!(set_app_prefs(bad).is_err());
+
+    let bad_clock = StudioAppPrefs {
+        clock_format: "36h".to_owned(),
+        ..updated.clone()
+    };
+    assert!(set_app_prefs(bad_clock).is_err());
 
     // Reopen vault -> persisted preferences survive restart.
     fleet_vault_init(store).expect("reopen vault");

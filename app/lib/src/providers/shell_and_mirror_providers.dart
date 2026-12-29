@@ -1,0 +1,36 @@
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+
+import '../android/android_mirror_feature.dart';
+import '../bridge/studio_bridge.dart';
+import '../gallery/playlist_runtime.dart';
+import '../shell/studio_capabilities.dart';
+import '../shell/studio_shell_controller.dart';
+
+/// Active [StudioShellController] provided to descendant screens via
+/// [ProviderScope] so screens can read shell actions/state without deep prop
+/// drilling.
+final studioShellControllerProvider = Provider<StudioShellController?>((ref) {
+  return null;
+});
+
+/// Active platform capabilities snapshot.
+final studioCapabilitiesProvider = Provider<StudioCapabilities>((ref) {
+  final shell = ref.watch(studioShellControllerProvider);
+  if (shell != null) return shell.capabilities;
+  return StudioPlatformConfig.forCurrentPlatform().capabilities;
+});
+
+/// Active [PlaylistRuntime] when mounted inside [StudioShellPage].
+final playlistRuntimeProvider = Provider<PlaylistRuntime?>((ref) {
+  return ref.watch(studioShellControllerProvider)?.playlistHost.ensureRuntime();
+});
+
+/// Active [AndroidMirrorFeature] when mounted inside [StudioShellPage].
+final androidMirrorFeatureProvider = Provider<AndroidMirrorFeature?>((ref) {
+  return ref.watch(studioShellControllerProvider)?.androidMirror;
+});
+
+/// Active [StudioUploadController] when mounted inside [StudioShellPage].
+final studioUploadControllerProvider = Provider<StudioUploadController?>((ref) {
+  return ref.watch(studioShellControllerProvider)?.controller;
+});

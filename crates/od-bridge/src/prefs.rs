@@ -8,6 +8,8 @@ use std::sync::{Mutex, OnceLock};
 pub struct StudioAppPrefs {
     /// `"system"`, `"f"`, or `"c"`.
     pub temperature_unit: String,
+    /// `"system"`, `"12h"`, or `"24h"`.
+    pub clock_format: String,
     /// Default dither algorithm / method id (e.g. `"atkinson"`, `"burkes"`).
     pub default_dither_method: String,
     /// Default DBS refinement passes (`0..=20`).
@@ -24,6 +26,7 @@ impl Default for StudioAppPrefs {
     fn default() -> Self {
         Self {
             temperature_unit: "system".to_owned(),
+            clock_format: "system".to_owned(),
             default_dither_method: "atkinson".to_owned(),
             default_dbs_passes: 2,
             default_tone_preset: "auto".to_owned(),
@@ -49,6 +52,13 @@ fn validate_and_normalize(mut prefs: StudioAppPrefs) -> Result<StudioAppPrefs, S
         return Err(format!(
             "invalid temperature_unit '{}' (expected 'system', 'f', or 'c')",
             prefs.temperature_unit
+        ));
+    }
+    prefs.clock_format = prefs.clock_format.trim().to_ascii_lowercase();
+    if !matches!(prefs.clock_format.as_str(), "system" | "12h" | "24h") {
+        return Err(format!(
+            "invalid clock_format '{}' (expected 'system', '12h', or '24h')",
+            prefs.clock_format
         ));
     }
     prefs.default_dither_method = prefs.default_dither_method.trim().to_ascii_lowercase();
@@ -115,6 +125,9 @@ pub fn get_app_prefs() -> Result<StudioAppPrefs, String> {
                     "temperature_unit" if matches!(v.as_str(), "system" | "f" | "c") => {
                         prefs.temperature_unit = v;
                     }
+                    "clock_format" if matches!(v.as_str(), "system" | "12h" | "24h") => {
+                        prefs.clock_format = v;
+                    }
                     "default_dither_method" if !v.is_empty() => {
                         prefs.default_dither_method = v;
                     }
@@ -156,6 +169,7 @@ pub fn set_app_prefs(prefs: StudioAppPrefs) -> Result<StudioAppPrefs, String> {
         let _ = crate::studio_db::with_studio_db(|conn, _dir| {
             let pairs = [
                 ("temperature_unit", normalized.temperature_unit.clone()),
+                ("clock_format", normalized.clock_format.clone()),
                 (
                     "default_dither_method",
                     normalized.default_dither_method.clone(),
