@@ -90,55 +90,104 @@ pub const NFC_SUB_WRITE: u32 = 1;
 pub const NFC_SUB_WRITE_DATA: u32 = 17;
 pub const NFC_SUB_WRITE_END: u32 = 18;
 pub const NFC_SUB_WRITE_START: u32 = 16;
+/// play melody id arg0. INACTIVE on a board without a buzzer.
 pub const OD_ACTION_EFF_BUZZER: u32 = 4;
+/// queue image-store slot arg0 for display, as CMD_FLASH_DISPLAY (0x004B) does; silently skipped if that request would NACK. arg1 unused.
 pub const OD_ACTION_EFF_DISPLAY_SLOT: u32 = 3;
+/// one short flash on LED instance 0. arg0 = colour/channel byte (LedFlashPattern.color1 encoding), arg1 = brightness 1..16 (0 -> 1, >16 -> 16).
 pub const OD_ACTION_EFF_LED: u32 = 1;
+/// stop LED instance 0. args unused.
 pub const OD_ACTION_EFF_LED_STOP: u32 = 2;
+/// nothing; the step is a pure delay. arg0/arg1 unused.
 pub const OD_ACTION_EFF_NONE: u32 = 0;
+/// entry may fire; read live before every step, so clearing it stops a running sequence.
 pub const OD_ACTION_FLAG_ENABLED: u32 = 1;
+/// maximum ActionEntryHead.step_count; more is a structural fault
 pub const OD_ACTION_STEPS_MAX: u32 = 8;
+/// once, after the stack is up. arg unused (0).
 pub const OD_ACTION_TRIG_BOOT: u32 = 1;
+/// button held. arg = hold time in centiseconds. RESERVED: no firmware emits this event yet.
 pub const OD_ACTION_TRIG_BUTTON_LONG: u32 = 3;
+/// physical button press edge. arg = (1 << button_id), button_id as reported in the MSD button byte (instance*8 + input bit, 0..7); 0 = any button. Matched by EQUALITY: one bit per entry, not a multi-button mask.
 pub const OD_ACTION_TRIG_BUTTON_PRESS: u32 = 2;
+/// fired by CMD_ACTION_FIRE (0x004D). arg = host_id (low byte only; the opcode carries one byte), 0 = any.
 pub const OD_ACTION_TRIG_HOST: u32 = 5;
+/// NFC field-detect rising edge. arg unused (0).
 pub const OD_ACTION_TRIG_NFC_FIELD: u32 = 4;
+/// never fires; such an entry counts as INACTIVE.
 pub const OD_ACTION_TRIG_NONE: u32 = 0;
+/// temperature moved from outside to inside a window. arg low byte = min C, high byte = max C, both SIGNED int8, inclusive.
 pub const OD_ACTION_TRIG_TEMP_ENTER: u32 = 6;
+/// temperature moved from inside to outside the window; arg as TEMP_ENTER.
 pub const OD_ACTION_TRIG_TEMP_EXIT: u32 = 7;
+/// signal asserted / present when the pin is HIGH
 pub const OD_ACTIVE_HIGH: u32 = 1;
+/// signal asserted / present when the pin is LOW
 pub const OD_ACTIVE_LOW: u32 = 0;
+/// battery-sense enable is active-low (e.g. XIAO ~READ_BAT on P0.14)
 pub const OD_BATTERY_SENSE_FLAG_ENABLE_INVERTED: u32 = 1;
 pub const OD_BLE_MAX_FRAME: u32 = 256;
+/// I2C bus
 pub const OD_BUS_TYPE_I2C: u32 = 1;
+/// SPI bus
 pub const OD_BUS_TYPE_SPI: u32 = 2;
+/// short chirp on physical button press (incl. button-wake synthetic click); default off
 pub const OD_BUZZER_FLAG_BUTTON_PRESS: u32 = 2;
+/// enable pin is active-high when set; otherwise active-low
 pub const OD_BUZZER_FLAG_ENABLE_ACTIVE_HIGH: u32 = 1;
+/// 1S LiFePO4
 pub const OD_CAPACITY_EST_LIFEPO4: u32 = 2;
+/// lithium primary (non-rechargeable)
 pub const OD_CAPACITY_EST_LITHIUM_PRIMARY: u32 = 4;
+/// 1S Li-ion
 pub const OD_CAPACITY_EST_LI_ION: u32 = 1;
+/// 1S Li-ion, Seeed reTerminal E-series discharge curve
 pub const OD_CAPACITY_EST_SEEED_LI_ION: u32 = 5;
+/// 2S supercapacitor (4.5 V max, 3.6 V cutoff)
 pub const OD_CAPACITY_EST_SUPERCAP: u32 = 3;
+/// charge-enable (/CE) is active-low
 pub const OD_CHARGER_FLAG_ENABLE_ACTIVE_LOW: u32 = 1;
+/// charge-state (BQ25616 STAT) is active-low: charging when LOW
 pub const OD_CHARGER_FLAG_STATE_ACTIVE_LOW: u32 = 2;
+/// Spectra 6-color (black/white/green/blue/red/yellow)
 pub const OD_COLOR_SCHEME_BWGBRY: u32 = 4;
+/// RETIRED: Spectra 6 nibbles, left-half plane then right-half plane. Write BWGBRY (4) with DisplayConfig.frame_split = OD_FRAME_SPLIT_HALVES instead; Firmware_Unified refuses 8 in DisplayConfig from 3.2 (Firmware_NRF 3.0.1 still accepts it); conforming clients refuse it. The value stays reserved and is never reused.
 pub const OD_COLOR_SCHEME_BWGBRY_SPLIT: u32 = 8;
+/// black/white/red
 pub const OD_COLOR_SCHEME_BWR: u32 = 1;
+/// black/white/red/yellow
 pub const OD_COLOR_SCHEME_BWRY: u32 = 3;
+/// BWRY packing with a 16-colour multi-pass palette. Packs IDENTICALLY to BWRY(3): 2bpp, one plane; the number of frames comes from the display_mode (0xAE) pass count, not from this value. Exists so a host image pipeline can select the 16-entry palette (display_calibration 0xB0). MUST NOT be written into DisplayConfig.color_scheme -- the PANEL's scheme stays BWRY(3); 16-colour is a property of a MODE (display_mode.color_scheme). Value 9 is SKIPPED on purpose: epaper-dithering uses 9 for a library-local Grayscale8 that is deliberately not a wire value.
 pub const OD_COLOR_SCHEME_BWRY16: u32 = 10;
+/// black/white/yellow
 pub const OD_COLOR_SCHEME_BWY: u32 = 2;
+/// 4bpp 16-level gray
 pub const OD_COLOR_SCHEME_GRAY16: u32 = 6;
+/// 2bpp 4-level gray
 pub const OD_COLOR_SCHEME_GRAY4: u32 = 5;
+/// 1bpp black/white
 pub const OD_COLOR_SCHEME_MONO: u32 = 0;
+/// 16 bits per channel (non-epaper)
 pub const OD_COLOR_SCHEME_RGB16BPC: u32 = 102;
+/// RGB565 (non-epaper)
 pub const OD_COLOR_SCHEME_RGB565: u32 = 100;
+/// RGB888 (non-epaper)
 pub const OD_COLOR_SCHEME_RGB888: u32 = 101;
+/// 7-color (Spectra/ACeP 7, config.yaml '7color')
 pub const OD_COLOR_SCHEME_SEVEN_COLOR: u32 = 7;
+/// BLE transfer supported
 pub const OD_COMM_MODE_BLE: u32 = 1;
+/// OEPL (OpenEPaperLink) transfer supported
 pub const OD_COMM_MODE_OEPL: u32 = 2;
+/// WiFi transfer supported
 pub const OD_COMM_MODE_WIFI: u32 = 4;
+/// CRC16-CCITT initial value
 pub const OD_CONFIG_CRC_INIT: u32 = 65535;
+/// CRC16-CCITT polynomial
 pub const OD_CONFIG_CRC_POLY: u32 = 4129;
+/// config-format minor; backward-compatible additions
 pub const OD_CONFIG_MINOR_VERSION: u32 = 6;
+/// outer-packet major version byte
 pub const OD_CONFIG_VERSION: u32 = 1;
 pub const OD_DEEP_SLEEP_CYCLE_PERSISTED: u32 = 1;
 pub const OD_DEEP_SLEEP_CYCLE_RTC: u32 = 0;
@@ -150,22 +199,38 @@ pub const OD_DEEP_SLEEP_FLAG_RESERVED: u32 = 254;
 pub const OD_DEEP_SLEEP_MAX_SECONDS: u32 = 604800;
 pub const OD_DEEP_SLEEP_MIN_SECONDS: u32 = 60;
 pub const OD_DEEP_SLEEP_PERSIST_MAX_SECONDS: u32 = 65535;
+/// BLE Channel Sounding reflector: advertise the RAS service and answer ranging procedures on connect (needs a CS-capable radio; ignored elsewhere)
 pub const OD_DEVICE_FLAG_CHANNEL_SOUNDING: u32 = 128;
+/// apply RockBase NM-EPD-420 low-power init: default peripheral and ADC enable pins LOW; hold them LOW in deep sleep
 pub const OD_DEVICE_FLAG_NM420_INIT: u32 = 32;
+/// self-holding MOSFET latch on pwr_pin_2; optional long-press shutdown button on pwr_pin_3
 pub const OD_DEVICE_FLAG_PWR_LATCH: u32 = 8;
+/// 74AHC1G79 D-FF latch: pwr_pin_2=D (hold), pwr_pin_3=CP (clock); command 0x0052 releases latch
 pub const OD_DEVICE_FLAG_PWR_LATCH_DFF: u32 = 16;
+/// device has external power management for the display etc.
 pub const OD_DEVICE_FLAG_PWR_PIN: u32 = 1;
+/// pwr_pin switches the panel rail on when driven LOW (P-MOSFET high-side switch, e.g. Heltec Wireless Paper, Telink tags); clear = active HIGH
 pub const OD_DEVICE_FLAG_PWR_PIN_ACTIVE_LOW: u32 = 64;
+/// apply Waveshare PhotoPainter low-power init
 pub const OD_DEVICE_FLAG_WS_PP_INIT: u32 = 4;
+/// apply Seeed XIAO low-power init
 pub const OD_DEVICE_FLAG_XIAO_INIT: u32 = 2;
+/// e-paper / ESL
 pub const OD_DISPLAY_TECH_E_PAPER: u32 = 1;
+/// LCD
 pub const OD_DISPLAY_TECH_LCD: u32 = 2;
+/// LED-matrix display
 pub const OD_DISPLAY_TECH_LED_MATRIX: u32 = 3;
+/// undefined / unspecified
 pub const OD_DISPLAY_TECH_UNDEFINED: u32 = 0;
 pub const OD_DRIVE_CAL_ABS_WHITE_LEN: u32 = 6;
+/// the body ends with the paper white's ABSOLUTE CIELAB (OD_DRIVE_CAL_ABS_WHITE_LEN bytes after the last entry; see the display_calibration ABS WHITE tail). A host that does not know this bit ignores those bytes; the palette stays usable.
 pub const OD_DRIVE_CAL_FLAG_ABS_WHITE: u32 = 8;
+/// DisplayCalibrationEntry.codes packs 3-bit panel codes, pass p in bits [3p+2:3p], so a palette covers at most 5 passes; clear = 2-bit codes. Set for panels whose frame codes are 3 bits (BWGBRY, BWGBRY_SPLIT: 0 K, 1 W, 2 Y, 3 R, 5 B, 6 G; 4 and 7 leave the pixel unchanged, so a pass may use them to keep the previous pass's colour). A host that does not know this bit MUST NOT use the palette.
 pub const OD_DRIVE_CAL_FLAG_CODES_3BIT: u32 = 2;
+/// DisplayCalibrationEntry.codes packs 4-bit panel codes, pass p in bits [4p+3:4p], so a palette covers at most 4 passes. Set for GRAY16 frames (0 black .. 15 white). Never together with CODES_3BIT. A host that does not know this bit MUST NOT use the palette.
 pub const OD_DRIVE_CAL_FLAG_CODES_4BIT: u32 = 4;
+/// lab[] values were photometrically measured on THIS unit; 0 = borrowed/nominal placeholder.
 pub const OD_DRIVE_CAL_FLAG_MEASURED: u32 = 1;
 pub const OD_DRIVE_MODE_EXT_OFF_ALIGN: u32 = 6;
 pub const OD_DRIVE_MODE_EXT_OFF_BUDGET: u32 = 2;
@@ -174,16 +239,24 @@ pub const OD_DRIVE_MODE_EXT_OFF_HELD_K: u32 = 5;
 pub const OD_DRIVE_MODE_EXT_OFF_HOLD: u32 = 4;
 pub const OD_DRIVE_MODE_EXT_OFF_SCRUB: u32 = 3;
 pub const OD_DRIVE_MODE_EXT_VERSION: u32 = 1;
+/// takes a RECT: the mode's waveform drives every pixel in the rectangle to its target and nothing outside it. No prior on the wire. Declare it only where the controller refreshes just the window (UC81xx partial window, IT8951 DPY_AREA); most SPI controllers refresh the whole panel from RAM.
 pub const OD_DRIVE_MODE_FLAG_AREA: u32 = 2;
+/// host only: not a stock mode; offer it as experimental.
 pub const OD_DRIVE_MODE_FLAG_EXPERIMENTAL: u32 = 1;
+/// takes a RECT with a differential waveform (DU, A2, fast LUTs) that draws against the prior. A sequence mode streams the rectangle's old plane, then its new plane, and its sequence makes old == new outside the window, so a whole-panel refresh leaves the rest alone. On a built-in controller (0xB3) no old plane is sent: the controller's record of the glass is used, and asked for when lost (protocol 0x0085 THE ASK); there FAST also marks a whole-frame write as needing that record.
 pub const OD_DRIVE_MODE_FLAG_FAST: u32 = 4;
 pub const OD_DRIVE_MODE_HELD_K_NONE: u32 = 255;
 pub const OD_DRIVE_MODE_RECT_ALIGN_DEFAULT: u32 = 8;
 pub const OD_DRIVE_MODE_SCRUB_NONE: u32 = 255;
+/// lut_slot[0]: draw nothing; the frame becomes the controller's record of what the glass shows (sent when the device asks, protocol 0x0085 THE ASK).
 pub const OD_DRIVE_NATIVE_LOAD_STATE: u32 = 254;
+/// lut_slot[1]: no waveform before lut_slot[0].
 pub const OD_DRIVE_NATIVE_NONE: u32 = 255;
+/// run the requested mode regardless (window is documentation).
 pub const OD_DRIVE_TEMP_ADVISORY: u32 = 0;
+/// NACK with OD_ERR_DRIVE_TEMP_RANGE; nothing is driven.
 pub const OD_DRIVE_TEMP_REJECT: u32 = 2;
+/// run mode 0 (the panel's stock full) instead, when mode 0's own window covers the current temperature (mode 0 should declare none); otherwise NACK as REJECT. The ACK's mode byte reports the substitution; hosts MUST read it back and send mode 0's frames.
 pub const OD_DRIVE_TEMP_SUBSTITUTE: u32 = 1;
 pub const OD_ERR_CONFIG_KEY_MISMATCH: u32 = 17;
 pub const OD_ERR_CONFIG_READ_ONLY: u32 = 2;
@@ -224,34 +297,61 @@ pub const OD_ERR_SPI_RAW_NOT_OPEN: u32 = 2;
 pub const OD_ERR_SPI_RAW_NO_CONFIG: u32 = 3;
 pub const OD_ERR_SPI_RAW_PANEL: u32 = 4;
 pub const OD_ERR_SPI_RAW_UNKNOWN_SUB: u32 = 5;
+/// 20-byte static EID (network G / legacy AD). Uses advertisement_key.
 pub const OD_FINDMY_CURVE_SECP160R1: u32 = 0;
+/// 32-byte rotating EID on SECP256R1 (extended AD).
 pub const OD_FINDMY_CURVE_SECP256R1: u32 = 1;
+/// enable network G (FMDN) advertising.
 pub const OD_FINDMY_FLAG_FMDN_ENABLE: u32 = 1;
+/// enable network A (legacy offline-finding) advertising.
 pub const OD_FINDMY_FLAG_NET_A_ENABLE: u32 = 2;
+/// must be set to enable flash pin config / deep-sleep sequencing
 pub const OD_FLASH_FLAG_ENABLED: u32 = 1;
+/// generic SPI-flash deep-sleep command flow
 pub const OD_FLASH_IC_AUTO: u32 = 0;
 pub const OD_FLASH_MAX_SLOTS: u32 = 32;
+/// marked unusable (reserved; current firmware never writes it).
 pub const OD_FLASH_SLOT_BAD: u32 = 0;
+/// erased / never written.
 pub const OD_FLASH_SLOT_FREE: u32 = 255;
+/// holds a complete frame; digest is its CRC-32.
 pub const OD_FLASH_SLOT_VALID: u32 = 252;
+/// a write started and never finished (torn or aborted); reusable as free.
 pub const OD_FLASH_SLOT_WRITING: u32 = 254;
+/// each part is sent column by column: for each byte-column (8 / bpp pixels wide), one byte per row, rows in row_order. For controllers whose RAM address counter steps along the gate direction.
 pub const OD_FRAME_SCAN_COLUMN_MAJOR: u32 = 1;
+/// the leftmost pixel of each byte is in the least significant bits (each byte bit-reversed in pixel units)
 pub const OD_FRAME_SCAN_LSB_FIRST: u32 = 8;
+/// columns right to left inside each part (for a controller whose source direction cannot be set by a command)
 pub const OD_FRAME_SCAN_MIRROR_X: u32 = 2;
+/// rows bottom to top inside each part, applied before row_order
 pub const OD_FRAME_SCAN_MIRROR_Y: u32 = 4;
+/// two parts side by side, left part first; each is sent as its own IMAGE_SLICE (part 0 of 2, part 1 of 2). Part n covers panel columns [n * part_stride, n * part_stride + part_width); columns past the panel's edge are sent as white.
 pub const OD_FRAME_SPLIT_HALVES: u32 = 1;
+/// one part: the whole frame
 pub const OD_FRAME_SPLIT_NONE: u32 = 0;
+/// the config can only be read: CONFIG_WRITE / CONFIG_CHUNK are refused with OD_ERR_CONFIG_READ_ONLY, CONFIG_CLEAR with a bare NACK. On OpenDisplay firmware a lock that only a factory reset or a reflash clears.
 pub const OD_FW_FLAG_CONFIG_READ_ONLY: u32 = 2;
+/// the display does not run OpenDisplay firmware; the firmware comes from manufacturer_id. A third-party display reports it from firmware on every CONFIG_READ, whatever was written. OpenDisplay firmware refuses a config write that sets it.
 pub const OD_FW_FLAG_THIRD_PARTY: u32 = 1;
 pub const OD_GATE_CLAIM_MODE: u32 = 253;
+/// Silicon Labs EFR32BG22 boards
 pub const OD_IC_TYPE_EFR32BG22C222F352GM40: u32 = 6;
+/// Classic ESP32-based boards
 pub const OD_IC_TYPE_ESP32: u32 = 9;
+/// ESP32-C3-based boards
 pub const OD_IC_TYPE_ESP32C3: u32 = 3;
+/// ESP32-C6-based boards
 pub const OD_IC_TYPE_ESP32C6: u32 = 4;
+/// ESP32-S3-based boards
 pub const OD_IC_TYPE_ESP32S3: u32 = 2;
+/// nRF52811-based boards
 pub const OD_IC_TYPE_NRF52811: u32 = 5;
+/// nRF52840-based boards
 pub const OD_IC_TYPE_NRF52840: u32 = 1;
+/// Seeed XIAO nRF54L15 (Zephyr)
 pub const OD_IC_TYPE_NRF54L15: u32 = 7;
+/// Seeed XIAO nRF54LM20A (Zephyr)
 pub const OD_IC_TYPE_NRF54LM20: u32 = 8;
 pub const OD_IDENT_BOARD_MAX: u32 = 32;
 pub const OD_IDENT_ESC_FILL: u32 = 2;
@@ -271,49 +371,88 @@ pub const OD_IDENT_TARGET_NRF54: u32 = 2;
 pub const OD_IDENT_TARGET_SILABS: u32 = 3;
 pub const OD_IDENT_TARGET_TELINK: u32 = 6;
 pub const OD_IDENT_TARGET_THIRD_PARTY: u32 = 128;
+/// present as a button
 pub const OD_INPUT_DISPLAY_AS_BUTTON: u32 = 1;
+/// present as a switch
 pub const OD_INPUT_DISPLAY_AS_SWITCH: u32 = 2;
+/// momentary button
 pub const OD_INPUT_TYPE_BUTTON: u32 = 1;
+/// toggle switch
 pub const OD_INPUT_TYPE_SWITCH: u32 = 2;
 pub const OD_LAN_MAX_FRAME: u32 = 4096;
 pub const OD_LAN_MAX_PAYLOAD: u32 = 4094;
 pub const OD_LAN_READ_TIMEOUT_S: u32 = 30;
 pub const OD_LAN_TCP_PORT: u32 = 2446;
 pub const OD_LAN_TLS_PORT: u32 = 2447;
+/// short flash on physical button press (incl. button-wake synthetic click); default off
 pub const OD_LED_FLAG_BUTTON_PRESS: u32 = 16;
+/// invert LED channel 1 polarity
 pub const OD_LED_FLAG_LED1_INVERT: u32 = 1;
+/// invert LED channel 2 polarity
 pub const OD_LED_FLAG_LED2_INVERT: u32 = 2;
+/// invert LED channel 3 polarity
 pub const OD_LED_FLAG_LED3_INVERT: u32 = 4;
+/// invert LED channel 4 polarity
 pub const OD_LED_FLAG_LED4_INVERT: u32 = 8;
+/// four separate LEDs
 pub const OD_LED_TYPE_FOUR_SEPARATE: u32 = 3;
+/// RGB LED (3 channels)
 pub const OD_LED_TYPE_RGB: u32 = 0;
+/// red/yellow pair
 pub const OD_LED_TYPE_RY: u32 = 2;
+/// single LED
 pub const OD_LED_TYPE_SINGLE: u32 = 1;
+/// data[] is a raw DEFLATE stream (window <= 1024 B).
 pub const OD_LUT_SLOT_COMPRESSED: u32 = 128;
+/// slot id.
 pub const OD_LUT_SLOT_ID_MASK: u32 = 15;
+/// self-built / DIY devices
 pub const OD_MANUFACTURER_DIY: u32 = 0;
+/// Good Display
 pub const OD_MANUFACTURER_GOOD_DISPLAY: u32 = 6;
+/// OpenDisplay (free giveaways only)
 pub const OD_MANUFACTURER_OPENDISPLAY: u32 = 4;
+/// paperlesspaper (OpenPaper frames)
 pub const OD_MANUFACTURER_PAPERLESSPAPER: u32 = 8;
+/// RockBase IoT
 pub const OD_MANUFACTURER_ROCKBASE: u32 = 7;
+/// Seeed Studio
 pub const OD_MANUFACTURER_SEEED: u32 = 1;
+/// SOL
 pub const OD_MANUFACTURER_SOL: u32 = 3;
+/// Soldered Electronics
 pub const OD_MANUFACTURER_SOLDERED: u32 = 5;
+/// Waveshare Electronics
 pub const OD_MANUFACTURER_WAVESHARE: u32 = 2;
+/// seq[] is a raw DEFLATE stream (window <= 1024 B); the device inflates it before validating the steps.
 pub const OD_MODE_SEQ_COMPRESSED: u32 = 32768;
+/// stored byte length of seq[].
 pub const OD_MODE_SEQ_LEN_MASK: u32 = 32767;
+/// high bit of the 10-bit battery voltage (units of 10 mV); combine with battery_voltage_low
 pub const OD_MSD_STATUS_BATTERY_VOLTAGE_BIT8: u32 = 1;
+/// firmware 3.x name of bit 2: the device is in claim mode
 pub const OD_MSD_STATUS_CLAIM_MODE: u32 = 4;
+/// device is requesting a connection
 pub const OD_MSD_STATUS_CONNECTION_REQUESTED: u32 = 4;
+/// application-layer encryption active (encryption_enabled and non-zero master key)
 pub const OD_MSD_STATUS_ENCRYPTION_ENABLED: u32 = 8;
+/// mask for the bits 4-7 main-loop counter nibble
 pub const OD_MSD_STATUS_MAIN_LOOP_COUNTER_MASK: u32 = 240;
+/// bits 4-7: free-running main-loop nibble counter (liveness)
 pub const OD_MSD_STATUS_MAIN_LOOP_COUNTER_SHIFT: u32 = 4;
+/// device rebooted since last read
 pub const OD_MSD_STATUS_REBOOT_FLAG: u32 = 2;
+/// legacy name for OD_MSD_STATUS_ENCRYPTION_ENABLED (same bit)
 pub const OD_MSD_STATUS_RESERVED_3: u32 = 8;
+/// firmware 3.x name of bit 3: the device is claimed, gated commands need a SEC2 session
 pub const OD_MSD_STATUS_SESSION_REQUIRED: u32 = 8;
+/// field-detect logic disabled
 pub const OD_NFC_FIELD_DETECT_DISABLED: u32 = 0;
+/// GPIO level sampled / polled
 pub const OD_NFC_FIELD_DETECT_GPIO_LEVEL: u32 = 1;
+/// interrupt-latched (reserved for future use)
 pub const OD_NFC_FIELD_DETECT_IRQ_LATCHED: u32 = 2;
+/// must be set to enable NFC init (no fallback init if clear)
 pub const OD_NFC_FLAG_ENABLED: u32 = 1;
 pub const OD_NFC_IC_AUTO: u32 = 0;
 pub const OD_NFC_IC_TNB132M: u32 = 1;
@@ -322,165 +461,322 @@ pub const OD_NFC_REC_RAW_NDEF: u32 = 4;
 pub const OD_NFC_REC_TEXT: u32 = 0;
 pub const OD_NFC_REC_URI: u32 = 1;
 pub const OD_NFC_REC_WELL_KNOWN_RAW: u32 = 2;
+/// the BUSY line can be polled; else use busy_fixed_delay_ms blind waits.
 pub const OD_PANEL_FLAG_BUSY_USABLE: u32 = 1;
+/// code_map is valid for GRAY4: code = code_map[level], level 0 black .. 3 white, plane 0 = code bit 0, plane 1 = code bit 1. Clear: GRAY4 uses (3,2,1,0) for panel_ic 0x0028 / 0x0048 and (3,1,2,0) for every other panel, since every 0xB1 written before 2.15 holds the BWRY default 00 01 02 03. Presets for new GRAY4 panels set it; third-party GRAY4 displays MUST.
 pub const OD_PANEL_FLAG_GRAY4_MAP: u32 = 4;
+/// panel honours a custom waveform (display_lut slots are meaningful).
 pub const OD_PANEL_FLAG_LUT_SUPPORTED: u32 = 2;
+/// E Ink ED103TC2 + IT8951 (10.3", 1872x1404, 1bpp; FastEPD IT8951 path, values 3000+)
 pub const OD_PANEL_IC_ED103TC2_1872X1404: u32 = 3000;
+/// same panel as 3000; 4bpp (16-level gray via FastEPD)
 pub const OD_PANEL_IC_ED103TC2_1872X1404_4GRAY: u32 = 3001;
+/// GDEW0102T4
 pub const OD_PANEL_IC_EP102_80X128: u32 = 10;
+/// GDEM1085T51
 pub const OD_PANEL_IC_EP1085_1360X480: u32 = 62;
+/// GDEM0122T61
 pub const OD_PANEL_IC_EP122_192X176: u32 = 13;
+/// T133A01 Spectra 6 13.3" dual-controller (Seeed reTerminal E1004). config.yaml catches up (it skips 65-66 today); value 65 stays reserved.
 pub const OD_PANEL_IC_EP133A_SPECTRA_1200X1600: u32 = 66;
+/// DEPG01540BN
 pub const OD_PANEL_IC_EP154B_200X200: u32 = 27;
+/// 1.54" B/W/R
 pub const OD_PANEL_IC_EP154R_152X152: u32 = 14;
+/// GDEM0154F51H
 pub const OD_PANEL_IC_EP154YR_200X200: u32 = 56;
+/// CrowPanel 1.54"
 pub const OD_PANEL_IC_EP154Z_152X152: u32 = 50;
+/// Waveshare 2.0" B/W
 pub const OD_PANEL_IC_EP154_200X200: u32 = 26;
+/// Waveshare 1.54" 4-gray
 pub const OD_PANEL_IC_EP154_200X200_4GRAY: u32 = 67;
+/// GDEY0213B74 (Inky pHAT 2.13" B/W newer)
 pub const OD_PANEL_IC_EP213B_122X250: u32 = 4;
+/// UC8151 3-color 2.13"
 pub const OD_PANEL_IC_EP213R2_122X250: u32 = 45;
+/// Inky pHAT 2.13 B/W/R
 pub const OD_PANEL_IC_EP213R_122X250: u32 = 25;
+/// GDEY0213F52
 pub const OD_PANEL_IC_EP213YR_122X250: u32 = 52;
+/// LilyGo T3S3 2.13"
 pub const OD_PANEL_IC_EP213ZZ_122X250: u32 = 73;
+/// SSD1680 CrowPanel 2.13"
 pub const OD_PANEL_IC_EP213Z_122X250: u32 = 48;
+/// CrowPanel 2.13" 4-gray mode
 pub const OD_PANEL_IC_EP213Z_122X250_4GRAY: u32 = 49;
+/// InkyPHAT 2.13 B/W
 pub const OD_PANEL_IC_EP213_104X212: u32 = 19;
+/// Waveshare 2.13"
 pub const OD_PANEL_IC_EP213_122X250: u32 = 3;
+/// Waveshare 2.15" 4-color
 pub const OD_PANEL_IC_EP215YR_160X296: u32 = 61;
+/// GDEY0266F52H
 pub const OD_PANEL_IC_EP266YR2_184X360: u32 = 57;
+/// GDEY0266F51
 pub const OD_PANEL_IC_EP266YR_184X360: u32 = 28;
+/// GDEY0266T90
 pub const OD_PANEL_IC_EP266_152X296: u32 = 9;
+/// Solum 2.6" B/W/R
 pub const OD_PANEL_IC_EP26R_152X296: u32 = 33;
+/// GDEY027T91
 pub const OD_PANEL_IC_EP27B_176X264: u32 = 11;
+/// Badger2350 B/W 2.7"
 pub const OD_PANEL_IC_EP27_176X264: u32 = 75;
+/// Badger2350 4-gray 2.7"
 pub const OD_PANEL_IC_EP27_176X264_4GRAY: u32 = 76;
+/// 128x296 panel
 pub const OD_PANEL_IC_EP293_128X296: u32 = 5;
+/// Waveshare newer 2.9" 1-bit 128x296
 pub const OD_PANEL_IC_EP294_128X296: u32 = 6;
+/// harvested Solum 2.9" BW ESLs
 pub const OD_PANEL_IC_EP295_128X296: u32 = 7;
+/// 4-gray variant of EP295
 pub const OD_PANEL_IC_EP295_128X296_4GRAY: u32 = 8;
+/// Waveshare 2.9" 128x296 B/W V2
 pub const OD_PANEL_IC_EP296_128X296: u32 = 32;
+/// Adafruit 2.9" Tricolor FeatherWing
 pub const OD_PANEL_IC_EP29R2_128X296: u32 = 41;
+/// tricolor 2.9 panel
 pub const OD_PANEL_IC_EP29R_128X296: u32 = 12;
+/// GDEY029F51
 pub const OD_PANEL_IC_EP29YR_128X296: u32 = 29;
+/// GDEY029F51H
 pub const OD_PANEL_IC_EP29YR_168X384: u32 = 30;
+/// SSD1680 (CrowPanel 2.9")
 pub const OD_PANEL_IC_EP29Z_128X296: u32 = 46;
+/// SSD1680 4-gray
 pub const OD_PANEL_IC_EP29Z_128X296_4GRAY: u32 = 47;
+/// Pimoroni Badger2040
 pub const OD_PANEL_IC_EP29_128X296: u32 = 23;
+/// Pimoroni Badger2040 4-gray
 pub const OD_PANEL_IC_EP29_128X296_4GRAY: u32 = 24;
+/// GDEQ031T10 LilyGo T-Deck Pro
 pub const OD_PANEL_IC_EP31_240X320: u32 = 63;
+/// GDEM035F51
 pub const OD_PANEL_IC_EP35YR_184X384: u32 = 54;
+/// xteink X3 3.68" B/W
 pub const OD_PANEL_IC_EP368_792X528: u32 = 71;
+/// xteink X3 3.68" 4-gray
 pub const OD_PANEL_IC_EP368_792X528_4GRAY: u32 = 72;
+/// CROWPANEL 3.7"
 pub const OD_PANEL_IC_EP37B_240X416: u32 = 18;
+/// GDEM037F51
 pub const OD_PANEL_IC_EP37YR_240X416: u32 = 53;
+/// GDEY037T03
 pub const OD_PANEL_IC_EP37_240X416: u32 = 17;
+/// GDEM0397F81
 pub const OD_PANEL_IC_EP397YR_800X480: u32 = 55;
+/// GDEM0397T81P
 pub const OD_PANEL_IC_EP397_800X480: u32 = 69;
+/// GDEM0397T81P 4-gray
 pub const OD_PANEL_IC_EP397_800X480_4GRAY: u32 = 70;
+/// GDEP040E01 Spectra 6 4" 400x600
 pub const OD_PANEL_IC_EP40_SPECTRA_400X600: u32 = 74;
+/// EInk ED040TC1 SPI UC81xx
 pub const OD_PANEL_IC_EP41_640X400: u32 = 42;
+/// Waveshare 4.26" B/W 800x480
 pub const OD_PANEL_IC_EP426_800X480: u32 = 39;
+/// 4.26" 2-bit grayscale mode
 pub const OD_PANEL_IC_EP426_800X480_4GRAY: u32 = 40;
+/// DEPG0420BN / GDEY042T81 4.2" B/W
 pub const OD_PANEL_IC_EP42B_400X300: u32 = 2;
+/// DEPG0420BN / GDEY042T81 4-gray
 pub const OD_PANEL_IC_EP42B_400X300_4GRAY: u32 = 68;
+/// GDEQ042Z21
 pub const OD_PANEL_IC_EP42R2_400X300: u32 = 16;
+/// 400x300 tricolor
 pub const OD_PANEL_IC_EP42R_400X300: u32 = 15;
+/// GDEM042F52
 pub const OD_PANEL_IC_EP42YR_400X300: u32 = 58;
+/// WFT0420CZ15 4.2" B/W
 pub const OD_PANEL_IC_EP42_400X300: u32 = 1;
+/// GDEY0579F52 5.79" BWRY (two IST7158; frame_split HALVES, row_order FOLD). 77 is taken by ep42r3_400x300 in the toolbox config.yaml.
 pub const OD_PANEL_IC_EP579YR_792X272: u32 = 78;
+/// CrowPanel 5.79"
 pub const OD_PANEL_IC_EP579_792X272: u32 = 51;
+/// 4-bits-per-pixel 5.83" panel
 pub const OD_PANEL_IC_EP583R_600X448: u32 = 37;
+/// DEPG0583BN
 pub const OD_PANEL_IC_EP583_648X480: u32 = 31;
+/// GEDY073D46 (slower, EOL 7-color)
 pub const OD_PANEL_IC_EP73_800X480: u32 = 34;
+/// Spectra 6/7-color 800x480
 pub const OD_PANEL_IC_EP73_SPECTRA_800X480: u32 = 35;
+/// 640x384 panel
 pub const OD_PANEL_IC_EP74R_640X384: u32 = 36;
+/// Waveshare 800x480 3-color
 pub const OD_PANEL_IC_EP75R_800X480: u32 = 38;
+/// EP75YR 800x480 7-color
 pub const OD_PANEL_IC_EP75YR_800X480: u32 = 64;
+/// GDEY075T7 (older version)
 pub const OD_PANEL_IC_EP75_800X480: u32 = 20;
+/// GDEW075T7 (older) 4-gray mode
 pub const OD_PANEL_IC_EP75_800X480_4GRAY: u32 = 21;
+/// GDEY075T7-D2 (newer) 4-gray mode
 pub const OD_PANEL_IC_EP75_800X480_4GRAY_GEN2: u32 = 60;
+/// GDEY075T7 older panel, darker grays
 pub const OD_PANEL_IC_EP75_800X480_4GRAY_V2: u32 = 22;
+/// GEDY075-D2 (Waveshare/Xiao V2 panels)
 pub const OD_PANEL_IC_EP75_800X480_GEN2: u32 = 59;
+/// ED070EC1
 pub const OD_PANEL_IC_EP7_960X640: u32 = 44;
+/// Spectra 8.1" 1024x576 6-color
 pub const OD_PANEL_IC_EP81_SPECTRA_1024X576: u32 = 43;
+/// undefined / unknown panel
 pub const OD_PANEL_IC_EP_PANEL_UNDEFINED: u32 = 0;
+/// Soldered Inkplate 10 (ED097TC2, 1200x825, 1bpp; FastEPD native parallel path)
 pub const OD_PANEL_IC_INKPLATE10_1200X825: u32 = 3003;
+/// Soldered Inkplate 5 V2 (ED050WROW, 1280x720, 1bpp; FastEPD native parallel path)
 pub const OD_PANEL_IC_INKPLATE5V2_1280X720: u32 = 3002;
+/// JD79665 5.83" B/W/R/Y
 pub const OD_PANEL_IC_JD79665_583_BWRY: u32 = 1012;
+/// JD79665 7.5" B/W/R/Y
 pub const OD_PANEL_IC_JD79665_750_BWRY: u32 = 1011;
+/// JD79668 4.2" B/W/R/Y
 pub const OD_PANEL_IC_JD79668_420_BWRY: u32 = 1004;
+/// M5Stack PaperS3 (ED047TC1-class, 960x540, 16-gray capable; FastEPD native parallel path)
 pub const OD_PANEL_IC_M5PAPERS3_960X540: u32 = 3004;
+/// M5Stack M5Paper (ED047TC1 behind an IT8951 over SPI; FastEPD IT8951 path)
 pub const OD_PANEL_IC_M5PAPER_960X540: u32 = 3005;
+/// SSD1619 1.3" 144x200 B/W
 pub const OD_PANEL_IC_SSD1619_013_BW: u32 = 1027;
+/// SSD1619 1.3" 144x200 B/W/R
 pub const OD_PANEL_IC_SSD1619_013_BWR: u32 = 1028;
+/// SSD1619 1.6" 200x200 B/W
 pub const OD_PANEL_IC_SSD1619_016_BW: u32 = 1017;
+/// SSD1619 1.6" 200x200 B/W/R
 pub const OD_PANEL_IC_SSD1619_016_BWR: u32 = 1018;
+/// SSD1619 2.2" 240x320 B/W
 pub const OD_PANEL_IC_SSD1619_022_BW: u32 = 1019;
+/// SSD1619 2.2" 240x320 B/W/R
 pub const OD_PANEL_IC_SSD1619_022_BWR: u32 = 1020;
+/// SSD1619 M3 Lite 2.2" 250x128 B/W
 pub const OD_PANEL_IC_SSD1619_022_LITE_BW: u32 = 1029;
+/// SSD1619 M3 Lite 2.2" 250x128 B/W/R
 pub const OD_PANEL_IC_SSD1619_022_LITE_BWR: u32 = 1030;
+/// SSD1619 2.6" 296x152 B/W
 pub const OD_PANEL_IC_SSD1619_026_BW: u32 = 1021;
+/// SSD1619 2.6" 296x152 B/W/R
 pub const OD_PANEL_IC_SSD1619_026_BWR: u32 = 1022;
+/// SSD1619 2.9" 168x384 B/W
 pub const OD_PANEL_IC_SSD1619_029_BW: u32 = 1015;
+/// SSD1619 2.9" 168x384 B/W/R
 pub const OD_PANEL_IC_SSD1619_029_BWR: u32 = 1016;
+/// SSD1619 4.2" B/W
 pub const OD_PANEL_IC_SSD1619_420_BW: u32 = 1003;
+/// SSD1619 4.2" B/W/R
 pub const OD_PANEL_IC_SSD1619_420_BWR: u32 = 1001;
+/// SSD1677 7.5" HD B/W
 pub const OD_PANEL_IC_SSD1677_750_HD_BW: u32 = 1009;
+/// SSD1677 7.5" HD B/W/R
 pub const OD_PANEL_IC_SSD1677_750_HD_BWR: u32 = 1010;
+/// UC variant 4.3" 152x522 B/W
 pub const OD_PANEL_IC_UC43_430_BW: u32 = 1025;
+/// UC variant 4.3" 152x522 B/W/R
 pub const OD_PANEL_IC_UC43_430_BWR: u32 = 1026;
+/// UC8151 2.7" 200x300 B/W
 pub const OD_PANEL_IC_UC8151_027_BW: u32 = 1023;
+/// UC8151 2.7" 200x300 B/W/R
 pub const OD_PANEL_IC_UC8151_027_BWR: u32 = 1024;
+/// UC8151 2.9" 168x384 B/W
 pub const OD_PANEL_IC_UC8151_029_BW: u32 = 1013;
+/// UC8151 2.9" 168x384 B/W/R
 pub const OD_PANEL_IC_UC8151_029_BWR: u32 = 1014;
+/// UC8159 7.5" Low Power B/W
 pub const OD_PANEL_IC_UC8159_750_LOW_BW: u32 = 1007;
+/// UC8159 7.5" Low Power B/W/R
 pub const OD_PANEL_IC_UC8159_750_LOW_BWR: u32 = 1008;
+/// UC8176 4.2" B/W (M3 / EPD-nRF5 driver line, values 1000-1030)
 pub const OD_PANEL_IC_UC8176_420_BW: u32 = 1000;
+/// UC8176 4.2" B/W/R
 pub const OD_PANEL_IC_UC8176_420_BWR: u32 = 1002;
+/// UC8179 7.5" B/W
 pub const OD_PANEL_IC_UC8179_750_BW: u32 = 1005;
+/// UC8179 7.5" B/W/R
 pub const OD_PANEL_IC_UC8179_750_BWR: u32 = 1006;
+/// partial supported but a full-frame stream is required
 pub const OD_PARTIAL_UPDATE_FULL_FRAME: u32 = 2;
+/// only full updates supported
 pub const OD_PARTIAL_UPDATE_NONE: u32 = 0;
+/// partial updates supported
 pub const OD_PARTIAL_UPDATE_SUPPORTED: u32 = 1;
+/// pin field value meaning 'no pin'
 pub const OD_PIN_UNUSED: u32 = 255;
 pub const OD_PIPE_MAX_PAYLOAD: u32 = 244;
+/// one pixel per nibble, high nibble = left pixel; the 2-bit code sits in the nibble's low bits, upper bits 0. For 2-bit schemes (BWRY): doubles the frame size.
 pub const OD_PIXEL_PACK_NIBBLE: u32 = 1;
+/// as color_scheme packs them
 pub const OD_PIXEL_PACK_SCHEME: u32 = 0;
+/// action_table (length-prefixed; SINGLETON -- at most one per config, and a client replaces it rather than appending a second): trigger -> effect sequences the device runs locally. Body = ActionEntryHead + ActionStep records; see the 0xB2 section.
 pub const OD_PKT_ACTION_TABLE: u32 = 178;
+/// binary_inputs (repeatable, max 4)
 pub const OD_PKT_BINARY_INPUT: u32 = 37;
+/// buzzer (repeatable, max 4). Canonical name is BUZZER (matches Silabs), resolving the Silabs BUZZER vs NRF54/yaml PASSIVE_BUZZER split; config.yaml's packet name (passive_buzzer) is regenerated to buzzer.
 pub const OD_PKT_BUZZER: u32 = 41;
+/// data_bus (repeatable, max 4)
 pub const OD_PKT_DATA_BUS: u32 = 36;
+/// data_extended (singleton)
 pub const OD_PKT_DATA_EXTENDED: u32 = 44;
+/// display (repeatable, max 4)
 pub const OD_PKT_DISPLAY: u32 = 32;
+/// display_calibration (length-prefixed; repeatable, max 32): per-mode palette -- per-pass codes + measured CIELAB. HOST-ONLY: the device skips it.
 pub const OD_PKT_DISPLAY_CAL: u32 = 176;
+/// display_controller (length-prefixed; per instance, first wins): selects a built-in controller driver (IT8951, MCU-timed parallel) instead of drive packets. v0 body 12 B: instance, version 0, class (0 command-driven, 1 IT8951, 2 parallel), flags (bit0 MIRRORED, bit1 GRAY16, bit2 TEMP_SENSOR), vcom_mv LE16 (0 keep stored), default_temp_c int8 (0x7F driver default), parallel_panel (1 Inkplate 5 V2, 2 Inkplate 10, 3 PaperS3), miso_pin, en_pin, ite_en_pin (0xFF none), reserved 0. A longer body is accepted; an unknown version or class is ignored.
 pub const OD_PKT_DISPLAY_CONTROLLER: u32 = 179;
+/// display_lut (length-prefixed; repeatable, max 8): one waveform slot at its real size.
 pub const OD_PKT_DISPLAY_LUT: u32 = 175;
+/// display_mode (length-prefixed; repeatable, max 32): one drive mode -- name, colour scheme, pass count, waveform slots, temperature window, drive sequence.
 pub const OD_PKT_DISPLAY_MODE: u32 = 174;
+/// display_panel (length-prefixed; repeatable, max 4): per-panel drive properties -- BUSY trust/sense, colour code map, sleep sequence.
 pub const OD_PKT_DISPLAY_PANEL: u32 = 177;
+/// findmy_config (singleton). THE LAST LEGACY-RANGE ID: 0x00-0x7F is frozen as of structs 2.2 -- all new packet types go in the length-prefixed 0x80+ range (SinglePacketHeaderEx). Ids 0x2E-0x31 were burned by pre-release lab builds (fixed-size drafts of the drive packets now at 0xAE-0xB1) and are RESERVED; never reuse them.
 pub const OD_PKT_FINDMY: u32 = 45;
+/// flash_config (repeatable, max 2)
 pub const OD_PKT_FLASH: u32 = 43;
+/// led (repeatable, max 4)
 pub const OD_PKT_LED: u32 = 33;
+/// manufacturer_data (required, singleton)
 pub const OD_PKT_MANUFACTURER: u32 = 2;
+/// nfc_config (repeatable, max 2)
 pub const OD_PKT_NFC: u32 = 42;
+/// power_option (required, singleton)
 pub const OD_PKT_POWER: u32 = 4;
+/// security_config (singleton)
 pub const OD_PKT_SECURITY: u32 = 39;
+/// sensor_data (repeatable, max 4)
 pub const OD_PKT_SENSOR: u32 = 35;
+/// system_config (required, singleton)
 pub const OD_PKT_SYSTEM: u32 = 1;
+/// touch_controller (repeatable, max 4)
 pub const OD_PKT_TOUCH: u32 = 40;
+/// wifi_config (singleton)
 pub const OD_PKT_WIFI: u32 = 38;
+/// invert every bit of plane 0 (the only plane of a one-plane scheme)
 pub const OD_PLANE_INVERT_0: u32 = 1;
+/// invert every bit of plane 1 (the colour plane of BWR / BWY, the second plane of GRAY4)
 pub const OD_PLANE_INVERT_1: u32 = 2;
+/// battery powered
 pub const OD_POWER_MODE_BATTERY: u32 = 1;
+/// solar powered
 pub const OD_POWER_MODE_SOLAR: u32 = 3;
+/// USB powered
 pub const OD_POWER_MODE_USB: u32 = 2;
 pub const OD_PROTOCOL_VERSION_MAJOR: u32 = 2;
 pub const OD_PROTOCOL_VERSION_MINOR: u32 = 9;
+/// 0 degrees
 pub const OD_ROTATION_0: u32 = 0;
+/// 180 degrees
 pub const OD_ROTATION_180: u32 = 2;
+/// 270 degrees
 pub const OD_ROTATION_270: u32 = 3;
+/// 90 degrees
 pub const OD_ROTATION_90: u32 = 1;
+/// rows in pairs from both ends: h-1, 0, h-2, 1, ... (one gate driver per half of the glass, fed bottom row then top row)
 pub const OD_ROW_ORDER_FOLD: u32 = 1;
+/// rows in pairs (y, y+1) sent as ONE stream, pixel by pixel: for each column x, the code of (x, y+1) then the code of (x, y). Defined for 2-bit codes; h is even.
 pub const OD_ROW_ORDER_INTERLEAVE: u32 = 2;
+/// rows 0 .. h-1
 pub const OD_ROW_ORDER_LINEAR: u32 = 0;
 pub const OD_SEC27_AT_REST_SEC2: u32 = 2;
 pub const OD_SEC2_AUTH_FINISH: u32 = 2;
@@ -514,12 +810,19 @@ pub const OD_SEC2_STATE_LOCKED: u32 = 3;
 pub const OD_SEC2_STATE_UNCLAIMED: u32 = 0;
 pub const OD_SEC2_STATUS_LEN: u32 = 19;
 pub const OD_SEC2_VERSION: u32 = 2;
+/// firmware 3.x: the five-power-cycle factory reset is off on this device (clear = on). A LOCKED device ignores it.
 pub const OD_SECURITY_FLAG_NO_RESET_PATTERN: u32 = 64;
+/// reset pin enabled (must be set for the reset pin to work)
 pub const OD_SECURITY_FLAG_RESET_PIN_ENABLED: u32 = 4;
+/// reset-pin polarity: 0 = LOW triggers, 1 = HIGH triggers
 pub const OD_SECURITY_FLAG_RESET_PIN_POLARITY: u32 = 8;
+/// enable pull-down on the reset pin
 pub const OD_SECURITY_FLAG_RESET_PIN_PULLDOWN: u32 = 32;
+/// enable pull-up on the reset pin
 pub const OD_SECURITY_FLAG_RESET_PIN_PULLUP: u32 = 16;
+/// allow unauthenticated config writes while encryption is enabled
 pub const OD_SECURITY_FLAG_REWRITE_ALLOWED: u32 = 1;
+/// show the encryption key on screen (future feature)
 pub const OD_SECURITY_FLAG_SHOW_KEY_ON_SCREEN: u32 = 2;
 pub const OD_SEC_ERR_ALREADY_CLAIMED: u32 = 5;
 pub const OD_SEC_ERR_ATTEMPTS_EXHAUSTED: u32 = 13;
@@ -539,60 +842,112 @@ pub const OD_SEC_ERR_WRONG_TRANSPORT: u32 = 15;
 pub const OD_SEC_NACK_INTEGRITY: u32 = 243;
 pub const OD_SEC_NACK_RECORD: u32 = 241;
 pub const OD_SEC_NACK_REPLAY: u32 = 242;
+/// AHT20 (I2C 0x38); wake-time sample in SHT40-compatible 3-byte MSD format
 pub const OD_SENSOR_TYPE_AHT20: u32 = 7;
+/// AXP2101 power-management IC
 pub const OD_SENSOR_TYPE_AXP2101: u32 = 3;
+/// TI BQ27220 fuel gauge (I2C 0x55); voltage in MSD bytes 14-15, one packed dynamic byte (bits 0-6 SOC%, bit7 charging)
 pub const OD_SENSOR_TYPE_BQ27220: u32 = 5;
+/// generic humidity sensor
 pub const OD_SENSOR_TYPE_HUMIDITY: u32 = 2;
+/// PCF8563 / BM8563 RTC (I2C 0x51) as the power-off wake source; publishes no MSD data
 pub const OD_SENSOR_TYPE_PCF8563: u32 = 8;
+/// Sensirion SHT40 (I2C); writes 3 LE bytes into MSD dynamic data (21 bits: 0.1C, 0.1% RH)
 pub const OD_SENSOR_TYPE_SHT40: u32 = 4;
+/// generic temperature sensor
 pub const OD_SENSOR_TYPE_TEMPERATURE: u32 = 1;
+/// wait for BUSY to clear per display_panel busy policy (no args).
 pub const OD_SEQ_ESC_BUSY: u32 = 1;
+/// args [cs_sel]: route following steps to chip-select n (0 = cs_pin, 1 = cs_pin_2). Sticky until changed; every sequence starts at 0.
 pub const OD_SEQ_ESC_CS_SELECT: u32 = 8;
+/// args [lo][hi]: wait N ms (u16 LE). NOT a BUSY substitute -- exists for panels whose BUSY is unusable and for fixed settles.
 pub const OD_SEQ_ESC_DELAY: u32 = 5;
+/// end of sequence (no args).
 pub const OD_SEQ_ESC_END: u32 = 0;
+/// args [cmd][value][flags]: cmd, then a plane of `value`; flags bits 1..0 bpp (1/2/4; 3 refused), bit 7 the window instead of the whole panel.
 pub const OD_SEQ_ESC_FILL: u32 = 13;
+/// stream the WHOLE image frame here (no args; executor pauses for 0x71/0x81 data). Equivalent to IMAGE_SLICE part 0 of 1.
 pub const OD_SEQ_ESC_IMAGE: u32 = 3;
+/// args [part][of]: stream slice `part` (0-based) of `of` equal slices of the frame. Slices divide the UNCOMPRESSED frame, so they compose with a compressed transfer. For split panels: dual-CS Spectra 6 (CS_SELECT then slice 1 of 2) and single-CS dual-controller glass addressed via cmd|0x80 (0x24+slice 0 of 2, 0xA4+slice 1 of 2).
 pub const OD_SEQ_ESC_IMAGE_SLICE: u32 = 7;
+/// stream the WHOLE waveform slot of the current pass here (no args). Slot selected by display_mode.lut_slot[pass].
 pub const OD_SEQ_ESC_LUT: u32 = 4;
+/// args [off:2 LE][len:2 LE]: stream bytes [off, off+len) of the current pass's waveform slot. For controllers whose waveform spans several registers (UC81xx 0x20-0x24): the slot stores the concatenation and the sequence sends one slice per register, so ONE slot per pass still suffices.
 pub const OD_SEQ_ESC_LUT_SLICE: u32 = 11;
+/// args [pin_ref][len]: clock `len` bytes (<= 16) into the scratch buffer, sampling `pin_ref` (DriveSeqPinRef) as the data-in line -- explicit because the read source varies (dc_pin doubles as MISO on some boards; a waveform EEPROM has its own MISO on an aux pin). Scratch is 16 bytes, zeroed at sequence start.
 pub const OD_SEQ_ESC_READ_SCRATCH: u32 = 9;
+/// args [pin_ref][level]: set a config-referenced pin (DriveSeqPinRef; NEVER a raw GPIO number, so sequences stay board-independent). level 0/1 drive low/high; 2 = release to input/Hi-Z (bidirectional data line during 3-wire read-back). Covers BS bus-select (high for BWRY glass, toggled around UC8159 temperature read-back) and the waveform-EEPROM CS.
 pub const OD_SEQ_ESC_SET_PIN: u32 = 6;
+/// args [n][off,val]*n: next step is sent with n (offset,value) byte substitutions applied -- waveform-header patching.
 pub const OD_SEQ_ESC_SUBST: u32 = 2;
+/// args [n][(kind,val)*n]: one step of n bytes (cmd first, n 1..32), each a literal (kind 0) or a geometry byte (kind 1; val bits 2..0 x0/x1/y0/y1/W-1/H-1/w/h, bit3 divide by 8, bit4 mirror, bit5 high byte) of the update window (the partial rectangle, else the whole panel).
 pub const OD_SEQ_ESC_WINDOW: u32 = 12;
+/// args [cmd][off][len]: send command byte `cmd` followed by scratch[off..off+len) as data. With READ_SCRATCH this expresses e.g. the UC8159 panel-EEPROM flow (SET_PIN eeprom-CS, READ_SCRATCH PLL/VCOM, WRITE_SCRATCH into registers).
 pub const OD_SEQ_ESC_WRITE_SCRATCH: u32 = 10;
+/// DisplayConfig.aux_pin_1
 pub const OD_SEQ_PINREF_AUX_1: u32 = 0;
+/// DisplayConfig.aux_pin_2
 pub const OD_SEQ_PINREF_AUX_2: u32 = 1;
+/// DisplayConfig.aux_pin_3
 pub const OD_SEQ_PINREF_AUX_3: u32 = 2;
+/// DisplayConfig.aux_pin_4
 pub const OD_SEQ_PINREF_AUX_4: u32 = 3;
+/// DisplayConfig.aux_pin_5
 pub const OD_SEQ_PINREF_AUX_5: u32 = 4;
+/// DisplayConfig.aux_pin_6
 pub const OD_SEQ_PINREF_AUX_6: u32 = 5;
+/// DisplayConfig.clk_pin (SCLK)
 pub const OD_SEQ_PINREF_CLK: u32 = 21;
+/// DisplayConfig.cs_pin
 pub const OD_SEQ_PINREF_CS: u32 = 18;
+/// DisplayConfig.cs_pin_2
 pub const OD_SEQ_PINREF_CS_2: u32 = 19;
+/// DisplayConfig.data_pin (MOSI)
 pub const OD_SEQ_PINREF_DATA: u32 = 20;
+/// DisplayConfig.dc_pin (doubles as MISO on some boards)
 pub const OD_SEQ_PINREF_DC: u32 = 17;
+/// DisplayConfig.reset_pin
 pub const OD_SEQ_PINREF_RESET: u32 = 16;
+/// opt out of button wake from timer deep sleep (buttons sharing wake-hostile pads)
 pub const OD_SLEEP_FLAG_BUTTON_WAKE_DISABLE: u32 = 1;
 pub const OD_STANDARD_PROTO_MINOR: u32 = 9;
 pub const OD_STRUCTS_VERSION_MAJOR: u32 = 2;
 pub const OD_STRUCTS_VERSION_MINOR: u32 = 15;
+/// invert X using panel width
 pub const OD_TOUCH_FLAG_INVERT_X: u32 = 1;
+/// invert Y using panel height
 pub const OD_TOUCH_FLAG_INVERT_Y: u32 = 2;
+/// swap X and Y before invert/clip
 pub const OD_TOUCH_FLAG_SWAP_XY: u32 = 4;
+/// Goodix GT911 (I2C)
 pub const OD_TOUCH_IC_GT911: u32 = 1;
+/// disabled / no touch
 pub const OD_TOUCH_IC_NONE: u32 = 0;
+/// Clear screen on boot. Synonymous with config.yaml's no_boot_text / NO_BOOT_TEXT -- same bit, same behavior (clearing on boot is why no boot text shows).
 pub const OD_TRANSMISSION_MODE_CLEAR_ON_BOOT: u32 = 128;
+/// direct-write mode (bufferless)
 pub const OD_TRANSMISSION_MODE_DIRECT_WRITE: u32 = 8;
+/// Group 5 compression (not yet implemented)
 pub const OD_TRANSMISSION_MODE_G5: u32 = 4;
+/// PIPE-write mode: faster transfer via sliding-window pipeline
 pub const OD_TRANSMISSION_MODE_PIPE_WRITE: u32 = 16;
+/// reserved; must be 0 (placeholder name for a future transmission mode)
 pub const OD_TRANSMISSION_MODE_RESERVED_5: u32 = 32;
+/// reserved; must be 0 (placeholder name for a future transmission mode)
 pub const OD_TRANSMISSION_MODE_RESERVED_6: u32 = 64;
+/// the display inflates a compressed CMD_DIRECT_WRITE_START: zlib (RFC 1950), window at most 512 bytes (CINFO <= 1), no preset dictionary. The Compression extension's signal; writers set this bit. Canonical name resolves the Firmware/Silabs ZIPXL vs NRF54/yaml streaming_decompression split.
 pub const OD_TRANSMISSION_MODE_STREAMING_DECOMPRESSION: u32 = 1;
+/// deprecated alias of bit 0: a display accepts a compressed START when bit 0 OR bit 1 is set, and clients compress when either is set; writers leave it clear. The former 'full window' meaning is retired (no firmware takes more than a 9-bit window).
 pub const OD_TRANSMISSION_MODE_ZIP: u32 = 2;
+/// open network (no encryption)
 pub const OD_WIFI_ENC_NONE: u32 = 0;
+/// WEP
 pub const OD_WIFI_ENC_WEP: u32 = 1;
+/// WPA
 pub const OD_WIFI_ENC_WPA: u32 = 2;
+/// WPA2
 pub const OD_WIFI_ENC_WPA2: u32 = 3;
+/// WPA3
 pub const OD_WIFI_ENC_WPA3: u32 = 4;
 pub const PIPE_ACK_MASK_BITS: u32 = 32;
 pub const PIPE_FLAG_COMPRESSED: u32 = 1;
@@ -648,30 +1003,53 @@ pub const SPI_RAW_SUB_RESET: u32 = 4;
 pub const OD_LAN_MDNS_SERVICE: &str = "_opendisplay._tcp";
 pub const OD_PROTOCOL_VERSION_STR: &str = "2.9";
 pub const OD_STRUCTS_VERSION_STR: &str = "2.15";
+/// Config TLV packet-type identifiers (SinglePacketHeader.id).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum ConfigPacketType {
+    /// system_config (required, singleton)
     System = 1,
+    /// manufacturer_data (required, singleton)
     Manufacturer = 2,
+    /// power_option (required, singleton)
     Power = 4,
+    /// display (repeatable, max 4)
     Display = 32,
+    /// led (repeatable, max 4)
     Led = 33,
+    /// sensor_data (repeatable, max 4)
     Sensor = 35,
+    /// data_bus (repeatable, max 4)
     DataBus = 36,
+    /// binary_inputs (repeatable, max 4)
     BinaryInput = 37,
+    /// wifi_config (singleton)
     Wifi = 38,
+    /// security_config (singleton)
     Security = 39,
+    /// touch_controller (repeatable, max 4)
     Touch = 40,
+    /// buzzer (repeatable, max 4). Canonical name is BUZZER (matches Silabs), resolving the Silabs BUZZER vs NRF54/yaml PASSIVE_BUZZER split; config.yaml's packet name (passive_buzzer) is regenerated to buzzer.
     Buzzer = 41,
+    /// nfc_config (repeatable, max 2)
     Nfc = 42,
+    /// flash_config (repeatable, max 2)
     Flash = 43,
+    /// data_extended (singleton)
     DataExtended = 44,
+    /// findmy_config (singleton). THE LAST LEGACY-RANGE ID: 0x00-0x7F is frozen as of structs 2.2 -- all new packet types go in the length-prefixed 0x80+ range (SinglePacketHeaderEx). Ids 0x2E-0x31 were burned by pre-release lab builds (fixed-size drafts of the drive packets now at 0xAE-0xB1) and are RESERVED; never reuse them.
     Findmy = 45,
+    /// display_mode (length-prefixed; repeatable, max 32): one drive mode -- name, colour scheme, pass count, waveform slots, temperature window, drive sequence.
     DisplayMode = 174,
+    /// display_lut (length-prefixed; repeatable, max 8): one waveform slot at its real size.
     DisplayLut = 175,
+    /// display_calibration (length-prefixed; repeatable, max 32): per-mode palette -- per-pass codes + measured CIELAB. HOST-ONLY: the device skips it.
     DisplayCal = 176,
+    /// display_panel (length-prefixed; repeatable, max 4): per-panel drive properties -- BUSY trust/sense, colour code map, sleep sequence.
     DisplayPanel = 177,
+    /// action_table (length-prefixed; SINGLETON -- at most one per config, and a client replaces it rather than appending a second): trigger -> effect sequences the device runs locally. Body = ActionEntryHead + ActionStep records; see the 0xB2 section.
     ActionTable = 178,
+    /// display_controller (length-prefixed; per instance, first wins): selects a built-in controller driver (IT8951, MCU-timed parallel) instead of drive packets. v0 body 12 B: instance, version 0, class (0 command-driven, 1 IT8951, 2 parallel), flags (bit0 MIRRORED, bit1 GRAY16, bit2 TEMP_SENSOR), vcom_mv LE16 (0 keep stored), default_temp_c int8 (0x7F driver default), parallel_panel (1 Inkplate 5 V2, 2 Inkplate 10, 3 PaperS3), miso_pin, en_pin, ite_en_pin (0xFF none), reserved 0. A longer body is accepted; an unknown version or class is ignored.
     DisplayController = 179,
 }
 impl ConfigPacketType {
@@ -711,10 +1089,13 @@ impl core::convert::TryFrom<u32> for ConfigPacketType {
     }
 }
 
+/// GPIO active-level polarity. Bound from NfcConfig.field_detect_active, NfcConfig.power_active, FlashConfig.power_active.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum ActiveLevel {
+    /// signal asserted / present when the pin is LOW
     Low = 0,
+    /// signal asserted / present when the pin is HIGH
     High = 1,
 }
 impl ActiveLevel {
@@ -734,17 +1115,27 @@ impl core::convert::TryFrom<u32> for ActiveLevel {
     }
 }
 
+/// Host MCU/IC of the device (SystemConfig.ic_type).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum ICType {
+    /// nRF52840-based boards
     Nrf52840 = 1,
+    /// ESP32-S3-based boards
     Esp32s3 = 2,
+    /// ESP32-C3-based boards
     Esp32c3 = 3,
+    /// ESP32-C6-based boards
     Esp32c6 = 4,
+    /// nRF52811-based boards
     Nrf52811 = 5,
+    /// Silicon Labs EFR32BG22 boards
     Efr32bg22c222f352gm40 = 6,
+    /// Seeed XIAO nRF54L15 (Zephyr)
     Nrf54l15 = 7,
+    /// Seeed XIAO nRF54LM20A (Zephyr)
     Nrf54lm20 = 8,
+    /// Classic ESP32-based boards
     Esp32 = 9,
 }
 impl ICType {
@@ -771,17 +1162,27 @@ impl core::convert::TryFrom<u32> for ICType {
     }
 }
 
+/// Device manufacturer (ManufacturerData.manufacturer_id). Board-name tables (board_type) are intentionally NOT enumerated here -- they live only in config.yaml; board_type stays a raw u8 field.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum ManufacturerId {
+    /// self-built / DIY devices
     Diy = 0,
+    /// Seeed Studio
     Seeed = 1,
+    /// Waveshare Electronics
     Waveshare = 2,
+    /// SOL
     Sol = 3,
+    /// OpenDisplay (free giveaways only)
     Opendisplay = 4,
+    /// Soldered Electronics
     Soldered = 5,
+    /// Good Display
     GoodDisplay = 6,
+    /// RockBase IoT
     Rockbase = 7,
+    /// paperlesspaper (OpenPaper frames)
     Paperlesspaper = 8,
 }
 impl ManufacturerId {
@@ -808,11 +1209,15 @@ impl core::convert::TryFrom<u32> for ManufacturerId {
     }
 }
 
+/// Power source (PowerOption.power_mode).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum PowerMode {
+    /// battery powered
     Battery = 1,
+    /// USB powered
     Usb = 2,
+    /// solar powered
     Solar = 3,
 }
 impl PowerMode {
@@ -833,13 +1238,19 @@ impl core::convert::TryFrom<u32> for PowerMode {
     }
 }
 
+/// Battery chemistry model for state-of-charge estimation (PowerOption.capacity_estimator).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum CapacityEstimator {
+    /// 1S Li-ion
     LiIon = 1,
+    /// 1S LiFePO4
     Lifepo4 = 2,
+    /// 2S supercapacitor (4.5 V max, 3.6 V cutoff)
     Supercap = 3,
+    /// lithium primary (non-rechargeable)
     LithiumPrimary = 4,
+    /// 1S Li-ion, Seeed reTerminal E-series discharge curve
     SeeedLiIon = 5,
 }
 impl CapacityEstimator {
@@ -862,12 +1273,17 @@ impl core::convert::TryFrom<u32> for CapacityEstimator {
     }
 }
 
+/// Display technology (DisplayConfig.display_technology).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum DisplayTechnology {
+    /// undefined / unspecified
     Undefined = 0,
+    /// e-paper / ESL
     EPaper = 1,
+    /// LCD
     Lcd = 2,
+    /// LED-matrix display
     LedMatrix = 3,
 }
 impl DisplayTechnology {
@@ -889,12 +1305,17 @@ impl core::convert::TryFrom<u32> for DisplayTechnology {
     }
 }
 
+/// Physical panel rotation (DisplayConfig.rotation).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum Rotation {
+    /// 0 degrees
     Degrees0 = 0,
+    /// 90 degrees
     Degrees90 = 1,
+    /// 180 degrees
     Degrees180 = 2,
+    /// 270 degrees
     Degrees270 = 3,
 }
 impl Rotation {
@@ -916,11 +1337,15 @@ impl core::convert::TryFrom<u32> for Rotation {
     }
 }
 
+/// Panel partial-update capability (DisplayConfig.partial_update_support).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum PartialUpdateSupport {
+    /// only full updates supported
     None = 0,
+    /// partial updates supported
     Supported = 1,
+    /// partial supported but a full-frame stream is required
     FullFrame = 2,
 }
 impl PartialUpdateSupport {
@@ -941,21 +1366,35 @@ impl core::convert::TryFrom<u32> for PartialUpdateSupport {
     }
 }
 
+/// display color/plane scheme (DisplayConfig.color_scheme); drives plane count and pixel packing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum ColorScheme {
+    /// 1bpp black/white
     Mono = 0,
+    /// black/white/red
     Bwr = 1,
+    /// black/white/yellow
     Bwy = 2,
+    /// black/white/red/yellow
     Bwry = 3,
+    /// Spectra 6-color (black/white/green/blue/red/yellow)
     Bwgbry = 4,
+    /// 2bpp 4-level gray
     Gray4 = 5,
+    /// 4bpp 16-level gray
     Gray16 = 6,
+    /// 7-color (Spectra/ACeP 7, config.yaml '7color')
     SevenColor = 7,
+    /// RETIRED: Spectra 6 nibbles, left-half plane then right-half plane. Write BWGBRY (4) with DisplayConfig.frame_split = OD_FRAME_SPLIT_HALVES instead; Firmware_Unified refuses 8 in DisplayConfig from 3.2 (Firmware_NRF 3.0.1 still accepts it); conforming clients refuse it. The value stays reserved and is never reused.
     BwgbrySplit = 8,
+    /// BWRY packing with a 16-colour multi-pass palette. Packs IDENTICALLY to BWRY(3): 2bpp, one plane; the number of frames comes from the display_mode (0xAE) pass count, not from this value. Exists so a host image pipeline can select the 16-entry palette (display_calibration 0xB0). MUST NOT be written into DisplayConfig.color_scheme -- the PANEL's scheme stays BWRY(3); 16-colour is a property of a MODE (display_mode.color_scheme). Value 9 is SKIPPED on purpose: epaper-dithering uses 9 for a library-local Grayscale8 that is deliberately not a wire value.
     Bwry16 = 10,
+    /// RGB565 (non-epaper)
     Rgb565 = 100,
+    /// RGB888 (non-epaper)
     Rgb888 = 101,
+    /// 16 bits per channel (non-epaper)
     Rgb16bpc = 102,
 }
 impl ColorScheme {
@@ -986,122 +1425,237 @@ impl core::convert::TryFrom<u32> for ColorScheme {
     }
 }
 
+/// display controller / panel type (DisplayConfig.panel_ic_type). Only representative values are named here; the full list lives in config.yaml.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum PanelIC {
+    /// undefined / unknown panel
     EpPanelUndefined = 0,
+    /// WFT0420CZ15 4.2" B/W
     Ep42400x300 = 1,
+    /// DEPG0420BN / GDEY042T81 4.2" B/W
     Ep42b400x300 = 2,
+    /// Waveshare 2.13"
     Ep213122x250 = 3,
+    /// GDEY0213B74 (Inky pHAT 2.13" B/W newer)
     Ep213b122x250 = 4,
+    /// 128x296 panel
     Ep293128x296 = 5,
+    /// Waveshare newer 2.9" 1-bit 128x296
     Ep294128x296 = 6,
+    /// harvested Solum 2.9" BW ESLs
     Ep295128x296 = 7,
+    /// 4-gray variant of EP295
     Ep295128x2964gray = 8,
+    /// GDEY0266T90
     Ep266152x296 = 9,
+    /// GDEW0102T4
     Ep10280x128 = 10,
+    /// GDEY027T91
     Ep27b176x264 = 11,
+    /// tricolor 2.9 panel
     Ep29r128x296 = 12,
+    /// GDEM0122T61
     Ep122192x176 = 13,
+    /// 1.54" B/W/R
     Ep154r152x152 = 14,
+    /// 400x300 tricolor
     Ep42r400x300 = 15,
+    /// GDEQ042Z21
     Ep42r2400x300 = 16,
+    /// GDEY037T03
     Ep37240x416 = 17,
+    /// CROWPANEL 3.7"
     Ep37b240x416 = 18,
+    /// InkyPHAT 2.13 B/W
     Ep213104x212 = 19,
+    /// GDEY075T7 (older version)
     Ep75800x480 = 20,
+    /// GDEW075T7 (older) 4-gray mode
     Ep75800x4804gray = 21,
+    /// GDEY075T7 older panel, darker grays
     Ep75800x4804grayV2 = 22,
+    /// Pimoroni Badger2040
     Ep29128x296 = 23,
+    /// Pimoroni Badger2040 4-gray
     Ep29128x2964gray = 24,
+    /// Inky pHAT 2.13 B/W/R
     Ep213r122x250 = 25,
+    /// Waveshare 2.0" B/W
     Ep154200x200 = 26,
+    /// DEPG01540BN
     Ep154b200x200 = 27,
+    /// GDEY0266F51
     Ep266yr184x360 = 28,
+    /// GDEY029F51
     Ep29yr128x296 = 29,
+    /// GDEY029F51H
     Ep29yr168x384 = 30,
+    /// DEPG0583BN
     Ep583648x480 = 31,
+    /// Waveshare 2.9" 128x296 B/W V2
     Ep296128x296 = 32,
+    /// Solum 2.6" B/W/R
     Ep26r152x296 = 33,
+    /// GEDY073D46 (slower, EOL 7-color)
     Ep73800x480 = 34,
+    /// Spectra 6/7-color 800x480
     Ep73Spectra800x480 = 35,
+    /// 640x384 panel
     Ep74r640x384 = 36,
+    /// 4-bits-per-pixel 5.83" panel
     Ep583r600x448 = 37,
+    /// Waveshare 800x480 3-color
     Ep75r800x480 = 38,
+    /// Waveshare 4.26" B/W 800x480
     Ep426800x480 = 39,
+    /// 4.26" 2-bit grayscale mode
     Ep426800x4804gray = 40,
+    /// Adafruit 2.9" Tricolor FeatherWing
     Ep29r2128x296 = 41,
+    /// EInk ED040TC1 SPI UC81xx
     Ep41640x400 = 42,
+    /// Spectra 8.1" 1024x576 6-color
     Ep81Spectra1024x576 = 43,
+    /// ED070EC1
     Ep7960x640 = 44,
+    /// UC8151 3-color 2.13"
     Ep213r2122x250 = 45,
+    /// SSD1680 (CrowPanel 2.9")
     Ep29z128x296 = 46,
+    /// SSD1680 4-gray
     Ep29z128x2964gray = 47,
+    /// SSD1680 CrowPanel 2.13"
     Ep213z122x250 = 48,
+    /// CrowPanel 2.13" 4-gray mode
     Ep213z122x2504gray = 49,
+    /// CrowPanel 1.54"
     Ep154z152x152 = 50,
+    /// CrowPanel 5.79"
     Ep579792x272 = 51,
+    /// GDEY0213F52
     Ep213yr122x250 = 52,
+    /// GDEM037F51
     Ep37yr240x416 = 53,
+    /// GDEM035F51
     Ep35yr184x384 = 54,
+    /// GDEM0397F81
     Ep397yr800x480 = 55,
+    /// GDEM0154F51H
     Ep154yr200x200 = 56,
+    /// GDEY0266F52H
     Ep266yr2184x360 = 57,
+    /// GDEM042F52
     Ep42yr400x300 = 58,
+    /// GEDY075-D2 (Waveshare/Xiao V2 panels)
     Ep75800x480Gen2 = 59,
+    /// GDEY075T7-D2 (newer) 4-gray mode
     Ep75800x4804grayGen2 = 60,
+    /// Waveshare 2.15" 4-color
     Ep215yr160x296 = 61,
+    /// GDEM1085T51
     Ep10851360x480 = 62,
+    /// GDEQ031T10 LilyGo T-Deck Pro
     Ep31240x320 = 63,
+    /// EP75YR 800x480 7-color
     Ep75yr800x480 = 64,
+    /// T133A01 Spectra 6 13.3" dual-controller (Seeed reTerminal E1004). config.yaml catches up (it skips 65-66 today); value 65 stays reserved.
     Ep133aSpectra1200x1600 = 66,
+    /// Waveshare 1.54" 4-gray
     Ep154200x2004gray = 67,
+    /// DEPG0420BN / GDEY042T81 4-gray
     Ep42b400x3004gray = 68,
+    /// GDEM0397T81P
     Ep397800x480 = 69,
+    /// GDEM0397T81P 4-gray
     Ep397800x4804gray = 70,
+    /// xteink X3 3.68" B/W
     Ep368792x528 = 71,
+    /// xteink X3 3.68" 4-gray
     Ep368792x5284gray = 72,
+    /// LilyGo T3S3 2.13"
     Ep213zz122x250 = 73,
+    /// GDEP040E01 Spectra 6 4" 400x600
     Ep40Spectra400x600 = 74,
+    /// Badger2350 B/W 2.7"
     Ep27176x264 = 75,
+    /// Badger2350 4-gray 2.7"
     Ep27176x2644gray = 76,
+    /// GDEY0579F52 5.79" BWRY (two IST7158; frame_split HALVES, row_order FOLD). 77 is taken by ep42r3_400x300 in the toolbox config.yaml.
     Ep579yr792x272 = 78,
+    /// UC8176 4.2" B/W (M3 / EPD-nRF5 driver line, values 1000-1030)
     Uc8176420Bw = 1000,
+    /// SSD1619 4.2" B/W/R
     Ssd1619420Bwr = 1001,
+    /// UC8176 4.2" B/W/R
     Uc8176420Bwr = 1002,
+    /// SSD1619 4.2" B/W
     Ssd1619420Bw = 1003,
+    /// JD79668 4.2" B/W/R/Y
     Jd79668420Bwry = 1004,
+    /// UC8179 7.5" B/W
     Uc8179750Bw = 1005,
+    /// UC8179 7.5" B/W/R
     Uc8179750Bwr = 1006,
+    /// UC8159 7.5" Low Power B/W
     Uc8159750LowBw = 1007,
+    /// UC8159 7.5" Low Power B/W/R
     Uc8159750LowBwr = 1008,
+    /// SSD1677 7.5" HD B/W
     Ssd1677750HdBw = 1009,
+    /// SSD1677 7.5" HD B/W/R
     Ssd1677750HdBwr = 1010,
+    /// JD79665 7.5" B/W/R/Y
     Jd79665750Bwry = 1011,
+    /// JD79665 5.83" B/W/R/Y
     Jd79665583Bwry = 1012,
+    /// UC8151 2.9" 168x384 B/W
     Uc8151029Bw = 1013,
+    /// UC8151 2.9" 168x384 B/W/R
     Uc8151029Bwr = 1014,
+    /// SSD1619 2.9" 168x384 B/W
     Ssd1619029Bw = 1015,
+    /// SSD1619 2.9" 168x384 B/W/R
     Ssd1619029Bwr = 1016,
+    /// SSD1619 1.6" 200x200 B/W
     Ssd1619016Bw = 1017,
+    /// SSD1619 1.6" 200x200 B/W/R
     Ssd1619016Bwr = 1018,
+    /// SSD1619 2.2" 240x320 B/W
     Ssd1619022Bw = 1019,
+    /// SSD1619 2.2" 240x320 B/W/R
     Ssd1619022Bwr = 1020,
+    /// SSD1619 2.6" 296x152 B/W
     Ssd1619026Bw = 1021,
+    /// SSD1619 2.6" 296x152 B/W/R
     Ssd1619026Bwr = 1022,
+    /// UC8151 2.7" 200x300 B/W
     Uc8151027Bw = 1023,
+    /// UC8151 2.7" 200x300 B/W/R
     Uc8151027Bwr = 1024,
+    /// UC variant 4.3" 152x522 B/W
     Uc43430Bw = 1025,
+    /// UC variant 4.3" 152x522 B/W/R
     Uc43430Bwr = 1026,
+    /// SSD1619 1.3" 144x200 B/W
     Ssd1619013Bw = 1027,
+    /// SSD1619 1.3" 144x200 B/W/R
     Ssd1619013Bwr = 1028,
+    /// SSD1619 M3 Lite 2.2" 250x128 B/W
     Ssd1619022LiteBw = 1029,
+    /// SSD1619 M3 Lite 2.2" 250x128 B/W/R
     Ssd1619022LiteBwr = 1030,
+    /// E Ink ED103TC2 + IT8951 (10.3", 1872x1404, 1bpp; FastEPD IT8951 path, values 3000+)
     Ed103tc21872x1404 = 3000,
+    /// same panel as 3000; 4bpp (16-level gray via FastEPD)
     Ed103tc21872x14044gray = 3001,
+    /// Soldered Inkplate 5 V2 (ED050WROW, 1280x720, 1bpp; FastEPD native parallel path)
     Inkplate5v21280x720 = 3002,
+    /// Soldered Inkplate 10 (ED097TC2, 1200x825, 1bpp; FastEPD native parallel path)
     Inkplate101200x825 = 3003,
+    /// M5Stack PaperS3 (ED047TC1-class, 960x540, 16-gray capable; FastEPD native parallel path)
     M5papers3960x540 = 3004,
+    /// M5Stack M5Paper (ED047TC1 behind an IT8951 over SPI; FastEPD IT8951 path)
     M5paper960x540 = 3005,
 }
 impl PanelIC {
@@ -1233,10 +1787,13 @@ impl core::convert::TryFrom<u32> for PanelIC {
     }
 }
 
+/// how many controllers share the frame (DisplayConfig.frame_split).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum FrameSplit {
+    /// one part: the whole frame
     None = 0,
+    /// two parts side by side, left part first; each is sent as its own IMAGE_SLICE (part 0 of 2, part 1 of 2). Part n covers panel columns [n * part_stride, n * part_stride + part_width); columns past the panel's edge are sent as white.
     Halves = 1,
 }
 impl FrameSplit {
@@ -1256,11 +1813,15 @@ impl core::convert::TryFrom<u32> for FrameSplit {
     }
 }
 
+/// order of the rows inside each part (DisplayConfig.row_order).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum RowOrder {
+    /// rows 0 .. h-1
     Linear = 0,
+    /// rows in pairs from both ends: h-1, 0, h-2, 1, ... (one gate driver per half of the glass, fed bottom row then top row)
     Fold = 1,
+    /// rows in pairs (y, y+1) sent as ONE stream, pixel by pixel: for each column x, the code of (x, y+1) then the code of (x, y). Defined for 2-bit codes; h is even.
     Interleave = 2,
 }
 impl RowOrder {
@@ -1281,10 +1842,13 @@ impl core::convert::TryFrom<u32> for RowOrder {
     }
 }
 
+/// how pixel codes are packed into bytes (DisplayConfig.pixel_pack).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum PixelPack {
+    /// as color_scheme packs them
     Scheme = 0,
+    /// one pixel per nibble, high nibble = left pixel; the 2-bit code sits in the nibble's low bits, upper bits 0. For 2-bit schemes (BWRY): doubles the frame size.
     Nibble = 1,
 }
 impl PixelPack {
@@ -1304,12 +1868,17 @@ impl core::convert::TryFrom<u32> for PixelPack {
     }
 }
 
+/// LED wiring type (LedConfig.led_type).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum LedType {
+    /// RGB LED (3 channels)
     Rgb = 0,
+    /// single LED
     Single = 1,
+    /// red/yellow pair
     Ry = 2,
+    /// four separate LEDs
     FourSeparate = 3,
 }
 impl LedType {
@@ -1331,15 +1900,23 @@ impl core::convert::TryFrom<u32> for LedType {
     }
 }
 
+/// Sensor / PMIC type (SensorData.sensor_type).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum SensorType {
+    /// generic temperature sensor
     Temperature = 1,
+    /// generic humidity sensor
     Humidity = 2,
+    /// AXP2101 power-management IC
     Axp2101 = 3,
+    /// Sensirion SHT40 (I2C); writes 3 LE bytes into MSD dynamic data (21 bits: 0.1C, 0.1% RH)
     Sht40 = 4,
+    /// TI BQ27220 fuel gauge (I2C 0x55); voltage in MSD bytes 14-15, one packed dynamic byte (bits 0-6 SOC%, bit7 charging)
     Bq27220 = 5,
+    /// AHT20 (I2C 0x38); wake-time sample in SHT40-compatible 3-byte MSD format
     Aht20 = 7,
+    /// PCF8563 / BM8563 RTC (I2C 0x51) as the power-off wake source; publishes no MSD data
     Pcf8563 = 8,
 }
 impl SensorType {
@@ -1364,10 +1941,13 @@ impl core::convert::TryFrom<u32> for SensorType {
     }
 }
 
+/// Bus protocol (DataBus.bus_type). Canonical replacement for the per-repo OD_BUS_TYPE_I2C macro.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum BusType {
+    /// I2C bus
     I2c = 1,
+    /// SPI bus
     Spi = 2,
 }
 impl BusType {
@@ -1387,10 +1967,13 @@ impl core::convert::TryFrom<u32> for BusType {
     }
 }
 
+/// Binary input hardware type (BinaryInputs.input_type).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum InputType {
+    /// momentary button
     Button = 1,
+    /// toggle switch
     Switch = 2,
 }
 impl InputType {
@@ -1410,10 +1993,13 @@ impl core::convert::TryFrom<u32> for InputType {
     }
 }
 
+/// How a UI should render the input (BinaryInputs.display_as).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum InputDisplayAs {
+    /// present as a button
     Button = 1,
+    /// present as a switch
     Switch = 2,
 }
 impl InputDisplayAs {
@@ -1433,13 +2019,19 @@ impl core::convert::TryFrom<u32> for InputDisplayAs {
     }
 }
 
+/// WiFi security (WifiConfig.encryption_type).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum WifiEncryptionType {
+    /// open network (no encryption)
     None = 0,
+    /// WEP
     Wep = 1,
+    /// WPA
     Wpa = 2,
+    /// WPA2
     Wpa2 = 3,
+    /// WPA3
     Wpa3 = 4,
 }
 impl WifiEncryptionType {
@@ -1462,10 +2054,13 @@ impl core::convert::TryFrom<u32> for WifiEncryptionType {
     }
 }
 
+/// Touch controller IC (TouchController.touch_ic_type). Canonical replacement for the per-repo TOUCH_IC_* macros.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum TouchIcType {
+    /// disabled / no touch
     None = 0,
+    /// Goodix GT911 (I2C)
     Gt911 = 1,
 }
 impl TouchIcType {
@@ -1485,11 +2080,15 @@ impl core::convert::TryFrom<u32> for TouchIcType {
     }
 }
 
+/// How NFC field presence is sensed (NfcConfig.field_detect_mode).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum NfcFieldDetectMode {
+    /// field-detect logic disabled
     Disabled = 0,
+    /// GPIO level sampled / polled
     GpioLevel = 1,
+    /// interrupt-latched (reserved for future use)
     IrqLatched = 2,
 }
 impl NfcFieldDetectMode {
@@ -1510,9 +2109,11 @@ impl core::convert::TryFrom<u32> for NfcFieldDetectMode {
     }
 }
 
+/// External-flash IC type (FlashConfig.flash_ic_type).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum FlashIcType {
+    /// generic SPI-flash deep-sleep command flow
     FlashIcAuto = 0,
 }
 impl FlashIcType {
@@ -1531,10 +2132,13 @@ impl core::convert::TryFrom<u32> for FlashIcType {
     }
 }
 
+/// FMDN EID curve selector (FindMyConfig.fmdn_curve).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum FindMyCurve {
+    /// 20-byte static EID (network G / legacy AD). Uses advertisement_key.
     Secp160r1 = 0,
+    /// 32-byte rotating EID on SECP256R1 (extended AD).
     Secp256r1 = 1,
 }
 impl FindMyCurve {
@@ -1554,22 +2158,37 @@ impl core::convert::TryFrom<u32> for FindMyCurve {
     }
 }
 
+/// Escape codes inside a drive sequence ([0x00][esc][args...], see the section banner). Argument byte counts are fixed per value (0x00-0x7F); 0x80+ reserved escapes carry an explicit length byte instead.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum DriveSeqEscape {
+    /// end of sequence (no args).
     End = 0,
+    /// wait for BUSY to clear per display_panel busy policy (no args).
     Busy = 1,
+    /// args [n][off,val]*n: next step is sent with n (offset,value) byte substitutions applied -- waveform-header patching.
     Subst = 2,
+    /// stream the WHOLE image frame here (no args; executor pauses for 0x71/0x81 data). Equivalent to IMAGE_SLICE part 0 of 1.
     Image = 3,
+    /// stream the WHOLE waveform slot of the current pass here (no args). Slot selected by display_mode.lut_slot[pass].
     Lut = 4,
+    /// args [lo][hi]: wait N ms (u16 LE). NOT a BUSY substitute -- exists for panels whose BUSY is unusable and for fixed settles.
     Delay = 5,
+    /// args [pin_ref][level]: set a config-referenced pin (DriveSeqPinRef; NEVER a raw GPIO number, so sequences stay board-independent). level 0/1 drive low/high; 2 = release to input/Hi-Z (bidirectional data line during 3-wire read-back). Covers BS bus-select (high for BWRY glass, toggled around UC8159 temperature read-back) and the waveform-EEPROM CS.
     SetPin = 6,
+    /// args [part][of]: stream slice `part` (0-based) of `of` equal slices of the frame. Slices divide the UNCOMPRESSED frame, so they compose with a compressed transfer. For split panels: dual-CS Spectra 6 (CS_SELECT then slice 1 of 2) and single-CS dual-controller glass addressed via cmd|0x80 (0x24+slice 0 of 2, 0xA4+slice 1 of 2).
     ImageSlice = 7,
+    /// args [cs_sel]: route following steps to chip-select n (0 = cs_pin, 1 = cs_pin_2). Sticky until changed; every sequence starts at 0.
     CsSelect = 8,
+    /// args [pin_ref][len]: clock `len` bytes (<= 16) into the scratch buffer, sampling `pin_ref` (DriveSeqPinRef) as the data-in line -- explicit because the read source varies (dc_pin doubles as MISO on some boards; a waveform EEPROM has its own MISO on an aux pin). Scratch is 16 bytes, zeroed at sequence start.
     ReadScratch = 9,
+    /// args [cmd][off][len]: send command byte `cmd` followed by scratch[off..off+len) as data. With READ_SCRATCH this expresses e.g. the UC8159 panel-EEPROM flow (SET_PIN eeprom-CS, READ_SCRATCH PLL/VCOM, WRITE_SCRATCH into registers).
     WriteScratch = 10,
+    /// args [off:2 LE][len:2 LE]: stream bytes [off, off+len) of the current pass's waveform slot. For controllers whose waveform spans several registers (UC81xx 0x20-0x24): the slot stores the concatenation and the sequence sends one slice per register, so ONE slot per pass still suffices.
     LutSlice = 11,
+    /// args [n][(kind,val)*n]: one step of n bytes (cmd first, n 1..32), each a literal (kind 0) or a geometry byte (kind 1; val bits 2..0 x0/x1/y0/y1/W-1/H-1/w/h, bit3 divide by 8, bit4 mirror, bit5 high byte) of the update window (the partial rectangle, else the whole panel).
     Window = 12,
+    /// args [cmd][value][flags]: cmd, then a plane of `value`; flags bits 1..0 bpp (1/2/4; 3 refused), bit 7 the window instead of the whole panel.
     Fill = 13,
 }
 impl DriveSeqEscape {
@@ -1601,20 +2220,33 @@ impl core::convert::TryFrom<u32> for DriveSeqEscape {
     }
 }
 
+/// Pin references used by SET_PIN / READ_SCRATCH escape args. Values index pins the config already names (DisplayConfig 0x20), NEVER raw GPIO numbers -- a panels.yaml sequence must not depend on board wiring.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum DriveSeqPinRef {
+    /// DisplayConfig.aux_pin_1
     Aux1 = 0,
+    /// DisplayConfig.aux_pin_2
     Aux2 = 1,
+    /// DisplayConfig.aux_pin_3
     Aux3 = 2,
+    /// DisplayConfig.aux_pin_4
     Aux4 = 3,
+    /// DisplayConfig.aux_pin_5
     Aux5 = 4,
+    /// DisplayConfig.aux_pin_6
     Aux6 = 5,
+    /// DisplayConfig.reset_pin
     Reset = 16,
+    /// DisplayConfig.dc_pin (doubles as MISO on some boards)
     Dc = 17,
+    /// DisplayConfig.cs_pin
     Cs = 18,
+    /// DisplayConfig.cs_pin_2
     Cs2 = 19,
+    /// DisplayConfig.data_pin (MOSI)
     Data = 20,
+    /// DisplayConfig.clk_pin (SCLK)
     Clk = 21,
 }
 impl DriveSeqPinRef {
@@ -1644,11 +2276,15 @@ impl core::convert::TryFrom<u32> for DriveSeqPinRef {
     }
 }
 
+/// display_mode.temp_policy: what the DEVICE does when its temperature estimate falls outside [temp_min_c, temp_max_c] at DRIVE_WRITE_START. The device enforces -- it is the thing with a sensor; the 0x0085 ACK reports the mode actually used plus temp_c (opendisplay_protocol.h 2.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum DriveTempPolicy {
+    /// run the requested mode regardless (window is documentation).
     Advisory = 0,
+    /// run mode 0 (the panel's stock full) instead, when mode 0's own window covers the current temperature (mode 0 should declare none); otherwise NACK as REJECT. The ACK's mode byte reports the substitution; hosts MUST read it back and send mode 0's frames.
     Substitute = 1,
+    /// NACK with OD_ERR_DRIVE_TEMP_RANGE; nothing is driven.
     Reject = 2,
 }
 impl DriveTempPolicy {
@@ -1669,16 +2305,25 @@ impl core::convert::TryFrom<u32> for DriveTempPolicy {
     }
 }
 
+/// ActionEntryHead.trigger: the event that starts an entry, and what its trigger_arg means for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum ActionTrigger {
+    /// never fires; such an entry counts as INACTIVE.
     None = 0,
+    /// once, after the stack is up. arg unused (0).
     Boot = 1,
+    /// physical button press edge. arg = (1 << button_id), button_id as reported in the MSD button byte (instance*8 + input bit, 0..7); 0 = any button. Matched by EQUALITY: one bit per entry, not a multi-button mask.
     ButtonPress = 2,
+    /// button held. arg = hold time in centiseconds. RESERVED: no firmware emits this event yet.
     ButtonLong = 3,
+    /// NFC field-detect rising edge. arg unused (0).
     NfcField = 4,
+    /// fired by CMD_ACTION_FIRE (0x004D). arg = host_id (low byte only; the opcode carries one byte), 0 = any.
     Host = 5,
+    /// temperature moved from outside to inside a window. arg low byte = min C, high byte = max C, both SIGNED int8, inclusive.
     TempEnter = 6,
+    /// temperature moved from inside to outside the window; arg as TEMP_ENTER.
     TempExit = 7,
 }
 impl ActionTrigger {
@@ -1704,13 +2349,19 @@ impl core::convert::TryFrom<u32> for ActionTrigger {
     }
 }
 
+/// ActionStep.effect: what one step does before its delay.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum ActionEffect {
+    /// nothing; the step is a pure delay. arg0/arg1 unused.
     None = 0,
+    /// one short flash on LED instance 0. arg0 = colour/channel byte (LedFlashPattern.color1 encoding), arg1 = brightness 1..16 (0 -> 1, >16 -> 16).
     Led = 1,
+    /// stop LED instance 0. args unused.
     LedStop = 2,
+    /// queue image-store slot arg0 for display, as CMD_FLASH_DISPLAY (0x004B) does; silently skipped if that request would NACK. arg1 unused.
     DisplaySlot = 3,
+    /// play melody id arg0. INACTIVE on a board without a buzzer.
     Buzzer = 4,
 }
 impl ActionEffect {
@@ -1733,12 +2384,17 @@ impl core::convert::TryFrom<u32> for ActionEffect {
     }
 }
 
+/// FlashSlotRecord.state. A BIT LATTICE, not labels: NOR programming only clears bits, so each state is reachable from the previous one without an erase (FREE 0xFF -> WRITING 0xFE -> VALID 0xFC -> BAD 0x00). Any other value is not displayable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum FlashSlotState {
+    /// marked unusable (reserved; current firmware never writes it).
     Bad = 0,
+    /// holds a complete frame; digest is its CRC-32.
     Valid = 252,
+    /// a write started and never finished (torn or aborted); reusable as free.
     Writing = 254,
+    /// erased / never written.
     Free = 255,
 }
 impl FlashSlotState {

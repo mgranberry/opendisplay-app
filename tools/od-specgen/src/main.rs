@@ -1,3 +1,4 @@
+mod c_parser;
 mod drive_presets;
 mod kani;
 mod protocol_header;
@@ -5,6 +6,7 @@ mod protocol_structs;
 mod quint;
 mod rodie_extensions;
 mod tlv;
+mod wire_structs;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -59,6 +61,7 @@ fn generate(check: bool) -> Result<(), Box<dyn std::error::Error>> {
     let header = std::str::from_utf8(&bytes)?;
     let constants = protocol_header::parse(header, &path)?;
     let mut values = constants.values;
+    let mut value_docs = constants.value_docs;
     let strings = constants.strings;
     let structs_path = root.join(required_path(&paths, "protocol_structs_input")?);
     let structs_bytes = fs::read(&structs_path)?;
@@ -69,6 +72,9 @@ fn generate(check: bool) -> Result<(), Box<dyn std::error::Error>> {
             return Err(format!("duplicate protocol constant {name}").into());
         }
     }
+    for (name, doc) in structs_constants.value_docs {
+        value_docs.entry(name).or_insert(doc);
+    }
     let mut strings = strings;
     for (name, value) in structs_constants.strings {
         if strings.insert(name.clone(), value).is_some() {
@@ -77,6 +83,7 @@ fn generate(check: bool) -> Result<(), Box<dyn std::error::Error>> {
     }
     let structs_enums = structs_constants.enums;
     let structs_packets = structs_constants.packets;
+    let parsed_wire_structs = structs_constants.structs;
     let digest = Sha256::digest(&bytes);
     let hash = digest
         .chunks(16)
@@ -113,6 +120,8 @@ fn generate(check: bool) -> Result<(), Box<dyn std::error::Error>> {
     for (name, value) in &values {
         if name.starts_with("PIPE_RESP_FLAG_") {
             rust.push_str("/// Derived from the Pipe START response documentation in the pinned protocol header.\n");
+        } else if let Some(doc) = value_docs.get(name) {
+            rust.push_str(&format!("/// {}\n", doc.replace('\n', " ")));
         }
         rust.push_str(&format!("pub const {name}: u32 = {value};\n"));
         quint.push_str(&format!("  pure val {name} = {value}\n"));
@@ -127,6 +136,8 @@ fn generate(check: bool) -> Result<(), Box<dyn std::error::Error>> {
     rust.push('\n');
     quint.push_str("}\n");
     let rust_path = root.join(required_path(&paths, "wire_constants_output")?);
+    let wire_structs_path = root.join(required_path(&paths, "wire_structs_output")?);
+    let wire_structs_out = wire_structs::generate(&parsed_wire_structs, &structs_enums)?;
     let quint_path = root.join(required_path(&paths, "quint_constants_output")?);
     let tlv_path = root.join(required_path(&paths, "tlv_schema_output")?);
     let schema_input = root.join(required_path(&paths, "tlv_schema_input")?);
@@ -144,6 +155,7 @@ fn generate(check: bool) -> Result<(), Box<dyn std::error::Error>> {
     )?;
     for (path, generated) in [
         (rust_path, rust),
+        (wire_structs_path, wire_structs_out),
         (quint_path, quint),
         (tlv_path, tlv),
         (drive_presets_path, drive_presets),
@@ -162,20 +174,21 @@ fn emit_protocol_enum(
     let prefix = protocol_enum
         .members
         .first()
-        .and_then(|(name, _)| {
-            name.starts_with(&format!("{enum_prefix}_"))
+        .and_then(|m| {
+            m.name
+                .starts_with(&format!("{enum_prefix}_"))
                 .then_some(enum_prefix)
         })
         .or_else(|| common_prefix(&protocol_enum.members));
     let variants = protocol_enum
         .members
         .iter()
-        .map(|(name, value)| {
+        .map(|m| {
             let suffix = prefix
                 .as_deref()
-                .and_then(|prefix| name.strip_prefix(&format!("{prefix}_")))
-                .or_else(|| name.strip_prefix("OD_"))
-                .unwrap_or(name);
+                .and_then(|prefix| m.name.strip_prefix(&format!("{prefix}_")))
+                .or_else(|| m.name.strip_prefix("OD_"))
+                .unwrap_or(&m.name);
             let words: Vec<_> = suffix.split('_').collect();
             let variant = if protocol_enum.name == "Rotation"
                 && words.len() == 1
@@ -190,12 +203,12 @@ fn emit_protocol_enum(
                     variant
                 }
             };
-            (variant, *value)
+            (variant, m.value, m.doc.as_deref())
         })
         .collect::<Vec<_>>();
     let mut unique_names = BTreeMap::new();
     let mut unique_values = BTreeMap::new();
-    for (name, value) in &variants {
+    for (name, value, _) in &variants {
         if unique_names.insert(name, ()).is_some() || unique_values.insert(value, ()).is_some() {
             return Err(format!(
                 "{}: cannot generate enum with duplicate name or value",
@@ -205,11 +218,17 @@ fn emit_protocol_enum(
         }
     }
 
+    if let Some(ref doc) = protocol_enum.doc {
+        output.push_str(&format!("/// {}\n", doc.replace('\n', " ")));
+    }
     output.push_str(&format!(
         "#[derive(Clone, Copy, Debug, PartialEq, Eq)]\n#[repr(u32)]\npub enum {} {{\n",
         protocol_enum.name
     ));
-    for (name, value) in &variants {
+    for (name, value, doc) in &variants {
+        if let Some(doc) = doc {
+            output.push_str(&format!("    /// {}\n", doc.replace('\n', " ")));
+        }
         output.push_str(&format!("    {name} = {value},\n"));
     }
     output.push_str("}\n");
@@ -217,7 +236,7 @@ fn emit_protocol_enum(
         "impl {} {{\n    pub const fn from_wire(value: u32) -> Option<Self> {{\n        match value {{\n",
         protocol_enum.name
     ));
-    for (name, value) in &variants {
+    for (name, value, _) in &variants {
         output.push_str(&format!("            {value} => Some(Self::{name}),\n"));
     }
     output.push_str("            _ => None,\n        }\n    }\n}\n");
@@ -228,10 +247,10 @@ fn emit_protocol_enum(
     Ok(())
 }
 
-fn common_prefix(members: &[(String, u32)]) -> Option<String> {
+fn common_prefix(members: &[protocol_structs::ProtocolEnumMember]) -> Option<String> {
     let words: Vec<Vec<_>> = members
         .iter()
-        .map(|(name, _)| name.split('_').collect())
+        .map(|m| m.name.split('_').collect())
         .collect();
     let first = words.first()?;
     let shared = (0..first.len())
@@ -715,7 +734,7 @@ fn check_stacks(args: impl Iterator<Item = String>) -> Result<(), Box<dyn std::e
 #[cfg(test)]
 mod protocol_enum_tests {
     use super::{emit_protocol_enum, rust_variant_name, screaming_snake_case};
-    use crate::protocol_structs::ProtocolEnum;
+    use crate::protocol_structs::{ProtocolEnum, ProtocolEnumMember};
 
     #[test]
     fn enum_variant_names_are_valid_for_numeric_members() {
@@ -735,11 +754,28 @@ mod protocol_enum_tests {
             &mut generated,
             &ProtocolEnum {
                 name: "DeviceMode".to_owned(),
+                doc: None,
                 members: vec![
-                    ("OD_DEVICE_MODE_2D".to_owned(), 1),
-                    ("OD_DEVICE_MODE_3D".to_owned(), 2),
-                    ("OD_DEVICE".to_owned(), 3),
-                    ("OD_DEVICE_MODE_SELF".to_owned(), 4),
+                    ProtocolEnumMember {
+                        name: "OD_DEVICE_MODE_2D".to_owned(),
+                        value: 1,
+                        doc: None,
+                    },
+                    ProtocolEnumMember {
+                        name: "OD_DEVICE_MODE_3D".to_owned(),
+                        value: 2,
+                        doc: None,
+                    },
+                    ProtocolEnumMember {
+                        name: "OD_DEVICE".to_owned(),
+                        value: 3,
+                        doc: None,
+                    },
+                    ProtocolEnumMember {
+                        name: "OD_DEVICE_MODE_SELF".to_owned(),
+                        value: 4,
+                        doc: None,
+                    },
                 ],
             },
         )
