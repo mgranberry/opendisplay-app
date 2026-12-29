@@ -148,6 +148,25 @@ void main() {
           find.byKey(const ValueKey('temp_chart_aa:bb:cc:dd:ee:01')),
           findsNothing,
         );
+
+        // Live toggle true -> charts appear; toggle false -> charts hide again.
+        await prefsController.setShowTelemetryCharts(true);
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('battery_chart_aa:bb:cc:dd:ee:01')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('temp_chart_aa:bb:cc:dd:ee:01')),
+          findsOneWidget,
+        );
+
+        await prefsController.setShowTelemetryCharts(false);
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('battery_chart_aa:bb:cc:dd:ee:01')),
+          findsNothing,
+        );
       },
     );
   });

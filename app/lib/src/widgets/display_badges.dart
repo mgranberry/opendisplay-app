@@ -449,6 +449,17 @@ const Set<String> kTwelveHourCountryCodes = {
 /// `'system'`, `'12h'`, or `'24h'`.
 final ValueNotifier<String> studioClockFormat = ValueNotifier<String>('system');
 
+/// Active telemetry charts visibility preference synced from Rust SQLite
+/// `app_prefs`.
+final ValueNotifier<bool> studioShowTelemetryCharts = ValueNotifier<bool>(true);
+
+/// Updates the process-wide telemetry charts visibility preference.
+void setStudioShowTelemetryCharts(bool show) {
+  if (studioShowTelemetryCharts.value != show) {
+    studioShowTelemetryCharts.value = show;
+  }
+}
+
 /// Updates the process-wide clock format preference (`'system'`, `'12h'`, `'24h'`).
 void setStudioClockFormat(String format) {
   final normalized = switch (format.trim().toLowerCase()) {

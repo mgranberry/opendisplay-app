@@ -4,6 +4,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../theme/studio_theme.dart';
+import '../widgets/display_badges.dart';
 import 'claim_tag_sheet_controller.dart';
 import 'device_vault_detail_controller.dart';
 import 'fleet_controller.dart';

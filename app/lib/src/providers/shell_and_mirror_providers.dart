@@ -18,19 +18,19 @@ final studioCapabilitiesProvider = Provider<StudioCapabilities>((ref) {
   final shell = ref.watch(studioShellControllerProvider);
   if (shell != null) return shell.capabilities;
   return StudioPlatformConfig.forCurrentPlatform().capabilities;
-});
+}, dependencies: [studioShellControllerProvider]);
 
 /// Active [PlaylistRuntime] when mounted inside [StudioShellPage].
 final playlistRuntimeProvider = Provider<PlaylistRuntime?>((ref) {
-  return ref.watch(studioShellControllerProvider)?.playlistHost.ensureRuntime();
-});
+  return null;
+}, dependencies: [studioShellControllerProvider]);
 
 /// Active [AndroidMirrorFeature] when mounted inside [StudioShellPage].
 final androidMirrorFeatureProvider = Provider<AndroidMirrorFeature?>((ref) {
   return ref.watch(studioShellControllerProvider)?.androidMirror;
-});
+}, dependencies: [studioShellControllerProvider]);
 
 /// Active [StudioUploadController] when mounted inside [StudioShellPage].
 final studioUploadControllerProvider = Provider<StudioUploadController?>((ref) {
   return ref.watch(studioShellControllerProvider)?.controller;
-});
+}, dependencies: [studioShellControllerProvider]);

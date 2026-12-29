@@ -1,6 +1,9 @@
+import 'dart:async';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../ble/universal_ble_adapter.dart';
+import '../fleet/fleet_bridge.dart';
 import '../fleet/fleet_controller.dart';
 import '../intake/image_intake.dart';
 import '../shell/last_sent_preview_store.dart';
@@ -16,9 +19,13 @@ final bleBridgeControllerProvider = Provider<BleBridgeController>((ref) {
 /// Single Riverpod SSOT for [FleetController] — eliminates per-screen shadow
 /// `_ownedFleet` instances and manual `didUpdateWidget` listener rebinding.
 final fleetControllerProvider = Provider<FleetController>((ref) {
-  final controller = FleetController();
+  final ble = ref.watch(bleBridgeControllerProvider);
+  final controller = FleetController(
+    bridge: RustFleetVaultBridge(liveClaim: ble.claimDeviceSec2),
+  );
+  unawaited(controller.refresh());
   ref.onDispose(controller.dispose);
-  return watchExternalChangeNotifier(ref, controller);
+  return controller;
 });
 
 /// Single Riverpod SSOT for [ImageIntakeController].

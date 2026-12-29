@@ -129,6 +129,7 @@ Future<void> openStudioSettingsPage(
             ble: shell.ble,
             decodedPreview: shell.controllerPreviewSlot.image,
             prefsController: shell.prefs,
+            capabilities: shell.capabilities,
             onShowSnack: onShowSnack,
           ),
         ),

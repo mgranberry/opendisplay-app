@@ -34,6 +34,7 @@ class StudioPrefsController extends ChangeNotifier {
        _prefs = initialPrefs {
     setStudioTemperatureUnit(_prefs.temperatureUnit);
     setStudioClockFormat(_prefs.clockFormat);
+    setStudioShowTelemetryCharts(_prefs.showTelemetryCharts);
   }
 
   static Future<frb_prefs.StudioAppPrefs> _defaultLoadPrefs() async {
@@ -93,6 +94,7 @@ class StudioPrefsController extends ChangeNotifier {
     _lastError = null;
     setStudioTemperatureUnit(_prefs.temperatureUnit);
     setStudioClockFormat(_prefs.clockFormat);
+    setStudioShowTelemetryCharts(_prefs.showTelemetryCharts);
     _safeNotify();
     try {
       final persisted = await _savePrefs(next);

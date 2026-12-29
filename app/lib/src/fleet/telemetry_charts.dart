@@ -237,65 +237,77 @@ class DeviceTelemetryChartsPanel extends StatelessWidget {
         context.findAncestorWidgetOfExactType<UncontrolledProviderScope>() !=
         null;
     if (hasScope) {
-      final showCharts = ProviderScope.containerOf(
-        context,
-      ).read(studioAppPrefsProvider).showTelemetryCharts;
-      if (!showCharts) return const SizedBox.shrink();
+      return Consumer(
+        builder: (context, ref, _) {
+          final showCharts = ref.watch(
+            studioAppPrefsProvider.select((p) => p.showTelemetryCharts),
+          );
+          if (!showCharts) return const SizedBox.shrink();
+          final tempPref = ref.watch(
+            studioAppPrefsProvider.select((p) => p.temperatureUnit),
+          );
+          return _buildCharts(tempPref);
+        },
+      );
     }
-    return ValueListenableBuilder<String>(
-      valueListenable: studioTemperatureUnit,
-      builder: (context, tempPref, _) {
-        final batteryValues = <double>[
-          for (final s in telemetry.samples)
-            if (s.batteryPercent != null)
-              s.batteryPercent!.toDouble()
-            else if (s.batteryMv != null)
-              s.batteryMv!.toDouble(),
-        ];
-        final usesPercent = telemetry.samples.any(
-          (s) => s.batteryPercent != null,
-        );
-        final tempUnit = temperatureUnitLabel(
-          countryCodeOverride: countryCodeOverride,
-          temperatureUnitOverride: tempPref,
-        );
-        final tempValues = <double>[
-          for (final s in telemetry.samples)
-            if (s.temperatureC != null)
-              convertTemperatureFromCelsius(
-                s.temperatureC!.toDouble(),
-                countryCodeOverride: countryCodeOverride,
-                temperatureUnitOverride: tempPref,
-              ),
-        ];
-
-        return Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            TelemetryHistoryChart(
-              key: ValueKey('battery_chart_${telemetry.hardwareKey}'),
-              title: usesPercent
-                  ? 'Battery History (%)'
-                  : 'Battery Voltage (mV)',
-              unit: usesPercent ? '%' : 'mV',
-              values: batteryValues,
-              accentColor: StudioColors.sageSuccess,
-              isStale: telemetry.isStale,
-              emptyLabel: 'No battery readings yet',
-            ),
-            const SizedBox(height: 10),
-            TelemetryHistoryChart(
-              key: ValueKey('temp_chart_${telemetry.hardwareKey}'),
-              title: 'Temperature History',
-              unit: tempUnit,
-              values: tempValues,
-              accentColor: StudioColors.terracotta,
-              isStale: telemetry.isStale,
-              emptyLabel: 'No temperature readings yet',
-            ),
-          ],
+    return ValueListenableBuilder<bool>(
+      valueListenable: studioShowTelemetryCharts,
+      builder: (context, showCharts, _) {
+        if (!showCharts) return const SizedBox.shrink();
+        return ValueListenableBuilder<String>(
+          valueListenable: studioTemperatureUnit,
+          builder: (context, tempPref, _) => _buildCharts(tempPref),
         );
       },
+    );
+  }
+
+  Widget _buildCharts(String tempPref) {
+    final batteryValues = <double>[
+      for (final s in telemetry.samples)
+        if (s.batteryPercent != null)
+          s.batteryPercent!.toDouble()
+        else if (s.batteryMv != null)
+          s.batteryMv!.toDouble(),
+    ];
+    final usesPercent = telemetry.samples.any((s) => s.batteryPercent != null);
+    final tempUnit = temperatureUnitLabel(
+      countryCodeOverride: countryCodeOverride,
+      temperatureUnitOverride: tempPref,
+    );
+    final tempValues = <double>[
+      for (final s in telemetry.samples)
+        if (s.temperatureC != null)
+          convertTemperatureFromCelsius(
+            s.temperatureC!.toDouble(),
+            countryCodeOverride: countryCodeOverride,
+            temperatureUnitOverride: tempPref,
+          ),
+    ];
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        TelemetryHistoryChart(
+          key: ValueKey('battery_chart_${telemetry.hardwareKey}'),
+          title: usesPercent ? 'Battery History (%)' : 'Battery Voltage (mV)',
+          unit: usesPercent ? '%' : 'mV',
+          values: batteryValues,
+          accentColor: StudioColors.sageSuccess,
+          isStale: telemetry.isStale,
+          emptyLabel: 'No battery readings yet',
+        ),
+        const SizedBox(height: 10),
+        TelemetryHistoryChart(
+          key: ValueKey('temp_chart_${telemetry.hardwareKey}'),
+          title: 'Temperature History',
+          unit: tempUnit,
+          values: tempValues,
+          accentColor: StudioColors.terracotta,
+          isStale: telemetry.isStale,
+          emptyLabel: 'No temperature readings yet',
+        ),
+      ],
     );
   }
 }

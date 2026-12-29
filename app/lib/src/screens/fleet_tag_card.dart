@@ -191,8 +191,8 @@ class _FleetTagCard extends StatelessWidget {
             if (compactGrid) const Spacer() else const SizedBox(height: 10),
             // Accurate per-card actions targeting entry.deviceKey (`OD-188`).
             Wrap(
-              spacing: 8,
-              runSpacing: 6,
+              spacing: 6,
+              runSpacing: 4,
               children: [
                 OutlinedButton.icon(
                   key: ValueKey('open_in_studio_button_${entry.hardwareKey}'),
@@ -208,15 +208,12 @@ class _FleetTagCard extends StatelessWidget {
                   style: OutlinedButton.styleFrom(
                     visualDensity: VisualDensity.compact,
                     padding: const EdgeInsets.symmetric(
-                      horizontal: 10,
-                      vertical: 6,
+                      horizontal: 8,
+                      vertical: 4,
                     ),
                   ),
-                  icon: const Icon(Icons.photo_outlined, size: 15),
-                  label: const Text(
-                    'Open in Studio',
-                    style: TextStyle(fontSize: 12),
-                  ),
+                  icon: const Icon(Icons.photo_outlined, size: 14),
+                  label: const Text('Studio', style: TextStyle(fontSize: 12)),
                 ),
                 OutlinedButton.icon(
                   key: ValueKey('telemetry_vault_button_${entry.hardwareKey}'),
@@ -224,15 +221,12 @@ class _FleetTagCard extends StatelessWidget {
                   style: OutlinedButton.styleFrom(
                     visualDensity: VisualDensity.compact,
                     padding: const EdgeInsets.symmetric(
-                      horizontal: 10,
-                      vertical: 6,
+                      horizontal: 8,
+                      vertical: 4,
                     ),
                   ),
-                  icon: const Icon(Icons.shield_outlined, size: 15),
-                  label: const Text(
-                    'Vault & Telemetry',
-                    style: TextStyle(fontSize: 12),
-                  ),
+                  icon: const Icon(Icons.shield_outlined, size: 14),
+                  label: const Text('Vault', style: TextStyle(fontSize: 12)),
                 ),
                 if (entry.connected)
                   OutlinedButton.icon(
@@ -243,11 +237,11 @@ class _FleetTagCard extends StatelessWidget {
                     style: OutlinedButton.styleFrom(
                       visualDensity: VisualDensity.compact,
                       padding: const EdgeInsets.symmetric(
-                        horizontal: 10,
-                        vertical: 6,
+                        horizontal: 8,
+                        vertical: 4,
                       ),
                     ),
-                    icon: const Icon(Icons.refresh, size: 15),
+                    icon: const Icon(Icons.refresh, size: 14),
                     label: Text(
                       entry.isProbing ? 'Probing...' : 'Probe',
                       style: const TextStyle(fontSize: 12),

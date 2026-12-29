@@ -13,6 +13,7 @@ import '../gallery/playlist_runtime.dart';
 import '../shell/studio_capabilities.dart';
 import '../theme/studio_theme.dart';
 import '../widgets/studio_primitives.dart';
+import 'display_screen_widgets.dart';
 
 const List<(String id, String label)> kStudioTonePresetOptions = [
   ('auto', 'Auto'),
@@ -232,7 +233,23 @@ class SettingsTransportsSection extends StatelessWidget {
               ),
               OutlinedButton.icon(
                 key: const ValueKey('settings_add_lan_button'),
-                onPressed: () => unawaited(_showAddLanDialog(context)),
+                onPressed: () async {
+                  final result =
+                      await showDialog<({String host, int port, String? name})>(
+                        context: context,
+                        builder: (_) => const AddLanDisplayDialog(),
+                      );
+                  if (result != null) {
+                    ble.addLanEndpoint(
+                      host: result.host,
+                      port: result.port,
+                      name: result.name,
+                    );
+                    onShowSnack(
+                      'Added LAN display ${result.host}:${result.port}',
+                    );
+                  }
+                },
                 icon: const Icon(Icons.lan_outlined, size: 16),
                 label: const Text('Add LAN Display'),
               ),
@@ -253,65 +270,6 @@ class SettingsTransportsSection extends StatelessWidget {
         ],
       ),
     );
-  }
-
-  Future<void> _showAddLanDialog(BuildContext context) async {
-    final hostCtrl = TextEditingController();
-    final portCtrl = TextEditingController(text: '2446');
-    final nameCtrl = TextEditingController();
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Add LAN / Thread Display'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            TextField(
-              controller: hostCtrl,
-              decoration: const InputDecoration(
-                labelText: 'Host or IP (IPv4 / IPv6)',
-                hintText: '192.168.1.42',
-              ),
-            ),
-            const SizedBox(height: 8),
-            TextField(
-              controller: portCtrl,
-              keyboardType: TextInputType.number,
-              decoration: const InputDecoration(labelText: 'TCP Port'),
-            ),
-            const SizedBox(height: 8),
-            TextField(
-              controller: nameCtrl,
-              decoration: const InputDecoration(
-                labelText: 'Friendly Name (optional)',
-              ),
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(ctx).pop(true),
-            child: const Text('Add'),
-          ),
-        ],
-      ),
-    );
-    if (confirmed == true && hostCtrl.text.trim().isNotEmpty) {
-      final port = int.tryParse(portCtrl.text.trim()) ?? 2446;
-      ble.addLanEndpoint(
-        host: hostCtrl.text.trim(),
-        port: port,
-        name: nameCtrl.text.trim().isEmpty ? null : nameCtrl.text.trim(),
-      );
-      onShowSnack('Added LAN display ${hostCtrl.text.trim()}:$port');
-    }
-    hostCtrl.dispose();
-    portCtrl.dispose();
-    nameCtrl.dispose();
   }
 }
 
@@ -356,20 +314,46 @@ class SettingsVaultSection extends StatelessWidget {
           const SizedBox(height: 10),
           OutlinedButton.icon(
             key: const ValueKey('settings_claim_tag_button'),
-            onPressed: () => unawaited(
-              showModalBottomSheet<void>(
-                context: context,
-                isScrollControlled: true,
-                builder: (_) => AddAndClaimTagSheet(
-                  fleet: fleet,
-                  candidates: const [],
-                  isScanning: ble.isScanning,
-                  onScanToggle: () => unawaited(
-                    ble.isScanning ? ble.stopScan() : ble.startScan(),
+            onPressed: () {
+              final candidates = [
+                for (final tag in ble.visibleTags)
+                  FleetTagEntry(
+                    deviceKey: tag.deviceKey,
+                    hardwareKey: fleet.canonicalizeTargetId(tag.deviceKey),
+                    displayName: tag.localName ?? tag.deviceKey,
+                    panelSubtitle: tag.deviceKey,
+                    connected: true,
+                    bleReachable: !tag.deviceKey.startsWith('lan:'),
+                    lanReachable: tag.deviceKey.startsWith('lan:'),
+                    isUploading: ble.isUploadingDevice(tag.deviceKey),
+                    isProbing:
+                        ble.isProbing && ble.probingDeviceKey == tag.deviceKey,
+                    claimState: ble.isClaimed(tag.deviceKey)
+                        ? FleetClaimState.claimed
+                        : FleetClaimState.unclaimed,
+                    authProtocol: FleetAuthProtocol.none,
+                    compatibility: const FleetCompatibility(),
+                    telemetry: fleet.telemetryFor(
+                      fleet.canonicalizeTargetId(tag.deviceKey),
+                    ),
+                  ),
+              ];
+              unawaited(
+                showModalBottomSheet<void>(
+                  context: context,
+                  isScrollControlled: true,
+                  builder: (_) => AddAndClaimTagSheet(
+                    fleet: fleet,
+                    candidates: candidates,
+                    isScanning: ble.isScanning,
+                    onScanToggle: () => unawaited(
+                      ble.isScanning ? ble.stopScan() : ble.startScan(),
+                    ),
+                    onClaimSucceeded: (entry) => ble.claimTag(entry.deviceKey),
                   ),
                 ),
-              ),
-            ),
+              );
+            },
             icon: const Icon(Icons.verified_user_outlined, size: 16),
             label: const Text('Claim New Tag'),
           ),
@@ -400,15 +384,18 @@ class SettingsAutomationSummarySection extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(
-            hasTimer && armedDeadline != null
-                ? 'Playlist scheduler active · next run ${armedDeadline.toLocal().hour.toString().padLeft(2, '0')}:${armedDeadline.toLocal().minute.toString().padLeft(2, '0')}'
-                : 'Playlist scheduler ready (no active timer armed)',
-            key: const ValueKey('settings_playlists_summary_text'),
-            style: const TextStyle(
-              fontSize: 13,
-              fontWeight: FontWeight.w500,
-              color: StudioColors.charcoal,
+          ValueListenableBuilder<String>(
+            valueListenable: studioClockFormat,
+            builder: (context, clockPref, _) => Text(
+              hasTimer && armedDeadline != null
+                  ? 'Playlist scheduler active · next run ${formatClockTime(armedDeadline.toLocal(), clockFormatOverride: clockPref)}'
+                  : 'Playlist scheduler ready (no active timer armed)',
+              key: const ValueKey('settings_playlists_summary_text'),
+              style: const TextStyle(
+                fontSize: 13,
+                fontWeight: FontWeight.w500,
+                color: StudioColors.charcoal,
+              ),
             ),
           ),
           if (capabilities.hasAnyMirrorSource) ...[

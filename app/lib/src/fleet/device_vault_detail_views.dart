@@ -183,6 +183,26 @@ class _VaultSlotsSection extends StatelessWidget {
                       ),
                     ],
                   ),
+                  if ((slot.rotatedAtMs ?? slot.createdAtMs) > 0)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 2),
+                      child: ValueListenableBuilder<String>(
+                        valueListenable: studioClockFormat,
+                        builder: (context, clockPref, _) {
+                          final tsMs = slot.rotatedAtMs ?? slot.createdAtMs;
+                          final label = slot.rotatedAtMs != null
+                              ? 'Rotated'
+                              : 'Created';
+                          return Text(
+                            '$label ${formatClockDateTime(DateTime.fromMillisecondsSinceEpoch(tsMs), clockFormatOverride: clockPref)}',
+                            style: const TextStyle(
+                              fontSize: 10.5,
+                              color: StudioColors.mutedInk,
+                            ),
+                          );
+                        },
+                      ),
+                    ),
                   if (slot != keySlots.last) const Divider(height: 12),
                 ],
               if (needsRebootAfterWrite) ...[

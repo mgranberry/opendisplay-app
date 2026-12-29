@@ -1,6 +1,7 @@
 // ignore_for_file: deprecated_member_use
 import 'package:flutter/material.dart';
 
+import '../widgets/display_badges.dart';
 import 'playlist_models.dart';
 import 'playlist_runtime.dart';
 import 'playlist_scheduler.dart';
@@ -169,11 +170,14 @@ class _PlatformCapabilityCard extends StatelessWidget {
               ),
             ),
             const SizedBox(height: 12),
-            Text(
-              'Lifecycle: ${lifecycleState.name} · '
-              'Next wake: ${armedDeadlineUtc?.toIso8601String() ?? 'none'}',
-              key: const Key('playlist-wake-status'),
-              style: theme.textTheme.bodySmall,
+            ValueListenableBuilder<String>(
+              valueListenable: studioClockFormat,
+              builder: (context, clockPref, _) => Text(
+                'Lifecycle: ${lifecycleState.name} · '
+                'Next wake: ${armedDeadlineUtc != null ? formatClockDateTime(armedDeadlineUtc!.toLocal(), clockFormatOverride: clockPref) : 'none'}',
+                key: const Key('playlist-wake-status'),
+                style: theme.textTheme.bodySmall,
+              ),
             ),
             const SizedBox(height: 12),
             Wrap(
@@ -513,7 +517,9 @@ class _DeliveryHistoryCard extends StatelessWidget {
   String _formatEntry(String? assetId, DateTime? atUtc, int? slotId) {
     if (assetId == null) return 'none';
     final slotLabel = slotId == null ? '' : ' (slot #$slotId)';
-    final timeLabel = atUtc == null ? '' : ' @ ${atUtc.toIso8601String()}';
+    final timeLabel = atUtc == null
+        ? ''
+        : ' @ ${formatClockDateTime(atUtc.toLocal())}';
     return '$assetId$slotLabel$timeLabel';
   }
 }

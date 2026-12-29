@@ -75,15 +75,7 @@ class OpenDisplayStudioApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final overrides = buildStudioProviderOverrides(
-      prefsController: prefsController,
-      bleController: bleController,
-      intakeController: intakeController,
-      lastSentPreviewStore: lastSentPreviewStore,
-    );
     return ProviderScope(
-      key: ValueKey('studio_provider_scope_${overrides.length}'),
-      overrides: overrides,
       child: MaterialApp(
         title: 'OpenDisplay Studio',
         debugShowCheckedModeBanner: false,
@@ -251,7 +243,16 @@ class _StudioShellPageState extends State<StudioShellPage>
     final hasScope =
         context.findAncestorWidgetOfExactType<UncontrolledProviderScope>() !=
         null;
-    if (hasScope) return content;
+    if (hasScope) {
+      return ProviderScope(
+        overrides: [
+          studioShellControllerProvider.overrideWith(
+            (ref) => watchExternalChangeNotifier(ref, _shell),
+          ),
+        ],
+        child: content,
+      );
+    }
     return ProviderScope(
       overrides: buildStudioProviderOverrides(shell: _shell),
       child: content,

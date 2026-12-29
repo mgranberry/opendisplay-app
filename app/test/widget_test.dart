@@ -204,10 +204,31 @@ void main() {
     await tester.tap(find.text('Settings'));
     await tester.pumpAndSettle();
 
+    final settingsScrollable = find.descendant(
+      of: find.byKey(const ValueKey('settings_view')),
+      matching: find.byType(Scrollable),
+    );
+    await tester.scrollUntilVisible(
+      find.byKey(const ValueKey('settings_virtual_device_expansion')),
+      300,
+      scrollable: settingsScrollable,
+    );
+    await tester.tap(
+      find.byKey(const ValueKey('settings_virtual_device_expansion')),
+    );
+    await tester.pumpAndSettle();
+    await tester.scrollUntilVisible(
+      find.text('Resend'),
+      300,
+      scrollable: settingsScrollable,
+    );
+
     expect(find.text('scripted-mono-odd (9×3)'), findsOneWidget);
     expect(find.text('Send'), findsOneWidget);
     expect(find.text('Resend'), findsOneWidget);
 
+    await tester.ensureVisible(find.text('Send'));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('Send'));
     await tester.pumpAndSettle();
     expect(bridge.uploadOnceCalls, 1);
