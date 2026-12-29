@@ -134,6 +134,28 @@
                 <action android:name="android.companion.CompanionDeviceService" />
             </intent-filter>
         </service>
+
+        <!-- Android Intent & Tasker/Locale plugin frame/ODL push receiver (OD-59) -->
+        <receiver
+            android:name=".IntentPushReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="org.opendisplay.studio.ACTION_PUSH_IMAGE" />
+                <action android:name="org.opendisplay.studio.ACTION_PUSH_ODL" />
+                <action android:name="com.twofortyfouram.locale.intent.action.FIRE_SETTING" />
+            </intent-filter>
+        </receiver>
+
+        <!-- Tasker / MacroDroid / Locale plugin configuration Activity (OD-59) -->
+        <activity
+            android:name=".TaskerPluginEditActivity"
+            android:exported="true"
+            android:label="OpenDisplay Studio Push"
+            android:theme="@android:style/Theme.DeviceDefault.Light">
+            <intent-filter>
+                <action android:name="com.twofortyfouram.locale.intent.action.EDIT_SETTING" />
+            </intent-filter>
+        </activity>
     </application>
     <!-- Required to query activities that can process text, see:
          https://developer.android.com/training/package-visibility and

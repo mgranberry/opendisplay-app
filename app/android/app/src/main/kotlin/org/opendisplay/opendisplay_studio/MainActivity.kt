@@ -55,6 +55,7 @@ class MainActivity : FlutterActivity() {
     private var intakeEventChannel: EventChannel? = null
     private var quickSendMethodChannel: MethodChannel? = null
     private var quickSendEventChannel: EventChannel? = null
+    private var intentPushMethodChannel: MethodChannel? = null
     private var companionMethodChannel: MethodChannel? = null
     private var previewSurfaceManager: PreviewSurfaceManager? = null
     private var notificationEventChannel: EventChannel? = null
@@ -107,6 +108,13 @@ class MainActivity : FlutterActivity() {
                 pendingQuickSend = true
                 intent?.action = Intent.ACTION_MAIN
             }
+            if (isDirectIntentPushAction(intent?.action)) {
+                val pushIntent = Intent(intent)
+                intent?.action = Intent.ACTION_MAIN
+                ioExecutor.execute {
+                    IntentPushReceiver.handleIncomingIntent(applicationContext, pushIntent)
+                }
+            }
             extractSharedUris(intent)?.let { (source, uris) ->
                 pendingInitialBatch = mapOf(
                     "source" to source,
@@ -129,6 +137,13 @@ class MainActivity : FlutterActivity() {
                 pendingQuickSend = true
             }
             intent.action = Intent.ACTION_MAIN
+        }
+        if (isDirectIntentPushAction(intent.action)) {
+            val pushIntent = Intent(intent)
+            intent.action = Intent.ACTION_MAIN
+            ioExecutor.execute {
+                IntentPushReceiver.handleIncomingIntent(applicationContext, pushIntent)
+            }
         }
         extractSharedUris(intent)?.let { (source, uris) ->
             intent.action = Intent.ACTION_MAIN
@@ -183,6 +198,9 @@ class MainActivity : FlutterActivity() {
         intakeEventChannel = null
         quickSendMethodChannel?.setMethodCallHandler(null)
         quickSendMethodChannel = null
+        intentPushMethodChannel?.setMethodCallHandler(null)
+        IntentPushQueue.detachChannel(intentPushMethodChannel)
+        intentPushMethodChannel = null
         companionMethodChannel?.setMethodCallHandler(null)
         companionMethodChannel = null
         previewSurfaceManager?.disposeAll()
@@ -362,6 +380,22 @@ class MainActivity : FlutterActivity() {
                             )
                         }
                         OpenDisplayWidgetProvider.updateAll(this)
+                        result.success(true)
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+        }
+
+        intentPushMethodChannel = MethodChannel(
+            messenger,
+            IntentPushContract.CHANNEL_NAME,
+        ).also { ch ->
+            IntentPushQueue.attachChannel(ch)
+            ch.setMethodCallHandler { call: MethodCall, result: MethodChannel.Result ->
+                when (call.method) {
+                    "ready" -> {
+                        IntentPushQueue.markDartReady(ch)
                         result.success(true)
                     }
                     else -> result.notImplemented()
@@ -615,6 +649,12 @@ class MainActivity : FlutterActivity() {
             return
         }
         super.onActivityResult(requestCode, resultCode, data)
+    }
+
+    private fun isDirectIntentPushAction(action: String?): Boolean {
+        return action == IntentPushContract.ACTION_PUSH_IMAGE ||
+            action == IntentPushContract.ACTION_PUSH_ODL ||
+            action == IntentPushContract.ACTION_LOCALE_FIRE_SETTING
     }
 
     private fun extractSharedUris(intent: Intent?): Pair<String, List<Uri>>? {

@@ -4,6 +4,7 @@ import 'dart:typed_data';
 
 import 'package:flutter/widgets.dart';
 
+import '../android/android_intent_push_bridge.dart';
 import '../android/android_mirror_feature.dart';
 import '../android/mirror_dispatcher.dart';
 import '../android/mirror_rules.dart';
@@ -112,6 +113,7 @@ class StudioShellController extends ChangeNotifier {
       quickSendDriver: quickSendDriver,
       isDefaultProductionWiring: isDefaultProductionWiring,
     );
+    _initAndroidIntentPush();
     _initDesktopWatchedFolder();
     _initDesktopDropBridge();
 
@@ -143,6 +145,7 @@ class StudioShellController extends ChangeNotifier {
 
   AndroidMirrorFeature? androidMirror;
   QuickSendCoordinator? quickSendCoordinator;
+  AndroidIntentPushBridge? androidIntentPushBridge;
   DesktopWatchedFolderController? watchedFolder;
   DesktopDropChannelBridge? desktopDropBridge;
 
@@ -232,6 +235,16 @@ class StudioShellController extends ChangeNotifier {
       onNavigateToStudio: () => setDestination(StudioDestination.studio),
       onSendToSelectedTag: ({String trigger = 'quick_send'}) =>
           sendToSelectedTag(trigger: trigger),
+    )..start();
+  }
+
+  void _initAndroidIntentPush() {
+    if (platformConfig.platform != StudioRuntimePlatform.android) return;
+    androidIntentPushBridge = AndroidIntentPushBridge(
+      ble: ble,
+      intake: intake,
+      lastSentStore: lastSentStore,
+      onShowSnack: onShowSnack,
     )..start();
   }
 
@@ -571,6 +584,7 @@ class StudioShellController extends ChangeNotifier {
     _disposed = true;
     desktopDropBridge?.dispose();
     watchedFolder?.dispose();
+    androidIntentPushBridge?.dispose();
     quickSendCoordinator?.dispose();
     androidMirror?.dispose();
     playlistHost.dispose();
