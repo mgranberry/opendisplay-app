@@ -96,6 +96,8 @@ class PhotoEditorController extends ChangeNotifier {
   final RenderRgbaFn _renderRgba;
   final bool _useThumbSourceHandle;
   Uint8List? _thumbSourceBytes;
+  int _thumbSourceRotationDeg = 0;
+  String _thumbSourceFitMode = '';
   BigInt? _thumbSourceHandle;
   final RenderSmartCropEncodedFn _renderSmartCropEncoded;
   final SaveEditorPresetFn _savePresetFn;
@@ -553,6 +555,8 @@ class PhotoEditorController extends ChangeNotifier {
   void _invalidateSourceHandle() {
     _sourceHandle = null;
     _sourceHandleKey = null;
+    _thumbSourceHandle = null;
+    _thumbSourceBytes = null;
   }
 
   void _cancelRenderTimers() {
@@ -609,6 +613,7 @@ class PhotoEditorController extends ChangeNotifier {
     _clearPendingRender();
     _setThumbsPending(false);
     _cancelRenderTimers();
+    _invalidateSourceHandle();
     _disposePreviewSurface();
     final drain = _renderDrainCompleter;
     _renderDrainCompleter = null;

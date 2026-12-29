@@ -278,4 +278,72 @@ class CompanionStandbyPolicyTest {
             ),
         )
     }
+
+    @Test
+    fun evaluateStandbySkipsAlreadyConfirmedMacsAndReRegistersAfterStopOrRestart() {
+        val mac = "AA:BB:CC:DD:EE:11"
+        val calls = mutableListOf<String>()
+
+        // First evaluation registers the MAC.
+        assertFalse(
+            CompanionStandbyCoordinator.evaluateStandby(
+                hasEnabledRules = true,
+                hasBluetoothConnectPermission = true,
+                enabledTargetKeys = listOf("ble:$mac"),
+                associatedMacs = setOf(mac),
+                registerObserver = {
+                    calls.add(it)
+                    true
+                },
+            ),
+        )
+        assertEquals(listOf(mac), calls)
+
+        // Repeated evaluation (e.g. 10s syncPersistent while dozing) skips re-registration.
+        assertFalse(
+            CompanionStandbyCoordinator.evaluateStandby(
+                hasEnabledRules = true,
+                hasBluetoothConnectPermission = true,
+                enabledTargetKeys = listOf("ble:$mac"),
+                associatedMacs = setOf(mac),
+                registerObserver = {
+                    calls.add(it)
+                    true
+                },
+            ),
+        )
+        assertEquals(listOf(mac), calls)
+
+        // Stopping/disassociating clears confirmation so next evaluation re-registers.
+        CompanionObservationTracker.onStoppedOrDisassociated(mac)
+        assertFalse(
+            CompanionStandbyCoordinator.evaluateStandby(
+                hasEnabledRules = true,
+                hasBluetoothConnectPermission = true,
+                enabledTargetKeys = listOf("ble:$mac"),
+                associatedMacs = setOf(mac),
+                registerObserver = {
+                    calls.add(it)
+                    true
+                },
+            ),
+        )
+        assertEquals(listOf(mac, mac), calls)
+
+        // Process restart (clearForTests) also triggers fresh registration.
+        CompanionObservationTracker.clearForTests()
+        assertFalse(
+            CompanionStandbyCoordinator.evaluateStandby(
+                hasEnabledRules = true,
+                hasBluetoothConnectPermission = true,
+                enabledTargetKeys = listOf("ble:$mac"),
+                associatedMacs = setOf(mac),
+                registerObserver = {
+                    calls.add(it)
+                    true
+                },
+            ),
+        )
+        assertEquals(listOf(mac, mac, mac), calls)
+    }
 }

@@ -54,6 +54,8 @@ extension _PhotoEditorRenderAndSend on PhotoEditorController {
         BigInt? thumbHandle;
         if (_useThumbSourceHandle) {
           if (identical(_thumbSourceBytes, bytes) &&
+              _thumbSourceRotationDeg == _rotationDeg &&
+              _thumbSourceFitMode == _fitMode &&
               _thumbSourceHandle != null) {
             thumbHandle = _thumbSourceHandle;
           } else {
@@ -61,10 +63,15 @@ extension _PhotoEditorRenderAndSend on PhotoEditorController {
               await ensureRustLibInitialized();
               final info = await frb.registerPreviewSourceEncoded(
                 bytes: bytes,
-                maxEdge: 256,
+                targetWidth: _kThumbWidth,
+                targetHeight: _kThumbHeight,
+                rotationDeg: _rotationDeg,
+                fitMode: _fitMode,
               );
               if (_disposed || batchGen != _thumbGeneration) break;
               _thumbSourceBytes = bytes;
+              _thumbSourceRotationDeg = _rotationDeg;
+              _thumbSourceFitMode = _fitMode;
               _thumbSourceHandle = info.handle;
               thumbHandle = info.handle;
             } catch (_) {
@@ -76,67 +83,72 @@ extension _PhotoEditorRenderAndSend on PhotoEditorController {
         for (final card in kDesktopAlgorithmCards) {
           if (_disposed || batchGen != _thumbGeneration) break;
           try {
-            final frb.PreviewResponse res;
+            frb.PreviewResponse? res;
             if (thumbHandle != null) {
-              res = await _renderRgba(
-                frb.PreviewRequest(
-                  generation: batchGen,
-                  width: _kThumbWidth,
-                  height: _kThumbHeight,
-                  rgba: Uint8List(0),
-                  sourceHandle: thumbHandle,
-                  colorSchemeWire: effectiveScheme,
-                  paletteName: null,
-                  deviceKey: panel.deviceKey,
-                  driveMode: _selectedDriveMode,
-                  algorithm: card.id,
-                  contrast: _contrast,
-                  exposure: _exposure,
-                  saturation: _saturation,
-                  autoContrast: _autoContrast,
-                  toneMapKnee: 0.0,
-                  gamma: _gamma,
-                  shadowBoost: _shadowBoost,
-                  highlightCompress: _highlightCompress,
-                  vibrance: effectiveVibrance,
-                  sharpen: _sharpen,
-                  mattePx: 0,
-                  refineDithering: false,
-                  dbsMaxPasses: 0,
-                  targetSurfaceId: null,
-                ),
-              );
-            } else {
-              res = await _renderEncoded(
-                frb.EncodedPreviewRequest(
-                  generation: batchGen,
-                  width: _kThumbWidth,
-                  height: _kThumbHeight,
-                  bytes: bytes,
-                  colorSchemeWire: effectiveScheme,
-                  paletteName: null,
-                  deviceKey: panel.deviceKey,
-                  driveMode: _selectedDriveMode,
-                  algorithm: card.id,
-                  rotationDeg: _rotationDeg,
-                  fitMode: _fitMode,
-                  contrast: _contrast,
-                  exposure: _exposure,
-                  saturation: _saturation,
-                  autoContrast: _autoContrast,
-                  toneMapKnee: 0.0,
-                  gamma: _gamma,
-                  shadowBoost: _shadowBoost,
-                  highlightCompress: _highlightCompress,
-                  vibrance: effectiveVibrance,
-                  sharpen: _sharpen,
-                  mattePx: 0,
-                  refineDithering: false,
-                  dbsMaxPasses: 0,
-                  targetSurfaceId: null,
-                ),
-              );
+              try {
+                res = await _renderRgba(
+                  frb.PreviewRequest(
+                    generation: batchGen,
+                    width: _kThumbWidth,
+                    height: _kThumbHeight,
+                    rgba: Uint8List(0),
+                    sourceHandle: thumbHandle,
+                    colorSchemeWire: effectiveScheme,
+                    paletteName: null,
+                    deviceKey: panel.deviceKey,
+                    driveMode: _selectedDriveMode,
+                    algorithm: card.id,
+                    contrast: _contrast,
+                    exposure: _exposure,
+                    saturation: _saturation,
+                    autoContrast: _autoContrast,
+                    toneMapKnee: 0.0,
+                    gamma: _gamma,
+                    shadowBoost: _shadowBoost,
+                    highlightCompress: _highlightCompress,
+                    vibrance: effectiveVibrance,
+                    sharpen: _sharpen,
+                    mattePx: 0,
+                    refineDithering: false,
+                    dbsMaxPasses: 0,
+                    targetSurfaceId: null,
+                  ),
+                );
+              } catch (_) {
+                // Handle may have been evicted from the 4-entry Rust LRU cache.
+                _thumbSourceHandle = null;
+                thumbHandle = null;
+              }
             }
+            res ??= await _renderEncoded(
+              frb.EncodedPreviewRequest(
+                generation: batchGen,
+                width: _kThumbWidth,
+                height: _kThumbHeight,
+                bytes: bytes,
+                colorSchemeWire: effectiveScheme,
+                paletteName: null,
+                deviceKey: panel.deviceKey,
+                driveMode: _selectedDriveMode,
+                algorithm: card.id,
+                rotationDeg: _rotationDeg,
+                fitMode: _fitMode,
+                contrast: _contrast,
+                exposure: _exposure,
+                saturation: _saturation,
+                autoContrast: _autoContrast,
+                toneMapKnee: 0.0,
+                gamma: _gamma,
+                shadowBoost: _shadowBoost,
+                highlightCompress: _highlightCompress,
+                vibrance: effectiveVibrance,
+                sharpen: _sharpen,
+                mattePx: 0,
+                refineDithering: false,
+                dbsMaxPasses: 0,
+                targetSurfaceId: null,
+              ),
+            );
             if (_disposed ||
                 batchGen != _thumbGeneration ||
                 res.generation != batchGen) {

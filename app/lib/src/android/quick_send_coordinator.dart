@@ -73,9 +73,9 @@ class QuickSendCoordinator {
   void syncTile() {
     if (_disposed) return;
     final selected = ble.selectedTag;
-    final cfg = ble.selectedTagConfig;
-    final targetName =
-        cfg?.friendlyName ?? selected?.localName ?? selected?.deviceKey;
+    final targetName = selected != null
+        ? ble.displayNameForKey(selected.deviceKey)
+        : null;
     final state = (selected != null && ble.isUploadingDevice(selected.deviceKey))
         ? 'uploading'
         : (selected == null

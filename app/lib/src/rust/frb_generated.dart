@@ -364,7 +364,10 @@ abstract class RustLibApi extends BaseApi {
 
   Future<PreviewSourceHandleInfo> crateApiRegisterPreviewSourceEncoded({
     required List<int> bytes,
-    required int maxEdge,
+    required int targetWidth,
+    required int targetHeight,
+    required int rotationDeg,
+    required String fitMode,
   });
 
   Future<BigInt> crateApiRegisterPreviewSourceRgba({
@@ -2534,14 +2537,20 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   @override
   Future<PreviewSourceHandleInfo> crateApiRegisterPreviewSourceEncoded({
     required List<int> bytes,
-    required int maxEdge,
+    required int targetWidth,
+    required int targetHeight,
+    required int rotationDeg,
+    required String fitMode,
   }) {
     return handler.executeNormal(
       NormalTask(
         callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_list_prim_u_8_loose(bytes, serializer);
-          sse_encode_u_16(maxEdge, serializer);
+          sse_encode_u_16(targetWidth, serializer);
+          sse_encode_u_16(targetHeight, serializer);
+          sse_encode_u_16(rotationDeg, serializer);
+          sse_encode_String(fitMode, serializer);
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
@@ -2554,7 +2563,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           decodeErrorData: sse_decode_String,
         ),
         constMeta: kCrateApiRegisterPreviewSourceEncodedConstMeta,
-        argValues: [bytes, maxEdge],
+        argValues: [bytes, targetWidth, targetHeight, rotationDeg, fitMode],
         apiImpl: this,
       ),
     );
@@ -2563,7 +2572,13 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   TaskConstMeta get kCrateApiRegisterPreviewSourceEncodedConstMeta =>
       const TaskConstMeta(
         debugName: "register_preview_source_encoded",
-        argNames: ["bytes", "maxEdge"],
+        argNames: [
+          "bytes",
+          "targetWidth",
+          "targetHeight",
+          "rotationDeg",
+          "fitMode",
+        ],
       );
 
   @override

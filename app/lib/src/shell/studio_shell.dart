@@ -199,14 +199,14 @@ class _StudioShellState extends State<StudioShell> {
           child: Divider(height: 1),
         ),
       ),
-      body: AnimatedSwitcher(
-        duration: const Duration(milliseconds: 160),
-        switchInCurve: Curves.easeOut,
-        switchOutCurve: Curves.easeIn,
-        child: KeyedSubtree(
-          key: ValueKey<StudioDestination>(widget.destination),
-          child: PageStorage(
-            bucket: _pageStorageBucket,
+      body: PageStorage(
+        bucket: _pageStorageBucket,
+        child: AnimatedSwitcher(
+          duration: const Duration(milliseconds: 160),
+          switchInCurve: Curves.easeOut,
+          switchOutCurve: Curves.easeIn,
+          child: KeyedSubtree(
+            key: ValueKey<StudioDestination>(nav.effectiveDestination),
             child: resolvedBody,
           ),
         ),
@@ -287,7 +287,20 @@ class _StudioShellState extends State<StudioShell> {
                   ),
                 ),
                 const VerticalDivider(width: 1),
-                Expanded(child: resolvedBody),
+                Expanded(
+                  child: PageStorage(
+                    bucket: _pageStorageBucket,
+                    child: AnimatedSwitcher(
+                      duration: const Duration(milliseconds: 160),
+                      switchInCurve: Curves.easeOut,
+                      switchOutCurve: Curves.easeIn,
+                      child: KeyedSubtree(
+                        key: ValueKey<StudioDestination>(nav.effectiveDestination),
+                        child: resolvedBody,
+                      ),
+                    ),
+                  ),
+                ),
               ],
             ),
           ),

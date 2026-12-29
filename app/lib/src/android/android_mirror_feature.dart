@@ -642,7 +642,7 @@ class AndroidMirrorFeature extends ChangeNotifier {
     final metrics = resolveMetricsForDevice(key);
     return layouts.boardForDevice(
       key,
-      name: cfg?.friendlyName ?? key,
+      name: ble.displayNameForKey(key),
       width: metrics.panelWidth,
       height: metrics.panelHeight,
       colorScheme: cfg?.colorSchemeWire,
@@ -659,7 +659,7 @@ class AndroidMirrorFeature extends ChangeNotifier {
     final metrics = resolveMetricsForDevice(targetDeviceKey);
     final remapped = source.remapForDisplay(
       targetDeviceKey: targetDeviceKey,
-      targetName: cfg?.friendlyName ?? targetDeviceKey,
+      targetName: ble.displayNameForKey(targetDeviceKey),
       targetWidth: metrics.panelWidth,
       targetHeight: metrics.panelHeight,
       targetColorScheme: cfg?.colorSchemeWire,

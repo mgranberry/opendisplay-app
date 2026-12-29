@@ -510,6 +510,7 @@ class SmartCropController extends ChangeNotifier {
     _rawRgba = null;
     _editingRgba = null;
     _orientedRgba = null;
+    _orientedSourceHandle = null;
     _renderedFrame = null;
     super.dispose();
   }

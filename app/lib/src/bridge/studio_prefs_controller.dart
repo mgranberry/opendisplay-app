@@ -159,7 +159,7 @@ class StudioPrefsController extends ChangeNotifier {
       temperatureUnit: _prefs.temperatureUnit,
       clockFormat: _prefs.clockFormat,
       defaultDitherMethod: _prefs.defaultDitherMethod,
-      defaultDbsPasses: passes.clamp(0, 20),
+      defaultDbsPasses: passes.clamp(0, 10),
       defaultTonePreset: _prefs.defaultTonePreset,
       defaultFitMode: _prefs.defaultFitMode,
       showTelemetryCharts: _prefs.showTelemetryCharts,

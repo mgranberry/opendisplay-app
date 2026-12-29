@@ -185,7 +185,9 @@ object CompanionStandbyCoordinator {
         val normalizedAssociated =
             associatedMacs.mapNotNull { CompanionStandbyPolicy.normalizeMac(it) }.toSet()
         tracker.pruneToAssociated(normalizedAssociated)
+        val alreadyConfirmed = tracker.confirmedObservedMacs(normalizedAssociated)
         for (mac in normalizedAssociated) {
+            if (mac in alreadyConfirmed) continue
             val ok = try {
                 registerObserver(mac)
             } catch (_: Exception) {

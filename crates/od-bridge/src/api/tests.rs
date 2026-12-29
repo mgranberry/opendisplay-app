@@ -849,3 +849,48 @@ fn preview_source_handle_cache_matches_rgba_byte_for_byte_and_handles_eviction()
     });
     assert!(unknown.is_err());
 }
+
+#[test]
+fn register_preview_source_encoded_normalizes_and_renders_thumbnail_handle() {
+    let src_w: u16 = 32;
+    let src_h: u16 = 24;
+    let rgba = vec![180u8; usize::from(src_w) * usize::from(src_h) * 4];
+    let png = encode_rgba_to_png(src_w, src_h, rgba).expect("encode PNG");
+
+    let info = register_preview_source_encoded(png, 96, 72, 90, "cover".to_owned())
+        .expect("register encoded thumbnail source");
+    assert_eq!(info.width, 96);
+    assert_eq!(info.height, 72);
+    assert_ne!(info.handle, 0);
+
+    let rendered = render_preview_rgba(PreviewRequest {
+        generation: 1,
+        width: 96,
+        height: 72,
+        rgba: Vec::new(),
+        color_scheme_wire: 1,
+        palette_name: None,
+        device_key: None,
+        drive_mode: None,
+        algorithm: "floyd_steinberg".to_owned(),
+        contrast: 1.0,
+        exposure: 1.0,
+        saturation: 1.0,
+        auto_contrast: false,
+        tone_map_knee: None,
+        gamma: None,
+        shadow_boost: None,
+        highlight_compress: None,
+        vibrance: None,
+        sharpen: None,
+        matte_px: None,
+        refine_dithering: Some(false),
+        dbs_max_passes: None,
+        source_handle: Some(info.handle),
+        target_surface_id: None,
+    })
+    .expect("render 96x72 thumbnail from registered encoded handle");
+    assert_eq!(rendered.width, 96);
+    assert_eq!(rendered.height, 72);
+    assert_eq!(rendered.preview_rgba.len(), 96 * 72 * 4);
+}

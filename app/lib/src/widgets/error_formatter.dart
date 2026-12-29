@@ -116,8 +116,9 @@ String? _mapKnownError(String cleaned) {
     return 'Display authentication failed. Check the saved device key.';
   }
   if (lower.contains('target_busy') ||
-      lower.contains('already active') ||
-      lower.contains('lease')) {
+      lower.contains('target lease') ||
+      lower.contains('lease busy') ||
+      lower.contains('already active')) {
     return 'Another operation is already running on this display.';
   }
   if (lower.contains('disconnected') ||

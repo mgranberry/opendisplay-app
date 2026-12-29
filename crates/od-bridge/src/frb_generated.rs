@@ -2320,12 +2320,20 @@ fn wire__crate__api__register_preview_source_encoded_impl(
             let mut deserializer =
                 flutter_rust_bridge::for_generated::SseDeserializer::new(message);
             let api_bytes = <Vec<u8>>::sse_decode(&mut deserializer);
-            let api_max_edge = <u16>::sse_decode(&mut deserializer);
+            let api_target_width = <u16>::sse_decode(&mut deserializer);
+            let api_target_height = <u16>::sse_decode(&mut deserializer);
+            let api_rotation_deg = <u16>::sse_decode(&mut deserializer);
+            let api_fit_mode = <String>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| {
                 transform_result_sse::<_, String>((move || {
-                    let output_ok =
-                        crate::api::register_preview_source_encoded(api_bytes, api_max_edge)?;
+                    let output_ok = crate::api::register_preview_source_encoded(
+                        api_bytes,
+                        api_target_width,
+                        api_target_height,
+                        api_rotation_deg,
+                        api_fit_mode,
+                    )?;
                     std::result::Result::Ok(output_ok)
                 })())
             }

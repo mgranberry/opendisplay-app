@@ -667,36 +667,58 @@ pub struct PreviewSourceHandleInfo {
     pub height: u16,
 }
 
-/// Decodes encoded image bytes (JPEG/PNG/WebP/etc.) in Rust, optionally
-/// downscales to fit within `max_edge` (when `max_edge > 0`), and registers
-/// the resulting RGBA8888 buffer in [`PreviewSourceCache`] so Flutter can
-/// render multiple algorithm cards without re-copying multi-MB bytes over FRB.
+/// Decodes encoded image bytes (JPEG/PNG/WebP/etc.) in Rust, normalizes and
+/// fits them to exact `target_width × target_height` with `rotation_deg` and
+/// `fit_mode` via `od_photo::decode_and_fit_bytes`, and registers the resulting
+/// RGBA8888 buffer in [`PreviewSourceCache`] so Flutter can render multiple
+/// algorithm cards without re-copying multi-MB bytes over FRB.
 pub fn register_preview_source_encoded(
     bytes: Vec<u8>,
-    max_edge: u16,
+    target_width: u16,
+    target_height: u16,
+    rotation_deg: u16,
+    fit_mode: String,
 ) -> Result<PreviewSourceHandleInfo, String> {
     if bytes.is_empty() {
         return Err("encoded image bytes are empty".to_owned());
     }
-    let decoded =
-        image::load_from_memory(&bytes).map_err(|e| format!("failed to decode image: {e}"))?;
-    let resized = if max_edge > 0
-        && (decoded.width() > u32::from(max_edge) || decoded.height() > u32::from(max_edge))
-    {
-        decoded.thumbnail(u32::from(max_edge), u32::from(max_edge))
-    } else {
-        decoded
+    if target_width == 0 || target_height == 0 {
+        return Err(format!(
+            "invalid target dimensions {target_width}x{target_height}"
+        ));
+    }
+    let user_rotation = match rotation_deg % 360 {
+        0 => Rotation::Deg0,
+        90 => Rotation::Deg90,
+        180 => Rotation::Deg180,
+        270 => Rotation::Deg270,
+        other => return Err(format!("unsupported rotation_deg {other}")),
     };
-    let rgba_img = resized.to_rgba8();
-    let width = u16::try_from(rgba_img.width())
-        .map_err(|_| format!("image width {} exceeds u16::MAX", rgba_img.width()))?;
-    let height = u16::try_from(rgba_img.height())
-        .map_err(|_| format!("image height {} exceeds u16::MAX", rgba_img.height()))?;
-    let handle = register_preview_source_rgba(width, height, rgba_img.into_raw())?;
+    let fit = if fit_mode.is_empty() {
+        FitMode::Cover
+    } else {
+        fit_mode.parse::<FitMode>().map_err(|e| format!("{e:?}"))?
+    };
+    let transform = SourceTransform {
+        device_rotation: Rotation::Deg0,
+        user_rotation,
+        fit,
+        background_rgb: [255, 255, 255],
+    };
+    let norm = od_photo::decode_and_fit_bytes(
+        &bytes,
+        target_width,
+        target_height,
+        transform,
+        DecodeLimits::default(),
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    let rgba = rgb_to_rgba(&norm.rgb);
+    let handle = register_preview_source_rgba(norm.width, norm.height, rgba)?;
     Ok(PreviewSourceHandleInfo {
         handle,
-        width,
-        height,
+        width: norm.width,
+        height: norm.height,
     })
 }
 

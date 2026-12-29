@@ -157,16 +157,23 @@ bool transportIsTargetLeased({required String canonicalTargetId}) => RustLib
 List<BridgeDeviceInfo> listScriptedDevices() =>
     RustLib.instance.api.crateApiListScriptedDevices();
 
-/// Decodes encoded image bytes (JPEG/PNG/WebP/etc.) in Rust, optionally
-/// downscales to fit within `max_edge` (when `max_edge > 0`), and registers
-/// the resulting RGBA8888 buffer in [`PreviewSourceCache`] so Flutter can
-/// render multiple algorithm cards without re-copying multi-MB bytes over FRB.
+/// Decodes encoded image bytes (JPEG/PNG/WebP/etc.) in Rust, normalizes and
+/// fits them to exact `target_width × target_height` with `rotation_deg` and
+/// `fit_mode` via `od_photo::decode_and_fit_bytes`, and registers the resulting
+/// RGBA8888 buffer in [`PreviewSourceCache`] so Flutter can render multiple
+/// algorithm cards without re-copying multi-MB bytes over FRB.
 Future<PreviewSourceHandleInfo> registerPreviewSourceEncoded({
   required List<int> bytes,
-  required int maxEdge,
+  required int targetWidth,
+  required int targetHeight,
+  required int rotationDeg,
+  required String fitMode,
 }) => RustLib.instance.api.crateApiRegisterPreviewSourceEncoded(
   bytes: bytes,
-  maxEdge: maxEdge,
+  targetWidth: targetWidth,
+  targetHeight: targetHeight,
+  rotationDeg: rotationDeg,
+  fitMode: fitMode,
 );
 
 /// Registers an RGBA8888 source buffer in the bounded 4-entry Rust preview

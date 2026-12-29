@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:flutter/material.dart';
 
 import '../theme/studio_theme.dart';
+import '../widgets/error_formatter.dart';
 import '../widgets/display_badges.dart';
 import '../widgets/mirror_rule_sheet.dart';
 import '../widgets/widget_layout_editor.dart';
@@ -100,9 +101,7 @@ class AndroidMirrorScreenHost extends StatelessWidget {
       for (final t in feature.ble.visibleTags)
         MirrorRuleTargetOption(
           deviceKey: t.deviceKey,
-          friendlyName:
-              feature.ble.cachedConfigFor(t.deviceKey)?.friendlyName ??
-              ((t.localName ?? '').isNotEmpty ? t.localName! : t.deviceKey),
+          friendlyName: feature.ble.displayNameForKey(t.deviceKey),
         ),
     ];
     final updated = await showMirrorRuleConfigSheet(
@@ -136,7 +135,9 @@ class AndroidMirrorScreenHost extends StatelessWidget {
     final providers = await wm.listInstalledWidgets();
     if (!context.mounted) return;
     if (providers.isEmpty && wm.lastError != null) {
-      feature.onShowSnack('Unable to list widgets: ${wm.lastError}');
+      feature.onShowSnack(
+        'Unable to list widgets: ${formatStudioError(wm.lastError!, context: 'mirror.listWidgets')}',
+      );
       return;
     }
     if (providers.isEmpty) {
@@ -144,7 +145,9 @@ class AndroidMirrorScreenHost extends StatelessWidget {
       if (added != null) {
         feature.onShowSnack('Added widget: ${added.label}');
       } else if (wm.lastError != null) {
-        feature.onShowSnack('Widget picker failed: ${wm.lastError}');
+        feature.onShowSnack(
+          'Widget picker failed: ${formatStudioError(wm.lastError!, context: 'mirror.pickWidget')}',
+        );
       }
       return;
     }
@@ -160,7 +163,9 @@ class AndroidMirrorScreenHost extends StatelessWidget {
     if (added != null) {
       feature.onShowSnack('Added widget: ${added.label}');
     } else if (wm.lastError != null) {
-      feature.onShowSnack('Widget bind failed: ${wm.lastError}');
+      feature.onShowSnack(
+        'Widget bind failed: ${formatStudioError(wm.lastError!, context: 'mirror.bindWidget')}',
+      );
     }
   }
 
