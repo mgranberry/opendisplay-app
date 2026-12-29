@@ -170,7 +170,7 @@ impl ConfiguredDriveMode {
         let Some(max_code) = hold_scheme_max_code(self.color_scheme) else {
             return None;
         };
-        if ((mask as u16) >> (max_code + 1)) != 0 {
+        if ((mask as u32) >> ((max_code as u32) + 1)) != 0 {
             return None;
         }
         let hold_code = mask.trailing_zeros() as u8;
@@ -578,7 +578,7 @@ mod kani_proofs {
             };
             assert!(s.hold_code <= max_code);
             if let Some(mask) = hold_code_mask {
-                assert!((u16::from(mask) >> (max_code + 1)) == 0);
+                assert!((u32::from(mask) >> (u32::from(max_code) + 1)) == 0);
             }
             if let Some(k) = s.held_k_code {
                 assert!(k <= max_code);
