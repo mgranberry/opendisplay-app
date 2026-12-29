@@ -1030,14 +1030,23 @@ pub fn build_factory_config_preserving_security(
 
     let default_payload = decode_config(default_blob)?;
     let mut builder = od_proto::config::FlexBuilder::new(out)?;
+    let mut sec_written = false;
     let mut reader = PacketReader::new(default_payload);
     while let Ok(Some(pkt)) = reader.next_packet() {
         if pkt.id == od_proto::generated::tlv_schema::SecurityConfig::<()>::ID {
             continue;
         }
+        // Emit fixed-size `0x27` SecurityConfig before any extended (`>= 0xA0`)
+        // drive packets so FlexBuilder preserves canonical packet order.
+        if !sec_written && pkt.id >= od_proto::config::LENGTH_PREFIXED_PACKET_ID {
+            builder.push(&sec_pkt)?;
+            sec_written = true;
+        }
         builder.push_raw(pkt.id, pkt.body)?;
     }
-    builder.push(&sec_pkt)?;
+    if !sec_written {
+        builder.push(&sec_pkt)?;
+    }
     let finished = builder.finish()?;
     Ok(Some(finished.len()))
 }
@@ -1814,11 +1823,17 @@ mod tests {
     fn config_clear_helper_preserves_locked_sec2_key_and_resets_user_tlvs() {
         use od_proto::generated::tlv_schema::SecurityConfig;
 
+        // Build a realistic factory default blob containing both fixed-size (0x01)
+        // AND extended length-prefixed (`>= 0xA0`, e.g. 0xB1 drive preset) packets.
         let mut default_sys = SystemConfig::zeroed();
         default_sys.set_ic_type(1);
-        let (def_buf, def_len) =
-            encode_packets_for_test(&[(SystemConfig::<()>::ID, default_sys.as_bytes())]);
-        let def_blob = &def_buf[..def_len];
+        let mut def_buf = [0u8; 128];
+        let mut def_builder = od_proto::config::FlexBuilder::new(&mut def_buf).unwrap();
+        def_builder.push(&default_sys).unwrap();
+        def_builder
+            .push_raw(0xB1, &[0x01, 0x02, 0x03, 0x04])
+            .unwrap();
+        let def_blob = def_builder.finish().unwrap();
 
         // Unlocked active config -> returns Ok(None) so slots can be wiped.
         let mut out = [0u8; 256];
@@ -1827,7 +1842,8 @@ mod tests {
             Ok(None)
         );
 
-        // Locked active config with custom LED + SecurityConfig(0x27) -> resets LED, keeps 0x27.
+        // Locked active config with custom LED + SecurityConfig(0x27) -> resets LED, keeps 0x27
+        // and preserves the extended 0xB1 drive packet in canonical order.
         let mut led = LedConfig::zeroed();
         led.set_led_1_r(26);
         let mut sec = SecurityConfig::zeroed();
@@ -1841,14 +1857,23 @@ mod tests {
         let act_blob = &act_buf[..act_len];
 
         let merged_len = build_factory_config_preserving_security(def_blob, act_blob, &mut out)
-            .expect("merge ok")
+            .expect("merge ok with extended drive packet")
             .expect("locked produces merged blob");
         let merged = &out[..merged_len];
-        // Custom LED TLV was reset; SecurityConfig (0x27) key was preserved!
+        // Custom LED TLV was reset; SecurityConfig (0x27) key was preserved; 0xB1 survived!
         assert_eq!(find_led_config(merged, 0), None);
         let preserved_sec = crate::security::DeviceSecurityConfig::from_blob(merged);
         assert!(preserved_sec.is_locked());
         assert_eq!(preserved_sec.encryption_key, [0xAB; 16]);
+        let parsed = FlexEnvelope::parse(merged).expect("valid FlexEnvelope");
+        let mut found_ext = false;
+        let mut r = PacketReader::new(parsed.tlvs().packets());
+        while let Ok(Some(p)) = r.next_packet() {
+            if p.id == 0xB1 && p.body == [0x01, 0x02, 0x03, 0x04] {
+                found_ext = true;
+            }
+        }
+        assert!(found_ext, "extended 0xB1 drive packet must be preserved");
     }
 }
 

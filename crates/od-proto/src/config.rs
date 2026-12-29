@@ -153,6 +153,33 @@ pub fn encode_config(packets: &[u8], output: &mut [u8]) -> Result<usize, ConfigE
     Ok(total_len)
 }
 
+/// Validates and finalizes a FlexTLV envelope in place when the caller has
+/// already written `payload_len` packet bytes into
+/// `output[CONFIG_HEADER_LEN..CONFIG_HEADER_LEN + payload_len]`, avoiding any
+/// intermediate stack staging buffer.
+pub fn encode_config_in_place(payload_len: usize, output: &mut [u8]) -> Result<usize, ConfigError> {
+    let total_len = CONFIG_HEADER_LEN
+        .checked_add(payload_len)
+        .and_then(|n| n.checked_add(CONFIG_CRC_LEN))
+        .ok_or(ConfigError::TooLarge)?;
+    if total_len > ConfigWriter::MAX_SIZE {
+        return Err(ConfigError::TooLarge);
+    }
+    let frame = output
+        .get_mut(..total_len)
+        .ok_or(ConfigError::BufferTooShort)?;
+    validate_config_packets_inner(
+        &frame[CONFIG_HEADER_LEN..CONFIG_HEADER_LEN + payload_len],
+        true,
+    )?;
+    frame[..2].copy_from_slice(&(total_len as u16).to_le_bytes());
+    frame[2] = CONFIG_FORMAT_VERSION;
+    let crc_offset = total_len - CONFIG_CRC_LEN;
+    let crc = config_crc(&frame[..crc_offset])?;
+    frame[crc_offset..].copy_from_slice(&crc.to_le_bytes());
+    Ok(total_len)
+}
+
 /// Bounded per-ID instance counter driven by generated [`tlv::PACKET_MULTIPLICITY`].
 /// Unknown extended and burned packet IDs are left opaque and untracked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
