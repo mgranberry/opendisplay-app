@@ -476,7 +476,52 @@ fn fault_injection_failed_read_missing_caps_cancel_and_disconnect_uncertainty() 
         )
         .unwrap();
     let _ = pre_commit.poll_next_frame().unwrap();
-    let disc = pre_commit.on_disconnect();
+    let (cancel_uncertain, _timers) = pre_commit.cancel();
+    assert!(!cancel_uncertain, "pre-commit cancel must not be uncertain");
+
+    // Pre-commit disconnect -> outcome_uncertain == false.
+    let packer = ScanlinePacker::new(16, 8, ColorScheme::Mono1Bpp, FrameLayout::default()).unwrap();
+    let mut px_disc = [0u8; 16];
+    let gen_disc = ScanlineUploadGenerator::new_raw(
+        packer,
+        FlashScanlineSource::new(pattern_pixel),
+        ScanlineShape {
+            byte_columns: 2,
+            rows: 1,
+        },
+        &mut px_disc,
+    )
+    .unwrap();
+    let mut pre_commit_disc: EmbeddedUploadAdapter<'_, '_, _, NoZlibEncoder, 2, 16, 32> =
+        EmbeddedUploadAdapter::new(
+            ImageUploadRequest {
+                kind: UpdateKind::Full,
+                width: 16,
+                height: 8,
+                partial_rect: None,
+                baseline: UploadBaseline::None,
+                proposed_etag: None,
+                compression: CompressionPolicy::Auto,
+                uncompressed_size: 16,
+            },
+            ImageUploadContext::new(
+                TransferCapabilities {
+                    supports_pipe: false,
+                    supports_compression: false,
+                    supports_partial: false,
+                    is_1bpp: true,
+                },
+                false,
+                32,
+                DirectSecurity::Plaintext,
+                2,
+            ),
+            gen_disc,
+            1,
+        )
+        .unwrap();
+    let _ = pre_commit_disc.poll_next_frame().unwrap();
+    let disc = pre_commit_disc.on_disconnect();
     assert!(!disc.outcome_uncertain);
 
     // Drive Direct upload up to RefreshRequested, then disconnect -> outcome_uncertain == true.
@@ -558,6 +603,11 @@ fn fault_injection_failed_read_missing_caps_cancel_and_disconnect_uncertainty() 
     assert!(refresh_seen);
     assert_eq!(drx.phase(), DirectReceivePhase::Refreshing);
     assert!(post_commit.is_outcome_uncertain());
+    let (post_cancel_uncertain, _timers) = post_commit.cancel();
+    assert!(
+        post_cancel_uncertain,
+        "post-commit cancel during refresh must be uncertain"
+    );
     let disc_after = post_commit.on_disconnect();
     assert!(disc_after.outcome_uncertain);
 }

@@ -109,6 +109,17 @@ mod client_api {
             )
             .await
     }
+
+    pub async fn start_and_cancel_full(
+        display: &Display,
+        scene: &IndexedFrame,
+    ) -> Result<UpdateOutcome, UpdateError> {
+        let job = display
+            .submit(Full, scene, UpdateOptions::default())
+            .await?;
+        let _ = display.cancel(job).await;
+        display.wait_outcome(job).await
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -123,9 +134,12 @@ struct DeviceProfile {
     refuse_compression_once: bool,
     drop_pipe_data_indices: Vec<usize>,
     duplicate_last_during_refresh: bool,
+    reverse_write_completions_once: bool,
+    inject_stale_sack_once: bool,
     force_stale_etag: bool,
     disconnect_on_data_index: Option<usize>,
     disconnect_on_refresh: bool,
+    hold_connect_once: bool,
     fail_auth: bool,
 }
 
@@ -147,9 +161,12 @@ impl DeviceProfile {
             refuse_compression_once: false,
             drop_pipe_data_indices: Vec::new(),
             duplicate_last_during_refresh: false,
+            reverse_write_completions_once: false,
+            inject_stale_sack_once: false,
             force_stale_etag: false,
             disconnect_on_data_index: None,
             disconnect_on_refresh: false,
+            hold_connect_once: false,
             fail_auth: false,
         }
     }
@@ -162,12 +179,53 @@ struct MatrixDeviceState {
     inflater: BoundedZlibInflater,
     reorder: Vec<u8>,
     sink: Vec<u8>,
+    tx_bytes: Vec<u8>,
     refresh_count: usize,
     image_writes_emitted: usize,
     pipe_data_seen: usize,
     refused_compression: bool,
+    reversed_writes_done: bool,
+    delayed_write_complete: Option<CoordinatorEvent>,
+    injected_stale_sack: bool,
     pending_events: VecDeque<CoordinatorEvent>,
     waker: Option<Waker>,
+}
+
+fn commit_tx_bytes_to_panel(
+    panel: &mut [u8],
+    panel_width: u16,
+    tx_bytes: &[u8],
+    partial_rect: Option<PartialRect>,
+) {
+    if let Some(rect) = partial_rect {
+        let row_bytes = usize::from(rect.w).div_ceil(8);
+        let plane_bytes = row_bytes * usize::from(rect.h);
+        assert_eq!(
+            tx_bytes.len(),
+            plane_bytes * 2,
+            "1bpp partial upload must carry OLD || NEW ({} bytes), got {}",
+            plane_bytes * 2,
+            tx_bytes.len()
+        );
+        let old_plane = &tx_bytes[..plane_bytes];
+        let new_plane = &tx_bytes[plane_bytes..];
+        let panel_row_bytes = usize::from(panel_width).div_ceil(8);
+        let x_byte = usize::from(rect.x) / 8;
+        for row in 0..usize::from(rect.h) {
+            let panel_off = (usize::from(rect.y) + row) * panel_row_bytes + x_byte;
+            let rect_off = row * row_bytes;
+            assert_eq!(
+                &panel[panel_off..panel_off + row_bytes],
+                &old_plane[rect_off..rect_off + row_bytes],
+                "partial OLD plane mismatch at row {row}"
+            );
+            panel[panel_off..panel_off + row_bytes]
+                .copy_from_slice(&new_plane[rect_off..rect_off + row_bytes]);
+        }
+    } else {
+        assert_eq!(tx_bytes.len(), panel.len());
+        panel.copy_from_slice(tx_bytes);
+    }
 }
 
 impl MatrixDeviceState {
@@ -205,10 +263,14 @@ impl MatrixDeviceState {
             inflater: BoundedZlibInflater::new(),
             reorder: vec![0u8; 4096],
             sink: vec![0u8; expected_bytes as usize],
+            tx_bytes: Vec::new(),
             refresh_count: 0,
             image_writes_emitted: 0,
             pipe_data_seen: 0,
             refused_compression: false,
+            reversed_writes_done: false,
+            delayed_write_complete: None,
+            injected_stale_sack: false,
             pending_events: VecDeque::new(),
             waker: None,
         }
@@ -237,6 +299,10 @@ impl AsyncTransport for MatrixTransport {
                     generation,
                     ..
                 } => {
+                    if st.profile.hold_connect_once {
+                        st.profile.hold_connect_once = false;
+                        continue;
+                    }
                     let handle = ConnectionHandle(generation.0);
                     st.push_event(CoordinatorEvent::Connected {
                         device_id,
@@ -293,25 +359,41 @@ impl AsyncTransport for MatrixTransport {
                         continue;
                     }
 
-                    // Optional stale ETag NACK on partial start.
+                    // Optional stale ETag: desync receiver's committed ETag so production
+                    // DirectReceiver/PipeReceiver emits the real stale-ETag NACK.
                     if st.profile.force_stale_etag && (opcode == 0x0076 || opcode == 0x0080) {
-                        st.push_event(CoordinatorEvent::WriteCompleted {
-                            device_id,
-                            generation,
-                            handle,
-                            write_id,
-                        });
-                        st.push_event(CoordinatorEvent::Notification {
-                            device_id,
-                            generation,
-                            handle,
-                            frame: if opcode == 0x0076 {
-                                vec![0x00, 0x76, 0x05]
-                            } else {
-                                vec![0x00, 0x80, 0x05]
-                            },
-                        });
-                        continue;
+                        let p = st.profile.clone();
+                        let expected =
+                            (usize::from(p.width).div_ceil(8) * usize::from(p.height)) as u32;
+                        st.direct = DirectReceiver::new(DirectReceiverConfig {
+                            panel_width: p.width,
+                            panel_height: p.height,
+                            expected_frame_bytes: expected,
+                            supports_compression: p.caps.supports_compression,
+                            supports_partial: p.caps.supports_partial,
+                            is_1bpp: p.caps.is_1bpp,
+                            initial_etag: Some(0xDEAD_BEEF),
+                        })
+                        .unwrap();
+                        st.pipe = PipeReceiver::new(PipeReceiverConfig {
+                            panel_width: p.width,
+                            panel_height: p.height,
+                            expected_frame_bytes: expected,
+                            max_window: p.pipe_max_window,
+                            max_ack_every: p.pipe_max_window.min(2),
+                            max_frame: p.max_payload as u16,
+                            supports_selective_repeat: p.pipe_sr,
+                            supports_compression: p.caps.supports_compression,
+                            supports_partial: p.caps.supports_partial,
+                            is_1bpp: p.caps.is_1bpp,
+                            initial_etag: Some(0xDEAD_BEEF),
+                        })
+                        .unwrap();
+                    }
+
+                    // Track start of new Direct/Pipe transfer for exact partial OLD||NEW verification.
+                    if matches!(opcode, 0x0064 | 0x0070 | 0x0076 | 0x0080) {
+                        st.tx_bytes.clear();
                     }
 
                     let is_pipe = matches!(opcode, 0x0080..=0x0085);
@@ -337,12 +419,31 @@ impl AsyncTransport for MatrixTransport {
                         }
                     }
 
-                    st.push_event(CoordinatorEvent::WriteCompleted {
+                    // Optional out-of-order WriteCompleted delivery on Pipe DATA.
+                    let wc_ev = CoordinatorEvent::WriteCompleted {
                         device_id,
                         generation,
                         handle,
                         write_id,
-                    });
+                    };
+                    if st.profile.reverse_write_completions_once
+                        && !st.reversed_writes_done
+                        && is_pipe
+                        && opcode == 0x0081
+                    {
+                        if let Some(prev) = st.delayed_write_complete.take() {
+                            st.reversed_writes_done = true;
+                            st.push_event(wc_ev);
+                            st.push_event(prev);
+                        } else {
+                            st.delayed_write_complete = Some(wc_ev);
+                        }
+                    } else {
+                        if let Some(prev) = st.delayed_write_complete.take() {
+                            st.push_event(prev);
+                        }
+                        st.push_event(wc_ev);
+                    }
 
                     let mut reply = [0u8; 64];
                     if is_pipe {
@@ -350,25 +451,46 @@ impl AsyncTransport for MatrixTransport {
                             pipe,
                             inflater,
                             reorder,
-                            sink,
+                            tx_bytes,
                             ..
                         } = &mut *st;
                         let res = pipe
                             .handle_frame(&frame, inflater, reorder, &mut reply, |off, chunk| {
                                 let s = off as usize;
-                                if s + chunk.len() <= sink.len() {
-                                    sink[s..s + chunk.len()].copy_from_slice(chunk);
+                                let end = s + chunk.len();
+                                if end > tx_bytes.len() {
+                                    tx_bytes.resize(end, 0);
                                 }
+                                tx_bytes[s..end].copy_from_slice(chunk);
                                 Ok::<(), ()>(())
                             })
                             .unwrap();
                         if res.reply_len > 0 {
+                            let rep = reply[..res.reply_len].to_vec();
                             st.push_event(CoordinatorEvent::Notification {
                                 device_id,
                                 generation,
                                 handle,
-                                frame: reply[..res.reply_len].to_vec(),
+                                frame: rep.clone(),
                             });
+                            if st.profile.inject_stale_sack_once
+                                && !st.injected_stale_sack
+                                && matches!(
+                                    res.event,
+                                    PipeReceiveEvent::DataAccepted {
+                                        sack_emitted: true,
+                                        ..
+                                    }
+                                )
+                            {
+                                st.injected_stale_sack = true;
+                                st.push_event(CoordinatorEvent::Notification {
+                                    device_id,
+                                    generation,
+                                    handle,
+                                    frame: rep,
+                                });
+                            }
                         }
                         if matches!(
                             res.event,
@@ -384,6 +506,10 @@ impl AsyncTransport for MatrixTransport {
                                 });
                                 continue;
                             }
+                            let width = st.profile.width;
+                            let partial_rect = st.pipe.active_partial_rect();
+                            let tx = core::mem::take(&mut st.tx_bytes);
+                            commit_tx_bytes_to_panel(&mut st.sink, width, &tx, partial_rect);
                             if st.profile.duplicate_last_during_refresh {
                                 let MatrixDeviceState {
                                     pipe,
@@ -428,15 +554,17 @@ impl AsyncTransport for MatrixTransport {
                         let MatrixDeviceState {
                             direct,
                             inflater,
-                            sink,
+                            tx_bytes,
                             ..
                         } = &mut *st;
                         let res = direct
                             .handle_frame(&frame, inflater, &mut reply, |off, chunk| {
                                 let s = off as usize;
-                                if s + chunk.len() <= sink.len() {
-                                    sink[s..s + chunk.len()].copy_from_slice(chunk);
+                                let end = s + chunk.len();
+                                if end > tx_bytes.len() {
+                                    tx_bytes.resize(end, 0);
                                 }
+                                tx_bytes[s..end].copy_from_slice(chunk);
                                 Ok::<(), ()>(())
                             })
                             .unwrap();
@@ -458,6 +586,10 @@ impl AsyncTransport for MatrixTransport {
                                 });
                                 continue;
                             }
+                            let width = st.profile.width;
+                            let partial_rect = st.direct.active_partial_rect();
+                            let tx = core::mem::take(&mut st.tx_bytes);
+                            commit_tx_bytes_to_panel(&mut st.sink, width, &tx, partial_rect);
                             let mut ref_reply = [0u8; 16];
                             let ref_res = st.direct.complete_refresh(true, &mut ref_reply).unwrap();
                             let etag = st.direct.committed_etag();
@@ -546,6 +678,7 @@ fn build_matrix_display(
         )
         .unwrap();
     coord.set_transfer_capabilities(dev, profile.caps);
+    coord.set_fast_refresh_supported(dev, profile.supports_fast_refresh);
 
     let auth = if profile.fail_auth {
         FakeAuthenticator {
@@ -704,85 +837,153 @@ fn partial_geometry_far_apart_widgets_l_shape_overlapping_and_two_revision_seque
         }
     }
 
-    let mut profile = DeviceProfile::base(32, 16);
-    profile.caps.supports_partial = true;
-    profile.supports_fast_refresh = true;
+    // Mutate an UNREQUESTED gap pixel (12, 6) in `after` (outside w1 and w2).
+    // Partial Regions(&[w1, w2], &after) MUST leave (12, 6) equal to `before`!
+    let gap_idx = 6 * 32 + 12;
+    after.pixels[gap_idx] = before.pixels[gap_idx] ^ 1;
 
-    let (display, driver, state, clock) = build_matrix_display(profile);
-    let (r_widgets, r_lshape, r_overlap, r_unchanged, r_fast) = drive_with(driver, &clock, async {
-        let base = client_api::submit_full_with_baseline(&display, &before)
-            .await
-            .unwrap();
-        assert!(base.committed_etag.is_some());
+    // Expected panel after Regions(&[w1, w2], &after): w1 + w2 from `after`, gap from `before`.
+    let mut expected_after_widgets = before.clone();
+    for y in 0..4 {
+        for x in 0..8 {
+            expected_after_widgets.pixels[y * 32 + x] = after.pixels[y * 32 + x];
+        }
+    }
+    for y in 12..16 {
+        for x in 24..32 {
+            expected_after_widgets.pixels[y * 32 + x] = after.pixels[y * 32 + x];
+        }
+    }
+    let expected_widgets_bytes = pack_expected(&expected_after_widgets);
 
-        // 1. Two far-apart widgets -> single refresh transaction by default.
-        let w1 = PartialRect {
-            x: 0,
-            y: 0,
-            w: 8,
-            h: 4,
-        };
-        let w2 = PartialRect {
-            x: 24,
-            y: 12,
-            w: 8,
-            h: 4,
-        };
-        let r_widgets = client_api::submit_regions(&display, &[w1, w2], &after)
-            .await
-            .unwrap();
+    // 0. Unsupported Fast refresh -> UpdateError::Unsupported with 0 image writes.
+    let mut p_no_fast = DeviceProfile::base(32, 16);
+    p_no_fast.supports_fast_refresh = false;
+    let (display, driver, state, clock) = build_matrix_display(p_no_fast);
+    let fast_err =
+        drive_with(driver, &clock, client_api::submit_fast(&display, &before)).unwrap_err();
+    assert!(matches!(fast_err, UpdateError::Unsupported(_)));
+    assert_eq!(state.lock().unwrap().image_writes_emitted, 0);
 
-        // 2. L-shape (horizontal bar + vertical bar).
-        let horiz = PartialRect {
-            x: 0,
-            y: 0,
-            w: 16,
-            h: 4,
-        };
-        let vert = PartialRect {
-            x: 0,
-            y: 4,
-            w: 8,
-            h: 8,
-        };
-        let r_lshape = client_api::submit_regions(&display, &[horiz, vert], &after)
-            .await
-            .unwrap();
+    // 1. Missing baseline -> UpdateError::MissingBaseline with 0 image writes.
+    let mut p_missing_base = DeviceProfile::base(32, 16);
+    p_missing_base.caps.supports_partial = true;
+    let (display, driver, state, clock) = build_matrix_display(p_missing_base);
+    let base_err = drive_with(
+        driver,
+        &clock,
+        client_api::submit_diff(&display, &before, &after),
+    )
+    .unwrap_err();
+    assert_eq!(base_err, UpdateError::MissingBaseline);
+    assert_eq!(state.lock().unwrap().image_writes_emitted, 0);
 
-        // 3. Overlapping regions.
-        let o1 = PartialRect {
-            x: 8,
-            y: 4,
-            w: 16,
-            h: 6,
-        };
-        let o2 = PartialRect {
-            x: 16,
-            y: 6,
-            w: 16,
-            h: 6,
-        };
-        let r_overlap = client_api::submit_regions(&display, &[o1, o2], &after)
-            .await
-            .unwrap();
+    // 2. Run the full partial geometry matrix across BOTH partial paths:
+    //    - Direct partial (0x0076, supports_pipe = false)
+    //    - Pipe partial (0x0080, supports_pipe = true)
+    for (path_name, supports_pipe) in [("direct-0x0076", false), ("pipe-0x0080", true)] {
+        let mut profile = DeviceProfile::base(32, 16);
+        profile.caps.supports_pipe = supports_pipe;
+        profile.caps.supports_partial = true;
+        profile.supports_fast_refresh = true;
+        if supports_pipe {
+            profile.max_payload = 64;
+            profile.pipe_max_window = 4;
+        }
 
-        // 4. Unchanged diff -> 0 writes, unchanged == true.
-        let writes_before = state.lock().unwrap().image_writes_emitted;
-        let r_unchanged = client_api::submit_diff(&display, &after, &after)
-            .await
-            .unwrap();
-        assert_eq!(state.lock().unwrap().image_writes_emitted, writes_before);
+        let (display, driver, state, clock) = build_matrix_display(profile);
+        let (r_widgets, r_lshape, r_overlap, r_unchanged, r_fast) =
+            drive_with(driver, &clock, async {
+                let base = client_api::submit_full_with_baseline(&display, &before)
+                    .await
+                    .unwrap();
+                assert!(base.committed_etag.is_some());
+                assert_eq!(state.lock().unwrap().refresh_count, 1);
 
-        // 5. Fast refresh.
-        let r_fast = client_api::submit_fast(&display, &after).await.unwrap();
-        (r_widgets, r_lshape, r_overlap, r_unchanged, r_fast)
-    });
+                // Two far-apart widgets -> single refresh transaction by default, untouched gap pixel (12, 6).
+                let w1 = PartialRect {
+                    x: 0,
+                    y: 0,
+                    w: 8,
+                    h: 4,
+                };
+                let w2 = PartialRect {
+                    x: 24,
+                    y: 12,
+                    w: 8,
+                    h: 4,
+                };
+                let r_widgets = client_api::submit_regions(&display, &[w1, w2], &after)
+                    .await
+                    .unwrap();
+                {
+                    let st = state.lock().unwrap();
+                    assert_eq!(st.refresh_count, 2, "{path_name}: 1 refresh for widgets");
+                    assert_eq!(
+                        st.sink, expected_widgets_bytes,
+                        "{path_name}: untouched gap pixel (12,6) must remain equal to `before`"
+                    );
+                }
 
-    assert_eq!(r_widgets.confirmed_kind, UpdateKind::Partial);
-    assert_eq!(r_lshape.confirmed_kind, UpdateKind::Partial);
-    assert_eq!(r_overlap.confirmed_kind, UpdateKind::Partial);
-    assert!(r_unchanged.unchanged);
-    assert_eq!(r_fast.confirmed_kind, UpdateKind::Fast);
+                // L-shape (horizontal bar + vertical bar).
+                let horiz = PartialRect {
+                    x: 0,
+                    y: 0,
+                    w: 16,
+                    h: 4,
+                };
+                let vert = PartialRect {
+                    x: 0,
+                    y: 4,
+                    w: 8,
+                    h: 8,
+                };
+                let r_lshape = client_api::submit_regions(&display, &[horiz, vert], &after)
+                    .await
+                    .unwrap();
+                assert_eq!(state.lock().unwrap().refresh_count, 3);
+
+                // Overlapping regions.
+                let o1 = PartialRect {
+                    x: 8,
+                    y: 4,
+                    w: 16,
+                    h: 6,
+                };
+                let o2 = PartialRect {
+                    x: 16,
+                    y: 6,
+                    w: 16,
+                    h: 6,
+                };
+                let r_overlap = client_api::submit_regions(&display, &[o1, o2], &after)
+                    .await
+                    .unwrap();
+                assert_eq!(state.lock().unwrap().refresh_count, 4);
+
+                // Unchanged diff -> 0 writes, unchanged == true.
+                let writes_before = state.lock().unwrap().image_writes_emitted;
+                let r_unchanged = client_api::submit_diff(&display, &after, &after)
+                    .await
+                    .unwrap();
+                assert_eq!(state.lock().unwrap().image_writes_emitted, writes_before);
+                assert_eq!(state.lock().unwrap().refresh_count, 4);
+
+                // Fast refresh.
+                let r_fast = client_api::submit_fast(&display, &after).await.unwrap();
+                assert_eq!(state.lock().unwrap().refresh_count, 5);
+                (r_widgets, r_lshape, r_overlap, r_unchanged, r_fast)
+            });
+
+        assert_eq!(r_widgets.confirmed_kind, UpdateKind::Partial);
+        assert!(r_widgets.affected_bounds.is_some());
+        assert_eq!(r_lshape.confirmed_kind, UpdateKind::Partial);
+        assert!(r_lshape.affected_bounds.is_some());
+        assert_eq!(r_overlap.confirmed_kind, UpdateKind::Partial);
+        assert!(r_overlap.affected_bounds.is_some());
+        assert!(r_unchanged.unchanged);
+        assert_eq!(r_fast.confirmed_kind, UpdateKind::Fast);
+    }
 }
 
 #[test]
@@ -790,7 +991,8 @@ fn fault_injection_loss_duplicates_stale_etag_auth_and_disconnect_boundaries() {
     let scene = make_scene(24, 16, 3);
     let expected = pack_expected(&scene);
 
-    // 1. Pipe SR with first/middle/final loss + duplicate during refresh.
+    // 1. Pipe SR with first/middle/final loss + duplicate during refresh +
+    //    out-of-order WriteCompleted + stale/duplicate SACK.
     let mut p_loss = DeviceProfile::base(24, 16);
     p_loss.caps.supports_pipe = true;
     p_loss.pipe_sr = true;
@@ -798,16 +1000,60 @@ fn fault_injection_loss_duplicates_stale_etag_auth_and_disconnect_boundaries() {
     p_loss.max_payload = 15;
     p_loss.drop_pipe_data_indices = vec![0, 2, 3];
     p_loss.duplicate_last_during_refresh = true;
+    p_loss.reverse_write_completions_once = true;
+    p_loss.inject_stale_sack_once = true;
     let (display, driver, state, clock) = build_matrix_display(p_loss);
     let outcome = drive_with(driver, &clock, client_api::submit_full(&display, &scene)).unwrap();
     {
         let st = state.lock().unwrap();
         assert_eq!(st.sink, expected);
         assert_eq!(st.refresh_count, 1);
+        assert!(
+            st.reversed_writes_done,
+            "out-of-order WriteCompleted must execute"
+        );
+        assert!(st.injected_stale_sack, "stale/duplicate SACK must execute");
     }
     assert!(outcome.retransmissions >= 3);
 
-    // 2. Auth failure -> AuthRequired, 0 image writes.
+    // 2. Stale ETag on partial -> StaleBaseline, then clean recovery via full baseline.
+    let mut p_stale = DeviceProfile::base(24, 16);
+    p_stale.caps.supports_partial = true;
+    let (display, driver, state, clock) = build_matrix_display(p_stale);
+    let mut changed = scene.clone();
+    changed.pixels[0] ^= 1;
+    let (stale_err, recovered) = drive_with(driver, &clock, async {
+        client_api::submit_full_with_baseline(&display, &scene)
+            .await
+            .unwrap();
+        state.lock().unwrap().profile.force_stale_etag = true;
+        let stale_err = client_api::submit_diff(&display, &scene, &changed)
+            .await
+            .unwrap_err();
+        state.lock().unwrap().profile.force_stale_etag = false;
+        let recovered = client_api::submit_full_with_baseline(&display, &changed)
+            .await
+            .unwrap();
+        (stale_err, recovered)
+    });
+    assert_eq!(stale_err, UpdateError::StaleBaseline);
+    assert_eq!(recovered.confirmed_kind, UpdateKind::Full);
+    assert_eq!(state.lock().unwrap().sink, pack_expected(&changed));
+
+    // 3. Explicit cancellation -> Cancelled, followed by clean retry.
+    let mut p_cancel = DeviceProfile::base(24, 16);
+    p_cancel.hold_connect_once = true;
+    let (display, driver, state, clock) = build_matrix_display(p_cancel);
+    let (cancel_res, retry_res) = drive_with(driver, &clock, async {
+        let cancel_res = client_api::start_and_cancel_full(&display, &scene).await;
+        let retry_res = client_api::submit_full(&display, &scene).await;
+        (cancel_res, retry_res)
+    });
+    assert_eq!(cancel_res.unwrap_err(), UpdateError::Cancelled);
+    assert_eq!(retry_res.unwrap().confirmed_kind, UpdateKind::Full);
+    assert_eq!(state.lock().unwrap().sink, expected);
+
+    // 4. Auth failure -> AuthRequired, 0 image writes.
     let mut p_auth = DeviceProfile::base(24, 16);
     p_auth.fail_auth = true;
     let (display, driver, state, clock) = build_matrix_display(p_auth);
@@ -820,7 +1066,7 @@ fn fault_injection_loss_duplicates_stale_etag_auth_and_disconnect_boundaries() {
     assert!(matches!(err, UpdateError::AuthRequired(_)));
     assert_eq!(state.lock().unwrap().image_writes_emitted, 0);
 
-    // 3. Disconnect before possible commit (window 1, chunk 0 of 4) -> Transport error (not UncertainOutcome).
+    // 5. Disconnect before possible commit (window 1, chunk 0 of 4) -> Transport error (not UncertainOutcome).
     let mut p_disc_pre = DeviceProfile::base(24, 16);
     p_disc_pre.caps.supports_pipe = true;
     p_disc_pre.pipe_max_window = 1;
@@ -833,7 +1079,7 @@ fn fault_injection_loss_duplicates_stale_etag_auth_and_disconnect_boundaries() {
         "expected Transport on pre-commit disconnect, got {err:?}"
     );
 
-    // 4. Disconnect after possible commit (during refresh) -> UncertainOutcome.
+    // 6. Disconnect after possible commit (during refresh) -> UncertainOutcome.
     let mut p_disc_post = DeviceProfile::base(24, 16);
     p_disc_post.disconnect_on_refresh = true;
     let (display, driver, _state, clock) = build_matrix_display(p_disc_post);
