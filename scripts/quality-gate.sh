@@ -54,10 +54,17 @@ if [[ "$mode" == pre-push || "$mode" == ci ]]; then
     run cargo test --locked --manifest-path tools/deicide/Cargo.toml
     run cargo run --quiet --locked --manifest-path tools/deicide/Cargo.toml
     run bash scripts/test_quality_gate_deicide.sh
-    if command -v flutter >/dev/null 2>&1; then
-        run bash -c 'cd app && flutter test test/ble_disconnect_recovery_test.dart'
-    else
-        echo "note: flutter not found on PATH; skipping Dart BLE boundary test (test/ble_disconnect_recovery_test.dart)" >&2
+    if [[ "${SKIP_FLUTTER:-0}" != "1" ]]; then
+        if command -v flutter >/dev/null 2>&1; then
+            run bash -c 'cd app && dart format --output=none --set-exit-if-changed lib test'
+            run bash -c 'cd app && flutter analyze --no-pub --fatal-infos --fatal-warnings'
+            run bash -c 'cd app && flutter test --no-pub'
+        elif [[ "${REQUIRE_FLUTTER:-0}" == "1" ]]; then
+            echo "error: flutter not found on PATH and REQUIRE_FLUTTER=1" >&2
+            exit 1
+        else
+            echo "note: flutter not found on PATH; skipping Flutter checks (dart format, flutter analyze, flutter test)" >&2
+        fi
     fi
     run python3 tools/od-specgen/tests/check_drift.py
     if [[ -n "${PY_OPENDISPLAY_ROOT:-}" ]]; then
@@ -83,6 +90,7 @@ if [[ "$mode" == pre-push || "$mode" == ci ]]; then
     run cargo test -p od-host --test od25_inflate_differential_fuzz --locked
     run cargo check -p od-proto --target thumbv7em-none-eabihf --locked
     run env RUSTFLAGS="-D warnings" cargo build --target wasm32-unknown-unknown -p od-host --lib --locked
+    run cargo check -p od-bridge --target wasm32-unknown-unknown --locked
     if [[ "$mode" == ci ]]; then
         if command -v cargo-llvm-cov >/dev/null 2>&1; then
             run cargo llvm-cov -p od-proto --ignore-filename-regex 'generated/' --summary-only \

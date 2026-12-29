@@ -2,48 +2,226 @@ name: CI
 
 on:
   push:
+    branches: [main]
   pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  quality:
+  rust-quality:
     runs-on: ubuntu-latest
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           submodules: recursive
-      - uses: dtolnay/rust-toolchain@stable
+          persist-credentials: false
+
+      - name: Set up Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt, llvm-tools-preview
           targets: thumbv7em-none-eabihf, wasm32-unknown-unknown
-      - uses: taiki-e/install-action@cargo-llvm-cov
-      - uses: actions/setup-python@v5
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@cargo-llvm-cov
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
         with:
-          python-version: '3.13'
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: tools/od-imaging/requirements-shadow.txt
+
       - name: Install pinned Python imaging shadow dependencies
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r tools/od-imaging/requirements-shadow.txt
+
+      - name: Cache pinned py-opendisplay shadow reference
+        id: py-opendisplay-cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/py-opendisplay
+          key: py-opendisplay-f4065cf7c32de2af4cd5fc618ab8c6f3762e683a
+
       - name: Checkout pinned py-opendisplay shadow reference
+        if: steps.py-opendisplay-cache.outputs.cache-hit != 'true'
         run: |
           git clone https://github.com/OpenDisplay-org/py-opendisplay.git /tmp/py-opendisplay
           git -C /tmp/py-opendisplay checkout f4065cf7c32de2af4cd5fc618ab8c6f3762e683a
+
       - name: Run repository quality gate
         env:
           PY_OPENDISPLAY_ROOT: /tmp/py-opendisplay
+          SKIP_FLUTTER: "1"
         run: ./scripts/quality-gate.sh ci
+
+      - name: Check od-bridge WASM target
+        run: cargo check -p od-bridge --target wasm32-unknown-unknown --locked
+
+  flutter-and-android:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Set up Java 21
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Fetch Flutter packages
+        working-directory: app
+        run: flutter pub get
+
+      - name: Check Dart formatting
+        working-directory: app
+        run: dart format --output=none --set-exit-if-changed lib test
+
+      - name: Run Flutter analyze
+        working-directory: app
+        run: flutter analyze --no-pub --fatal-infos --fatal-warnings
+
+      - name: Run full Flutter test suite
+        working-directory: app
+        run: flutter test --no-pub
+
+      - name: Build Flutter Web bundle
+        working-directory: app
+        run: flutter build web --no-pub
+
+      - name: Check AndroidManifest security invariants
+        run: |
+          python3 -c '
+          import pathlib, xml.etree.ElementTree as ET
+          for p in pathlib.Path("app/android/app/src").rglob("AndroidManifest.xml"):
+              ET.parse(p)
+          txt = pathlib.Path("app/android/app/src/main/AndroidManifest.xml").read_text()
+          assert "android:debuggable=\"true\"" not in txt, "debuggable must not be hardcoded in main AndroidManifest.xml"
+          assert "android:usesCleartextTraffic=\"true\"" not in txt, "usesCleartextTraffic must not be enabled in main AndroidManifest.xml"
+          '
+
+      - name: Run Android Kotlin JVM unit tests
+        run: |
+          cd app
+          flutter build apk --config-only --no-pub
+          cd android
+          ./gradlew :app:testDebugUnitTest
+
+  firmware-and-stacks:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Set up Rust stable for nRF52
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: thumbv7em-none-eabihf
+
+      - name: Set up Rust nightly for ESP32-C3 (xteink-x4)
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+          targets: riscv32imc-unknown-none-elf
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            devices/nrf52 -> devices/nrf52/target
+            devices/nrf52-boot -> devices/nrf52-boot/target
+            devices/xiao-nrf52 -> devices/xiao-nrf52/target
+            devices/xiao-nrf52-boot -> devices/xiao-nrf52-boot/target
+            devices/xteink-x4 -> devices/xteink-x4/target
+
+      - name: Build nRF52 firmware variants
+        run: |
+          cargo build --release --locked --manifest-path devices/nrf52/Cargo.toml
+          cargo build --release --locked --manifest-path devices/nrf52/Cargo.toml --features thread
+          cargo build --release --locked --manifest-path devices/nrf52-boot/Cargo.toml
+
+      - name: Build XIAO nRF52 firmware variants
+        run: |
+          cargo build --release --locked --manifest-path devices/xiao-nrf52/Cargo.toml
+          cargo build --release --locked --manifest-path devices/xiao-nrf52-boot/Cargo.toml
+
+      - name: Build Xteink X4 firmware variants
+        working-directory: devices/xteink-x4
+        run: |
+          cargo build --release --locked
+          cargo build --release --locked --no-default-features
+          cargo build --release --locked --features gray4
+
+      - name: Run UF2 packer unit tests
+        run: python3 devices/nrf52/test_mkuf2.py
+
+      - name: Audit firmware stack headroom across all boards
+        run: cargo xtask check-stacks
 
   kani:
     runs-on: ubuntu-latest
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Install Kani
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Set up Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Cache Kani 0.68.0 toolchain and binaries
+        id: kani-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.kani
+            ~/.cargo/bin/cargo-kani
+            ~/.cargo/bin/kani
+            ~/.cargo/bin/kani-driver
+          key: kani-0.68.0-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Install Kani 0.68.0 (cache miss)
+        if: steps.kani-cache.outputs.cache-hit != 'true'
         run: |
           cargo install --locked kani-verifier --version 0.68.0
           cargo kani setup
+
       - name: Verify workspace Kani proofs and budgets
         run: cargo xtask kani --all --check-budgets

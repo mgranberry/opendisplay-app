@@ -1,0 +1,429 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  build-android:
+    needs: [ci]
+    if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Set up Rust toolchain for Android NDK
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android, x86_64-linux-android
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@cargo-ndk
+
+      - name: Set up Java 21
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Ensure Android NDK 28.2.13676358
+        run: |
+          set -euo pipefail
+          sdk_root="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          sdkmanager="${sdk_root}/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -d "${sdk_root}/ndk/28.2.13676358" ]; then
+            yes | "$sdkmanager" "ndk;28.2.13676358" >/dev/null
+          fi
+          echo "ANDROID_NDK_HOME=${sdk_root}/ndk/28.2.13676358" >> "$GITHUB_ENV"
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Build native od-bridge shared libraries for Android
+        run: |
+          cargo ndk \
+            -t arm64-v8a \
+            -t x86_64 \
+            -o app/android/app/src/main/jniLibs \
+            build --release --locked -p od-bridge
+
+      - name: Configure Android release signing
+        env:
+          ANDROID_RELEASE_KEYSTORE_BASE64: ${{ secrets.ANDROID_RELEASE_KEYSTORE_BASE64 }}
+          ANDROID_RELEASE_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_RELEASE_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_RELEASE_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "${ANDROID_RELEASE_KEYSTORE_BASE64:-}" ] \
+            || [ -z "${ANDROID_RELEASE_KEYSTORE_PASSWORD:-}" ] \
+            || [ -z "${ANDROID_RELEASE_KEY_ALIAS:-}" ] \
+            || [ -z "${ANDROID_RELEASE_KEY_PASSWORD:-}" ]; then
+            echo "error: Android release signing secrets (ANDROID_RELEASE_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD) are required for release builds" >&2
+            exit 1
+          fi
+          keystore_path="${RUNNER_TEMP}/opendisplay-release.jks"
+          printf '%s' "$ANDROID_RELEASE_KEYSTORE_BASE64" | base64 -d > "$keystore_path"
+          chmod 600 "$keystore_path"
+          echo "ANDROID_RELEASE_KEYSTORE_PATH=${keystore_path}" >> "$GITHUB_ENV"
+
+      - name: Build signed Android APKs and AAB
+        env:
+          ANDROID_REQUIRE_RELEASE_SIGNING: "true"
+          ANDROID_RELEASE_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_RELEASE_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_RELEASE_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          rm -rf dist && mkdir -p dist
+          cd app
+          flutter pub get
+          flutter build apk --release --no-pub --split-per-abi
+          cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk ../dist/opendisplay-studio-android-arm64.apk
+          flutter build apk --release --no-pub
+          cp build/app/outputs/flutter-apk/app-release.apk ../dist/opendisplay-studio-android-universal.apk
+          flutter build appbundle --release --no-pub
+          cp build/app/outputs/bundle/release/app-release.aab ../dist/opendisplay-studio-android.aab
+
+      - name: Clean up temporary Android release keystore
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/opendisplay-release.jks"
+
+      - name: Upload Android artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: opendisplay-android
+          path: dist/*
+          retention-days: 3
+
+  build-web:
+    needs: [ci]
+    if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Set up Rust toolchain for WASM
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install wasm-pack
+        uses: taiki-e/install-action@wasm-pack
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Build od-bridge WASM and Flutter Web release bundle
+        run: |
+          set -euo pipefail
+          rm -rf dist && mkdir -p dist
+          wasm-pack build crates/od-bridge --target no-modules --release --out-dir ../../app/web/pkg
+          cd app
+          flutter pub get
+          flutter build web --release --no-pub
+          tar -czf ../dist/opendisplay-studio-web.tar.gz -C build/web .
+
+      - name: Upload Web artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: opendisplay-studio-web
+          path: dist/opendisplay-studio-web.tar.gz
+          retention-days: 3
+
+  build-container:
+    needs: [ci, build-web]
+    if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: ubuntu-latest
+    outputs:
+      image_digest: ${{ steps.push.outputs.digest }}
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Check for Web Studio Dockerfile
+        id: dockerfile
+        run: |
+          if [ -f infra/deploy/Dockerfile ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "note: infra/deploy/Dockerfile not present yet; skipping GHCR container build"
+          fi
+
+      - name: Download Web artifact
+        if: steps.dockerfile.outputs.exists == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: opendisplay-studio-web
+          path: dist-web
+
+      - name: Prepare Docker build context
+        if: steps.dockerfile.outputs.exists == 'true'
+        run: |
+          rm -rf deploy-ctx && mkdir -p deploy-ctx/web
+          tar -xzf dist-web/opendisplay-studio-web.tar.gz -C deploy-ctx/web
+
+      - name: Log in to GHCR
+        if: steps.dockerfile.outputs.exists == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build local container image for Trivy scan
+        if: steps.dockerfile.outputs.exists == 'true'
+        env:
+          IMAGE_REPO: ghcr.io/${{ github.repository_owner }}/opendisplay-studio
+          PRIMARY_TAG: ${{ startsWith(github.ref, 'refs/tags/') && 'latest' || 'main' }}
+          SECONDARY_TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('sha-{0}', github.sha) }}
+        run: |
+          set -euo pipefail
+          repo_lc="$(printf '%s' "$IMAGE_REPO" | tr '[:upper:]' '[:lower:]')"
+          echo "IMAGE_REPO_LC=${repo_lc}" >> "$GITHUB_ENV"
+          docker build --pull \
+            -t "${repo_lc}:${PRIMARY_TAG}" \
+            -t "${repo_lc}:${SECONDARY_TAG}" \
+            -f infra/deploy/Dockerfile deploy-ctx
+
+      - name: Scan container image with Trivy
+        if: steps.dockerfile.outputs.exists == 'true'
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ env.IMAGE_REPO_LC }}:${{ startsWith(github.ref, 'refs/tags/') && 'latest' || 'main' }}
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          severity: CRITICAL,HIGH
+
+      - name: Push scanned container image
+        id: push
+        if: steps.dockerfile.outputs.exists == 'true'
+        env:
+          PRIMARY_TAG: ${{ startsWith(github.ref, 'refs/tags/') && 'latest' || 'main' }}
+          SECONDARY_TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('sha-{0}', github.sha) }}
+        run: |
+          set -euo pipefail
+          docker push "${IMAGE_REPO_LC}:${PRIMARY_TAG}"
+          docker push "${IMAGE_REPO_LC}:${SECONDARY_TAG}"
+          digest="$(docker inspect --format='{{index .RepoDigests 0}}' "${IMAGE_REPO_LC}:${PRIMARY_TAG}" | cut -d@ -f2)"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+  build-cli:
+    needs: [ci]
+    if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Install Linux BLE dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libdbus-1-dev pkg-config
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build od CLI binary
+        run: |
+          set -euo pipefail
+          rm -rf dist && mkdir -p dist
+          cargo build --release --locked -p od-host --bin od --features ble-btleplug
+          tar -czf dist/od-cli-linux-x86_64.tar.gz -C target/release od
+
+      - name: Upload CLI artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: opendisplay-cli-linux-x86_64
+          path: dist/od-cli-linux-x86_64.tar.gz
+          retention-days: 3
+
+  build-firmware:
+    needs: [ci]
+    if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Set up Rust stable for nRF52
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: thumbv7em-none-eabihf
+
+      - name: Set up Rust nightly for ESP32-C3 (xteink-x4)
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+          targets: riscv32imc-unknown-none-elf
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            devices/nrf52 -> devices/nrf52/target
+            devices/nrf52-boot -> devices/nrf52-boot/target
+            devices/xiao-nrf52 -> devices/xiao-nrf52/target
+            devices/xiao-nrf52-boot -> devices/xiao-nrf52-boot/target
+            devices/xteink-x4 -> devices/xteink-x4/target
+
+      - name: Install espflash
+        uses: taiki-e/install-action@espflash
+
+      - name: Build and package nRF52, XIAO nRF52, and Xteink X4 firmware
+        run: |
+          set -euo pipefail
+          rm -rf dist && mkdir -p dist
+
+          # nRF52 stage-2 bootloader + BLE and BLE+Thread firmware
+          cargo build --release --locked --manifest-path devices/nrf52-boot/Cargo.toml
+          cargo build --release --locked --manifest-path devices/nrf52/Cargo.toml
+          python3 devices/nrf52/mkota.py \
+            devices/nrf52-boot/target/thumbv7em-none-eabihf/release/od-boot-nrf52 \
+            devices/nrf52/target/thumbv7em-none-eabihf/release/od-device-nrf52 \
+            dist/od-nrf52-ble.bin \
+            dist/od-nrf52-ble-combined.uf2
+
+          cargo build --release --locked --manifest-path devices/nrf52/Cargo.toml --features thread
+          python3 devices/nrf52/mkota.py \
+            devices/nrf52-boot/target/thumbv7em-none-eabihf/release/od-boot-nrf52 \
+            devices/nrf52/target/thumbv7em-none-eabihf/release/od-device-nrf52 \
+            dist/od-nrf52-thread.bin \
+            dist/od-nrf52-thread-combined.uf2
+
+          # XIAO nRF52840 Plus stage-2 bootloader + concurrent BLE+Thread QSPI-DFU firmware
+          cargo build --release --locked --manifest-path devices/xiao-nrf52-boot/Cargo.toml
+          cargo build --release --locked --manifest-path devices/xiao-nrf52/Cargo.toml
+          python3 devices/nrf52/mkota.py --xiao \
+            devices/xiao-nrf52-boot/target/thumbv7em-none-eabihf/release/od-boot-xiao-nrf52 \
+            devices/xiao-nrf52/target/thumbv7em-none-eabihf/release/od-device-xiao-nrf52 \
+            dist/od-xiao-nrf52.bin \
+            dist/od-xiao-nrf52-combined.uf2
+
+          # Xteink X4 (ESP32-C3) Rodie OTA image
+          (
+            cd devices/xteink-x4
+            cargo build --release --locked
+            espflash save-image \
+              --chip esp32c3 \
+              --flash-mode dio \
+              --flash-freq 80mhz \
+              --flash-size 16mb \
+              target/riscv32imc-unknown-none-elf/release/od-device-xteink-x4 \
+              ../../dist/od-xteink-x4-ota.bin
+          )
+
+      - name: Upload Firmware artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: opendisplay-firmware
+          path: dist/*
+          retention-days: 3
+
+  publish-release:
+    needs: [build-android, build-web, build-cli, build-firmware]
+    if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+
+    steps:
+      - name: Clean stale release-assets directory
+        run: rm -rf release-assets
+
+      - name: Download all release artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd release-assets
+          sha256sum * > SHA256SUMS.txt
+
+      - name: Attest build provenance
+        continue-on-error: true
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: release-assets/*
+
+      - name: Refresh rolling draft release on main
+        if: "!startsWith(github.ref, 'refs/tags/')"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release delete next --yes || true
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'next' }}
+          name: ${{ startsWith(github.ref, 'refs/tags/') && format('OpenDisplay {0}', github.ref_name) || 'OpenDisplay Next Release (Draft)' }}
+          draft: ${{ !startsWith(github.ref, 'refs/tags/') }}
+          prerelease: ${{ !startsWith(github.ref, 'refs/tags/') }}
+          generate_release_notes: true
+          files: release-assets/*
