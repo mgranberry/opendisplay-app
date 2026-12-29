@@ -86,6 +86,7 @@ class SelectedLayoutItemControls extends StatelessWidget {
     required this.onRemove,
     required this.onApplyPreset,
     this.onChangePieceKind,
+    this.onChangeTextSlice,
   });
 
   final WidgetLayoutItem item;
@@ -96,6 +97,7 @@ class SelectedLayoutItemControls extends StatelessWidget {
   final VoidCallback onRemove;
   final void Function(double x, double y, double w, double h) onApplyPreset;
   final ValueChanged<NotificationPieceKind>? onChangePieceKind;
+  final ValueChanged<NotificationTextSlice>? onChangeTextSlice;
 
   @override
   Widget build(BuildContext context) {
@@ -158,6 +160,33 @@ class SelectedLayoutItemControls extends StatelessWidget {
                             ),
                         ],
                       ),
+                      if (item.pieceKind == NotificationPieceKind.text &&
+                          onChangeTextSlice != null) ...[
+                        const SizedBox(height: 6),
+                        Wrap(
+                          spacing: 4,
+                          runSpacing: 4,
+                          children: [
+                            for (final slice in NotificationTextSlice.values)
+                              ChoiceChip(
+                                label: Text(
+                                  switch (slice) {
+                                    NotificationTextSlice.titleAndBody =>
+                                      'Title + Body',
+                                    NotificationTextSlice.titleOnly =>
+                                      'Title Only',
+                                    NotificationTextSlice.bodyOnly =>
+                                      'Body Only',
+                                  },
+                                  style: const TextStyle(fontSize: 11),
+                                ),
+                                selected: item.textSlice == slice,
+                                visualDensity: VisualDensity.compact,
+                                onSelected: (_) => onChangeTextSlice!(slice),
+                              ),
+                          ],
+                        ),
+                      ],
                     ],
                   ],
                 ),

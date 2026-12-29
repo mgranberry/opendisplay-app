@@ -321,6 +321,13 @@ class _WidgetLayoutEditorCardState extends State<WidgetLayoutEditorCard> {
                             );
                             widget.onItemResized?.call(updated);
                           },
+                          onChangeTextSlice: (slice) {
+                            final updated = selected.copyWith(textSlice: slice);
+                            widget.onBoardChanged(
+                              widget.board.upsertItem(updated),
+                            );
+                            widget.onItemResized?.call(updated);
+                          },
                         ),
                 ),
               ],

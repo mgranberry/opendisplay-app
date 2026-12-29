@@ -240,12 +240,13 @@ class _CapturedNotificationsTieredSection extends StatelessWidget {
                 ],
                 if (background.isNotEmpty) ...[
                   const SizedBox(height: 12),
-                  Container(
-                    decoration: BoxDecoration(
-                      color: StudioColors.subduedSurface,
+                  Material(
+                    color: StudioColors.subduedSurface,
+                    shape: RoundedRectangleBorder(
                       borderRadius: BorderRadius.circular(12),
-                      border: Border.all(color: StudioColors.subduedBorder),
+                      side: const BorderSide(color: StudioColors.subduedBorder),
                     ),
+                    clipBehavior: Clip.antiAlias,
                     child: Theme(
                       data: Theme.of(context).copyWith(
                         dividerColor: Colors.transparent,
@@ -670,7 +671,7 @@ class _NotificationCardFooter extends StatelessWidget {
         TextButton.icon(
           onPressed: onSend,
           icon: const Icon(Icons.send_outlined, size: 15),
-          label: const Text('Send Card', style: TextStyle(fontSize: 12)),
+          label: const Text('Send to Tag', style: TextStyle(fontSize: 12)),
         ),
         const Spacer(),
         ?addPieceMenu,

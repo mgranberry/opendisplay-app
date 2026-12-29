@@ -4,6 +4,8 @@ import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 
+import '../theme/studio_theme.dart';
+import '../widgets/display_badges.dart';
 import '../widgets/mirror_rule_sheet.dart';
 import '../widgets/widget_layout_editor.dart';
 import 'android_mirror_feature.dart';
@@ -383,9 +385,9 @@ class _TargetDisplaySwitcherBar extends StatelessWidget {
       key: const ValueKey('target_display_switcher_bar'),
       padding: const EdgeInsets.all(10),
       decoration: BoxDecoration(
-        color: Colors.white,
+        color: StudioColors.surfaceCard,
         borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: const Color(0xFFE6DFD5)),
+        border: Border.all(color: StudioColors.hairline),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -460,12 +462,15 @@ class _TargetDisplaySwitcherBar extends StatelessWidget {
                     );
                     final itemCount =
                         layouts?.boardForId(boardId)?.items.length ?? 0;
+                    final schemeTag = cfg != null
+                        ? ' ${colorSchemeLabel(cfg.colorSchemeWire)}'
+                        : '';
                     final selected = tag.deviceKey == activeDeviceKey;
                     return ChoiceChip(
                       selected: selected,
                       onSelected: (_) => onSelectDevice(tag.deviceKey),
                       label: Text(
-                        '$name · ${metrics.panelWidth}×${metrics.panelHeight} · $itemCount items',
+                        '$name · ${metrics.panelWidth}×${metrics.panelHeight}$schemeTag · $itemCount items',
                         style: TextStyle(
                           fontSize: 12,
                           fontWeight: selected

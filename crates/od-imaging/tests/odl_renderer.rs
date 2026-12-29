@@ -245,6 +245,13 @@ fn streaming_odl_matches_framebuffer_across_panel_flex_layout_quirks() {
             },
         ),
         (
+            ColorScheme::BwrDualPlane,
+            FrameLayout {
+                frame_scan: 1 << 3, // LSB_FIRST
+                ..FrameLayout::default()
+            },
+        ),
+        (
             ColorScheme::Bwry2Bpp,
             FrameLayout {
                 row_order: 2,
@@ -477,6 +484,15 @@ fn hardening_limits_and_malformed_elements_never_panic() {
             outline: OdlColor::Red,
             width: 5,
             radius: 4,
+            y_padding: 0,
+        }),
+        OdlElement::Line(OdlLine {
+            x_start: OdlCoord::Px(i32::MIN),
+            y_start: OdlCoord::Px(i32::MAX),
+            x_end: OdlCoord::Px(i32::MAX),
+            y_end: OdlCoord::Px(i32::MIN),
+            fill: OdlColor::Black,
+            width: 2,
             y_padding: 0,
         }),
         OdlElement::Image(OdlImage {

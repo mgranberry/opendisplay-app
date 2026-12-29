@@ -101,6 +101,7 @@ class AndroidMirrorFeature extends ChangeNotifier {
       notificationMirror: () => notificationMirror,
       widgetMirror: () => widgetMirror,
       widgetLayouts: () => widgetLayouts,
+      resolveActiveBoard: () => activeLayoutBoard(),
       onChanged: _safeNotify,
       onShowSnack: onShowSnack,
     );
@@ -190,7 +191,7 @@ class AndroidMirrorFeature extends ChangeNotifier {
               if (widgetLayouts != null) {
                 await widgetLayouts!.load();
                 if (!_disposed &&
-                    widgetLayouts!.defaultBoard.items.isNotEmpty) {
+                    activeLayoutBoard().items.isNotEmpty) {
                   unawaited(refreshLayoutPreviews());
                 }
               }
@@ -207,7 +208,7 @@ class AndroidMirrorFeature extends ChangeNotifier {
               .load()
               .then((_) {
                 if (!_disposed &&
-                    widgetLayouts!.defaultBoard.items.isNotEmpty) {
+                    activeLayoutBoard().items.isNotEmpty) {
                   unawaited(refreshLayoutPreviews());
                 }
               })
@@ -260,7 +261,7 @@ class AndroidMirrorFeature extends ChangeNotifier {
   void onSelectedTagChanged() {
     if (_disposed) return;
     invalidateNotificationPreviews();
-    if (widgetLayouts != null && widgetLayouts!.defaultBoard.items.isNotEmpty) {
+    if (widgetLayouts != null && activeLayoutBoard().items.isNotEmpty) {
       unawaited(refreshLayoutPreviews());
     }
   }
@@ -270,7 +271,7 @@ class AndroidMirrorFeature extends ChangeNotifier {
     if ((dest == StudioDestination.widgets ||
             dest == StudioDestination.mirror) &&
         widgetLayouts != null &&
-        widgetLayouts!.defaultBoard.items.isNotEmpty) {
+        activeLayoutBoard().items.isNotEmpty) {
       unawaited(refreshLayoutPreviews());
     }
   }
@@ -297,7 +298,7 @@ class AndroidMirrorFeature extends ChangeNotifier {
       }
       unawaited(refreshBgMirrorStatus());
       if (widgetLayouts != null &&
-          widgetLayouts!.defaultBoard.items.isNotEmpty &&
+          activeLayoutBoard().items.isNotEmpty &&
           (activeDestination == StudioDestination.widgets ||
               activeDestination == StudioDestination.mirror)) {
         unawaited(refreshLayoutPreviews());
@@ -407,7 +408,7 @@ class AndroidMirrorFeature extends ChangeNotifier {
 
     final layouts = widgetLayouts;
     if (layouts != null) {
-      final board = layouts.defaultBoard;
+      final board = activeLayoutBoard();
       for (final item in board.items) {
         if (item.kind == LayoutItemKind.notification) {
           unawaited(refreshSingleLayoutItem(item));
@@ -599,6 +600,9 @@ class AndroidMirrorFeature extends ChangeNotifier {
     _activeLayoutDeviceKey = deviceKey;
     _previews.invalidateLayoutCache();
     _safeNotify();
+    if (widgetLayouts != null && activeLayoutBoard().items.isNotEmpty) {
+      unawaited(_previews.refreshLayoutPreviews());
+    }
   }
 
   /// Resolves pixel/physical metrics for [deviceKey] from cached BLE config,

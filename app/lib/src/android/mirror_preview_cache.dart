@@ -21,6 +21,7 @@ class MirrorPreviewCache {
     required this.notificationMirror,
     required this.widgetMirror,
     required this.widgetLayouts,
+    this.resolveActiveBoard,
     required this.onChanged,
     required this.onShowSnack,
   });
@@ -33,6 +34,7 @@ class MirrorPreviewCache {
   final NotificationMirrorController? Function() notificationMirror;
   final WidgetMirrorController? Function() widgetMirror;
   final WidgetLayoutStore? Function() widgetLayouts;
+  final WidgetLayoutBoard? Function()? resolveActiveBoard;
   final void Function() onChanged;
   final void Function(String message) onShowSnack;
 
@@ -330,8 +332,9 @@ class MirrorPreviewCache {
         item.privacyFilter,
       );
       NotificationAssets? assets;
-      if (effectivePrivacy == MirrorPrivacyFilter.full &&
-          (match.hasVisuals || match.hasLargeIcon)) {
+      if ((effectivePrivacy == MirrorPrivacyFilter.full &&
+              (match.hasVisuals || match.hasLargeIcon)) ||
+          (item.pieceKind == NotificationPieceKind.icon && match.hasLargeIcon)) {
         assets = await notif.getAssets(match.key);
         if (_disposed ||
             cacheGen != _layoutCacheGeneration ||
@@ -339,10 +342,12 @@ class MirrorPreviewCache {
           return;
         }
       }
-      snap = await renderNotificationCardPng(
+      snap = await renderNotificationPiecePng(
         match,
         width: rect.width,
         height: rect.height,
+        pieceKind: item.pieceKind,
+        textSlice: item.textSlice,
         privacyFilter: effectivePrivacy,
         assets: assets,
       );
@@ -399,14 +404,18 @@ class MirrorPreviewCache {
           item.privacyFilter,
         );
         NotificationAssets? assets;
-        if (effectivePrivacy == MirrorPrivacyFilter.full &&
-            (match.hasVisuals || match.hasLargeIcon)) {
+        if ((effectivePrivacy == MirrorPrivacyFilter.full &&
+                (match.hasVisuals || match.hasLargeIcon)) ||
+            (item.pieceKind == NotificationPieceKind.icon &&
+                match.hasLargeIcon)) {
           assets = await notif.getAssets(match.key);
         }
-        snap = await renderNotificationCardPng(
+        snap = await renderNotificationPiecePng(
           match,
           width: rect.width,
           height: rect.height,
+          pieceKind: item.pieceKind,
+          textSlice: item.textSlice,
           privacyFilter: effectivePrivacy,
           assets: assets,
         );
@@ -441,11 +450,12 @@ class MirrorPreviewCache {
     _layoutRefreshing = true;
     _notify();
     try {
+      final board = resolveActiveBoard?.call() ?? layouts.defaultBoard;
       final dims = resolveDimensions();
       await renderLayoutPng(
-        layouts.defaultBoard,
-        width: dims.width,
-        height: dims.height,
+        board,
+        width: board.targetWidth ?? dims.width,
+        height: board.targetHeight ?? dims.height,
         updatePreviewCache: true,
       );
     } finally {
@@ -521,15 +531,10 @@ class MirrorPreviewCache {
       final layouts = widgetLayouts();
       final board = layouts?.boardForId(rule.sourceId);
       if (board == null || board.items.isEmpty) return null;
-      if (_layoutItemPreviews.isEmpty) {
-        await refreshLayoutPreviews();
-      }
-      if (_layoutItemPreviews.isEmpty) return null;
-      return composeLayoutPng(
+      return renderLayoutPng(
         board,
-        width: dims.width,
-        height: dims.height,
-        itemPngs: _layoutItemPreviews,
+        width: board.targetWidth ?? dims.width,
+        height: board.targetHeight ?? dims.height,
       );
     }
     return null;
