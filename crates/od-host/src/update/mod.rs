@@ -32,9 +32,10 @@ pub mod cost_plan;
 pub mod driver;
 
 pub use cost_plan::{
-    dry_run_compress_len, plan_partial_update_cost, CandidateSummary, CostPlan, CostPlanPolicy,
-    FullFrameFallbackPolicy, MultiRefreshPolicy, PacketCostModel, PlannedStep, StepRepresentation,
-    StrategyKind, TransferPacketCost,
+    dry_run_compress_len, execute_cost_plan, plan_partial_update_cost, CandidateSummary, CostPlan,
+    CostPlanExecution, CostPlanExecutionError, CostPlanPolicy, FullFrameFallbackPolicy,
+    MultiRefreshPolicy, PacketCostModel, PlannedStep, StepRepresentation, StrategyKind,
+    TransferPacketCost, TransportFraming,
 };
 pub use driver::{AsyncClock, AsyncTransport, Display, DisplayDriver};
 

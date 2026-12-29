@@ -1,9 +1,10 @@
 //! Compressed packet-cost partial update planner (`OD-94`).
 //!
 //! Evaluates legal partial-update strategies against the real deterministic
-//! packer (`od-imaging`) and 9-bit / 512-byte window streaming zlib encoder
-//! (`ZlibRsEncoder`) using a zero-allocation counting sink, then selects the
-//! lowest outbound application packet count under the caller's policy.
+//! packer (`od-imaging`), the 9-bit / 512-byte window streaming zlib encoder
+//! (`ZlibRsEncoder`) using a zero-allocation counting sink, and the exact
+//! `od-proto` framing rules (`plan_pipe_packets` / `DirectSender` constants),
+//! then selects the lowest outbound application packet count under policy.
 //!
 //! # Guarantees
 //! - **Single refresh by default**: [`MultiRefreshPolicy::SingleRefreshOnly`]
@@ -22,7 +23,13 @@
 
 use od_imaging::DisplayRect;
 use od_proto::compress::{EncodeStatus, ZlibEncoder};
+use od_proto::direct::DirectSecurity;
 use od_proto::drive_modes::PartialRect;
+use od_proto::image_upload::{
+    DIRECT_BARE_START_WIRE_LEN, DIRECT_COMPRESSED_START_WIRE_LEN, DIRECT_END_ETAG_WIRE_LEN,
+    DIRECT_END_WIRE_LEN, DIRECT_OPCODE_WIRE_LEN, DIRECT_PARTIAL_START_WIRE_LEN,
+};
+use od_proto::pipe_sender::{plan_pipe_packets, PipeStartWireKind};
 use od_proto::upload_policy::CompressionPolicy;
 
 use crate::coordinator::types::DriveModeSummary;
@@ -41,125 +48,227 @@ pub const DEFAULT_MAX_SPLIT_STEPS: usize = 4;
 
 /// BLE ATT notification/write header overhead subtracted from ATT MTU.
 const BLE_ATT_HEADER_BYTES: usize = 3;
-/// Pipe START header bytes (opcode + flags + geometry/metadata).
-const PIPE_START_HEADER_BYTES: usize = 16;
-/// Pipe DATA header bytes (opcode + sequence/chunk header).
-const PIPE_DATA_HEADER_BYTES: usize = 4;
-/// Direct partial START header bytes (opcode + geometry + flags).
-const DIRECT_PARTIAL_START_HEADER_BYTES: usize = 12;
-/// Direct DATA header bytes (opcode + chunk header).
-const DIRECT_DATA_HEADER_BYTES: usize = 2;
+
+/// Wire framing family used to compute exact outbound application command frame
+/// counts matching `od-proto::image_upload::ImageUpload`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransportFraming {
+    /// Pipelined Pipe (`0x0080`/`0x0081`/`0x0082`), delegating to
+    /// [`od_proto::pipe_sender::plan_pipe_packets`].
+    Pipe { max_frame: u16, has_etag: bool },
+    /// Direct (`0x0070`/`0x0076`/`0x0071`/`0x0072`), respecting
+    /// [`DirectSecurity::max_data_payload`].
+    Direct {
+        max_frame: usize,
+        security: DirectSecurity,
+        has_etag: bool,
+    },
+}
 
 /// Transport framing and overhead model used to compute exact outbound
 /// application command frame counts on a loss-free trace.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PacketCostModel {
-    /// Maximum outbound application frame size in bytes before security overhead.
-    pub effective_mtu: usize,
+    /// Wire framing family (`Pipe` or `Direct`).
+    pub framing: TransportFraming,
     /// Per-frame security record overhead (e.g. `16` for SEC2 CCM, `0` for plaintext).
     pub security_overhead_bytes: usize,
-    /// Header bytes consumed by the START command in the first frame.
-    pub start_header_bytes: usize,
-    /// Header bytes consumed by each subsequent DATA command frame.
-    pub data_header_bytes: usize,
-    /// Whether an explicit END command frame is transmitted after DATA.
-    pub explicit_end_frame: bool,
     /// Fixed per-transaction control/probe frames (e.g. tail ACK probe).
     pub control_overhead_frames: u32,
 }
 
 impl PacketCostModel {
     /// Preset for BLE Pipe transfers (`att_mtu - 3` usable ATT payload).
-    pub const fn ble_pipe(att_mtu: usize, security_overhead_bytes: usize) -> Self {
+    pub const fn ble_pipe(att_mtu: usize, security_overhead_bytes: usize, has_etag: bool) -> Self {
+        let max_frame = att_mtu.saturating_sub(BLE_ATT_HEADER_BYTES);
+        let max_frame_u16 = if max_frame > u16::MAX as usize {
+            u16::MAX
+        } else {
+            max_frame as u16
+        };
         Self {
-            effective_mtu: att_mtu.saturating_sub(BLE_ATT_HEADER_BYTES),
+            framing: TransportFraming::Pipe {
+                max_frame: max_frame_u16,
+                has_etag,
+            },
             security_overhead_bytes,
-            start_header_bytes: PIPE_START_HEADER_BYTES,
-            data_header_bytes: PIPE_DATA_HEADER_BYTES,
-            explicit_end_frame: true,
             control_overhead_frames: 0,
         }
     }
 
-    /// Preset for LAN TCP framed transfers (up to 4094 B application frame).
-    pub const fn lan_tcp(max_frame_bytes: usize, security_overhead_bytes: usize) -> Self {
+    /// Preset for LAN TCP framed Pipe transfers (up to 4094 B application frame).
+    pub const fn lan_tcp(
+        max_frame_bytes: u16,
+        security_overhead_bytes: usize,
+        has_etag: bool,
+    ) -> Self {
         Self {
-            effective_mtu: max_frame_bytes,
+            framing: TransportFraming::Pipe {
+                max_frame: max_frame_bytes,
+                has_etag,
+            },
             security_overhead_bytes,
-            start_header_bytes: PIPE_START_HEADER_BYTES,
-            data_header_bytes: PIPE_DATA_HEADER_BYTES,
-            explicit_end_frame: true,
             control_overhead_frames: 0,
         }
     }
 
-    /// Preset for Direct partial (`0x0076`) transfers.
-    pub const fn direct_partial(effective_mtu: usize, security_overhead_bytes: usize) -> Self {
+    /// Preset for Direct (`0x0070` / `0x0076`) transfers.
+    pub const fn direct(
+        max_frame_bytes: usize,
+        security: DirectSecurity,
+        security_overhead_bytes: usize,
+        has_etag: bool,
+    ) -> Self {
         Self {
-            effective_mtu,
+            framing: TransportFraming::Direct {
+                max_frame: max_frame_bytes,
+                security,
+                has_etag,
+            },
             security_overhead_bytes,
-            start_header_bytes: DIRECT_PARTIAL_START_HEADER_BYTES,
-            data_header_bytes: DIRECT_DATA_HEADER_BYTES,
-            explicit_end_frame: true,
             control_overhead_frames: 0,
         }
     }
 
-    /// Validates framing capacities and returns `(start_inline_cap, data_payload_cap)`.
-    pub fn capacities(&self) -> Result<(usize, usize), UpdateError> {
-        let usable = self
-            .effective_mtu
-            .saturating_sub(self.security_overhead_bytes);
-        if usable <= self.data_header_bytes {
-            return Err(UpdateError::InvalidSource(format!(
-                "usable frame size {usable} must exceed data header ({})",
-                self.data_header_bytes
-            )));
+    /// Validates framing capacities and returns usable per-DATA-frame payload capacity.
+    pub fn data_payload_cap(&self) -> Result<usize, UpdateError> {
+        match self.framing {
+            TransportFraming::Pipe { max_frame, .. } => {
+                let usable = usize::from(max_frame).saturating_sub(self.security_overhead_bytes);
+                let usable_u16 = u16::try_from(usable)
+                    .map_err(|_| UpdateError::InvalidSource("pipe max_frame overflow".into()))?;
+                od_proto::pipe_sender::pipe_payload_cap(usable_u16)
+                    .map_err(|e| UpdateError::InvalidSource(format!("invalid pipe framing: {e:?}")))
+            }
+            TransportFraming::Direct {
+                max_frame,
+                security,
+                ..
+            } => {
+                let usable = max_frame.saturating_sub(self.security_overhead_bytes);
+                if usable <= DIRECT_OPCODE_WIRE_LEN {
+                    return Err(UpdateError::InvalidSource(format!(
+                        "usable direct frame {usable} must exceed opcode header ({DIRECT_OPCODE_WIRE_LEN})"
+                    )));
+                }
+                let cap = (usable - DIRECT_OPCODE_WIRE_LEN).min(security.max_data_payload());
+                if cap == 0 {
+                    return Err(UpdateError::InvalidSource(
+                        "direct data payload capacity is zero".into(),
+                    ));
+                }
+                Ok(cap)
+            }
         }
-        if usable < self.start_header_bytes {
-            return Err(UpdateError::InvalidSource(format!(
-                "usable frame size {usable} is smaller than start header ({})",
-                self.start_header_bytes
-            )));
-        }
-        let start_inline = usable - self.start_header_bytes;
-        let data_payload = usable - self.data_header_bytes;
-        Ok((start_inline, data_payload))
     }
 
-    /// Computes the exact outbound application frame breakdown for a payload.
+    /// Computes the exact outbound application frame breakdown for a payload,
+    /// matching [`od_proto::image_upload::ImageUpload`].
     pub fn estimate_transfer_cost(
         &self,
         raw_bytes: usize,
         encoded_bytes: usize,
         used_compression: bool,
+        partial: bool,
     ) -> Result<TransferPacketCost, UpdateError> {
-        let (start_inline_cap, data_payload_cap) = self.capacities()?;
-        let start_inline_bytes = encoded_bytes.min(start_inline_cap);
-        let remaining = encoded_bytes - start_inline_bytes;
-        let data_frames_usize = if remaining == 0 {
-            0
-        } else {
-            remaining.div_ceil(data_payload_cap)
-        };
-        let data_frames = u32::try_from(data_frames_usize)
-            .map_err(|_| UpdateError::InvalidSource("packet count overflow".into()))?;
-        let end_frames = u32::from(self.explicit_end_frame);
-        let outbound_frames = 1u32
-            .checked_add(data_frames)
-            .and_then(|v| v.checked_add(end_frames))
-            .and_then(|v| v.checked_add(self.control_overhead_frames))
-            .ok_or_else(|| UpdateError::InvalidSource("outbound frame count overflow".into()))?;
-        Ok(TransferPacketCost {
-            raw_bytes,
-            encoded_bytes,
-            used_compression,
-            outbound_frames,
-            start_inline_bytes,
-            data_frames,
-            end_frames,
-            control_frames: self.control_overhead_frames,
-        })
+        match self.framing {
+            TransportFraming::Pipe {
+                max_frame,
+                has_etag,
+            } => {
+                let usable = usize::from(max_frame).saturating_sub(self.security_overhead_bytes);
+                let usable_u16 = u16::try_from(usable)
+                    .map_err(|_| UpdateError::InvalidSource("pipe max_frame overflow".into()))?;
+                let explicit_end = used_compression || partial;
+                let plan = plan_pipe_packets(
+                    encoded_bytes,
+                    usable_u16,
+                    PipeStartWireKind::Pipe { partial },
+                    explicit_end,
+                    has_etag,
+                )
+                .map_err(|e| UpdateError::InvalidSource(format!("pipe packet plan: {e:?}")))?;
+                let end_frames = u32::from(explicit_end);
+                let outbound_frames = 1u32
+                    .checked_add(plan.data_packets)
+                    .and_then(|v| v.checked_add(end_frames))
+                    .and_then(|v| v.checked_add(self.control_overhead_frames))
+                    .ok_or_else(|| {
+                        UpdateError::InvalidSource("outbound frame count overflow".into())
+                    })?;
+                Ok(TransferPacketCost {
+                    raw_bytes,
+                    encoded_bytes,
+                    used_compression,
+                    outbound_frames,
+                    data_frames: plan.data_packets,
+                    end_frames,
+                    control_frames: self.control_overhead_frames,
+                    total_wire_bytes: plan.total_wire_bytes,
+                })
+            }
+            TransportFraming::Direct {
+                max_frame,
+                security,
+                has_etag,
+            } => {
+                let usable = max_frame.saturating_sub(self.security_overhead_bytes);
+                let start_wire = if partial {
+                    DIRECT_PARTIAL_START_WIRE_LEN
+                } else if used_compression {
+                    DIRECT_COMPRESSED_START_WIRE_LEN
+                } else {
+                    DIRECT_BARE_START_WIRE_LEN
+                };
+                if usable < start_wire {
+                    return Err(UpdateError::InvalidSource(format!(
+                        "usable direct frame {usable} smaller than start frame ({start_wire})"
+                    )));
+                }
+                let data_cap = self.data_payload_cap()?;
+                let _ = security;
+                let data_frames_usize = if encoded_bytes == 0 {
+                    0
+                } else {
+                    encoded_bytes.div_ceil(data_cap)
+                };
+                let data_frames = u32::try_from(data_frames_usize)
+                    .map_err(|_| UpdateError::InvalidSource("packet count overflow".into()))?;
+                let end_wire = if has_etag {
+                    DIRECT_END_ETAG_WIRE_LEN
+                } else {
+                    DIRECT_END_WIRE_LEN
+                };
+                if usable < end_wire {
+                    return Err(UpdateError::InvalidSource(format!(
+                        "usable direct frame {usable} smaller than end frame ({end_wire})"
+                    )));
+                }
+                let outbound_frames = 1u32
+                    .checked_add(data_frames)
+                    .and_then(|v| v.checked_add(1))
+                    .and_then(|v| v.checked_add(self.control_overhead_frames))
+                    .ok_or_else(|| {
+                        UpdateError::InvalidSource("outbound frame count overflow".into())
+                    })?;
+                let data_wire = u64::from(data_frames)
+                    .saturating_mul(DIRECT_OPCODE_WIRE_LEN as u64)
+                    .saturating_add(encoded_bytes as u64);
+                let total_wire_bytes = (start_wire as u64)
+                    .saturating_add(data_wire)
+                    .saturating_add(end_wire as u64);
+                Ok(TransferPacketCost {
+                    raw_bytes,
+                    encoded_bytes,
+                    used_compression,
+                    outbound_frames,
+                    data_frames,
+                    end_frames: 1,
+                    control_frames: self.control_overhead_frames,
+                    total_wire_bytes,
+                })
+            }
+        }
     }
 }
 
@@ -174,14 +283,14 @@ pub struct TransferPacketCost {
     pub used_compression: bool,
     /// Total outbound application command frames (`START + DATA + END + control`).
     pub outbound_frames: u32,
-    /// Payload bytes carried inline in the `START` frame.
-    pub start_inline_bytes: usize,
     /// Number of `DATA` command frames following `START`.
     pub data_frames: u32,
-    /// Number of `END` command frames (`0` or `1`).
+    /// Number of `END` command frames (`0` for uncompressed non-partial Pipe, else `1`).
     pub end_frames: u32,
     /// Number of fixed control/probe frames.
     pub control_frames: u32,
+    /// Total outbound application wire bytes (`START + DATA + END`).
+    pub total_wire_bytes: u64,
 }
 
 /// Policy controlling whether the planner may emit multiple sequential partial
@@ -274,6 +383,9 @@ pub enum StepRepresentation {
 pub struct PlannedStep {
     pub rect: PartialRect,
     pub representation: StepRepresentation,
+    /// Explicit compression policy override matching `cost.used_compression` so
+    /// callers driving `ImageUploadDriver` transmit the exact costed encoding.
+    pub compression_override: CompressionPolicy,
     pub cost: TransferPacketCost,
 }
 
@@ -325,6 +437,55 @@ impl CostPlan {
     }
 }
 
+/// Result of executing all steps in a [`CostPlan`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CostPlanExecution {
+    pub completed_steps: usize,
+    pub total_steps: usize,
+}
+
+/// Explicit partial-completion error returned when a step in a multi-step
+/// [`CostPlan`] fails, is cancelled, or becomes uncertain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CostPlanExecutionError<E> {
+    pub completed_steps: usize,
+    pub total_steps: usize,
+    pub stopped_at_step: usize,
+    pub outcome_uncertain: bool,
+    pub error: E,
+}
+
+/// Executes a [`CostPlan`] step-by-step, stopping immediately on the first
+/// error without claiming full completion.
+///
+/// When `completed_steps > 0` before a failure, `outcome_uncertain` is `true`
+/// so callers know a visible prefix was committed and must reconcile before
+/// retrying.
+pub fn execute_cost_plan<E, F>(
+    plan: &CostPlan,
+    mut run_step: F,
+) -> Result<CostPlanExecution, CostPlanExecutionError<E>>
+where
+    F: FnMut(usize, &PlannedStep) -> Result<(), E>,
+{
+    let total_steps = plan.steps.len();
+    for (idx, step) in plan.steps.iter().enumerate() {
+        if let Err(error) = run_step(idx, step) {
+            return Err(CostPlanExecutionError {
+                completed_steps: idx,
+                total_steps,
+                stopped_at_step: idx,
+                outcome_uncertain: idx > 0,
+                error,
+            });
+        }
+    }
+    Ok(CostPlanExecution {
+        completed_steps: total_steps,
+        total_steps,
+    })
+}
+
 /// Dry-runs the real 9-bit / 512-byte window [`ZlibRsEncoder`] into a fixed
 /// stack counting sink and returns `(encoded_bytes, used_compression)`.
 pub fn dry_run_compress_len(
@@ -368,6 +529,14 @@ pub fn dry_run_compress_len(
     }
 }
 
+fn compression_override_for(used_compression: bool) -> CompressionPolicy {
+    if used_compression {
+        CompressionPolicy::PreferCompressed
+    } else {
+        CompressionPolicy::ForceUncompressed
+    }
+}
+
 /// Plans the lowest-packet-cost legal update from `before` to `after` under
 /// `model` and `policy`.
 ///
@@ -382,7 +551,7 @@ pub fn plan_partial_update_cost(
     policy: &CostPlanPolicy,
 ) -> Result<CostPlan, UpdateError> {
     validate_matching_frame(before, after)?;
-    model.capacities()?;
+    model.data_payload_cap()?;
     if let Some(mode) = &policy.drive_mode {
         validate_frame_scheme_for_mode(after, mode, false)?;
     }
@@ -450,23 +619,23 @@ pub fn plan_partial_update_cost(
                     w: before.width,
                     h: before.height,
                 };
-                if let Ok(validated) = mode.validate_partial(
-                    target.scheme as u8,
-                    target.width,
-                    target.height,
-                    full_rect,
-                ) {
-                    if let Ok(raw) = pack_configured_drive_partial(before, target, validated) {
+                let validated = mode
+                    .validate_partial(target.scheme as u8, target.width, target.height, full_rect)
+                    .map_err(map_drive_mode_error);
+                match validated.and_then(|v| pack_configured_drive_partial(before, target, v)) {
+                    Ok(raw) => {
                         let (encoded_bytes, used_compression) =
                             dry_run_compress_len(&raw, policy.compression)?;
                         let cost = model.estimate_transfer_cost(
                             raw.len(),
                             encoded_bytes,
                             used_compression,
+                            true,
                         )?;
                         let step = PlannedStep {
                             rect: full_rect,
                             representation: StepRepresentation::HoldCodeRaster,
+                            compression_override: compression_override_for(used_compression),
                             cost,
                         };
                         record_candidate(
@@ -475,6 +644,8 @@ pub fn plan_partial_update_cost(
                             &mut best,
                         );
                     }
+                    Err(err) if !single_rect_allowed => return Err(err),
+                    Err(_) => {}
                 }
             }
         }
@@ -486,7 +657,8 @@ pub fn plan_partial_update_cost(
     {
         let raw = target.pack_full()?;
         let (encoded_bytes, used_compression) = dry_run_compress_len(&raw, policy.compression)?;
-        let cost = model.estimate_transfer_cost(raw.len(), encoded_bytes, used_compression)?;
+        let cost =
+            model.estimate_transfer_cost(raw.len(), encoded_bytes, used_compression, false)?;
         let step = PlannedStep {
             rect: PartialRect {
                 x: 0,
@@ -495,6 +667,7 @@ pub fn plan_partial_update_cost(
                 h: target.height,
             },
             representation: StepRepresentation::FullFrame,
+            compression_override: compression_override_for(used_compression),
             cost,
         };
         record_candidate(
@@ -504,27 +677,34 @@ pub fn plan_partial_update_cost(
         );
     }
 
-    // 4. Opt-in multi-refresh split disjoint sub-rectangles.
-    if let MultiRefreshPolicy::OptInMultiRefresh {
-        max_steps,
-        refresh_penalty_packets,
-    } = policy.multi_refresh
-    {
-        if max_steps >= 2 && evaluated.len() < max_candidates {
-            let clusters =
-                derive_disjoint_clusters(before, target, requested_rects, alignment, max_steps)?;
-            if clusters.len() >= 2 {
-                let candidate = cost_split_sequence(
+    // 4. Opt-in multi-refresh split disjoint sub-rectangles (only when sub-rects are legal).
+    if single_rect_allowed {
+        if let MultiRefreshPolicy::OptInMultiRefresh {
+            max_steps,
+            refresh_penalty_packets,
+        } = policy.multi_refresh
+        {
+            if max_steps >= 2 && evaluated.len() < max_candidates {
+                let clusters = derive_disjoint_clusters(
                     before,
                     target,
-                    &clusters,
+                    requested_rects,
                     alignment,
-                    policy.drive_mode.as_ref(),
-                    model,
-                    policy.compression,
-                    refresh_penalty_packets,
+                    max_steps,
                 )?;
-                record_candidate(candidate, &mut evaluated, &mut best);
+                if clusters.len() >= 2 {
+                    let candidate = cost_split_sequence(
+                        before,
+                        target,
+                        &clusters,
+                        alignment,
+                        policy.drive_mode.as_ref(),
+                        model,
+                        policy.compression,
+                        refresh_penalty_packets,
+                    )?;
+                    record_candidate(candidate, &mut evaluated, &mut best);
+                }
             }
         }
     }
@@ -654,10 +834,11 @@ fn cost_partial_step(
         (bytes, StepRepresentation::PartialRect)
     };
     let (encoded_bytes, used_compression) = dry_run_compress_len(&raw, compression)?;
-    let cost = model.estimate_transfer_cost(raw.len(), encoded_bytes, used_compression)?;
+    let cost = model.estimate_transfer_cost(raw.len(), encoded_bytes, used_compression, true)?;
     Ok(PlannedStep {
         rect,
         representation,
+        compression_override: compression_override_for(used_compression),
         cost,
     })
 }
@@ -793,7 +974,7 @@ fn derive_disjoint_clusters(
         }
         out
     } else {
-        derive_row_band_clusters(before, target, alignment)?
+        derive_2d_diff_clusters(before, target, alignment)?
     };
 
     // Merge overlapping rectangles to guarantee disjointness.
@@ -827,70 +1008,81 @@ fn derive_disjoint_clusters(
     Ok(rects.into_iter().map(PartialRect::from).collect())
 }
 
-/// Splits differing pixels into contiguous vertical bands of changed rows,
-/// aligning each band horizontally to `alignment`.
-fn derive_row_band_clusters(
+/// Splits differing pixels into 2D aligned clusters (separating both vertically
+/// disjoint bands and horizontally separated widgets on shared rows).
+fn derive_2d_diff_clusters(
     before: &IndexedFrame,
     target: &IndexedFrame,
     alignment: u16,
 ) -> Result<Vec<DisplayRect>, UpdateError> {
     let w = usize::from(before.width);
     let h = usize::from(before.height);
-    let mut bands: Vec<DisplayRect> = Vec::new();
-    let mut active: Option<(usize, usize, usize, usize)> = None; // (min_x, max_x, start_y, end_y)
+    let mut clusters: Vec<DisplayRect> = Vec::new();
 
     for y in 0..h {
         let row_start = y * w;
         let row_a = &before.pixels[row_start..row_start + w];
         let row_b = &target.pixels[row_start..row_start + w];
-        let mut row_min_x = None;
-        let mut row_max_x = 0usize;
-        if row_a != row_b {
-            for x in 0..w {
-                if row_a[x] != row_b[x] {
-                    if row_min_x.is_none() {
-                        row_min_x = Some(x);
-                    }
-                    row_max_x = x;
+        if row_a == row_b {
+            continue;
+        }
+        // Extract contiguous horizontal runs on this row and align each to `alignment`.
+        let mut row_runs: Vec<DisplayRect> = Vec::new();
+        let mut x = 0usize;
+        while x < w {
+            if row_a[x] == row_b[x] {
+                x += 1;
+                continue;
+            }
+            let start = x;
+            while x < w && row_a[x] != row_b[x] {
+                x += 1;
+            }
+            let raw = DisplayRect {
+                x: start as u16,
+                y: y as u16,
+                w: (x - start) as u16,
+                h: 1,
+            };
+            let aligned = raw
+                .align_horizontal(alignment, before.width)
+                .map_err(map_plan_error)?;
+            if let Some(last) = row_runs.last_mut() {
+                if u32::from(aligned.x) <= u32::from(last.x) + u32::from(last.w) {
+                    *last = union_rect(*last, aligned);
+                    continue;
                 }
             }
+            row_runs.push(aligned);
         }
-        match (active, row_min_x) {
-            (Some((min_x, max_x, start_y, _)), Some(rx0)) => {
-                active = Some((min_x.min(rx0), max_x.max(row_max_x), start_y, y));
+
+        // Merge each row run into any cluster touching it vertically and overlapping horizontally.
+        for run in row_runs {
+            let mut merged_into: Option<usize> = None;
+            let mut i = 0usize;
+            while i < clusters.len() {
+                let c = clusters[i];
+                let touches_y = u32::from(c.y) + u32::from(c.h) == u32::from(run.y);
+                let overlaps_x = u32::from(c.x) < u32::from(run.x) + u32::from(run.w)
+                    && u32::from(run.x) < u32::from(c.x) + u32::from(c.w);
+                if touches_y && overlaps_x {
+                    if let Some(dst) = merged_into {
+                        clusters[dst] = union_rect(clusters[dst], c);
+                        clusters.remove(i);
+                        continue;
+                    } else {
+                        clusters[i] = union_rect(c, run);
+                        merged_into = Some(i);
+                    }
+                }
+                i += 1;
             }
-            (None, Some(rx0)) => {
-                active = Some((rx0, row_max_x, y, y));
+            if merged_into.is_none() {
+                clusters.push(run);
             }
-            (Some((min_x, max_x, start_y, end_y)), None) => {
-                let raw = DisplayRect {
-                    x: min_x as u16,
-                    y: start_y as u16,
-                    w: (max_x - min_x + 1) as u16,
-                    h: (end_y - start_y + 1) as u16,
-                };
-                bands.push(
-                    raw.align_horizontal(alignment, before.width)
-                        .map_err(map_plan_error)?,
-                );
-                active = None;
-            }
-            (None, None) => {}
         }
     }
-    if let Some((min_x, max_x, start_y, end_y)) = active {
-        let raw = DisplayRect {
-            x: min_x as u16,
-            y: start_y as u16,
-            w: (max_x - min_x + 1) as u16,
-            h: (end_y - start_y + 1) as u16,
-        };
-        bands.push(
-            raw.align_horizontal(alignment, before.width)
-                .map_err(map_plan_error)?,
-        );
-    }
-    Ok(bands)
+    Ok(clusters)
 }
 
 fn rects_overlap(a: DisplayRect, b: DisplayRect) -> bool {
