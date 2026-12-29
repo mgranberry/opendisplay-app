@@ -53,12 +53,12 @@ pub const ESP_APP_DESC_MIN_IMAGE_LEN: usize =
 
 /// Minimum Cortex-M core vector table length (16 entries * 4 bytes).
 pub const CORTEX_M_VECTOR_TABLE_MIN_LEN: usize = 64;
-/// Positive Rodie firmware marker embedded in `.rodata` of every Rodie nRF raw app
-/// (`od_device::ota::build_identity_hash_with_header_using`).
+/// Positive Rodie firmware marker embedded via `#[used]` `.rodata` in every Rodie
+/// nRF raw app (`od_nrf::ota::NrfOtaSink::new`).
 ///
 /// Generic Cortex-M vector tables lacking this marker are rejected as
 /// [`ImageClassificationError::UnrecognizedFormat`].
-pub const RODIE_NRF_IMAGE_MARKER: &[u8] = b"rodie-active:";
+pub const RODIE_NRF_IMAGE_MARKER: &[u8; 16] = b"RODIE-NRF-APP-V1";
 /// Minimum length of a valid Rodie nRF raw app image (64 B vector table + marker).
 pub const RODIE_NRF_RAW_MIN_LEN: usize =
     CORTEX_M_VECTOR_TABLE_MIN_LEN + RODIE_NRF_IMAGE_MARKER.len();

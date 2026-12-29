@@ -159,6 +159,12 @@ pub struct NrfOtaSink<'a, DFU, STATE, H> {
     _hooks: PhantomData<H>,
 }
 
+/// Positive Rodie nRF raw-app identity marker retained in `.rodata` for fail-closed
+/// host OTA classification (`od_ota::family::classify_ota_image`, `OD-200`).
+#[used]
+static RODIE_NRF_IMAGE_MARKER_RODATA: [u8; od_ota::family::RODIE_NRF_IMAGE_MARKER.len()] =
+    *od_ota::family::RODIE_NRF_IMAGE_MARKER;
+
 impl<'a, DFU, STATE, H> NrfOtaSink<'a, DFU, STATE, H>
 where
     DFU: NorFlash + ReadNorFlash,
@@ -173,6 +179,7 @@ where
         build_identity: &'static [u8],
         transport_tag: u8,
     ) -> Self {
+        let _ = core::hint::black_box(&RODIE_NRF_IMAGE_MARKER_RODATA);
         Self {
             channel,
             dfu_flash,
