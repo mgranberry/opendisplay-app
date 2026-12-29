@@ -108,7 +108,59 @@ class UniversalBlePlatformDriver implements BlePlatformDriver {
   static const int openDisplayManufacturerId = 0x2446;
 
   static final String _odServiceUuid = uble.BleUuidParser.string('2446');
-  static final String _odCharUuid = uble.BleUuidParser.string('2446');
+
+  /// Matches OpenDisplay service/characteristic UUID `0x2446` across 16-bit
+  /// short forms (`2446`, `0x2446`) and full 128-bit UUIDs returned by BlueZ,
+  /// CoreBluetooth, WinRT, Android GATT, and Web Bluetooth.
+  static bool isOpenDisplayUuid(String uuid) {
+    final normalized = uuid.trim().toLowerCase();
+    if (normalized == '2446' ||
+        normalized == '0x2446' ||
+        normalized == openDisplayServiceUuid ||
+        normalized == _odServiceUuid) {
+      return true;
+    }
+    return uble.BleUuidParser.compareStrings(normalized, _odServiceUuid);
+  }
+
+  /// True when running on a native desktop target (Linux, macOS, or Windows).
+  static bool get isDesktopNativeTarget =>
+      !kIsWeb &&
+      (defaultTargetPlatform == TargetPlatform.linux ||
+          defaultTargetPlatform == TargetPlatform.macOS ||
+          defaultTargetPlatform == TargetPlatform.windows);
+
+  /// Documents platform-specific BLE permission and GATT behavior differences
+  /// for build/smoke diagnostics (`OD-44`).
+  static String describePlatformBleBehavior(
+    TargetPlatform platform, {
+    bool isWeb = false,
+  }) {
+    if (isWeb) {
+      return 'Web Bluetooth: foreground user-gesture chooser via service 0x2446; '
+          'LAN mDNS/TCP unavailable in browser sandboxes.';
+    }
+    return switch (platform) {
+      TargetPlatform.linux =>
+        'Linux BLE (BlueZ D-Bus via universal_ble): requires bluetoothd running '
+            'and user access to org.bluez; native Rust LAN mDNS/TCP supported.',
+      TargetPlatform.macOS =>
+        'macOS BLE (CoreBluetooth via universal_ble): requires '
+            'NSBluetoothAlwaysUsageDescription; ATT MTU is OS-negotiated; '
+            'native Rust LAN mDNS/TCP supported.',
+      TargetPlatform.windows =>
+        'Windows BLE (WinRT via universal_ble): uses OS Bluetooth radio state; '
+            'native Rust LAN mDNS/TCP supported.',
+      TargetPlatform.android =>
+        'Android BLE: runtime BLUETOOTH_SCAN/CONNECT permissions and 5/30s '
+            'OS scan window; native Rust LAN mDNS/TCP supported.',
+      TargetPlatform.iOS =>
+        'iOS BLE (CoreBluetooth): foreground-only scheduled sends; ATT MTU is '
+            'OS-negotiated; native Rust LAN mDNS/TCP supported.',
+      TargetPlatform.fuchsia =>
+        'Fuchsia BLE: unsupported native GATT stack; use LAN TCP.',
+    };
+  }
 
   /// Builds the Chromium Web Bluetooth `ScanFilter` so `navigator.bluetooth.requestDevice`
   /// lists OpenDisplay tags and grants GATT access to service `0x2446`.
@@ -154,7 +206,23 @@ class UniversalBlePlatformDriver implements BlePlatformDriver {
 
   @override
   Future<BleAdapterStatus> ensureReady({bool requestPermissions = true}) async {
-    final avail = await uble.UniversalBle.getBluetoothAvailabilityState();
+    uble.AvailabilityState avail;
+    try {
+      avail = await uble.UniversalBle.getBluetoothAvailabilityState();
+    } on MissingPluginException {
+      return BleAdapterStatus.unsupported;
+    } on UnimplementedError {
+      return BleAdapterStatus.unsupported;
+    } catch (err) {
+      final msg = err.toString().toLowerCase();
+      if (msg.contains('not supported') ||
+          msg.contains('unsupported') ||
+          msg.contains('adapter not available') ||
+          msg.contains('org.bluez')) {
+        return BleAdapterStatus.unsupported;
+      }
+      return BleAdapterStatus.error;
+    }
     final mapped = _mapAvailability(avail);
     if (mapped != BleAdapterStatus.ready) {
       return mapped;
@@ -165,14 +233,27 @@ class UniversalBlePlatformDriver implements BlePlatformDriver {
       // permission prompts.
       return BleAdapterStatus.ready;
     }
-    var granted = await uble.UniversalBle.hasPermissions();
+    bool granted;
+    try {
+      granted = await uble.UniversalBle.hasPermissions();
+    } on MissingPluginException {
+      return BleAdapterStatus.ready;
+    } on UnimplementedError {
+      return BleAdapterStatus.ready;
+    } catch (_) {
+      granted = isDesktopNativeTarget;
+    }
     if (!granted && requestPermissions) {
       try {
         await uble.UniversalBle.requestPermissions();
       } catch (_) {
         // Check hasPermissions() below regardless of platform exception shape.
       }
-      granted = await uble.UniversalBle.hasPermissions();
+      try {
+        granted = await uble.UniversalBle.hasPermissions();
+      } catch (_) {
+        granted = isDesktopNativeTarget;
+      }
     }
     return granted ? BleAdapterStatus.ready : BleAdapterStatus.permissionDenied;
   }
@@ -213,9 +294,9 @@ class UniversalBlePlatformDriver implements BlePlatformDriver {
   ) async {
     final services = await uble.UniversalBle.discoverServices(deviceKey);
     for (final svc in services) {
-      if (svc.uuid.toLowerCase() != _odServiceUuid) continue;
+      if (!isOpenDisplayUuid(svc.uuid)) continue;
       for (final ch in svc.characteristics) {
-        if (ch.uuid.toLowerCase() != _odCharUuid) continue;
+        if (!isOpenDisplayUuid(ch.uuid)) continue;
         return BleDiscoveredCharInfo(
           serviceUuid: svc.uuid,
           characteristicUuid: ch.uuid,
@@ -303,8 +384,7 @@ class UniversalBlePlatformDriver implements BlePlatformDriver {
   static List<int> _extract16BitServices(List<String> uuids) {
     final out = <int>[];
     for (final u in uuids) {
-      final lower = u.toLowerCase();
-      if (lower == '2446' || lower == _odServiceUuid) {
+      if (isOpenDisplayUuid(u)) {
         out.add(0x2446);
       }
     }

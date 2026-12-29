@@ -13,6 +13,8 @@ import 'src/ble/universal_ble_adapter.dart';
 import 'src/bridge/studio_bridge.dart';
 import 'src/bridge/studio_prefs_controller.dart';
 import 'src/editor/photo_editor_controller.dart';
+import 'src/intake/desktop_quick_input.dart';
+import 'src/intake/desktop_studio_shortcuts.dart';
 import 'src/intake/image_intake.dart';
 import 'src/mock/studio_mocks.dart';
 import 'src/platform/studio_platform_config.dart';
@@ -32,10 +34,14 @@ import 'src/theme/studio_theme.dart';
 @pragma('vm:entry-point')
 Future<void> backgroundMirrorEntrypoint() => runBackgroundMirror();
 
-void main() {
+void main(List<String> args) {
+  final startup = parseDesktopStartupArgs(args);
   runApp(
     OpenDisplayStudioApp(
-      platformConfig: StudioPlatformConfig.forCurrentPlatform(),
+      platformConfig: StudioPlatformConfig.forCurrentPlatform(
+        initialFileArgs: startup.filePaths,
+        watchedFolderPath: startup.watchedFolderPath,
+      ),
     ),
   );
 }
@@ -251,31 +257,42 @@ class _StudioShellPageState extends State<StudioShellPage>
             ),
           );
 
-          return StudioShell(
-            destination: _shell.destination,
-            capabilities: _shell.capabilities,
-            onDestinationChanged: (next) =>
-                _shell.setDestination(next, notifyMirror: true),
-            activeTagLabel: _shell.activeTagLabel,
-            activeTagConnected: _shell.activeTagConnected,
-            quickPresetTitle: _shell.quickPresetTitle,
-            quickPresetSubtitle: _shell.quickPresetSubtitle,
-            connectedFleetCount: _shell.ble.visibleTags.length,
-            searchQuery: _shell.mocks.searchQuery,
-            onSearchChanged: _shell.mocks.setSearchQuery,
-            isScanning: _shell.ble.isScanning,
-            onOpenSettings: () => unawaited(
-              openStudioSettingsPage(
-                innerContext,
-                _shell,
-                onShowSnack: _showSnack,
+          return DesktopStudioShortcuts(
+            onPasteImage: () => unawaited(_shell.pasteImageFromClipboard()),
+            onOpenPhoto: () {
+              if (_shell.capabilities.galleryInput) {
+                unawaited(_shell.intake.pickSingle());
+              }
+            },
+            onToggleScan: _shell.toggleScan,
+            onSendToSelectedTag: () => unawaited(_shell.sendToSelectedTag()),
+            child: StudioShell(
+              destination: _shell.destination,
+              capabilities: _shell.capabilities,
+              onDestinationChanged: (next) =>
+                  _shell.setDestination(next, notifyMirror: true),
+              activeTagLabel: _shell.activeTagLabel,
+              activeTagConnected: _shell.activeTagConnected,
+              quickPresetTitle: _shell.quickPresetTitle,
+              quickPresetSubtitle: _shell.quickPresetSubtitle,
+              connectedFleetCount: _shell.ble.visibleTags.length,
+              searchQuery: _shell.mocks.searchQuery,
+              onSearchChanged: _shell.mocks.setSearchQuery,
+              isScanning: _shell.ble.isScanning,
+              onOpenSettings: () => unawaited(
+                openStudioSettingsPage(
+                  innerContext,
+                  _shell,
+                  onShowSnack: _showSnack,
+                ),
               ),
+              onScanPressed: _shell.toggleScan,
+              onAddClaimTag: _shell.openAddClaimTag,
+              onActiveTagTap: () =>
+                  _shell.setDestination(StudioDestination.tags),
+              bodyBuilder: (context, nav) =>
+                  _buildDestinationBody(context, nav, cardCallbacks),
             ),
-            onScanPressed: _shell.toggleScan,
-            onAddClaimTag: _shell.openAddClaimTag,
-            onActiveTagTap: () => _shell.setDestination(StudioDestination.tags),
-            bodyBuilder: (context, nav) =>
-                _buildDestinationBody(context, nav, cardCallbacks),
           );
         },
       ),

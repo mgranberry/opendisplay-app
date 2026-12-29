@@ -15,6 +15,7 @@ import '../android/widget_mirror_bridge.dart';
 import '../ble/universal_ble_adapter.dart';
 import '../bridge/studio_bridge.dart';
 import '../bridge/studio_prefs_controller.dart';
+import '../intake/desktop_quick_input.dart';
 import '../intake/image_intake.dart';
 import '../mock/studio_mocks.dart';
 import '../platform/studio_platform_config.dart';
@@ -111,6 +112,7 @@ class StudioShellController extends ChangeNotifier {
       quickSendDriver: quickSendDriver,
       isDefaultProductionWiring: isDefaultProductionWiring,
     );
+    _initDesktopWatchedFolder();
 
     _shouldAutoDiscoverOnBoot =
         autoDiscoverOnBoot ??
@@ -140,6 +142,7 @@ class StudioShellController extends ChangeNotifier {
 
   AndroidMirrorFeature? androidMirror;
   QuickSendCoordinator? quickSendCoordinator;
+  DesktopWatchedFolderController? watchedFolder;
 
   StudioDestination _destination;
   int _colorModeWire = 0xFF;
@@ -228,6 +231,107 @@ class StudioShellController extends ChangeNotifier {
       onSendToSelectedTag: ({String trigger = 'quick_send'}) =>
           sendToSelectedTag(trigger: trigger),
     )..start();
+  }
+
+  void _initDesktopWatchedFolder() {
+    final dirPath = platformConfig.watchedFolderPath;
+    if (dirPath == null ||
+        dirPath.isEmpty ||
+        !platformConfig.platform.isDesktop) {
+      return;
+    }
+    watchedFolder = DesktopWatchedFolderController(
+      resolveTargetDeviceKey: () => ble.selectedTag?.deviceKey,
+      onDispatchImage:
+          ({
+            required String path,
+            required Uint8List bytes,
+            required String mimeType,
+            required String fingerprint,
+          }) async {
+            if (_disposed) return DesktopAutoPushOutcome.cancelled;
+            if (ble.selectedTag == null) {
+              return DesktopAutoPushOutcome.skippedNoTarget;
+            }
+            await intake.loadInMemoryImage(
+              bytes,
+              id: 'watch_$fingerprint',
+              mimeType: mimeType,
+            );
+            final ok = await sendToSelectedTag(trigger: 'watched_folder');
+            if (ok) return DesktopAutoPushOutcome.sent;
+            final report = ble.lastReport;
+            if (report != null && report.outcome == 'cancelled') {
+              return DesktopAutoPushOutcome.cancelled;
+            }
+            return DesktopAutoPushOutcome.failed;
+          },
+    );
+    unawaited(watchedFolder!.start(dirPath));
+  }
+
+  /// Desktop `Ctrl+V` / `Cmd+V` quick input: pastes an image (or copied image
+  /// file path) from the OS clipboard into Photo Studio (`OD-44`).
+  Future<DesktopQuickInputResult> pasteImageFromClipboard() async {
+    if (_disposed) {
+      return const DesktopQuickInputEmpty(message: 'Studio closed');
+    }
+    final driver = intake.driver;
+    if (driver is! DesktopImageIntakeDriver) {
+      return const DesktopQuickInputEmpty(
+        message: 'Clipboard image paste is handled by the active platform',
+      );
+    }
+    final res = await driver.pasteFromClipboard();
+    if (_disposed) return res;
+    switch (res) {
+      case DesktopQuickInputLoaded():
+        setDestination(StudioDestination.studio);
+        onShowSnack('Pasted image into Studio');
+      case DesktopQuickInputDuplicateSkipped():
+        onShowSnack('Image already loaded in Studio');
+      case DesktopQuickInputEmpty(:final message):
+        onShowSnack(message);
+      case DesktopQuickInputRejected(:final report):
+        onShowSnack(report.summaryMessage);
+    }
+    return res;
+  }
+
+  /// Desktop drag-and-drop / tray-drop quick input: validates and routes
+  /// dropped image file paths into Photo Studio (`OD-44`).
+  Future<DesktopQuickInputResult> ingestDroppedPaths(List<String> paths) async {
+    if (_disposed) {
+      return const DesktopQuickInputEmpty(message: 'Studio closed');
+    }
+    final driver = intake.driver;
+    if (driver is! DesktopImageIntakeDriver) {
+      return const DesktopQuickInputEmpty(
+        message: 'Dropped file intake is unavailable on this platform',
+      );
+    }
+    final res = await driver.ingestDroppedPaths(paths);
+    if (_disposed) return res;
+    switch (res) {
+      case DesktopQuickInputLoaded(:final acceptedCount, :final report):
+        setDestination(StudioDestination.studio);
+        if (report != null && report.hasRejections) {
+          onShowSnack(report.summaryMessage);
+        } else {
+          onShowSnack(
+            acceptedCount == 1
+                ? 'Loaded dropped image into Studio'
+                : 'Loaded $acceptedCount dropped images into Studio',
+          );
+        }
+      case DesktopQuickInputDuplicateSkipped():
+        onShowSnack('Dropped image already loaded in Studio');
+      case DesktopQuickInputEmpty(:final message):
+        onShowSnack(message);
+      case DesktopQuickInputRejected(:final report):
+        onShowSnack(report.summaryMessage);
+    }
+    return res;
   }
 
   void maybeAutoDiscoverOnBoot() {
@@ -445,6 +549,7 @@ class StudioShellController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    watchedFolder?.dispose();
     quickSendCoordinator?.dispose();
     androidMirror?.dispose();
     playlistHost.dispose();
@@ -454,7 +559,13 @@ class StudioShellController extends ChangeNotifier {
     ble.removeListener(_onBleChanged);
     if (_ownsBle) ble.dispose();
     intake.removeListener(_onIntakeChanged);
-    if (_ownsIntake) intake.dispose();
+    final driver = intake.driver;
+    if (_ownsIntake) {
+      intake.dispose();
+      if (driver is DesktopImageIntakeDriver) {
+        driver.dispose();
+      }
+    }
     mocks.removeListener(_onMocksChanged);
     if (_ownsMocks) mocks.dispose();
     prefs.removeListener(_notifyIfAlive);

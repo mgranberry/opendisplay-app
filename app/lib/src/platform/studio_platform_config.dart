@@ -5,6 +5,7 @@ import '../android/mirror_rules.dart';
 import '../android/notification_mirror_bridge.dart';
 import '../android/quick_send_bridge.dart';
 import '../android/widget_mirror_bridge.dart';
+import '../intake/desktop_quick_input.dart';
 import '../intake/image_intake.dart';
 import '../intake/web_image_intake_driver.dart';
 import '../shell/studio_capabilities.dart';
@@ -95,6 +96,8 @@ class StudioPlatformConfig {
     this.createMirrorRuleStore,
     this.queryBackgroundMirrorStatus,
     this.playlistStatePath,
+    this.initialFileArgs = const [],
+    this.watchedFolderPath,
   });
 
   /// Canonical configuration for a specific [StudioRuntimePlatform].
@@ -107,6 +110,8 @@ class StudioPlatformConfig {
     bool? enableForegroundMirrorScheduler,
     DateTime Function() clock = DateTime.now,
     String? playlistStatePath,
+    List<String> initialFileArgs = const [],
+    String? watchedFolderPath,
   }) {
     final isAndroid = platform == StudioRuntimePlatform.android;
     final isWeb = platform == StudioRuntimePlatform.web;
@@ -119,6 +124,10 @@ class StudioPlatformConfig {
       intakeFactory = null;
     } else if (isWeb) {
       intakeFactory = createWebImageIntakeDriver;
+    } else if (platform.isDesktop) {
+      final frozenArgs = List<String>.unmodifiable(initialFileArgs);
+      intakeFactory = () =>
+          createDesktopImageIntakeDriver(initialFilePaths: frozenArgs);
     } else {
       intakeFactory = createFileSelectorImageIntakeDriver;
     }
@@ -134,6 +143,8 @@ class StudioPlatformConfig {
       clock: clock,
       createImageIntakeDriver: intakeFactory,
       playlistStatePath: playlistStatePath,
+      initialFileArgs: List<String>.unmodifiable(initialFileArgs),
+      watchedFolderPath: watchedFolderPath,
     );
   }
 
@@ -145,6 +156,8 @@ class StudioPlatformConfig {
     bool? enableForegroundMirrorScheduler,
     DateTime Function() clock = DateTime.now,
     String? playlistStatePath,
+    List<String> initialFileArgs = const [],
+    String? watchedFolderPath,
   }) {
     return StudioPlatformConfig.forPlatform(
       StudioRuntimePlatform.current(),
@@ -154,6 +167,8 @@ class StudioPlatformConfig {
       enableForegroundMirrorScheduler: enableForegroundMirrorScheduler,
       clock: clock,
       playlistStatePath: playlistStatePath,
+      initialFileArgs: initialFileArgs,
+      watchedFolderPath: watchedFolderPath,
     );
   }
 
@@ -171,6 +186,8 @@ class StudioPlatformConfig {
     this.createMirrorRuleStore,
     this.queryBackgroundMirrorStatus,
     this.playlistStatePath,
+    this.initialFileArgs = const [],
+    this.watchedFolderPath,
   }) : capabilities = const StudioCapabilities.portable(),
        enableForegroundMirrorScheduler = false;
 
@@ -182,6 +199,8 @@ class StudioPlatformConfig {
   final bool? enableForegroundMirrorScheduler;
   final DateTime Function() clock;
   final String? playlistStatePath;
+  final List<String> initialFileArgs;
+  final String? watchedFolderPath;
 
   final ImageIntakeDriver Function()? createImageIntakeDriver;
   final NotificationMirrorDriver Function()? createNotificationMirrorDriver;

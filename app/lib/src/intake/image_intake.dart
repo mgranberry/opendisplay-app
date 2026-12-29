@@ -558,6 +558,10 @@ class ImageIntakeController extends ChangeNotifier {
 
   final ImageIntakeDriver _driver;
 
+  /// Active platform intake driver (read-only access for desktop quick-input
+  /// paste/drop hooks).
+  ImageIntakeDriver get driver => _driver;
+
   /// Optional callback invoked when a batch contains rejected files (e.g.
   /// wrong MIME, over byte budget, or read error).
   void Function(IntakeBatchReport report)? onBatchReport;
