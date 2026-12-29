@@ -252,38 +252,39 @@ class _PhysicalEpaperPreviewState extends State<PhysicalEpaperPreview>
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         Center(
-          child: Container(
-            padding: const EdgeInsets.all(10),
-            decoration: BoxDecoration(
-              color: const Color(0xFFF4F1EA),
-              borderRadius: BorderRadius.circular(14),
-              border: Border.all(color: const Color(0xFFDDD6C9)),
-              boxShadow: [
-                BoxShadow(
-                  color: StudioColors.charcoal.withValues(alpha: 0.14),
-                  blurRadius: 18,
-                  offset: const Offset(0, 8),
-                ),
-                BoxShadow(
-                  color: StudioColors.charcoal.withValues(alpha: 0.06),
-                  blurRadius: 4,
-                  offset: const Offset(0, 2),
-                ),
-              ],
-            ),
-            child: ConstrainedBox(
-              constraints: BoxConstraints(maxHeight: widget.maxHeight),
-              child: AspectRatio(
-                aspectRatio: aspect,
-                child: Container(
-                  decoration: BoxDecoration(
-                    color: StudioColors.epaperSubstrate,
-                    borderRadius: BorderRadius.circular(4),
-                    border: Border.all(
-                      color: const Color(0xFFCFC8B9),
-                      width: 1.2,
-                    ),
+          child: RepaintBoundary(
+            child: Container(
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: StudioColors.paperMat,
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(color: StudioColors.paperMatBorder),
+                boxShadow: [
+                  BoxShadow(
+                    color: StudioColors.charcoal.withValues(alpha: 0.14),
+                    blurRadius: 18,
+                    offset: const Offset(0, 8),
                   ),
+                  BoxShadow(
+                    color: StudioColors.charcoal.withValues(alpha: 0.06),
+                    blurRadius: 4,
+                    offset: const Offset(0, 2),
+                  ),
+                ],
+              ),
+              child: ConstrainedBox(
+                constraints: BoxConstraints(maxHeight: widget.maxHeight),
+                child: AspectRatio(
+                  aspectRatio: aspect,
+                  child: Container(
+                    decoration: BoxDecoration(
+                      color: StudioColors.epaperSubstrate,
+                      borderRadius: BorderRadius.circular(4),
+                      border: Border.all(
+                        color: StudioColors.epaperInnerBorder,
+                        width: 1.2,
+                      ),
+                    ),
                   clipBehavior: Clip.antiAlias,
                   child: img == null
                       ? Center(
@@ -332,6 +333,7 @@ class _PhysicalEpaperPreviewState extends State<PhysicalEpaperPreview>
               ),
             ),
           ),
+        ),
         ),
         if (widget.showCaption) ...[
           const SizedBox(height: 8),

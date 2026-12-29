@@ -137,7 +137,8 @@ void main() {
 
       expect(find.byType(TransferStatusPanel), findsNothing);
 
-      // Emit live upload progress -> compact inline bar appears with Cancel.
+      // Emit live upload progress -> Send CTA morphs IN-PLACE into compact inline
+      // progress bar with Cancel (no duplicate 'Sending…' spinner button!).
       ble.emitProgress(
         deviceKey,
         _evt(
@@ -149,24 +150,23 @@ void main() {
           totalBytes: 48000,
         ),
       );
-      await tester.pump();
+      await tester.pumpAndSettle();
 
       expect(
         find.byKey(const ValueKey('transfer_status_compact_active')),
         findsOneWidget,
       );
-      expect(find.text('Sending…'), findsOneWidget);
+      expect(find.text('Sending…'), findsNothing);
       expect(find.text('60%'), findsOneWidget);
       expect(find.text('Cancel'), findsOneWidget);
 
-      // Tapping Cancel scopes cancelUpload to deviceKey and transitions to
-      // neutral cancelled report; Send CTA returns to ready state.
+      // Tapping Cancel scopes cancelUpload to deviceKey and transitions in-place
+      // to neutral cancelled report.
       await tester.ensureVisible(find.text('Cancel'));
       await tester.tap(find.text('Cancel'));
-      await tester.pump();
+      await tester.pumpAndSettle();
 
       expect(ble.cancelledDeviceKeys, [deviceKey]);
-      expect(find.text('Send to Display'), findsOneWidget);
       expect(
         find.byKey(const ValueKey('transfer_status_compact_report')),
         findsOneWidget,
@@ -174,12 +174,13 @@ void main() {
       expect(find.text('Upload cancelled'), findsOneWidget);
       expect(find.text('Dismiss'), findsOneWidget);
 
-      // Dismissing hides the cancelled report cleanly.
+      // Dismissing hides the cancelled report cleanly and restores the Send CTA.
       await tester.ensureVisible(find.text('Dismiss'));
       await tester.tap(find.text('Dismiss'));
-      await tester.pump();
+      await tester.pumpAndSettle();
 
       expect(find.byType(TransferStatusPanel), findsNothing);
+      expect(find.text('Send to Desk Tag'), findsOneWidget);
     },
   );
 }

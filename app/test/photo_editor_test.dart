@@ -135,17 +135,17 @@ void main() {
       });
       await tester.pump(const Duration(milliseconds: 50));
 
-      // Step 1 (`1. Select & Rotate`) -> tap terracotta CTA `Customize E-Paper ->` to enter Step 2.
+      // Single-flow Photo Studio lands immediately on the live E-Paper hero
+      // preview with Tune collapsed out of the way.
       expect(
-        find.byKey(const ValueKey('mobile_step1_select_rotate')),
+        find.byKey(const ValueKey('mobile_hero_preview_card')),
         findsOneWidget,
       );
-      await tester.tap(
-        find.byKey(const ValueKey('mobile_customize_epaper_cta')),
-      );
-      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('mobile_tune_panel')), findsNothing);
 
-      // Step 2 (`2. E-Paper Filter`) shows Rust presets.
+      // Expand Tune -> Style tab shows Rust presets.
+      await tester.tap(find.byKey(const ValueKey('editor_tune_toggle')));
+      await tester.pumpAndSettle();
       expect(find.byKey(const ValueKey('tone_preset_vivid')), findsOneWidget);
       await tester.runAsync(() async {
         await controller.applyPreset(
@@ -154,7 +154,7 @@ void main() {
       });
       await tester.pump(const Duration(milliseconds: 50));
 
-      // Expand fine Tone/Dither controls on Step 2 and verify Shadows, Highlights, Gamma, Vibrance (color panel).
+      // Switch to Tone tab and verify Shadows, Highlights, Gamma, Vibrance (color panel).
       await tester.tap(find.byKey(const ValueKey('editor_tab_tone')));
       await tester.pumpAndSettle();
       await tester.scrollUntilVisible(
@@ -188,11 +188,42 @@ void main() {
       expect(ble.lastSharpen, closeTo(0.4, 1e-6));
       expect(ble.lastMattePx, 12);
 
-      // Standard algorithms are listed and switch algorithm cleanly; switching
-      // Color Palette to Classic Black & White hides Vibrance on Mono.
+      // Switch back to Style tab -> expand Dither Engines & Matte -> verify
+      // standard algorithms and hiding Vibrance on Mono.
+      final editorScroll = find
+          .descendant(
+            of: find.byKey(const ValueKey('mobile_single_flow_scroll')),
+            matching: find.byType(Scrollable),
+          )
+          .first;
+      await tester.scrollUntilVisible(
+        find.byKey(const ValueKey('editor_tab_presets')),
+        -120,
+        scrollable: editorScroll,
+      );
+      await tester.ensureVisible(
+        find.byKey(const ValueKey('editor_tab_presets')),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('editor_tab_presets')));
+      await tester.pumpAndSettle();
+      await tester.scrollUntilVisible(
+        find.byKey(const ValueKey('mobile_fine_controls_toggle')),
+        120,
+        scrollable: editorScroll,
+      );
+      await tester.ensureVisible(
+        find.byKey(const ValueKey('mobile_fine_controls_toggle')),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(const ValueKey('mobile_fine_controls_toggle')),
+      );
+      await tester.pumpAndSettle();
       await tester.scrollUntilVisible(
         find.byKey(const ValueKey('dither_std_burkes')),
         120,
+        scrollable: editorScroll,
       );
       expect(find.byKey(const ValueKey('dither_std_burkes')), findsOneWidget);
 
@@ -204,6 +235,15 @@ void main() {
       await tester.pump(const Duration(milliseconds: 50));
       expect(ble.lastAlgorithm, 'burkes');
       expect(ble.lastMattePx, 12);
+      await tester.scrollUntilVisible(
+        find.byKey(const ValueKey('editor_tab_tone')),
+        -120,
+        scrollable: editorScroll,
+      );
+      await tester.ensureVisible(find.byKey(const ValueKey('editor_tab_tone')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('editor_tab_tone')));
+      await tester.pumpAndSettle();
       expect(find.byKey(const ValueKey('tone_vibrance_slider')), findsNothing);
     },
   );

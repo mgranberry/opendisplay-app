@@ -47,7 +47,7 @@ class AndroidNotificationMirrorSection extends StatelessWidget {
       children: [
         StudioCardSection(
           title: 'Mirror Notifications',
-          subtitle: 'Show incoming phone alerts on your selected tag',
+          subtitle: 'Show incoming phone notifications on your selected display',
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
@@ -82,7 +82,10 @@ class AndroidNotificationMirrorSection extends StatelessWidget {
               const SizedBox(height: 6),
               StudioSegmentedPill<MirrorPrivacyFilter>(
                 options: const [
-                  (value: MirrorPrivacyFilter.full, label: 'Show full alert'),
+                  (
+                    value: MirrorPrivacyFilter.full,
+                    label: 'Full notification',
+                  ),
                   (value: MirrorPrivacyFilter.sender, label: 'Sender only'),
                   (value: MirrorPrivacyFilter.icon, label: 'App icon only'),
                 ],
@@ -137,7 +140,7 @@ class _NotificationAccessRow extends StatelessWidget {
           child: Text(
             notif.accessEnabled
                 ? 'Notification access granted ($capturedCount captured)'
-                : 'Notification access required to capture live alerts',
+                : 'Notification access required to capture live notifications',
             style: const TextStyle(fontSize: 12),
           ),
         ),
@@ -200,8 +203,9 @@ class _CapturedNotificationsTieredSection extends StatelessWidget {
     background.sort((a, b) => b.postTimeMs.compareTo(a.postTimeMs));
 
     return StudioCardSection(
-      title: 'Live Captured Notifications',
-      subtitle: 'Actionable alerts prioritized · background services tucked below',
+      title: 'Recent Notifications',
+      subtitle:
+          'Recent notifications prioritized · background services tucked below',
       child: captured.isEmpty
           ? const Padding(
               padding: EdgeInsets.symmetric(vertical: 8),
@@ -220,7 +224,7 @@ class _CapturedNotificationsTieredSection extends StatelessWidget {
                   const Padding(
                     padding: EdgeInsets.only(bottom: 8),
                     child: Text(
-                      'No actionable alerts right now.',
+                      'No recent notifications right now.',
                       style: TextStyle(
                         fontSize: 12,
                         color: StudioColors.secondaryInk,

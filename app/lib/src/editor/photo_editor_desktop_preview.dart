@@ -348,7 +348,7 @@ extension _PhotoEditorDesktopPreviewColumn on _PhotoEditorDesktopWorkbenchState 
         _c.effectiveColorSchemeWire,
         _c.effectiveRefreshMode,
       ),
-      isRefreshing: _c.isRendering,
+      isRefreshing: _c.isRendering || widget.isDeviceRefreshing,
       preferFallback: true,
       maxHeight: 460,
       errorText: _c.renderError,

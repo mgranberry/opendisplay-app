@@ -8,6 +8,8 @@ import '../studio/radial_rotation_dial.dart';
 import '../theme/studio_theme.dart';
 import '../widgets/physical_epaper_preview.dart';
 import '../widgets/studio_primitives.dart';
+import '../widgets/transfer_status_panel.dart';
+import '../widgets/transfer_status_view.dart';
 import 'photo_editor_controller.dart';
 import 'photo_editor_drawer.dart' show openInteractiveSmartCropRoute;
 
@@ -35,10 +37,18 @@ class PhotoEditorDesktopWorkbench extends StatefulWidget {
     super.key,
     required this.controller,
     required this.canSend,
+    this.transferSnapshot = TransferStatusSnapshot.idle,
+    this.isDeviceRefreshing = false,
+    this.onCancelUpload,
+    this.onDismissReport,
   });
 
   final PhotoEditorController controller;
   final bool canSend;
+  final TransferStatusSnapshot transferSnapshot;
+  final bool isDeviceRefreshing;
+  final VoidCallback? onCancelUpload;
+  final VoidCallback? onDismissReport;
 
   @override
   State<PhotoEditorDesktopWorkbench> createState() =>
@@ -198,8 +208,9 @@ class _PhotoEditorDesktopWorkbenchState
             height: 168,
             padding: const EdgeInsets.all(10),
             decoration: BoxDecoration(
-              color: StudioColors.charcoal,
+              color: StudioColors.paperMat,
               borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: StudioColors.paperMatBorder),
             ),
             child: Stack(
               fit: StackFit.expand,
@@ -422,7 +433,7 @@ class _PhotoEditorDesktopWorkbenchState
             ],
           ),
           const SizedBox(height: 12),
-          _DesktopSlider(
+          StudioLabeledSlider(
             sliderKey: const ValueKey('tone_contrast_slider'),
             label: 'Contrast',
             valueLabel: '${((_c.contrast / 2.0) * 100).round()}%',
@@ -431,7 +442,7 @@ class _PhotoEditorDesktopWorkbenchState
             max: 2.0,
             onChanged: (v) => unawaited(_c.setTone(contrast: v)),
           ),
-          _DesktopSlider(
+          StudioLabeledSlider(
             sliderKey: const ValueKey('tone_gamma_slider'),
             label: 'Gamma / Midtones',
             valueLabel: _c.gamma.toStringAsFixed(2),
@@ -440,7 +451,7 @@ class _PhotoEditorDesktopWorkbenchState
             max: 2.2,
             onChanged: (v) => unawaited(_c.setTone(gamma: v)),
           ),
-          _DesktopSlider(
+          StudioLabeledSlider(
             sliderKey: const ValueKey('tone_shadow_boost_slider'),
             label: 'Shadow Boost',
             valueLabel: '${(((_c.shadowBoost + 1.0) / 2.0) * 100).round()}%',
@@ -449,25 +460,23 @@ class _PhotoEditorDesktopWorkbenchState
             max: 1.0,
             onChanged: (v) => unawaited(_c.setTone(shadowBoost: v)),
           ),
-          _DesktopSlider(
+          StudioLabeledSlider(
             sliderKey: const ValueKey('tone_highlight_compress_slider'),
             label: 'Black Level Clip',
             valueLabel: '${(_c.highlightCompress * 100).round()}%',
             value: _c.highlightCompress,
             min: 0.0,
             max: 1.0,
-            activeTrackColor: StudioColors.charcoal,
             onChanged: (v) => unawaited(_c.setTone(highlightCompress: v)),
           ),
           if (!isMono)
-            _DesktopSlider(
+            StudioLabeledSlider(
               sliderKey: const ValueKey('tone_vibrance_slider'),
-              label: 'Red / Color Accent Threshold',
+              label: 'Color Vibrance',
               valueLabel: '${(((_c.vibrance + 1.0) / 2.5) * 100).round()}%',
               value: _c.vibrance,
               min: -1.0,
               max: 1.5,
-              activeTrackColor: StudioColors.crimsonAccent,
               onChanged: (v) => unawaited(_c.setTone(vibrance: v)),
             )
           else
@@ -570,86 +579,6 @@ class _CompactRotBtn extends StatelessWidget {
           ),
         ],
       ),
-    );
-  }
-}
-
-class _DesktopSlider extends StatelessWidget {
-  const _DesktopSlider({
-    required this.sliderKey,
-    required this.label,
-    required this.valueLabel,
-    required this.value,
-    required this.min,
-    required this.max,
-    this.divisions,
-    this.activeTrackColor,
-    required this.onChanged,
-  });
-
-  final Key sliderKey;
-  final String label;
-  final String valueLabel;
-  final double value;
-  final double min;
-  final double max;
-  final int? divisions;
-  final Color? activeTrackColor;
-  final ValueChanged<double> onChanged;
-
-  @override
-  Widget build(BuildContext context) {
-    final track = activeTrackColor ?? StudioColors.terracotta;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Row(
-          children: [
-            Expanded(
-              child: Text(
-                label,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(
-                  fontSize: 12,
-                  fontWeight: FontWeight.w500,
-                  color: StudioColors.charcoal,
-                ),
-              ),
-            ),
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-              decoration: BoxDecoration(
-                color: StudioColors.surfaceCard,
-                borderRadius: BorderRadius.circular(6),
-                border: Border.all(color: StudioColors.hairline),
-              ),
-              child: Text(
-                valueLabel,
-                style: const TextStyle(
-                  fontSize: 11,
-                  fontWeight: FontWeight.w600,
-                  color: StudioColors.charcoal,
-                ),
-              ),
-            ),
-          ],
-        ),
-        SliderTheme(
-          data: SliderTheme.of(context).copyWith(
-            activeTrackColor: track,
-            thumbColor: track,
-          ),
-          child: Slider(
-            key: sliderKey,
-            value: value.clamp(min, max),
-            min: min,
-            max: max,
-            divisions: divisions,
-            onChanged: onChanged,
-          ),
-        ),
-      ],
     );
   }
 }

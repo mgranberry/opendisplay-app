@@ -275,7 +275,7 @@ class _InteractiveSmartCropRouteState
       key: const ValueKey('smart_crop_studio_screen'),
       backgroundColor: StudioColors.canvas,
       appBar: AppBar(
-        title: const Text('Smart Crop & Flick Send'),
+        title: const Text('Smart Crop'),
         actions: [
           Padding(
             padding: const EdgeInsets.only(right: 12),
@@ -286,6 +286,10 @@ class _InteractiveSmartCropRouteState
             ),
           ),
         ],
+        bottom: const PreferredSize(
+          preferredSize: Size.fromHeight(1),
+          child: Divider(height: 1),
+        ),
       ),
       body: SingleChildScrollView(
         key: const ValueKey('smart_crop_route_scroll'),

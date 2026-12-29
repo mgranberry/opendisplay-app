@@ -75,12 +75,22 @@ class LastSentPreviewStore extends ChangeNotifier {
   final Map<String, LastSentPreview> _previews = {};
   bool _disposed = false;
 
+  static final Map<String, String> _canonicalKeyCache = {};
+
   static String canonicalKey(String raw) {
+    final cached = _canonicalKeyCache[raw];
+    if (cached != null) return cached;
+    String resolved;
     try {
-      return frb.canonicalizePhysicalTargetId(raw: raw);
+      resolved = frb.canonicalizePhysicalTargetId(raw: raw);
     } catch (_) {
-      return raw.trim().toLowerCase();
+      resolved = raw.trim().toLowerCase();
     }
+    if (_canonicalKeyCache.length > 256) {
+      _canonicalKeyCache.clear();
+    }
+    _canonicalKeyCache[raw] = resolved;
+    return resolved;
   }
 
   Map<String, LastSentPreview> get previews => Map.unmodifiable(_previews);

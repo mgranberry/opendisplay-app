@@ -232,13 +232,15 @@ void main() {
     await tester.runAsync(() => controller.initialize());
     await tester.pump(const Duration(milliseconds: 50));
 
-    // Single AppBar (no double back button!).
+    // Single AppBar (no double back button!) and Tune panel starts collapsed.
     expect(find.byType(AppBar), findsOneWidget);
+    expect(find.byKey(const ValueKey('mobile_tune_panel')), findsNothing);
 
-    // Crop tab exposes Fit/Fill, Rotate 90/180, Straighten, Smart Frame.
+    // Open Tune -> Crop tab exposes Fit/Fill, Rotate 90/180, Straighten, Smart Frame.
+    await tester.tap(find.byKey(const ValueKey('editor_tune_toggle')));
+    await tester.pumpAndSettle();
     await tester.tap(find.byKey(const ValueKey('editor_tab_crop')));
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 400));
+    await tester.pumpAndSettle();
     expect(find.byKey(const ValueKey('crop_fit_cover')), findsOneWidget);
     expect(find.byKey(const ValueKey('crop_fit_contain')), findsOneWidget);
     expect(find.byKey(const ValueKey('crop_rotate_90')), findsOneWidget);

@@ -59,7 +59,7 @@ class StudioScreen extends StatelessWidget {
             )
           else ...[
             for (final tag in visible) ...[
-              cardCallbacks.buildCard(tag),
+              RepaintBoundary(child: cardCallbacks.buildCard(tag)),
               const SizedBox(height: 14),
             ],
             BottomScanButton(

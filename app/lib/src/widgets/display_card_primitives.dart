@@ -94,21 +94,22 @@ class _EpaperChannelColorBars extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.all(8),
-      decoration: BoxDecoration(
-        color: const Color(0xFFF4F1EA),
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: const Color(0xFFDDD6C9)),
-      ),
-      child: AspectRatio(
-        aspectRatio: aspectRatio,
-        child: Container(
-          decoration: BoxDecoration(
-            color: StudioColors.epaperSubstrate,
-            borderRadius: BorderRadius.circular(4),
-            border: Border.all(color: const Color(0xFFCFC8B9)),
-          ),
+    return RepaintBoundary(
+      child: Container(
+        padding: const EdgeInsets.all(8),
+        decoration: BoxDecoration(
+          color: StudioColors.paperMat,
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: StudioColors.paperMatBorder),
+        ),
+        child: AspectRatio(
+          aspectRatio: aspectRatio,
+          child: Container(
+            decoration: BoxDecoration(
+              color: StudioColors.epaperSubstrate,
+              borderRadius: BorderRadius.circular(4),
+              border: Border.all(color: StudioColors.epaperInnerBorder),
+            ),
           clipBehavior: Clip.antiAlias,
           child: Stack(
             fit: StackFit.expand,
@@ -197,6 +198,7 @@ class _EpaperChannelColorBars extends StatelessWidget {
           ),
         ),
       ),
+    ),
     );
   }
 }

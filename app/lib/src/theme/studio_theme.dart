@@ -22,7 +22,12 @@ abstract final class StudioColors {
   static const Color statusActiveBg = Color(0xFFE4EFE6);
   static const Color statusActiveInk = Color(0xFF234D2C);
   static const Color epaperSubstrate = Color(0xFFE8E6DF);
+  static const Color paperMat = Color(0xFFF4F1EA);
+  static const Color paperMatBorder = Color(0xFFDDD6C9);
+  static const Color epaperInnerBorder = Color(0xFFCFC8B9);
+  static const Color dialFace = Color(0xFFEEECE6);
   static const Color sageSuccess = Color(0xFF3E6B48);
+  static const Color amberWarning = Color(0xFFB26A00);
   static const Color crimsonAccent = Color(0xFFC43D33);
 }
 
@@ -31,6 +36,12 @@ abstract final class StudioRadii {
   static const double sheet = 16.0;
   static const double control = 10.0;
   static const double pill = 999.0;
+}
+
+abstract final class StudioPageWidths {
+  static const double emptyState = 540.0;
+  static const double singleColumn = 640.0;
+  static const double automate = 720.0;
 }
 
 abstract final class StudioBreakpoints {
@@ -212,6 +223,15 @@ ThemeData buildStudioTheme() {
       elevation: 0,
       scrolledUnderElevation: 0,
       surfaceTintColor: Colors.transparent,
+    ),
+    bottomSheetTheme: const BottomSheetThemeData(
+      backgroundColor: StudioColors.surfaceCard,
+      surfaceTintColor: Colors.transparent,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(
+          top: Radius.circular(StudioRadii.sheet),
+        ),
+      ),
     ),
   );
 }

@@ -37,53 +37,76 @@ extension _FleetScreenLayouts on _FleetScreenState {
               ble.discoverAndPrefetchConfigs(requestPermissions: true),
             ),
           ),
-          _buildAddClaimCard(allEntries),
           if (ble.lastError != null) ...[
-            const SizedBox(height: 8),
-            Text(
-              ble.lastError!,
-              style: const TextStyle(
-                fontSize: 12,
-                color: StudioColors.crimsonAccent,
+            Padding(
+              padding: const EdgeInsets.only(bottom: 10),
+              child: Text(
+                ble.lastError!,
+                style: const TextStyle(
+                  fontSize: 12,
+                  color: StudioColors.crimsonAccent,
+                ),
               ),
             ),
           ],
-          const SizedBox(height: 8),
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            children: [
-              OutlinedButton.icon(
-                onPressed: () => unawaited(_showAddLanDialog()),
-                icon: const Icon(Icons.lan_outlined, size: 17),
-                label: const Text('Add LAN Display'),
-              ),
-              OutlinedButton.icon(
-                key: const ValueKey('fleet_scan_toggle_button'),
-                onPressed: ble.isScanning
-                    ? () => unawaited(ble.stopScan())
-                    : () => unawaited(
-                        ble.discoverAndPrefetchConfigs(
-                          requestPermissions: true,
-                        ),
-                      ),
-                icon: Icon(
-                  ble.isScanning ? Icons.stop : Icons.radar_rounded,
-                  size: 17,
-                ),
-                label: Text(ble.isScanning ? 'Stop Scan' : 'Scan'),
-              ),
-            ],
-          ),
-          const SizedBox(height: 12),
-          if (entries.isEmpty)
+          if (entries.isEmpty) ...[
             EmptyDisplaysCard(
               isScanning: ble.isScanning,
               onScan: () => unawaited(
                 ble.discoverAndPrefetchConfigs(requestPermissions: true),
               ),
-            )
-          else ...[
+            ),
+            const SizedBox(height: 12),
+            Center(
+              child: Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                alignment: WrapAlignment.center,
+                children: [
+                  OutlinedButton.icon(
+                    key: const ValueKey('add_claim_new_tag_card'),
+                    onPressed: () => unawaited(_openClaimSheet(allEntries)),
+                    icon: const Icon(Icons.verified_user_outlined, size: 17),
+                    label: const Text('Claim / Import Key'),
+                  ),
+                  OutlinedButton.icon(
+                    onPressed: () => unawaited(_showAddLanDialog()),
+                    icon: const Icon(Icons.lan_outlined, size: 17),
+                    label: const Text('Add LAN Display'),
+                  ),
+                ],
+              ),
+            ),
+          ] else ...[
+            _buildAddClaimCard(allEntries),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                OutlinedButton.icon(
+                  onPressed: () => unawaited(_showAddLanDialog()),
+                  icon: const Icon(Icons.lan_outlined, size: 17),
+                  label: const Text('Add LAN Display'),
+                ),
+                OutlinedButton.icon(
+                  key: const ValueKey('fleet_scan_toggle_button'),
+                  onPressed: ble.isScanning
+                      ? () => unawaited(ble.stopScan())
+                      : () => unawaited(
+                          ble.discoverAndPrefetchConfigs(
+                            requestPermissions: true,
+                          ),
+                        ),
+                  icon: Icon(
+                    ble.isScanning ? Icons.stop : Icons.radar_rounded,
+                    size: 17,
+                  ),
+                  label: Text(ble.isScanning ? 'Stop Scan' : 'Scan'),
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
             for (final entry in entries) ...[
               _FleetTagCard(
                 entry: entry,

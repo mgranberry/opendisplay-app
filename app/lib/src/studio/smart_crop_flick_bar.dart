@@ -44,57 +44,64 @@ class _SmartCropFlickToSendBarState extends State<SmartCropFlickToSendBar> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
       children: [
-        PointerScrollLock(
-          tracker: widget.scrollLockTracker,
-          child: GestureDetector(
-            key: const ValueKey('flick_to_send_gesture_zone'),
-            behavior: HitTestBehavior.opaque,
-            onVerticalDragStart: (_) => _dragDy = 0.0,
-            onVerticalDragUpdate: (d) => _dragDy += d.delta.dy,
-            onVerticalDragEnd: (details) {
-              final velocityY = details.primaryVelocity ?? 0.0;
-              if (velocityY < -280.0 || _dragDy <= -36.0) {
-                unawaited(ctrl.flickSend());
-              }
-              _dragDy = 0.0;
-            },
-            onVerticalDragCancel: () => _dragDy = 0.0,
-            onTap: isBusy ? null : () => unawaited(ctrl.flickSend()),
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-              decoration: BoxDecoration(
-                color: StudioColors.terracotta,
-                borderRadius: BorderRadius.circular(StudioRadii.control),
-              ),
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  Icon(
-                    isBusy ? Icons.sync_rounded : Icons.swipe_up_rounded,
-                    color: Colors.white,
-                    size: 18,
-                  ),
-                  const SizedBox(width: 8),
-                  Flexible(
-                    child: Text(
-                      isBusy
-                          ? (progress.message ??
-                                'Sending to ${device.displayName}…')
-                          : 'Flick Up to Send · ${device.supportsPipe ? 'Pipe' : 'Standard'}',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        fontSize: 13.5,
-                        fontWeight: FontWeight.w600,
-                        color: Colors.white,
+        if (externalStatus != null && isBusy)
+          externalStatus
+        else ...[
+          PointerScrollLock(
+            tracker: widget.scrollLockTracker,
+            child: GestureDetector(
+              key: const ValueKey('flick_to_send_gesture_zone'),
+              behavior: HitTestBehavior.opaque,
+              onVerticalDragStart: (_) => _dragDy = 0.0,
+              onVerticalDragUpdate: (d) => _dragDy += d.delta.dy,
+              onVerticalDragEnd: (details) {
+                final velocityY = details.primaryVelocity ?? 0.0;
+                if (velocityY < -280.0 || _dragDy <= -36.0) {
+                  unawaited(ctrl.flickSend());
+                }
+                _dragDy = 0.0;
+              },
+              onVerticalDragCancel: () => _dragDy = 0.0,
+              onTap: isBusy ? null : () => unawaited(ctrl.flickSend()),
+              child: Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 14,
+                  vertical: 12,
+                ),
+                decoration: BoxDecoration(
+                  color: StudioColors.terracotta,
+                  borderRadius: BorderRadius.circular(StudioRadii.control),
+                ),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Icon(
+                      isBusy ? Icons.sync_rounded : Icons.swipe_up_rounded,
+                      color: Colors.white,
+                      size: 18,
+                    ),
+                    const SizedBox(width: 8),
+                    Flexible(
+                      child: Text(
+                        isBusy
+                            ? (progress.message ??
+                                  'Sending to ${device.displayName}…')
+                            : 'Flick Up to Send · ${device.supportsPipe ? 'Pipe' : 'Standard'}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w600,
+                          color: Colors.white,
+                        ),
                       ),
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ),
             ),
           ),
-        ),
+        ],
         if (progress.downgradedNotice != null) ...[
           const SizedBox(height: 8),
           Container(
@@ -126,12 +133,13 @@ class _SmartCropFlickToSendBarState extends State<SmartCropFlickToSendBar> {
             ),
           ),
         ],
-        if (externalStatus != null)
+        if (externalStatus != null && !isBusy)
           externalStatus
-        else if (isBusy ||
-            (progress.stage == SmartCropTransferStage.completed &&
-                progress.message != null) ||
-            ctrl.sendError != null) ...[
+        else if (externalStatus == null &&
+            (isBusy ||
+                (progress.stage == SmartCropTransferStage.completed &&
+                    progress.message != null) ||
+                ctrl.sendError != null)) ...[
           const SizedBox(height: 8),
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),

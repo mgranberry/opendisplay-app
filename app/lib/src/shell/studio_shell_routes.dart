@@ -156,7 +156,13 @@ Future<void> openStudioSettingsPage(
         context,
         shell,
         child: Scaffold(
-          appBar: AppBar(title: const Text('Settings')),
+          appBar: AppBar(
+            title: const Text('Settings'),
+            bottom: const PreferredSize(
+              preferredSize: Size.fromHeight(1),
+              child: Divider(height: 1),
+            ),
+          ),
           body: ListenableBuilder(
             listenable: shell,
             builder: (context, _) => SettingsScreen(

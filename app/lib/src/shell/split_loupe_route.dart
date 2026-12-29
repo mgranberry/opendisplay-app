@@ -93,12 +93,15 @@ class _SplitLoupeRouteState extends State<SplitLoupeRoute> {
 
   Widget _buildFooterAction() {
     final ble = widget.ble;
+    final sendLabel = (widget.displayName != null && widget.displayName!.isNotEmpty)
+        ? 'Send to ${widget.displayName}'
+        : 'Send to Display';
     if (ble == null) {
-      return StudioPrimaryButton(
-        label: _sending ? 'Sending…' : 'Send to Display',
-        icon: Icons.send_rounded,
-        busy: _sending,
-        onPressed: (!widget.canSend || _sending)
+      return StudioSendActionStage(
+        snapshot: TransferStatusSnapshot.idle,
+        isLocalBusy: _sending,
+        buttonLabel: sendLabel,
+        onSend: (!widget.canSend || _sending)
             ? null
             : () => unawaited(_handleSend()),
       );
@@ -107,72 +110,60 @@ class _SplitLoupeRouteState extends State<SplitLoupeRoute> {
       listenable: ble,
       builder: (context, _) {
         final isBusy = _isBusy();
-        return Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            StudioPrimaryButton(
-              label: isBusy ? 'Sending…' : 'Send to Display',
-              icon: Icons.send_rounded,
-              busy: isBusy,
-              onPressed: (!widget.canSend || isBusy)
-                  ? null
-                  : () => unawaited(_handleSend()),
-            ),
-            _buildTransferStatusStrip(ble),
-          ],
+        final deviceKey = widget.deviceKey;
+        var snapshot = TransferStatusSnapshot.idle;
+        frb_ble.TransferSessionReport? report;
+        var isUploading = false;
+        if (deviceKey != null) {
+          if (_seededDevices.add(deviceKey)) {
+            final existing = ble.reportForDevice(deviceKey);
+            if (existing != null && existing.outcome != 'uncertain') {
+              _dismissedReports[deviceKey] = existing;
+            }
+          }
+          isUploading = ble.isUploadingDevice(deviceKey);
+          final progress = ble.progressForDevice(deviceKey);
+          final rawReport = ble.reportForDevice(deviceKey);
+          report =
+              (rawReport != null &&
+                  identical(rawReport, _dismissedReports[deviceKey]))
+              ? null
+              : rawReport;
+          final previous = isUploading ? _lastActiveByDevice[deviceKey] : null;
+          snapshot = TransferStatusSnapshot.fromBle(
+            progress: progress,
+            isUploading: isUploading,
+            report: report,
+            displayName: widget.displayName,
+            previous: previous,
+          );
+          if (isUploading) {
+            _lastActiveByDevice[deviceKey] = snapshot;
+          } else {
+            _lastActiveByDevice.remove(deviceKey);
+          }
+        }
+        return StudioSendActionStage(
+          snapshot: snapshot,
+          isLocalBusy: _sending,
+          buttonLabel: sendLabel,
+          onSend: (!widget.canSend || isBusy)
+              ? null
+              : () => unawaited(_handleSend()),
+          onCancel: (deviceKey != null && isUploading)
+              ? () => unawaited(ble.cancelUpload(deviceKey: deviceKey))
+              : null,
+          onDismiss: (deviceKey != null && !isUploading && report != null)
+              ? () {
+                  final rep = report!;
+                  if (rep.outcome == 'uncertain') {
+                    ble.acknowledgeUncertainUpload(deviceKey);
+                  }
+                  setState(() => _dismissedReports[deviceKey] = rep);
+                }
+              : null,
         );
       },
-    );
-  }
-
-  Widget _buildTransferStatusStrip(BleBridgeController ble) {
-    final deviceKey = widget.deviceKey;
-    if (deviceKey == null) return const SizedBox.shrink();
-    if (_seededDevices.add(deviceKey)) {
-      final existing = ble.reportForDevice(deviceKey);
-      if (existing != null && existing.outcome != 'uncertain') {
-        _dismissedReports[deviceKey] = existing;
-      }
-    }
-    final isUploading = ble.isUploadingDevice(deviceKey);
-    final progress = ble.progressForDevice(deviceKey);
-    final rawReport = ble.reportForDevice(deviceKey);
-    final report =
-        (rawReport != null &&
-            identical(rawReport, _dismissedReports[deviceKey]))
-        ? null
-        : rawReport;
-    final previous = isUploading ? _lastActiveByDevice[deviceKey] : null;
-    final snapshot = TransferStatusSnapshot.fromBle(
-      progress: progress,
-      isUploading: isUploading,
-      report: report,
-      displayName: widget.displayName,
-      previous: previous,
-    );
-    if (isUploading) {
-      _lastActiveByDevice[deviceKey] = snapshot;
-    } else {
-      _lastActiveByDevice.remove(deviceKey);
-    }
-    if (snapshot.isIdle) return const SizedBox.shrink();
-    return Padding(
-      padding: const EdgeInsets.only(top: 10),
-      child: TransferStatusPanel.compactInline(
-        snapshot: snapshot,
-        onCancel: isUploading
-            ? () => unawaited(ble.cancelUpload(deviceKey: deviceKey))
-            : null,
-        onDismiss: !isUploading && report != null
-            ? () {
-                if (report.outcome == 'uncertain') {
-                  ble.acknowledgeUncertainUpload(deviceKey);
-                }
-                setState(() => _dismissedReports[deviceKey] = report);
-              }
-            : null,
-      ),
     );
   }
 
@@ -181,7 +172,25 @@ class _SplitLoupeRouteState extends State<SplitLoupeRoute> {
     return Scaffold(
       key: const ValueKey('split_loupe_screen'),
       backgroundColor: StudioColors.canvas,
-      appBar: AppBar(title: const Text('Split-Curtain Dither Loupe')),
+      appBar: AppBar(
+        title: const Text('Dither Loupe'),
+        actions: [
+          if (widget.displayName != null && widget.displayName!.isNotEmpty)
+            Center(
+              child: Padding(
+                padding: const EdgeInsets.only(right: 12),
+                child: ActiveTagContextPill(
+                  label: widget.displayName!,
+                  connected: widget.canSend,
+                ),
+              ),
+            ),
+        ],
+        bottom: const PreferredSize(
+          preferredSize: Size.fromHeight(1),
+          child: Divider(height: 1),
+        ),
+      ),
       body: SingleChildScrollView(
         padding: const EdgeInsets.all(16),
         child: SplitCurtainDitherLoupe(

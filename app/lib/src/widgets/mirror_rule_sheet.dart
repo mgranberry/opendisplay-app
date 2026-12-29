@@ -132,33 +132,78 @@ class _MirrorRuleConfigSheetState extends State<MirrorRuleConfigSheet> {
                         onToggle: _controller.toggleTarget,
                       ),
                       const SizedBox(height: 16),
-                      MirrorRuleTriggerSection(
-                        controller: _controller,
-                        previewAspectRatio: widget.previewAspectRatio,
-                      ),
-                      const SizedBox(height: 16),
                       MirrorRuleIntervalChoiceSection(
-                        title: 'Minimum Refresh Interval',
+                        title: 'Update Cadence',
                         subtitle:
-                            'Coalesces rapid updates and sends the latest frame once this cooldown elapses.',
+                            'How often to refresh your display when something changes.',
                         options: _minOptions,
                         selected: _controller.minIntervalSeconds,
                         onSelect: _controller.setMinIntervalSeconds,
                       ),
-                      const SizedBox(height: 16),
-                      MirrorRuleHeartbeatChoiceSection(
-                        options: _heartbeatOptions,
-                        selected: _controller.maxIntervalSeconds,
-                        onSelect: _controller.setMaxIntervalSeconds,
-                      ),
-                      const SizedBox(height: 16),
-                      MirrorRuleRefreshStyleSection(
-                        refreshModes: _refreshModes,
-                        fullEveryOptions: _fullEveryOptions,
-                        refreshMode: _controller.refreshMode,
-                        fullRefreshEvery: _controller.fullRefreshEvery,
-                        onSelectMode: _controller.setRefreshMode,
-                        onSelectFullEvery: _controller.setFullRefreshEvery,
+                      const SizedBox(height: 14),
+                      Material(
+                        color: StudioColors.canvas,
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(12),
+                          side: const BorderSide(color: StudioColors.hairline),
+                        ),
+                        clipBehavior: Clip.antiAlias,
+                        child: Theme(
+                          data: Theme.of(context).copyWith(
+                            dividerColor: Colors.transparent,
+                          ),
+                          child: ExpansionTile(
+                            key: const ValueKey('mirror_rule_advanced_options'),
+                            initiallyExpanded: _controller.watchRegion != null,
+                            tilePadding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 2,
+                            ),
+                            childrenPadding: const EdgeInsets.fromLTRB(
+                              12,
+                              0,
+                              12,
+                              12,
+                            ),
+                            title: const Text(
+                              'Advanced options',
+                              style: TextStyle(
+                                fontSize: 13,
+                                fontWeight: FontWeight.w600,
+                                color: StudioColors.charcoal,
+                              ),
+                            ),
+                            subtitle: const Text(
+                              'Watch region, heartbeat & e-paper refresh mode',
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                color: StudioColors.mutedInk,
+                              ),
+                            ),
+                            children: [
+                              MirrorRuleTriggerSection(
+                                controller: _controller,
+                                previewAspectRatio: widget.previewAspectRatio,
+                              ),
+                              const SizedBox(height: 14),
+                              MirrorRuleHeartbeatChoiceSection(
+                                options: _heartbeatOptions,
+                                selected: _controller.maxIntervalSeconds,
+                                onSelect: _controller.setMaxIntervalSeconds,
+                              ),
+                              const SizedBox(height: 14),
+                              MirrorRuleRefreshStyleSection(
+                                refreshModes: _refreshModes,
+                                fullEveryOptions: _fullEveryOptions,
+                                refreshMode: _controller.refreshMode,
+                                fullRefreshEvery: _controller.fullRefreshEvery,
+                                onSelectMode: _controller.setRefreshMode,
+                                onSelectFullEvery:
+                                    _controller.setFullRefreshEvery,
+                              ),
+                            ],
+                          ),
+                        ),
                       ),
                     ],
                   ),

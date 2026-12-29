@@ -69,81 +69,101 @@ class SettingsScreen extends ConsumerWidget {
           key: const ValueKey('settings_view'),
           padding: const EdgeInsets.all(16),
           children: [
-            SettingsAppearanceSection(prefsController: prefsController),
-            const SizedBox(height: 12),
-            SettingsTransportsSection(ble: ble, onShowSnack: onShowSnack),
-            const SizedBox(height: 12),
-            SettingsVaultSection(fleet: activeFleet, ble: ble),
-            const SizedBox(height: 12),
-            SettingsAutomationSummarySection(
-              capabilities: activeCaps,
-              playlistRuntime: activePlaylistRuntime,
+            StudioPageContainer(
+              maxWidth: StudioPageWidths.singleColumn,
+              child: SettingsAppearanceSection(prefsController: prefsController),
             ),
             const SizedBox(height: 12),
-            StudioCardSection(
-              title: 'Diagnostics',
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  if (ble.lastReport != null) ...[
-                    ListTile(
-                      key: const ValueKey('settings_copy_transfer_report_tile'),
-                      contentPadding: EdgeInsets.zero,
-                      leading: const Icon(
-                        Icons.copy_all_outlined,
-                        color: StudioColors.terracotta,
+            StudioPageContainer(
+              maxWidth: StudioPageWidths.singleColumn,
+              child: SettingsTransportsSection(
+                ble: ble,
+                onShowSnack: onShowSnack,
+              ),
+            ),
+            const SizedBox(height: 12),
+            StudioPageContainer(
+              maxWidth: StudioPageWidths.singleColumn,
+              child: SettingsVaultSection(fleet: activeFleet, ble: ble),
+            ),
+            const SizedBox(height: 12),
+            StudioPageContainer(
+              maxWidth: StudioPageWidths.singleColumn,
+              child: SettingsAutomationSummarySection(
+                capabilities: activeCaps,
+                playlistRuntime: activePlaylistRuntime,
+              ),
+            ),
+            const SizedBox(height: 12),
+            StudioPageContainer(
+              maxWidth: wide ? 1040.0 : StudioPageWidths.singleColumn,
+              child: StudioCardSection(
+                title: 'Diagnostics',
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    if (ble.lastReport != null) ...[
+                      ListTile(
+                        key: const ValueKey(
+                          'settings_copy_transfer_report_tile',
+                        ),
+                        contentPadding: EdgeInsets.zero,
+                        leading: const Icon(
+                          Icons.copy_all_outlined,
+                          color: StudioColors.terracotta,
+                        ),
+                        title: const Text(
+                          'Copy Last Transfer Report (JSON)',
+                          style: TextStyle(
+                            fontSize: 14,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                        subtitle: Text(
+                          'Last upload: ${ble.lastReport!.outcome} · ${ble.lastReport!.e2EUs} µs',
+                          style: const TextStyle(fontSize: 12),
+                        ),
+                        onTap: () {
+                          final json = ble.exportLastReportJson();
+                          if (json != null) {
+                            unawaited(
+                              Clipboard.setData(ClipboardData(text: json)),
+                            );
+                            onShowSnack('Transfer report copied to clipboard');
+                          }
+                        },
                       ),
+                      const Divider(height: 12),
+                    ],
+                    ExpansionTile(
+                      key: const ValueKey('settings_virtual_device_expansion'),
+                      tilePadding: EdgeInsets.zero,
+                      childrenPadding: const EdgeInsets.only(top: 8),
                       title: const Text(
-                        'Copy Last Transfer Report (JSON)',
+                        'Virtual Scripted Device (Diagnostics)',
                         style: TextStyle(
-                          fontSize: 14,
-                          fontWeight: FontWeight.w500,
+                          fontSize: 13,
+                          fontWeight: FontWeight.w600,
+                          color: StudioColors.charcoal,
                         ),
                       ),
-                      subtitle: Text(
-                        'Last upload: ${ble.lastReport!.outcome} · ${ble.lastReport!.e2EUs} µs',
-                        style: const TextStyle(fontSize: 12),
+                      subtitle: const Text(
+                        'Local Rust transfer & preview harness',
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: StudioColors.mutedInk,
+                        ),
                       ),
-                      onTap: () {
-                        final json = ble.exportLastReportJson();
-                        if (json != null) {
-                          unawaited(
-                            Clipboard.setData(ClipboardData(text: json)),
-                          );
-                          onShowSnack('Transfer report copied to clipboard');
-                        }
-                      },
+                      children: [
+                        SettingsDiagnosticsWorkbench(
+                          wide: wide,
+                          controller: controller,
+                          decodedPreview: decodedPreview,
+                        ),
+                      ],
                     ),
-                    const Divider(height: 12),
                   ],
-                  ExpansionTile(
-                    key: const ValueKey('settings_virtual_device_expansion'),
-                    tilePadding: EdgeInsets.zero,
-                    childrenPadding: const EdgeInsets.only(top: 8),
-                    title: const Text(
-                      'Virtual Scripted Device (Diagnostics)',
-                      style: TextStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.w600,
-                        color: StudioColors.charcoal,
-                      ),
-                    ),
-                    subtitle: const Text(
-                      'Local Rust transfer & preview harness',
-                      style: TextStyle(
-                        fontSize: 12,
-                        color: StudioColors.mutedInk,
-                      ),
-                    ),
-                    children: [
-                      SettingsDiagnosticsWorkbench(
-                        wide: wide,
-                        controller: controller,
-                        decodedPreview: decodedPreview,
-                      ),
-                    ],
-                  ),
-                ],
+                ),
               ),
             ),
           ],

@@ -1638,11 +1638,22 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // Desktop widgetsOnly renders Saved Auto-Mirror Rules + Run Now, scoped to widget/layout rules!
+      // Desktop widgetsOnly puts WidgetLayoutEditorCard first (notificationMirror=false hides 'Add Notification'),
+      // followed by bound widgets and scoped Auto-Mirror Rules.
       expect(find.byKey(const ValueKey('widgets_view')), findsOneWidget);
-      expect(find.text('Saved Auto-Mirror Rules'), findsOneWidget);
-      expect(find.text('Run Now'), findsOneWidget);
-      expect(find.text('Dexcom G7'), findsNothing);
+      expect(find.text('Add Widget'), findsOneWidget);
+      expect(find.text('Add Notification'), findsNothing);
+
+      await tester.scrollUntilVisible(
+        find.text('Snapshot'),
+        200,
+        scrollable: find
+            .descendant(
+              of: find.byKey(const ValueKey('widgets_view')),
+              matching: find.byType(Scrollable),
+            )
+            .first,
+      );
       // Start an in-flight widget snapshot, then disable Widget Mirroring before it resolves.
       final snapGate = Completer<Uint8List?>();
       widgetDriver.snapshotGate = snapGate;
@@ -1656,14 +1667,19 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('Open in Studio'), findsNothing);
 
-      // Scroll down to WidgetLayoutEditorCard: notificationMirror=false hides 'Add Alert'.
-      await tester.drag(
-        find.byKey(const ValueKey('widgets_view')),
-        const Offset(0, -600),
+      await tester.scrollUntilVisible(
+        find.text('Auto-Mirror Rules'),
+        200,
+        scrollable: find
+            .descendant(
+              of: find.byKey(const ValueKey('widgets_view')),
+              matching: find.byType(Scrollable),
+            )
+            .first,
       );
-      await tester.pumpAndSettle();
-      expect(find.text('Add Widget'), findsOneWidget);
-      expect(find.text('Add Alert'), findsNothing);
+      expect(find.text('Auto-Mirror Rules'), findsOneWidget);
+      expect(find.text('Run Now'), findsOneWidget);
+      expect(find.text('Dexcom G7'), findsNothing);
 
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump();

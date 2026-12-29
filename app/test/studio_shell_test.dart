@@ -87,12 +87,13 @@ void main() {
       );
       expect(find.text('Scan for Displays'), findsOneWidget);
 
-      // Navigate to Displays.
+      // Navigate to Displays (empty mobile state has 1 primary Scan CTA + Claim/LAN links).
       await tester.tap(find.text('Displays'));
       await tester.pumpAndSettle();
-      expect(find.text('Add & Claim New Tag'), findsOneWidget);
+      expect(find.byKey(const ValueKey('add_claim_new_tag_card')), findsOneWidget);
 
-      // Navigate to Automate -> Notifications tab exercises SegmentedButton and Slider.
+      // Navigate to Automate -> Notifications tab exercises SegmentedButton,
+      // and collapsible E-Paper Rendering Tuning reveals the 3 sliders.
       await tester.tap(find.text('Automate'));
       await tester.pumpAndSettle();
       expect(find.text('Mirror Notifications'), findsOneWidget);
@@ -100,10 +101,31 @@ void main() {
       await tester.tap(find.text('Sender only'));
       await tester.pumpAndSettle();
       expect(mocks.privacyFilter, MirrorPrivacyFilter.sender);
+      await tester.tap(find.byKey(const ValueKey('automate_tab_widgets')));
+      await tester.pumpAndSettle();
+      final widgetsScroll = find
+          .descendant(
+            of: find.byKey(const ValueKey('widgets_view')),
+            matching: find.byType(Scrollable),
+          )
+          .first;
       await tester.scrollUntilVisible(
-        find.text('Red / Color Accent Threshold'),
+        find.byKey(const ValueKey('widget_rendering_controls_expansion')),
         200,
-        scrollable: find.byType(Scrollable).first,
+        scrollable: widgetsScroll,
+      );
+      await tester.ensureVisible(
+        find.byKey(const ValueKey('widget_rendering_controls_expansion')),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(const ValueKey('widget_rendering_controls_expansion')),
+      );
+      await tester.pumpAndSettle();
+      await tester.scrollUntilVisible(
+        find.text('Color Accent Threshold'),
+        200,
+        scrollable: widgetsScroll,
       );
       expect(find.byType(StudioLabeledSlider), findsNWidgets(3));
 

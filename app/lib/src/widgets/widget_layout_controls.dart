@@ -31,8 +31,12 @@ class WidgetLayoutHeaderBar extends StatelessWidget {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               const Text(
-                'Editable Device Layout',
-                style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
+                'Widget Canvas',
+                style: TextStyle(
+                  fontSize: 15,
+                  fontWeight: FontWeight.w600,
+                  color: StudioColors.charcoal,
+                ),
               ),
               const SizedBox(height: 2),
               Text(
@@ -249,6 +253,15 @@ class SelectedLayoutItemControls extends StatelessWidget {
                 label: 'Quarter',
                 onTap: () => onApplyPreset(item.x, item.y, 0.5, 0.5),
               ),
+              _PresetChip(
+                label: 'Center',
+                onTap: () => onApplyPreset(
+                  ((1.0 - item.w) / 2).clamp(0.0, 1.0),
+                  ((1.0 - item.h) / 2).clamp(0.0, 1.0),
+                  item.w,
+                  item.h,
+                ),
+              ),
             ],
           ),
         ],
@@ -353,7 +366,7 @@ class WidgetLayoutFooterSection extends StatelessWidget {
               OutlinedButton.icon(
                 onPressed: onAddNotification,
                 icon: const Icon(Icons.notifications_outlined, size: 16),
-                label: const Text('Add Alert'),
+                label: const Text('Add Notification'),
               ),
             FilledButton.icon(
               onPressed: itemCount == 0 ? null : onSendLayout,

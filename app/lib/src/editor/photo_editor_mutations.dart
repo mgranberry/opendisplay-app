@@ -124,7 +124,19 @@ extension _PhotoEditorMutations on PhotoEditorController {
   }) async {
     if (_disposed) return;
     _activePresetId = null;
-    if (autoContrast != null) _autoContrast = autoContrast;
+    final manualToneTouched =
+        contrast != null ||
+        exposure != null ||
+        gamma != null ||
+        shadowBoost != null ||
+        highlightCompress != null;
+    if (autoContrast != null) {
+      _autoContrast = autoContrast;
+    } else if (manualToneTouched) {
+      // Disengage auto-contrast as soon as the user drags a manual tone slider
+      // so histogram re-stretching never fights manual Brightness/Contrast/Gamma.
+      _autoContrast = false;
+    }
     if (shadowBoost != null) _shadowBoost = shadowBoost;
     if (highlightCompress != null) _highlightCompress = highlightCompress;
     if (gamma != null) _gamma = gamma;

@@ -236,65 +236,68 @@ class EmptyDisplaysCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 32),
-        child: Column(
-          children: [
-            Container(
-              width: 56,
-              height: 56,
-              decoration: BoxDecoration(
-                color: StudioColors.terracottaSoft,
-                borderRadius: BorderRadius.circular(16),
+    return StudioPageContainer(
+      maxWidth: StudioPageWidths.emptyState,
+      child: Card(
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 32),
+          child: Column(
+            children: [
+              Container(
+                width: 56,
+                height: 56,
+                decoration: BoxDecoration(
+                  color: StudioColors.terracottaSoft,
+                  borderRadius: BorderRadius.circular(16),
+                ),
+                child: Icon(
+                  isScanning ? Icons.bluetooth_searching : Icons.cast_connected,
+                  color: StudioColors.terracotta,
+                  size: 28,
+                ),
               ),
-              child: Icon(
-                isScanning ? Icons.bluetooth_searching : Icons.cast_connected,
-                color: StudioColors.terracotta,
-                size: 28,
+              const SizedBox(height: 16),
+              Text(
+                isScanning
+                    ? 'Looking for your displays…'
+                    : 'No displays nearby yet',
+                textAlign: TextAlign.center,
+                style: const TextStyle(
+                  fontSize: 17,
+                  fontWeight: FontWeight.w600,
+                  color: StudioColors.charcoal,
+                ),
               ),
-            ),
-            const SizedBox(height: 16),
-            Text(
-              isScanning
-                  ? 'Looking for your displays…'
-                  : 'No displays nearby yet',
-              textAlign: TextAlign.center,
-              style: const TextStyle(
-                fontSize: 17,
-                fontWeight: FontWeight.w600,
-                color: StudioColors.charcoal,
+              const SizedBox(height: 6),
+              Text(
+                isScanning
+                    ? 'Nearby OpenDisplay frames will appear here as soon as they wake.'
+                    : 'Make sure your e-paper frame is nearby, then scan to load its screen.',
+                textAlign: TextAlign.center,
+                style: const TextStyle(
+                  fontSize: 13,
+                  color: StudioColors.mutedInk,
+                ),
               ),
-            ),
-            const SizedBox(height: 6),
-            Text(
-              isScanning
-                  ? 'Nearby OpenDisplay frames will appear here as soon as they wake.'
-                  : 'Make sure your e-paper frame is nearby, then scan to load its screen.',
-              textAlign: TextAlign.center,
-              style: const TextStyle(
-                fontSize: 13,
-                color: StudioColors.mutedInk,
+              const SizedBox(height: 18),
+              StudioPrimaryButton(
+                label: isScanning ? 'Scanning…' : 'Scan for Displays',
+                icon: Icons.radar_rounded,
+                busy: isScanning,
+                onPressed: isScanning ? null : onScan,
               ),
-            ),
-            const SizedBox(height: 18),
-            StudioPrimaryButton(
-              label: isScanning ? 'Scanning…' : 'Scan for Displays',
-              icon: Icons.radar_rounded,
-              busy: isScanning,
-              onPressed: isScanning ? null : onScan,
-            ),
-            if (onOpenOfflineEditor != null) ...[
-              const SizedBox(height: 10),
-              StudioSecondaryButton(
-                key: const ValueKey('studio_open_offline_editor_button'),
-                label: 'Open Photo Studio',
-                icon: Icons.tune_rounded,
-                expand: true,
-                onPressed: onOpenOfflineEditor,
-              ),
+              if (onOpenOfflineEditor != null) ...[
+                const SizedBox(height: 10),
+                StudioSecondaryButton(
+                  key: const ValueKey('studio_open_offline_editor_button'),
+                  label: 'Open Photo Studio',
+                  icon: Icons.tune_rounded,
+                  expand: true,
+                  onPressed: onOpenOfflineEditor,
+                ),
+              ],
             ],
-          ],
+          ),
         ),
       ),
     );

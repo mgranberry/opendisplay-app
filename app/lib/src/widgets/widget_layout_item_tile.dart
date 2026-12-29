@@ -153,16 +153,16 @@ class WidgetLayoutItemTile extends StatelessWidget {
       onPointerUp: (_) => onResizeEnd(),
       onPointerCancel: (_) => onResizeCancel(),
       child: Container(
-        width: isHorizontal ? 44 : 22,
-        height: isHorizontal ? 22 : 44,
+        width: isHorizontal ? 48 : 32,
+        height: isHorizontal ? 32 : 48,
         alignment: Alignment.center,
         child: Container(
-          width: isHorizontal ? 34 : 7,
-          height: isHorizontal ? 7 : 34,
+          width: isHorizontal ? 36 : 8,
+          height: isHorizontal ? 8 : 36,
           decoration: BoxDecoration(
             color: StudioColors.terracotta,
             borderRadius: BorderRadius.circular(4),
-            border: Border.all(color: Colors.white, width: 1.2),
+            border: Border.all(color: Colors.white, width: 1.4),
           ),
         ),
       ),
@@ -355,20 +355,26 @@ class _CornerResizeHandle extends StatelessWidget {
       onPointerUp: (_) => onEnd(),
       onPointerCancel: (_) => onCancel(),
       child: Container(
-        width: isSelected ? 28 : 24,
-        height: isSelected ? 28 : 24,
-        alignment: Alignment.center,
-        decoration: BoxDecoration(
-          color: isSelected
-              ? StudioColors.terracotta
-              : const Color(0xCC2B2825),
-          borderRadius: BorderRadius.circular(14),
-          border: Border.all(color: Colors.white, width: 1.5),
-          boxShadow: const [
-            BoxShadow(color: Color(0x33000000), blurRadius: 4),
-          ],
+        width: 44,
+        height: 44,
+        alignment: Alignment.bottomRight,
+        padding: const EdgeInsets.all(4),
+        child: Container(
+          width: isSelected ? 28 : 24,
+          height: isSelected ? 28 : 24,
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            color: isSelected
+                ? StudioColors.terracotta
+                : const Color(0xCC2B2825),
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: Colors.white, width: 1.5),
+            boxShadow: const [
+              BoxShadow(color: Color(0x33000000), blurRadius: 4),
+            ],
+          ),
+          child: const Icon(Icons.open_in_full, size: 13, color: Colors.white),
         ),
-        child: const Icon(Icons.open_in_full, size: 13, color: Colors.white),
       ),
     );
   }

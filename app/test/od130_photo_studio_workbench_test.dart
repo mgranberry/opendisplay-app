@@ -235,98 +235,91 @@ void main() {
         findsNothing,
       );
 
-      // Step 1 (`1. Select & Rotate`) controls:
+      // Single-flow Photo Studio lands immediately on the pinned E-Paper hero
+      // stage with quick Rotate / Fit / Auto Frame / Tune actions & Send CTA.
       expect(
-        find.byKey(const ValueKey('mobile_step1_select_rotate')),
+        find.byKey(const ValueKey('mobile_hero_preview_card')),
         findsOneWidget,
       );
-      expect(find.byKey(const ValueKey('mobile_crop_viewport')), findsOneWidget);
-      expect(find.byType(RadialRotationDial), findsOneWidget);
       expect(find.byKey(const ValueKey('crop_rotate_90')), findsOneWidget);
-      expect(find.byKey(const ValueKey('crop_rotate_180')), findsOneWidget);
       expect(find.byKey(const ValueKey('crop_fit_contain')), findsOneWidget);
-      expect(find.byKey(const ValueKey('mobile_crop_4x3_button')), findsOneWidget);
+      expect(find.byKey(const ValueKey('editor_tune_toggle')), findsOneWidget);
+      expect(find.byKey(const ValueKey('editor_send_button')), findsOneWidget);
 
-      // Gallery quick-picker `Show All` loads multi-photo gallery items and renders via Rust.
-      final step1Scroll = find
-          .descendant(
-            of: find.byKey(const ValueKey('mobile_step1_select_rotate')),
-            matching: find.byType(Scrollable),
-          )
-          .first;
-      await tester.scrollUntilVisible(
-        find.byKey(const ValueKey('mobile_gallery_show_all')),
-        120,
-        scrollable: step1Scroll,
-      );
+      // Pick multiple photos -> filmstrip appears; selecting an item renders PhysicalEpaperPreview via Rust.
       await tester.runAsync(() => intake.pickMultiple());
-      await _flushNativeAsync(tester);
-      await tester.tap(find.byKey(const ValueKey('mobile_gallery_item_1')));
-      await _flushNativeAsync(tester);
-
-      // Rotate 90° and toggle Fit to Screen on Step 1.
-      await tester.scrollUntilVisible(
-        find.byKey(const ValueKey('crop_rotate_90')),
-        -120,
-        scrollable: step1Scroll,
+      await _flushNativeAsync(tester, steps: 2);
+      expect(
+        find.byKey(const ValueKey('mobile_gallery_show_all')),
+        findsOneWidget,
       );
+      await tester.ensureVisible(
+        find.byKey(const ValueKey('mobile_gallery_item_1')),
+      );
+      await tester.pump(const Duration(milliseconds: 100));
+      await tester.tap(find.byKey(const ValueKey('mobile_gallery_item_1')));
+      await _flushNativeAsync(tester, steps: 2);
+      expect(find.byType(PhysicalEpaperPreview), findsOneWidget);
+
+      // Quick Rotate 90° and Fit toggle directly from the single-flow bar.
       await tester.tap(find.byKey(const ValueKey('crop_rotate_90')));
       await _flushNativeAsync(tester, steps: 2);
       await tester.tap(find.byKey(const ValueKey('crop_fit_contain')));
       await _flushNativeAsync(tester, steps: 2);
 
-      // Advance to Step 2 (`2. E-Paper Filter`) via terracotta CTA `Customize E-Paper ->`.
-      await tester.tap(
-        find.byKey(const ValueKey('mobile_customize_epaper_cta')),
-      );
-      await tester.pumpAndSettle();
+      // Expand Tune -> verify Style controls (Dither Pattern; hardware-mismatching
+      // Color Palette override is hidden when a live display is selected!)
+      // and Crop tab (RadialRotationDial, Rotate 180°, Crop 4:3).
+      final mobileScroll = find
+          .descendant(
+            of: find.byKey(const ValueKey('mobile_single_flow_scroll')),
+            matching: find.byType(Scrollable),
+          )
+          .first;
+      await tester.tap(find.byKey(const ValueKey('editor_tune_toggle')));
+      await tester.pump(const Duration(milliseconds: 260));
 
       expect(
-        find.byKey(const ValueKey('mobile_step2_epaper_filter')),
-        findsOneWidget,
-      );
-      expect(find.byType(PhysicalEpaperPreview), findsOneWidget);
-      expect(
-        find.byKey(const ValueKey('mobile_panel_type_dropdown')),
-        findsOneWidget,
-      );
-      expect(
         find.byKey(const ValueKey('mobile_color_palette_pills')),
-        findsOneWidget,
+        findsNothing,
       );
       expect(
         find.byKey(const ValueKey('mobile_dither_pattern_pills')),
         findsOneWidget,
       );
 
-      // Select 3-way Color Palette `Red & Black` (wire 1) and Dither Pattern `Retro` (`ordered`).
-      final step2Scroll = find
-          .descendant(
-            of: find.byKey(const ValueKey('mobile_step2_epaper_filter')),
-            matching: find.byType(Scrollable),
-          )
-          .first;
-      await tester.scrollUntilVisible(
-        find.text('Red & Black'),
-        120,
-        scrollable: step2Scroll,
-      );
-      await tester.tap(find.text('Red & Black'));
-      await _flushNativeAsync(tester, steps: 2);
+      // Select Dither Pattern `Retro` (`ordered`).
       await tester.scrollUntilVisible(
         find.text('Retro'),
         120,
-        scrollable: step2Scroll,
+        scrollable: mobileScroll,
       );
+      await tester.ensureVisible(find.text('Retro'));
+      await tester.pump(const Duration(milliseconds: 80));
       await tester.tap(find.text('Retro'));
       await _flushNativeAsync(tester, steps: 2);
 
-      // Tap terracotta `Send to Tag` CTA.
+      // Switch to Crop tab inside Tune to verify RadialRotationDial & 4:3 crop.
+      await tester.scrollUntilVisible(
+        find.byKey(const ValueKey('editor_tab_crop')),
+        -120,
+        scrollable: mobileScroll,
+      );
+      await tester.ensureVisible(
+        find.byKey(const ValueKey('editor_tab_crop')),
+      );
+      await tester.pump(const Duration(milliseconds: 80));
+      await tester.tap(find.byKey(const ValueKey('editor_tab_crop')));
+      await tester.pump(const Duration(milliseconds: 260));
+      expect(find.byType(RadialRotationDial), findsOneWidget);
+      expect(find.byKey(const ValueKey('crop_rotate_180')), findsOneWidget);
+      expect(find.byKey(const ValueKey('mobile_crop_4x3_button')), findsOneWidget);
+
+      // Tap terracotta Send CTA at the sticky bottom bar.
       await tester.tap(find.byKey(const ValueKey('editor_send_button')));
       await _flushNativeAsync(tester, steps: 3);
 
       expect(ble.lastDeviceKey, 'lan:127.0.0.1:2446');
-      expect(ble.lastColorSchemeWire, 1); // Red & Black (BWR)
       expect(ble.lastAlgorithm, 'ordered'); // Retro
       expect(ble.lastRotationDeg, 90);
       expect(ble.lastFitMode, 'contain');

@@ -9,7 +9,6 @@ import '../rust/ble.dart' as frb_ble;
 import '../rust/prefs.dart' as frb_prefs;
 import '../theme/studio_theme.dart';
 import '../widgets/studio_primitives.dart';
-import '../widgets/transfer_status_panel.dart';
 import '../widgets/transfer_status_view.dart';
 import 'photo_editor_controller.dart';
 import 'photo_editor_desktop.dart';
@@ -89,35 +88,114 @@ class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
 
   Future<void> _showTargetPicker(BuildContext context) async {
     final panels = _controller.panels;
-    if (panels.length <= 1) return;
+    if (panels.isEmpty) return;
+    final livePanels = panels.where((p) => p.deviceKey != null).toList();
+    final offlinePanels = panels.where((p) => p.deviceKey == null).toList();
     final picked = await showModalBottomSheet<String>(
       context: context,
-      backgroundColor: StudioColors.surfaceCard,
       builder: (ctx) => SafeArea(
         child: ListView(
           shrinkWrap: true,
+          padding: const EdgeInsets.only(bottom: 8),
           children: [
-            const ListTile(
-              title: Text(
-                'Target Display & Profile',
-                style: TextStyle(fontWeight: FontWeight.w700),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 14, 12, 10),
+              child: Row(
+                children: [
+                  const Expanded(
+                    child: Text(
+                      'Target Display',
+                      style: TextStyle(
+                        fontSize: 16,
+                        fontWeight: FontWeight.w700,
+                        color: StudioColors.charcoal,
+                      ),
+                    ),
+                  ),
+                  TextButton.icon(
+                    onPressed: () {
+                      unawaited(
+                        widget.ble.discoverAndPrefetchConfigs(
+                          requestPermissions: true,
+                        ),
+                      );
+                      Navigator.of(ctx).pop();
+                    },
+                    icon: const Icon(Icons.radar_rounded, size: 16),
+                    label: const Text('Scan'),
+                  ),
+                ],
               ),
             ),
             const Divider(height: 1),
-            for (final panel in panels)
-              ListTile(
-                leading: Icon(
-                  panel.id == _controller.selectedPanel.id
-                      ? Icons.radio_button_checked
-                      : Icons.radio_button_unchecked,
-                  color: StudioColors.terracotta,
+            if (livePanels.isNotEmpty) ...[
+              const Padding(
+                padding: EdgeInsets.fromLTRB(16, 10, 16, 4),
+                child: Text(
+                  'Your Displays',
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w600,
+                    color: StudioColors.mutedInk,
+                  ),
                 ),
-                title: Text(panel.name),
-                subtitle: Text(
-                  '${panel.width}×${panel.height} · ${panel.schemeLabel}',
-                ),
-                onTap: () => Navigator.of(ctx).pop(panel.id),
               ),
+              for (final panel in livePanels)
+                ListTile(
+                  leading: Icon(
+                    panel.id == _controller.selectedPanel.id
+                        ? Icons.radio_button_checked
+                        : Icons.radio_button_unchecked,
+                    color: StudioColors.terracotta,
+                  ),
+                  title: Text(
+                    panel.name,
+                    style: const TextStyle(fontWeight: FontWeight.w600),
+                  ),
+                  subtitle: Text(
+                    '${panel.width}×${panel.height} · ${panel.schemeLabel}'
+                    '${panel.routeLabel != null ? ' · ${panel.routeLabel}' : ''}',
+                  ),
+                  trailing: panel.connected
+                      ? Container(
+                          width: 8,
+                          height: 8,
+                          decoration: const BoxDecoration(
+                            shape: BoxShape.circle,
+                            color: StudioColors.sageSuccess,
+                          ),
+                        )
+                      : null,
+                  onTap: () => Navigator.of(ctx).pop(panel.id),
+                ),
+            ],
+            if (offlinePanels.isNotEmpty) ...[
+              const Padding(
+                padding: EdgeInsets.fromLTRB(16, 10, 16, 4),
+                child: Text(
+                  'Preview Profiles (Offline)',
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w600,
+                    color: StudioColors.mutedInk,
+                  ),
+                ),
+              ),
+              for (final panel in offlinePanels)
+                ListTile(
+                  leading: Icon(
+                    panel.id == _controller.selectedPanel.id
+                        ? Icons.radio_button_checked
+                        : Icons.radio_button_unchecked,
+                    color: StudioColors.mutedInk,
+                  ),
+                  title: Text(panel.name),
+                  subtitle: Text(
+                    '${panel.width}×${panel.height} · ${panel.schemeLabel} · Preview only',
+                  ),
+                  onTap: () => Navigator.of(ctx).pop(panel.id),
+                ),
+            ],
           ],
         ),
       ),
@@ -127,16 +205,85 @@ class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
     }
   }
 
+  ({
+    TransferStatusSnapshot snapshot,
+    bool isUploading,
+    bool isDeviceRefreshing,
+    frb_ble.TransferSessionReport? report,
+  })
+  _resolveTransferState(String? deviceKey, String panelName) {
+    if (deviceKey == null) {
+      return (
+        snapshot: TransferStatusSnapshot.idle,
+        isUploading: false,
+        isDeviceRefreshing: false,
+        report: null,
+      );
+    }
+    if (_seededDevices.add(deviceKey)) {
+      final existing = widget.ble.reportForDevice(deviceKey);
+      if (existing != null && existing.outcome != 'uncertain') {
+        _dismissedReports[deviceKey] = existing;
+      }
+    }
+    final isUploading = widget.ble.isUploadingDevice(deviceKey);
+    final progress = widget.ble.progressForDevice(deviceKey);
+    final rawReport = widget.ble.reportForDevice(deviceKey);
+    final report =
+        (rawReport != null &&
+            identical(rawReport, _dismissedReports[deviceKey]))
+        ? null
+        : rawReport;
+    final previous = isUploading ? _lastActiveByDevice[deviceKey] : null;
+    final snapshot = TransferStatusSnapshot.fromBle(
+      progress: progress,
+      isUploading: isUploading,
+      report: report,
+      displayName: panelName,
+      previous: previous,
+    );
+    if (isUploading) {
+      _lastActiveByDevice[deviceKey] = snapshot;
+    } else {
+      _lastActiveByDevice.remove(deviceKey);
+    }
+    return (
+      snapshot: snapshot,
+      isUploading: isUploading,
+      isDeviceRefreshing: isUploading && progress?.stage == 'refreshing',
+      report: report,
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return AnimatedBuilder(
-      animation: _controller,
+      animation: Listenable.merge([_controller, widget.ble]),
       builder: (context, _) {
         final panel = _controller.selectedPanel;
+        final deviceKey = panel.deviceKey;
+        final transfer = _resolveTransferState(deviceKey, panel.name);
         final canSend =
             _controller.hasPhoto &&
             !_controller.isSending &&
-            panel.deviceKey != null;
+            !transfer.isUploading &&
+            deviceKey != null;
+
+        final onCancelUpload = (deviceKey != null && transfer.isUploading)
+            ? () => unawaited(widget.ble.cancelUpload(deviceKey: deviceKey))
+            : null;
+        final onDismissReport =
+            (deviceKey != null &&
+                !transfer.isUploading &&
+                transfer.report != null)
+            ? () {
+                final rep = transfer.report!;
+                if (rep.outcome == 'uncertain') {
+                  widget.ble.acknowledgeUncertainUpload(deviceKey);
+                }
+                setState(() => _dismissedReports[deviceKey] = rep);
+              }
+            : null;
 
         return LayoutBuilder(
           builder: (context, constraints) {
@@ -147,13 +294,10 @@ class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
                 ? (constraints.maxWidth < 960
                       ? 'Photo Studio'
                       : 'OpenDisplay Photo Studio')
-                : (_controller.mobileStep ==
-                          PhotoEditorMobileStep.selectAndRotate
-                      ? 'Studio'
-                      : 'E-Paper Preview');
+                : 'Photo Studio';
             final pillMaxWidth = isDesktop
                 ? (constraints.maxWidth * 0.34).clamp(160.0, 320.0)
-                : (constraints.maxWidth * 0.46).clamp(120.0, 210.0);
+                : (constraints.maxWidth * 0.48).clamp(130.0, 220.0);
 
             return Scaffold(
               key: const ValueKey('photo_editor_screen'),
@@ -175,9 +319,7 @@ class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
                           label:
                               '${panel.name} · ${_controller.effectiveSchemeLabel}',
                           connected: panel.connected,
-                          onTap: _controller.panels.length > 1
-                              ? () => unawaited(_showTargetPicker(context))
-                              : null,
+                          onTap: () => unawaited(_showTargetPicker(context)),
                         ),
                       ),
                     ),
@@ -188,78 +330,27 @@ class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
                   child: Divider(height: 1),
                 ),
               ),
-              body: Column(
-                children: [
-                  _buildTransferStatusStrip(panel.deviceKey, panel.name),
-                  Expanded(
-                    child: isDesktop
-                        ? PhotoEditorDesktopWorkbench(
-                            controller: _controller,
-                            canSend: canSend,
-                          )
-                        : PhotoEditorMobileFlow(
-                            controller: _controller,
-                            canSend: canSend,
-                          ),
-                  ),
-                ],
-              ),
+              body: isDesktop
+                  ? PhotoEditorDesktopWorkbench(
+                      controller: _controller,
+                      canSend: canSend,
+                      transferSnapshot: transfer.snapshot,
+                      isDeviceRefreshing: transfer.isDeviceRefreshing,
+                      onCancelUpload: onCancelUpload,
+                      onDismissReport: onDismissReport,
+                    )
+                  : PhotoEditorMobileFlow(
+                      controller: _controller,
+                      canSend: canSend,
+                      transferSnapshot: transfer.snapshot,
+                      isDeviceRefreshing: transfer.isDeviceRefreshing,
+                      onCancelUpload: onCancelUpload,
+                      onDismissReport: onDismissReport,
+                      onSelectTargetDisplay: () =>
+                          unawaited(_showTargetPicker(context)),
+                    ),
             );
           },
-        );
-      },
-    );
-  }
-
-  Widget _buildTransferStatusStrip(String? deviceKey, String panelName) {
-    if (deviceKey == null) return const SizedBox.shrink();
-    if (_seededDevices.add(deviceKey)) {
-      final existing = widget.ble.reportForDevice(deviceKey);
-      if (existing != null && existing.outcome != 'uncertain') {
-        _dismissedReports[deviceKey] = existing;
-      }
-    }
-    return ListenableBuilder(
-      listenable: widget.ble,
-      builder: (context, _) {
-        final isUploading = widget.ble.isUploadingDevice(deviceKey);
-        final progress = widget.ble.progressForDevice(deviceKey);
-        final rawReport = widget.ble.reportForDevice(deviceKey);
-        final report =
-            (rawReport != null &&
-                identical(rawReport, _dismissedReports[deviceKey]))
-            ? null
-            : rawReport;
-        final previous = isUploading ? _lastActiveByDevice[deviceKey] : null;
-        final snapshot = TransferStatusSnapshot.fromBle(
-          progress: progress,
-          isUploading: isUploading,
-          report: report,
-          displayName: panelName,
-          previous: previous,
-        );
-        if (isUploading) {
-          _lastActiveByDevice[deviceKey] = snapshot;
-        } else {
-          _lastActiveByDevice.remove(deviceKey);
-        }
-        if (snapshot.isIdle) return const SizedBox.shrink();
-        return Padding(
-          padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
-          child: TransferStatusPanel.compactInline(
-            snapshot: snapshot,
-            onCancel: isUploading
-                ? () => unawaited(widget.ble.cancelUpload(deviceKey: deviceKey))
-                : null,
-            onDismiss: !isUploading && report != null
-                ? () {
-                    if (report.outcome == 'uncertain') {
-                      widget.ble.acknowledgeUncertainUpload(deviceKey);
-                    }
-                    setState(() => _dismissedReports[deviceKey] = report);
-                  }
-                : null,
-          ),
         );
       },
     );

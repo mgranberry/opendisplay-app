@@ -400,7 +400,13 @@ class PhotoEditorController extends ChangeNotifier {
   }
 
   void _onIntakeItemsChanged() {
-    if (!_disposed) _safeNotify();
+    if (_disposed) return;
+    final bytes = _intake.selectedBytes;
+    if (_encodedBytes == null && bytes != null && bytes.isNotEmpty) {
+      unawaited(setEncodedPhoto(bytes));
+      return;
+    }
+    _safeNotify();
   }
 
   Future<void> selectPanel(String panelId) => _selectPanelImpl(panelId);

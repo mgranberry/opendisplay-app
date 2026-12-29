@@ -119,6 +119,44 @@ class _WidgetLayoutEditorCardState extends State<WidgetLayoutEditorCard> {
     widget.onItemResized?.call(next);
   }
 
+  void _applyBoardAutoLayout(String preset) {
+    final items = widget.board.items;
+    if (items.isEmpty) return;
+    final updated = <WidgetLayoutItem>[];
+    for (var i = 0; i < items.length; i++) {
+      final item = items[i];
+      final (double x, double y, double w, double h) = switch (preset) {
+        'full' => (0.0, 0.0, 1.0, 1.0),
+        'left_right' =>
+          i == 0
+              ? (0.0, 0.0, 0.5, 1.0)
+              : (0.5, 0.0, 0.5, 1.0),
+        'top_bottom' =>
+          i == 0
+              ? (0.0, 0.0, 1.0, 0.5)
+              : (0.0, 0.5, 1.0, 0.5),
+        'hero_2' =>
+          i == 0
+              ? (0.0, 0.0, 0.6, 1.0)
+              : i == 1
+                  ? (0.6, 0.0, 0.4, 0.5)
+                  : (0.6, 0.5, 0.4, 0.5),
+        _ => (
+            (i % 2) * 0.5,
+            ((i ~/ 2) % 2) * 0.5,
+            0.5,
+            0.5,
+          ),
+      };
+      updated.add(item.copyWith(x: x, y: y, w: w, h: h).normalized());
+    }
+    widget.onBoardChanged(widget.board.copyWith(items: updated));
+    HapticFeedback.lightImpact();
+    for (final item in updated) {
+      widget.onItemResized?.call(item);
+    }
+  }
+
   void _openFullScreenStage() {
     Navigator.of(context).push(
       MaterialPageRoute<void>(
@@ -136,14 +174,14 @@ class _WidgetLayoutEditorCardState extends State<WidgetLayoutEditorCard> {
     return Container(
       padding: const EdgeInsets.all(10),
       decoration: BoxDecoration(
-        color: const Color(0xFF1E1C1A),
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: StudioColors.hairline),
-        boxShadow: const [
+        color: StudioColors.paperMat,
+        borderRadius: BorderRadius.circular(StudioRadii.card),
+        border: Border.all(color: StudioColors.paperMatBorder),
+        boxShadow: [
           BoxShadow(
-            color: Color(0x24000000),
+            color: StudioColors.charcoal.withValues(alpha: 0.10),
             blurRadius: 14,
-            offset: Offset(0, 6),
+            offset: const Offset(0, 6),
           ),
         ],
       ),
@@ -195,7 +233,8 @@ class _WidgetLayoutEditorCardState extends State<WidgetLayoutEditorCard> {
                   height: (snappedGhost.h * ch - 4).clamp(4.0, ch),
                   child: const WidgetLayoutSnapGhost(),
                 ),
-              if (widget.board.items.isEmpty) const _EmptyCanvasHint(),
+              if (widget.board.items.isEmpty)
+                _StarterDashboardBlueprint(onBindSlot: widget.onAddWidget),
               for (final item in widget.board.items)
                 _buildPositionedTile(
                   activeItem?.id == item.id ? activeItem! : item,
@@ -283,6 +322,55 @@ class _WidgetLayoutEditorCardState extends State<WidgetLayoutEditorCard> {
                 ),
                 const SizedBox(height: 10),
                 _buildCanvas(m),
+                if (widget.board.items.isNotEmpty) ...[
+                  const SizedBox(height: 10),
+                  SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: Row(
+                      key: const ValueKey('widget_quick_board_layouts'),
+                      children: [
+                        const Text(
+                          'Quick layout:',
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w600,
+                            color: StudioColors.mutedInk,
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        ActionChip(
+                          label: const Text('1-Up'),
+                          visualDensity: VisualDensity.compact,
+                          onPressed: () => _applyBoardAutoLayout('full'),
+                        ),
+                        const SizedBox(width: 6),
+                        ActionChip(
+                          label: const Text('Left / Right'),
+                          visualDensity: VisualDensity.compact,
+                          onPressed: () => _applyBoardAutoLayout('left_right'),
+                        ),
+                        const SizedBox(width: 6),
+                        ActionChip(
+                          label: const Text('Top / Bottom'),
+                          visualDensity: VisualDensity.compact,
+                          onPressed: () => _applyBoardAutoLayout('top_bottom'),
+                        ),
+                        const SizedBox(width: 6),
+                        ActionChip(
+                          label: const Text('2×2 Grid'),
+                          visualDensity: VisualDensity.compact,
+                          onPressed: () => _applyBoardAutoLayout('grid_2x2'),
+                        ),
+                        const SizedBox(width: 6),
+                        ActionChip(
+                          label: const Text('Hero + 2'),
+                          visualDensity: VisualDensity.compact,
+                          onPressed: () => _applyBoardAutoLayout('hero_2'),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
                 const SizedBox(height: 6),
                 WidgetLayoutFooterSection(
                   itemCount: widget.board.items.length,
@@ -339,18 +427,99 @@ class _WidgetLayoutEditorCardState extends State<WidgetLayoutEditorCard> {
   }
 }
 
-class _EmptyCanvasHint extends StatelessWidget {
-  const _EmptyCanvasHint();
+class _StarterDashboardBlueprint extends StatelessWidget {
+  const _StarterDashboardBlueprint({required this.onBindSlot});
+
+  final VoidCallback onBindSlot;
 
   @override
   Widget build(BuildContext context) {
-    return const Center(
-      child: Padding(
-        padding: EdgeInsets.all(16),
-        child: Text(
-          'Add widgets or alerts below\nthen drag & stretch them like your home screen',
-          textAlign: TextAlign.center,
-          style: TextStyle(fontSize: 12, color: StudioColors.mutedInk),
+    return Padding(
+      key: const ValueKey('widget_starter_dashboard_blueprint'),
+      padding: const EdgeInsets.all(10),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Expanded(
+            child: _StarterWidgetSlot(
+              key: const ValueKey('starter_slot_weather'),
+              icon: Icons.wb_sunny_outlined,
+              title: 'Weather',
+              subtitle: 'Tap to add widget',
+              onTap: onBindSlot,
+            ),
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: _StarterWidgetSlot(
+              key: const ValueKey('starter_slot_calendar'),
+              icon: Icons.calendar_today_outlined,
+              title: 'Calendar',
+              subtitle: 'Tap to add widget',
+              onTap: onBindSlot,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _StarterWidgetSlot extends StatelessWidget {
+  const _StarterWidgetSlot({
+    super.key,
+    required this.icon,
+    required this.title,
+    required this.subtitle,
+    required this.onTap,
+  });
+
+  final IconData icon;
+  final String title;
+  final String subtitle;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(10),
+      child: Container(
+        padding: const EdgeInsets.all(10),
+        decoration: BoxDecoration(
+          color: StudioColors.canvas.withValues(alpha: 0.92),
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(
+            color: StudioColors.terracotta.withValues(alpha: 0.35),
+          ),
+        ),
+        child: Center(
+          child: FittedBox(
+            fit: BoxFit.scaleDown,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(icon, size: 22, color: StudioColors.terracotta),
+                const SizedBox(height: 6),
+                Text(
+                  title,
+                  style: const TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w700,
+                    color: StudioColors.charcoal,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  subtitle,
+                  style: const TextStyle(
+                    fontSize: 10.5,
+                    color: StudioColors.mutedInk,
+                  ),
+                ),
+              ],
+            ),
+          ),
         ),
       ),
     );

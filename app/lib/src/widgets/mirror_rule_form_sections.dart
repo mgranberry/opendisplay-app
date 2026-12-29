@@ -37,7 +37,7 @@ class MirrorRuleSheetHeader extends StatelessWidget {
                   ),
                 ),
                 const Text(
-                  'Auto-mirror schedule & change detection',
+                  'Choose which displays update and how often',
                   style: TextStyle(fontSize: 12, color: StudioColors.mutedInk),
                 ),
               ],
@@ -72,7 +72,7 @@ class MirrorRuleTargetsSection extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        const _SectionLabel('Target Displays'),
+        const _SectionLabel('Show on Displays'),
         const SizedBox(height: 6),
         if (targets.isEmpty)
           const Text(

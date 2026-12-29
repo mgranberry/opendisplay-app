@@ -87,7 +87,7 @@ extension _PhotoEditorDesktopExplorerColumn
                   onChanged: (v) =>
                       unawaited(_c.setDbs(enabled: v, immediate: true)),
                 ),
-                _DesktopSlider(
+                StudioLabeledSlider(
                   sliderKey: const ValueKey('dither_matte_slider'),
                   label: 'Gallery Matte',
                   valueLabel: '${_c.mattePx} px',
@@ -171,7 +171,7 @@ extension _PhotoEditorDesktopExplorerColumn
                                 SizedBox(width: 8),
                                 Expanded(
                                   child: Text(
-                                    'Alert & Widget Header · Ready to composite into top corner',
+                                    'Notification & Widget Header · Ready to composite into top corner',
                                     style: TextStyle(
                                       fontSize: 11,
                                       color: StudioColors.mutedInk,
@@ -221,14 +221,14 @@ extension _PhotoEditorDesktopExplorerColumn
                   ),
                 ],
                 const SizedBox(height: 8),
-                StudioPrimaryButton(
-                  key: const ValueKey('editor_send_button'),
-                  label: _c.isSending
-                      ? 'Sending…'
-                      : 'Send to Connected Tag ($routeSuffix)',
-                  icon: Icons.send_rounded,
-                  busy: _c.isSending,
-                  onPressed: widget.canSend ? () => unawaited(_c.send()) : null,
+                StudioSendActionStage(
+                  buttonKey: const ValueKey('editor_send_button'),
+                  snapshot: widget.transferSnapshot,
+                  isLocalBusy: _c.isSending,
+                  buttonLabel: 'Send to ${panel.name} ($routeSuffix)',
+                  onSend: widget.canSend ? () => unawaited(_c.send()) : null,
+                  onCancel: widget.onCancelUpload,
+                  onDismiss: widget.onDismissReport,
                 ),
                 const SizedBox(height: 8),
                 StudioSecondaryButton(

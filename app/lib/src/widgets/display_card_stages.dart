@@ -74,23 +74,25 @@ extension _DisplayCardStages on _DisplayStudioCardState {
         },
       );
     } else if (previewImg != null) {
-      bezelContent = Container(
-        padding: const EdgeInsets.all(8),
-        decoration: BoxDecoration(
-          color: const Color(0xFFF4F1EA),
-          borderRadius: BorderRadius.circular(12),
-          border: Border.all(color: const Color(0xFFDDD6C9)),
-        ),
-        child: AspectRatio(
-          aspectRatio: panelW / panelH,
-          child: Container(
-            decoration: BoxDecoration(
-              color: StudioColors.epaperSubstrate,
-              borderRadius: BorderRadius.circular(4),
-              border: Border.all(color: const Color(0xFFCFC8B9)),
+      bezelContent = RepaintBoundary(
+        child: Container(
+          padding: const EdgeInsets.all(8),
+          decoration: BoxDecoration(
+            color: StudioColors.paperMat,
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: StudioColors.paperMatBorder),
+          ),
+          child: AspectRatio(
+            aspectRatio: panelW / panelH,
+            child: Container(
+              decoration: BoxDecoration(
+                color: StudioColors.epaperSubstrate,
+                borderRadius: BorderRadius.circular(4),
+                border: Border.all(color: StudioColors.epaperInnerBorder),
+              ),
+              clipBehavior: Clip.antiAlias,
+              child: RawImage(image: previewImg, fit: BoxFit.cover),
             ),
-            clipBehavior: Clip.antiAlias,
-            child: RawImage(image: previewImg, fit: BoxFit.cover),
           ),
         ),
       );

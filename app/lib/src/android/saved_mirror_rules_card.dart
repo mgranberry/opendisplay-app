@@ -109,8 +109,8 @@ class SavedMirrorRulesCard extends StatelessWidget {
     return Padding(
       padding: const EdgeInsets.only(bottom: 12),
       child: StudioCardSection(
-        title: 'Saved Auto-Mirror Rules',
-        subtitle: 'Remembered across restarts with per-target debounce',
+        title: 'Auto-Mirror Rules',
+        subtitle: 'Runs automatically in the background',
         child: Column(
           children: [
             for (final rule in rules) ...[
@@ -147,6 +147,22 @@ class _SavedMirrorRuleRow extends StatelessWidget {
   final ValueChanged<bool> onToggle;
   final VoidCallback onDelete;
 
+  String _friendlySummary(MirrorRule rule) {
+    final count = rule.targetDeviceKeys.length;
+    final targetLabel = count == 0
+        ? 'no displays yet'
+        : (count == 1 ? '1 display' : '$count displays');
+    final interval = formatMirrorInterval(rule.minIntervalSeconds);
+    return switch (rule.kind) {
+      MirrorRuleKind.notification =>
+        'When ${rule.label} notifies → $targetLabel (cooldown $interval)',
+      MirrorRuleKind.layout =>
+        'Auto-update ${rule.label} on $targetLabel every $interval',
+      MirrorRuleKind.widget =>
+        'Auto-update ${rule.label} on $targetLabel every $interval',
+    };
+  }
+
   @override
   Widget build(BuildContext context) {
     return Row(
@@ -170,12 +186,13 @@ class _SavedMirrorRuleRow extends StatelessWidget {
                 style: const TextStyle(
                   fontSize: 13,
                   fontWeight: FontWeight.w600,
+                  color: StudioColors.charcoal,
                 ),
               ),
               Text(
-                '${rule.targetDeviceKeys.length} tag(s) · ${formatRuleStatusLine(rule)}',
+                _friendlySummary(rule),
                 style: const TextStyle(
-                  fontSize: 11,
+                  fontSize: 11.5,
                   color: StudioColors.mutedInk,
                 ),
               ),

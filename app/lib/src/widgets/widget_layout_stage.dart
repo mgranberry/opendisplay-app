@@ -132,6 +132,10 @@ class _FullScreenLayoutStageState extends State<FullScreenLayoutStage> {
             label: const Text('Send'),
           ),
         ],
+        bottom: const PreferredSize(
+          preferredSize: Size.fromHeight(1),
+          child: Divider(height: 1),
+        ),
       ),
       body: SafeArea(
         child: SingleChildScrollView(

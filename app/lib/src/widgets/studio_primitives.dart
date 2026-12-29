@@ -59,6 +59,14 @@ class ActiveTagContextPill extends StatelessWidget {
               ),
             ),
           ],
+          if (onTap != null) ...[
+            const SizedBox(width: 2),
+            const Icon(
+              Icons.keyboard_arrow_down_rounded,
+              size: 16,
+              color: StudioColors.mutedInk,
+            ),
+          ],
         ],
       ),
     );
@@ -118,6 +126,7 @@ class StudioSegmentedPill<T> extends StatelessWidget {
 class StudioLabeledSlider extends StatelessWidget {
   const StudioLabeledSlider({
     super.key,
+    this.sliderKey,
     required this.label,
     required this.valueLabel,
     required this.value,
@@ -128,6 +137,7 @@ class StudioLabeledSlider extends StatelessWidget {
     required this.onChanged,
   });
 
+  final Key? sliderKey;
   final String label;
   final String valueLabel;
   final double value;
@@ -182,6 +192,7 @@ class StudioLabeledSlider extends StatelessWidget {
             thumbColor: trackColor,
           ),
           child: Slider(
+            key: sliderKey,
             value: value.clamp(min, max),
             min: min,
             max: max,
@@ -357,6 +368,29 @@ class StudioCardSection extends StatelessWidget {
             child,
           ],
         ),
+      ),
+    );
+  }
+}
+
+/// Centers single-column content with a comfortable reading/control max-width
+/// on wide desktop/web screens so buttons and sliders never stretch 1000+ px.
+class StudioPageContainer extends StatelessWidget {
+  const StudioPageContainer({
+    super.key,
+    required this.child,
+    this.maxWidth = StudioPageWidths.singleColumn,
+  });
+
+  final Widget child;
+  final double maxWidth;
+
+  @override
+  Widget build(BuildContext context) {
+    return Center(
+      child: ConstrainedBox(
+        constraints: BoxConstraints(maxWidth: maxWidth),
+        child: child,
       ),
     );
   }

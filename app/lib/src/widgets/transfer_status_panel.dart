@@ -55,7 +55,7 @@ class TransferStatusPanel extends StatelessWidget {
       ),
       TransferUncertain(message: final msg) => _buildReport(
         message: msg,
-        tone: Colors.amber.shade800,
+        tone: StudioColors.amberWarning,
         icon: Icons.warning_amber_rounded,
         actionLabel: 'Acknowledge',
       ),
@@ -255,6 +255,84 @@ class TransferStatusPanel extends StatelessWidget {
       key: const ValueKey('report_stage'),
       padding: const EdgeInsets.only(top: 14),
       child: content,
+    );
+  }
+}
+
+/// Unified in-place send CTA & transfer progress stage shared across Photo
+/// Studio, Split Loupe, and Smart Crop.
+///
+/// Morphs smoothly in the exact same bottom slot:
+/// - `TransferIdle` -> ONE primary [StudioPrimaryButton] (never a spinner-icon
+///   button stacked with a separate top banner).
+/// - `TransferActive` -> [TransferStatusPanel.compactInline] with dual-layer
+///   [TransferProgressBar], tabular percentage, and clean `Cancel`.
+/// - `TransferCompleted` / `Cancelled` / `Uncertain` / `Failed` -> calm report
+///   banner with `Done` / `Dismiss` / `Acknowledge`.
+class StudioSendActionStage extends StatelessWidget {
+  const StudioSendActionStage({
+    super.key,
+    required this.snapshot,
+    required this.buttonLabel,
+    required this.onSend,
+    this.buttonKey,
+    this.buttonIcon = Icons.send_rounded,
+    this.isLocalBusy = false,
+    this.onCancel,
+    this.onDismiss,
+  });
+
+  final TransferStatusSnapshot snapshot;
+  final String buttonLabel;
+  final VoidCallback? onSend;
+  final Key? buttonKey;
+  final IconData buttonIcon;
+  final bool isLocalBusy;
+  final VoidCallback? onCancel;
+  final VoidCallback? onDismiss;
+
+  @override
+  Widget build(BuildContext context) {
+    final effectiveSnapshot = (snapshot.isIdle && isLocalBusy)
+        ? TransferStatusSnapshot.fromBle(
+            progress: null,
+            isUploading: true,
+            report: null,
+          )
+        : snapshot;
+
+    final Widget child;
+    if (effectiveSnapshot.isIdle) {
+      child = KeyedSubtree(
+        key: const ValueKey('send_stage_idle'),
+        child: StudioPrimaryButton(
+          key: buttonKey,
+          label: buttonLabel,
+          icon: buttonIcon,
+          onPressed: onSend,
+        ),
+      );
+    } else {
+      child = KeyedSubtree(
+        key: ValueKey('send_stage_${effectiveSnapshot.phase.runtimeType}'),
+        child: TransferStatusPanel.compactInline(
+          snapshot: effectiveSnapshot,
+          onCancel: effectiveSnapshot.isActive ? onCancel : null,
+          onDismiss: effectiveSnapshot.hasReport ? onDismiss : null,
+        ),
+      );
+    }
+
+    return AnimatedSize(
+      duration: const Duration(milliseconds: 200),
+      curve: Curves.easeOutCubic,
+      alignment: Alignment.bottomCenter,
+      child: AnimatedSwitcher(
+        duration: const Duration(milliseconds: 180),
+        switchInCurve: Curves.easeOutCubic,
+        switchOutCurve: Curves.easeInCubic,
+        child: child,
+      ),
     );
   }
 }

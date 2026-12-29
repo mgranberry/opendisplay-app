@@ -183,40 +183,60 @@ class _MirrorRenderingControlsCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return StudioCardSection(
-      title: 'Rendering Controls',
-      subtitle: 'E-paper contrast & highlight tuning',
-      child: Column(
-        children: [
-          StudioLabeledSlider(
-            label: 'Contrast',
-            valueLabel: '${(mocks.contrast * 100).round()}%',
-            value: mocks.contrast,
-            min: 0.4,
-            max: 1.0,
-            divisions: 12,
-            onChanged: mocks.setContrast,
+    return Card(
+      child: Theme(
+        data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
+        child: ExpansionTile(
+          key: const ValueKey('widget_rendering_controls_expansion'),
+          tilePadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 2),
+          childrenPadding: const EdgeInsets.fromLTRB(14, 0, 14, 14),
+          leading: const Icon(
+            Icons.tune_rounded,
+            size: 18,
+            color: StudioColors.terracotta,
           ),
-          StudioLabeledSlider(
-            label: 'Gamma / Midtones',
-            valueLabel: mocks.gamma.toStringAsFixed(2),
-            value: mocks.gamma,
-            min: 0.8,
-            max: 1.5,
-            divisions: 14,
-            onChanged: mocks.setGamma,
+          title: const Text(
+            'E-Paper Rendering Tuning',
+            style: TextStyle(
+              fontSize: 14,
+              fontWeight: FontWeight.w600,
+              color: StudioColors.charcoal,
+            ),
           ),
-          StudioLabeledSlider(
-            label: 'Red / Color Accent Threshold',
-            valueLabel: '${(mocks.redAccentThreshold * 100).round()}%',
-            value: mocks.redAccentThreshold,
-            min: 0.2,
-            max: 1.0,
-            divisions: 16,
-            activeTrackColor: StudioColors.crimsonAccent,
-            onChanged: mocks.setRedAccentThreshold,
+          subtitle: const Text(
+            'Optional contrast, gamma & accent tuning',
+            style: TextStyle(fontSize: 12, color: StudioColors.mutedInk),
           ),
-        ],
+          children: [
+            StudioLabeledSlider(
+              label: 'Contrast',
+              valueLabel: '${(mocks.contrast * 100).round()}%',
+              value: mocks.contrast,
+              min: 0.4,
+              max: 1.0,
+              divisions: 12,
+              onChanged: mocks.setContrast,
+            ),
+            StudioLabeledSlider(
+              label: 'Gamma / Midtones',
+              valueLabel: mocks.gamma.toStringAsFixed(2),
+              value: mocks.gamma,
+              min: 0.8,
+              max: 1.5,
+              divisions: 14,
+              onChanged: mocks.setGamma,
+            ),
+            StudioLabeledSlider(
+              label: 'Color Accent Threshold',
+              valueLabel: '${(mocks.redAccentThreshold * 100).round()}%',
+              value: mocks.redAccentThreshold,
+              min: 0.2,
+              max: 1.0,
+              divisions: 16,
+              onChanged: mocks.setRedAccentThreshold,
+            ),
+          ],
+        ),
       ),
     );
   }

@@ -204,15 +204,21 @@ void main() {
     await tester.tap(find.text('Settings'));
     await tester.pumpAndSettle();
 
-    final settingsScrollable = find.descendant(
-      of: find.byKey(const ValueKey('settings_view')),
-      matching: find.byType(Scrollable),
-    );
+    final settingsScrollable = find
+        .descendant(
+          of: find.byKey(const ValueKey('settings_view')),
+          matching: find.byType(Scrollable),
+        )
+        .first;
     await tester.scrollUntilVisible(
       find.byKey(const ValueKey('settings_virtual_device_expansion')),
       300,
       scrollable: settingsScrollable,
     );
+    await tester.ensureVisible(
+      find.byKey(const ValueKey('settings_virtual_device_expansion')),
+    );
+    await tester.pumpAndSettle();
     await tester.tap(
       find.byKey(const ValueKey('settings_virtual_device_expansion')),
     );

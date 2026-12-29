@@ -56,11 +56,11 @@ class AndroidMirrorScreenHost extends StatelessWidget {
             key: const ValueKey('widgets_view'),
             padding: const EdgeInsets.all(16),
             children: [
-              _buildSavedMirrorRulesCard(context, mode: mode),
+              _buildWidgetLayoutEditorCard(context),
               _buildInlineMirrorPreviewCard(),
               _buildWidgetStudioSection(context),
               const SizedBox(height: 12),
-              _buildWidgetLayoutEditorCard(context),
+              _buildSavedMirrorRulesCard(context, mode: mode),
             ],
           ),
           AndroidMirrorScreenMode.grouped => ListView(
@@ -388,10 +388,10 @@ class _TargetDisplaySwitcherBar extends StatelessWidget {
     final layouts = feature.widgetLayouts;
     return Container(
       key: const ValueKey('target_display_switcher_bar'),
-      padding: const EdgeInsets.all(10),
+      padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
         color: StudioColors.surfaceCard,
-        borderRadius: BorderRadius.circular(12),
+        borderRadius: BorderRadius.circular(StudioRadii.card),
         border: Border.all(color: StudioColors.hairline),
       ),
       child: Column(
@@ -399,12 +399,20 @@ class _TargetDisplaySwitcherBar extends StatelessWidget {
         children: [
           Row(
             children: [
-              const Icon(Icons.devices_outlined, size: 16),
+              const Icon(
+                Icons.devices_outlined,
+                size: 16,
+                color: StudioColors.terracotta,
+              ),
               const SizedBox(width: 6),
               const Expanded(
                 child: Text(
-                  'Target Display Dashboard',
-                  style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
+                  'Choose Display',
+                  style: TextStyle(
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w700,
+                    color: StudioColors.charcoal,
+                  ),
                 ),
               ),
               if (tags.length > 1)
@@ -421,18 +429,31 @@ class _TargetDisplaySwitcherBar extends StatelessWidget {
                           ),
                         ),
                   ],
-                  child: const Padding(
-                    padding: EdgeInsets.symmetric(horizontal: 6, vertical: 4),
-                    child: Row(
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 9,
+                      vertical: 5,
+                    ),
+                    decoration: BoxDecoration(
+                      color: StudioColors.pillSurface,
+                      borderRadius: BorderRadius.circular(StudioRadii.pill),
+                      border: Border.all(color: StudioColors.hairline),
+                    ),
+                    child: const Row(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        Icon(Icons.copy_all_outlined, size: 15),
+                        Icon(
+                          Icons.copy_all_outlined,
+                          size: 14,
+                          color: StudioColors.terracotta,
+                        ),
                         SizedBox(width: 4),
                         Text(
-                          'Copy to...',
+                          'Copy to…',
                           style: TextStyle(
-                            fontSize: 12,
+                            fontSize: 11.5,
                             fontWeight: FontWeight.w600,
+                            color: StudioColors.charcoal,
                           ),
                         ),
                       ],
@@ -441,44 +462,111 @@ class _TargetDisplaySwitcherBar extends StatelessWidget {
                 ),
             ],
           ),
-          const SizedBox(height: 8),
-          Wrap(
-            spacing: 8,
-            runSpacing: 6,
-            children: [
-              for (final tag in tags)
-                Builder(
-                  builder: (context) {
-                    final cfg = feature.ble.cachedConfigFor(tag.deviceKey);
-                    final name = feature.ble.displayNameForKey(tag.deviceKey);
-                    final metrics = feature.resolveMetricsForDevice(
-                      tag.deviceKey,
-                    );
-                    final boardId = WidgetLayoutBoard.boardIdForDevice(
-                      tag.deviceKey,
-                    );
-                    final itemCount =
-                        layouts?.boardForId(boardId)?.items.length ?? 0;
-                    final schemeTag = cfg != null
-                        ? ' ${colorSchemeLabel(cfg.colorSchemeWire)}'
-                        : '';
-                    final selected = tag.deviceKey == activeDeviceKey;
-                    return ChoiceChip(
-                      selected: selected,
-                      onSelected: (_) => onSelectDevice(tag.deviceKey),
-                      label: Text(
-                        '$name · ${metrics.panelWidth}×${metrics.panelHeight}$schemeTag · $itemCount items',
-                        style: TextStyle(
-                          fontSize: 12,
-                          fontWeight: selected
-                              ? FontWeight.w700
-                              : FontWeight.w500,
+          const SizedBox(height: 10),
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(
+              children: [
+                for (var i = 0; i < tags.length; i++) ...[
+                  if (i > 0) const SizedBox(width: 8),
+                  Builder(
+                    builder: (context) {
+                      final tag = tags[i];
+                      final cfg = feature.ble.cachedConfigFor(tag.deviceKey);
+                      final name = feature.ble.displayNameForKey(tag.deviceKey);
+                      final metrics = feature.resolveMetricsForDevice(
+                        tag.deviceKey,
+                      );
+                      final boardId = WidgetLayoutBoard.boardIdForDevice(
+                        tag.deviceKey,
+                      );
+                      final itemCount =
+                          layouts?.boardForId(boardId)?.items.length ?? 0;
+                      final schemeTag = cfg != null
+                          ? ' · ${colorSchemeLabel(cfg.colorSchemeWire)}'
+                          : '';
+                      final selected = tag.deviceKey == activeDeviceKey;
+                      return InkWell(
+                        onTap: () => onSelectDevice(tag.deviceKey),
+                        borderRadius: BorderRadius.circular(12),
+                        child: AnimatedContainer(
+                          duration: const Duration(milliseconds: 160),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 9,
+                          ),
+                          decoration: BoxDecoration(
+                            color: selected
+                                ? StudioColors.terracottaSoft
+                                : StudioColors.canvas,
+                            borderRadius: BorderRadius.circular(12),
+                            border: Border.all(
+                              color: selected
+                                  ? StudioColors.terracotta
+                                  : StudioColors.hairline,
+                              width: selected ? 1.5 : 1.0,
+                            ),
+                          ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Text(
+                                    name,
+                                    style: TextStyle(
+                                      fontSize: 12.5,
+                                      fontWeight: FontWeight.w700,
+                                      color: selected
+                                          ? StudioColors.terracotta
+                                          : StudioColors.charcoal,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 6),
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 6,
+                                      vertical: 1,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: StudioColors.surfaceCard,
+                                      borderRadius: BorderRadius.circular(
+                                        StudioRadii.pill,
+                                      ),
+                                      border: Border.all(
+                                        color: StudioColors.hairline,
+                                      ),
+                                    ),
+                                    child: Text(
+                                      '$itemCount items',
+                                      style: const TextStyle(
+                                        fontSize: 10.5,
+                                        fontWeight: FontWeight.w600,
+                                        color: StudioColors.mutedInk,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              const SizedBox(height: 2),
+                              Text(
+                                '${metrics.panelWidth}×${metrics.panelHeight}$schemeTag',
+                                style: const TextStyle(
+                                  fontSize: 11,
+                                  color: StudioColors.mutedInk,
+                                ),
+                              ),
+                            ],
+                          ),
                         ),
-                      ),
-                    );
-                  },
-                ),
-            ],
+                      );
+                    },
+                  ),
+                ],
+              ],
+            ),
           ),
         ],
       ),
