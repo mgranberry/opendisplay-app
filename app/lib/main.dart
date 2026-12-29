@@ -12,6 +12,7 @@ import 'src/android/widget_mirror_bridge.dart';
 import 'src/ble/universal_ble_adapter.dart';
 import 'src/bridge/studio_bridge.dart';
 import 'src/bridge/studio_prefs_controller.dart';
+import 'src/editor/photo_editor_controller.dart';
 import 'src/intake/image_intake.dart';
 import 'src/mock/studio_mocks.dart';
 import 'src/platform/studio_platform_config.dart';
@@ -56,6 +57,7 @@ class OpenDisplayStudioApp extends StatelessWidget {
     this.notificationMirrorDriver,
     this.widgetMirrorDriver,
     this.mirrorRuleStore,
+    this.editorDraftController,
   });
 
   final StudioPlatformConfig? platformConfig;
@@ -72,6 +74,7 @@ class OpenDisplayStudioApp extends StatelessWidget {
   final NotificationMirrorDriver? notificationMirrorDriver;
   final WidgetMirrorDriver? widgetMirrorDriver;
   final MirrorRuleStore? mirrorRuleStore;
+  final PhotoEditorController? editorDraftController;
 
   @override
   Widget build(BuildContext context) {
@@ -94,6 +97,7 @@ class OpenDisplayStudioApp extends StatelessWidget {
         notificationMirrorDriver: notificationMirrorDriver,
         widgetMirrorDriver: widgetMirrorDriver,
         mirrorRuleStore: mirrorRuleStore,
+        editorDraftController: editorDraftController,
       ),
     );
   }
@@ -116,6 +120,7 @@ class StudioShellPage extends StatefulWidget {
     this.notificationMirrorDriver,
     this.widgetMirrorDriver,
     this.mirrorRuleStore,
+    this.editorDraftController,
   });
 
   final StudioPlatformConfig? platformConfig;
@@ -132,6 +137,7 @@ class StudioShellPage extends StatefulWidget {
   final NotificationMirrorDriver? notificationMirrorDriver;
   final WidgetMirrorDriver? widgetMirrorDriver;
   final MirrorRuleStore? mirrorRuleStore;
+  final PhotoEditorController? editorDraftController;
 
   @override
   State<StudioShellPage> createState() => _StudioShellPageState();
@@ -140,6 +146,18 @@ class StudioShellPage extends StatefulWidget {
 class _StudioShellPageState extends State<StudioShellPage>
     with WidgetsBindingObserver {
   late final StudioShellController _shell;
+  PhotoEditorController? _ownedEditorDraft;
+
+  PhotoEditorController _ensureEditorDraftController({
+    String? initialDeviceKey,
+  }) {
+    final injected = widget.editorDraftController;
+    if (injected != null) return injected;
+    return _ownedEditorDraft ??= createStudioPhotoEditorDraftController(
+      _shell,
+      initialDeviceKey: initialDeviceKey,
+    );
+  }
 
   @override
   void initState() {
@@ -161,6 +179,11 @@ class _StudioShellPageState extends State<StudioShellPage>
       mirrorRuleStore: widget.mirrorRuleStore,
       onShowSnack: _showSnack,
     );
+    _shell.intake.onBatchReport ??= (report) {
+      if (report.hasRejections) {
+        _showSnack(report.summaryMessage);
+      }
+    };
     WidgetsBinding.instance.addObserver(this);
     _shell.maybeAutoDiscoverOnBoot();
   }
@@ -173,6 +196,8 @@ class _StudioShellPageState extends State<StudioShellPage>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _ownedEditorDraft?.dispose();
+    _ownedEditorDraft = null;
     _shell.dispose();
     super.dispose();
   }
@@ -211,10 +236,19 @@ class _StudioShellPageState extends State<StudioShellPage>
                 _shell,
                 tag,
                 autoPickOnEmpty: autoPickOnEmpty,
+                draftController: _ensureEditorDraftController(
+                  initialDeviceKey: tag.deviceKey,
+                ),
               ),
             ),
-            onOpenOfflineEditor: () =>
-                unawaited(openStudioPhotoEditor(innerContext, _shell, null)),
+            onOpenOfflineEditor: () => unawaited(
+              openStudioPhotoEditor(
+                innerContext,
+                _shell,
+                null,
+                draftController: _ensureEditorDraftController(),
+              ),
+            ),
           );
 
           return StudioShell(

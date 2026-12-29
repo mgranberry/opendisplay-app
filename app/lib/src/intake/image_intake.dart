@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:file_selector/file_selector.dart' as fs;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
@@ -7,6 +8,78 @@ import '../bridge/studio_bridge.dart';
 import '../platform/local_fs.dart';
 import '../rust/api.dart' as frb;
 import '../widgets/error_formatter.dart';
+
+/// Maximum accepted byte size for a single picked/dropped/pasted image (32 MiB).
+const int kMaxIntakeFileBytes = 32 * 1024 * 1024;
+
+/// Maximum accepted total byte budget for one intake batch (128 MiB).
+const int kMaxIntakeBatchBytes = 128 * 1024 * 1024;
+
+/// Supported image picker type group shared across Web, Desktop, and iOS.
+const fs.XTypeGroup kStudioImageTypeGroup = fs.XTypeGroup(
+  label: 'Images',
+  extensions: ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp'],
+  mimeTypes: ['image/*'],
+);
+
+/// Guesses a canonical image MIME type from a filename extension.
+String guessImageMimeFromName(String name) {
+  final lower = name.toLowerCase();
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+  if (lower.endsWith('.webp')) return 'image/webp';
+  if (lower.endsWith('.gif')) return 'image/gif';
+  if (lower.endsWith('.bmp')) return 'image/bmp';
+  return 'image/png';
+}
+
+/// Structured description of one rejected file during image intake.
+@immutable
+class IntakeRejectedFile {
+  const IntakeRejectedFile({
+    required this.name,
+    required this.reasonCode,
+    required this.message,
+    this.byteSize,
+  });
+
+  final String name;
+  final String reasonCode;
+  final String message;
+  final int? byteSize;
+}
+
+/// Structured summary of an intake batch, surfacing rejected files rather than
+/// dropping them silently.
+@immutable
+class IntakeBatchReport {
+  const IntakeBatchReport({
+    required this.acceptedCount,
+    this.rejectedFiles = const [],
+  });
+
+  final int acceptedCount;
+  final List<IntakeRejectedFile> rejectedFiles;
+
+  bool get hasRejections => rejectedFiles.isNotEmpty;
+
+  String get summaryMessage {
+    if (!hasRejections) {
+      return acceptedCount == 1
+          ? 'Loaded 1 image'
+          : 'Loaded $acceptedCount images';
+    }
+    if (rejectedFiles.length == 1) {
+      final r = rejectedFiles.first;
+      return acceptedCount > 0
+          ? 'Loaded $acceptedCount image${acceptedCount == 1 ? '' : 's'}; skipped "${r.name}" (${r.message})'
+          : 'Skipped "${r.name}": ${r.message}';
+    }
+    final prefix = acceptedCount > 0
+        ? 'Loaded $acceptedCount image${acceptedCount == 1 ? '' : 's'}; skipped ${rejectedFiles.length} files'
+        : 'Skipped ${rejectedFiles.length} files';
+    return '$prefix (${rejectedFiles.first.message})';
+  }
+}
 
 enum ImageIntakeSource { localPicker, cloudPicker, singleShare, multipleShare }
 
@@ -68,11 +141,13 @@ class ImageIntakeBatch {
     required this.source,
     required this.retention,
     required this.items,
+    this.report,
   });
 
   final ImageIntakeSource source;
   final ImageRetentionMode retention;
   final List<IntakeItem> items;
+  final IntakeBatchReport? report;
 
   factory ImageIntakeBatch.fromMap(Map<Object?, Object?> raw) {
     final sourceStr = raw['source'] as String? ?? 'localPicker';
@@ -137,6 +212,247 @@ class NoopImageIntakeDriver implements ImageIntakeDriver {
   Future<Uint8List> readItemBytes(IntakeItem item) async =>
       item.inlineBytes ?? Uint8List(0);
 }
+
+typedef OpenSingleFileFn = Future<fs.XFile?> Function({
+  List<fs.XTypeGroup> acceptedTypeGroups,
+});
+typedef OpenMultipleFilesFn = Future<List<fs.XFile>> Function({
+  List<fs.XTypeGroup> acceptedTypeGroups,
+});
+
+/// Cross-platform [ImageIntakeDriver] backed by official `package:file_selector`
+/// (Linux, macOS, Windows, iOS, and Web). Reads `XFile.readAsBytes()` without
+/// local filesystem path assumptions and touches zero platform channels on boot.
+class FileSelectorImageIntakeDriver implements ImageIntakeDriver {
+  FileSelectorImageIntakeDriver({
+    OpenSingleFileFn? openFileFn,
+    OpenMultipleFilesFn? openFilesFn,
+    DateTime Function()? clock,
+    this.maxFileBytes = kMaxIntakeFileBytes,
+    this.maxBatchBytes = kMaxIntakeBatchBytes,
+  }) : _openFile = openFileFn ?? _defaultOpenFile,
+       _openFiles = openFilesFn ?? _defaultOpenFiles,
+       _clock = clock ?? DateTime.now;
+
+  static Future<fs.XFile?> _defaultOpenFile({
+    List<fs.XTypeGroup> acceptedTypeGroups = const [],
+  }) => fs.openFile(acceptedTypeGroups: acceptedTypeGroups);
+
+  static Future<List<fs.XFile>> _defaultOpenFiles({
+    List<fs.XTypeGroup> acceptedTypeGroups = const [],
+  }) => fs.openFiles(acceptedTypeGroups: acceptedTypeGroups);
+
+  final OpenSingleFileFn _openFile;
+  final OpenMultipleFilesFn _openFiles;
+  final DateTime Function() _clock;
+  final int maxFileBytes;
+  final int maxBatchBytes;
+  int _batchSeq = 0;
+
+  @override
+  Stream<ImageIntakeBatch> get incomingShareStream => const Stream.empty();
+
+  @override
+  Future<ImageIntakeBatch?> getInitialSharedBatch() async => null;
+
+  @override
+  Future<ImageIntakeBatch?> pickVisualMedia({
+    required bool allowMultiple,
+    int maxItems = 10,
+    ImageRetentionMode retention = ImageRetentionMode.transient,
+  }) async {
+    final limit = allowMultiple ? (maxItems <= 0 ? 1 : maxItems) : 1;
+    final List<fs.XFile> picked;
+    if (allowMultiple) {
+      picked = await _openFiles(
+        acceptedTypeGroups: const [kStudioImageTypeGroup],
+      );
+    } else {
+      final one = await _openFile(
+        acceptedTypeGroups: const [kStudioImageTypeGroup],
+      );
+      picked = one == null ? const [] : [one];
+    }
+    if (picked.isEmpty) return null;
+
+    final bounded = picked.length > limit ? picked.sublist(0, limit) : picked;
+    final stamp = _clock().millisecondsSinceEpoch;
+    final seq = ++_batchSeq;
+    final items = <IntakeItem>[];
+    final rejected = <IntakeRejectedFile>[];
+    var batchBytes = 0;
+    var acceptedCount = 0;
+
+    for (var i = 0; i < bounded.length; i++) {
+      final file = bounded[i];
+      final name = file.name.isNotEmpty ? file.name : 'image_$i';
+      final rawMime = file.mimeType ?? '';
+      final mime = rawMime.isNotEmpty ? rawMime : guessImageMimeFromName(name);
+      if (rawMime.isNotEmpty && !rawMime.toLowerCase().startsWith('image/')) {
+        const msg = 'Unsupported file type (expected image)';
+        rejected.add(
+          IntakeRejectedFile(
+            name: name,
+            reasonCode: 'unsupported_mime',
+            message: msg,
+          ),
+        );
+        items.add(
+          IntakeItem(
+            id: 'fs_${stamp}_${seq}_$i',
+            orderIndex: i,
+            source: ImageIntakeSource.localPicker,
+            retention: retention,
+            mimeType: rawMime,
+            errorCode: 'unsupported_mime',
+            errorMessage: msg,
+          ),
+        );
+        continue;
+      }
+
+      Uint8List bytes;
+      try {
+        bytes = await file.readAsBytes();
+      } catch (err) {
+        final msg = 'Failed to read file: $err';
+        rejected.add(
+          IntakeRejectedFile(
+            name: name,
+            reasonCode: 'read_error',
+            message: msg,
+          ),
+        );
+        items.add(
+          IntakeItem(
+            id: 'fs_${stamp}_${seq}_$i',
+            orderIndex: i,
+            source: ImageIntakeSource.localPicker,
+            retention: retention,
+            mimeType: mime,
+            errorCode: 'read_error',
+            errorMessage: msg,
+          ),
+        );
+        continue;
+      }
+
+      if (bytes.isEmpty) {
+        final msg = 'Selected file "$name" is empty';
+        rejected.add(
+          IntakeRejectedFile(
+            name: name,
+            reasonCode: 'empty_file',
+            message: msg,
+            byteSize: 0,
+          ),
+        );
+        items.add(
+          IntakeItem(
+            id: 'fs_${stamp}_${seq}_$i',
+            orderIndex: i,
+            source: ImageIntakeSource.localPicker,
+            retention: retention,
+            mimeType: mime,
+            errorCode: 'empty_file',
+            errorMessage: msg,
+          ),
+        );
+        continue;
+      }
+
+      if (bytes.length > maxFileBytes) {
+        final msg =
+            'File exceeds ${(maxFileBytes / (1024 * 1024)).round()} MB limit';
+        rejected.add(
+          IntakeRejectedFile(
+            name: name,
+            reasonCode: 'file_too_large',
+            message: msg,
+            byteSize: bytes.length,
+          ),
+        );
+        items.add(
+          IntakeItem(
+            id: 'fs_${stamp}_${seq}_$i',
+            orderIndex: i,
+            source: ImageIntakeSource.localPicker,
+            retention: retention,
+            mimeType: mime,
+            byteLength: bytes.length,
+            errorCode: 'file_too_large',
+            errorMessage: msg,
+          ),
+        );
+        continue;
+      }
+
+      if (batchBytes + bytes.length > maxBatchBytes) {
+        final msg =
+            'Batch exceeds ${(maxBatchBytes / (1024 * 1024)).round()} MB limit';
+        rejected.add(
+          IntakeRejectedFile(
+            name: name,
+            reasonCode: 'batch_too_large',
+            message: msg,
+            byteSize: bytes.length,
+          ),
+        );
+        items.add(
+          IntakeItem(
+            id: 'fs_${stamp}_${seq}_$i',
+            orderIndex: i,
+            source: ImageIntakeSource.localPicker,
+            retention: retention,
+            mimeType: mime,
+            byteLength: bytes.length,
+            errorCode: 'batch_too_large',
+            errorMessage: msg,
+          ),
+        );
+        continue;
+      }
+
+      batchBytes += bytes.length;
+      acceptedCount++;
+      items.add(
+        IntakeItem(
+          id: 'fs_${stamp}_${seq}_$i',
+          orderIndex: i,
+          source: ImageIntakeSource.localPicker,
+          retention: retention,
+          mimeType: mime,
+          byteLength: bytes.length,
+          inlineBytes: bytes,
+        ),
+      );
+    }
+
+    return ImageIntakeBatch(
+      source: ImageIntakeSource.localPicker,
+      retention: retention,
+      items: List.unmodifiable(items),
+      report: IntakeBatchReport(
+        acceptedCount: acceptedCount,
+        rejectedFiles: List.unmodifiable(rejected),
+      ),
+    );
+  }
+
+  @override
+  Future<void> clearTransientIntakeCache() async {}
+
+  @override
+  Future<Uint8List> readItemBytes(IntakeItem item) async {
+    final bytes = item.inlineBytes;
+    if (bytes != null) return bytes;
+    throw StateError(item.errorMessage ?? 'Image bytes unavailable');
+  }
+}
+
+/// Top-level factory wired into `StudioPlatformConfig` on Desktop & iOS.
+ImageIntakeDriver createFileSelectorImageIntakeDriver() =>
+    FileSelectorImageIntakeDriver();
 
 class AndroidImageIntakeDriver implements ImageIntakeDriver {
   AndroidImageIntakeDriver({
@@ -236,10 +552,15 @@ class AndroidImageIntakeDriver implements ImageIntakeDriver {
 class ImageIntakeController extends ChangeNotifier {
   ImageIntakeController({
     required ImageIntakeDriver driver,
+    this.onBatchReport,
     // ignore: prefer_initializing_formals
   }) : _driver = driver;
 
   final ImageIntakeDriver _driver;
+
+  /// Optional callback invoked when a batch contains rejected files (e.g.
+  /// wrong MIME, over byte budget, or read error).
+  void Function(IntakeBatchReport report)? onBatchReport;
 
   bool _disposed = false;
   bool _initialized = false;
@@ -249,6 +570,7 @@ class ImageIntakeController extends ChangeNotifier {
   int _selectedIndex = 0;
   Uint8List? _selectedBytes;
   String? _intakeError;
+  IntakeBatchReport? _lastBatchReport;
 
   int _rotationDeg = 0;
   String _fitMode = 'cover';
@@ -278,6 +600,7 @@ class ImageIntakeController extends ChangeNotifier {
       : null;
   Uint8List? get selectedBytes => _selectedBytes;
   String? get intakeError => _intakeError;
+  IntakeBatchReport? get lastBatchReport => _lastBatchReport;
 
   int get rotationDeg => _rotationDeg;
   String get fitMode => _fitMode;
@@ -487,8 +810,28 @@ class ImageIntakeController extends ChangeNotifier {
     if (_disposed) return;
     _hasReceivedBatch = true;
     _items = batch.items;
-    _selectedIndex = 0;
+    final firstOkIndex = _items.indexWhere((item) => item.isOk);
+    _selectedIndex = firstOkIndex >= 0 ? firstOkIndex : 0;
     _intakeError = null;
+    final report =
+        batch.report ??
+        IntakeBatchReport(
+          acceptedCount: _items.where((i) => i.isOk).length,
+          rejectedFiles: [
+            for (final item in _items)
+              if (!item.isOk)
+                IntakeRejectedFile(
+                  name: item.id,
+                  reasonCode: item.errorCode ?? 'intake_error',
+                  message: item.errorMessage ?? 'Unable to load image',
+                  byteSize: item.byteLength,
+                ),
+          ],
+        );
+    _lastBatchReport = report;
+    if (report.hasRejections) {
+      onBatchReport?.call(report);
+    }
     if (_items.isEmpty) {
       _invalidatePreviewState();
       _selectedBytes = null;

@@ -95,6 +95,57 @@ class BatteryHealthBar extends StatelessWidget {
   }
 }
 
+/// Splits chronological sample indices into contiguous sparkline segments,
+/// breaking the path whenever the interval between consecutive samples exceeds
+/// `gapMultiplier * expectedCadence` (where `expectedCadence` is the median
+/// positive sample interval).
+List<List<int>> splitSparklineSegments(
+  List<int>? timestampsMs, {
+  required int sampleCount,
+  double gapMultiplier = 2.5,
+}) {
+  if (sampleCount <= 0) return const [];
+  if (timestampsMs == null ||
+      timestampsMs.length != sampleCount ||
+      sampleCount < 3) {
+    return [List<int>.generate(sampleCount, (i) => i, growable: false)];
+  }
+  final deltas = <int>[];
+  for (var i = 1; i < timestampsMs.length; i++) {
+    final dt = timestampsMs[i] - timestampsMs[i - 1];
+    if (dt > 0) deltas.add(dt);
+  }
+  if (deltas.isEmpty) {
+    return [List<int>.generate(sampleCount, (i) => i, growable: false)];
+  }
+  deltas.sort();
+  final expectedCadence = deltas[deltas.length ~/ 2].toDouble();
+  final gapThreshold = expectedCadence * gapMultiplier;
+
+  final segments = <List<int>>[];
+  var current = <int>[0];
+  for (var i = 1; i < timestampsMs.length; i++) {
+    final dt = timestampsMs[i] - timestampsMs[i - 1];
+    if (dt > gapThreshold) {
+      segments.add(current);
+      current = <int>[i];
+    } else {
+      current.add(i);
+    }
+  }
+  segments.add(current);
+  return segments;
+}
+
+/// Summarizes the overall direction of a telemetry series for screen readers.
+String describeTelemetryTrend(List<double> values) {
+  if (values.isEmpty) return 'no data';
+  if (values.length == 1) return 'steady';
+  final delta = values.last - values.first;
+  if (delta.abs() < 0.5) return 'steady';
+  return delta > 0 ? 'rising' : 'falling';
+}
+
 /// Warm-paper telemetry line chart for Battery (mV / %) or Temperature (°C).
 class TelemetryHistoryChart extends StatelessWidget {
   const TelemetryHistoryChart({
@@ -103,6 +154,8 @@ class TelemetryHistoryChart extends StatelessWidget {
     required this.unit,
     required this.values,
     required this.accentColor,
+    this.timestampsMs,
+    this.ageLabel,
     this.isStale = false,
     this.emptyLabel = 'No telemetry samples recorded yet',
   });
@@ -111,6 +164,8 @@ class TelemetryHistoryChart extends StatelessWidget {
   final String unit;
   final List<double> values;
   final Color accentColor;
+  final List<int>? timestampsMs;
+  final String? ageLabel;
   final bool isStale;
   final String emptyLabel;
 
@@ -119,104 +174,120 @@ class TelemetryHistoryChart extends StatelessWidget {
     final latest = values.isNotEmpty ? values.last : null;
     final minVal = values.isNotEmpty ? values.reduce(math.min) : null;
     final maxVal = values.isNotEmpty ? values.reduce(math.max) : null;
+    final latestFormatted = latest != null
+        ? '${latest.toStringAsFixed(0)}$unit'
+        : emptyLabel;
+    final trendLabel = describeTelemetryTrend(values);
+    final resolvedAge = (ageLabel != null && ageLabel!.isNotEmpty)
+        ? ageLabel!
+        : (isStale ? 'stale' : 'unknown');
+    final semanticsLabel =
+        '$title: $latestFormatted, $trendLabel, updated $resolvedAge';
 
-    return Container(
-      padding: const EdgeInsets.all(12),
-      decoration: BoxDecoration(
-        color: StudioColors.canvas,
-        borderRadius: BorderRadius.circular(StudioRadii.control),
-        border: Border.all(
-          color: isStale
-              ? StudioColors.crimsonAccent.withValues(alpha: 0.45)
-              : StudioColors.hairline,
+    return Semantics(
+      container: true,
+      label: semanticsLabel,
+      child: Container(
+        padding: const EdgeInsets.all(12),
+        decoration: BoxDecoration(
+          color: StudioColors.canvas,
+          borderRadius: BorderRadius.circular(StudioRadii.control),
+          border: Border.all(
+            color: isStale
+                ? StudioColors.crimsonAccent.withValues(alpha: 0.45)
+                : StudioColors.hairline,
+          ),
         ),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              Expanded(
-                child: Text(
-                  title,
-                  style: const TextStyle(
-                    fontSize: 12.5,
-                    fontWeight: FontWeight.w600,
-                    color: StudioColors.charcoal,
-                  ),
-                ),
-              ),
-              if (latest != null)
-                Text(
-                  '${latest.toStringAsFixed(0)}$unit',
-                  style: TextStyle(
-                    fontSize: 13,
-                    fontWeight: FontWeight.w700,
-                    color: isStale ? StudioColors.mutedInk : accentColor,
-                  ),
-                ),
-            ],
-          ),
-          const SizedBox(height: 8),
-          SizedBox(
-            height: 76,
-            width: double.infinity,
-            child: values.isEmpty
-                ? Center(
-                    child: Text(
-                      emptyLabel,
-                      style: const TextStyle(
-                        fontSize: 11.5,
-                        color: StudioColors.mutedInk,
-                      ),
-                    ),
-                  )
-                : CustomPaint(
-                    painter: _SparklinePainter(
-                      values: values,
-                      lineColor: isStale ? StudioColors.mutedInk : accentColor,
-                    ),
-                  ),
-          ),
-          if (minVal != null && maxVal != null) ...[
-            const SizedBox(height: 6),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
             Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
-                Text(
-                  'Min ${minVal.toStringAsFixed(0)}$unit',
-                  style: const TextStyle(
-                    fontSize: 10.5,
-                    color: StudioColors.mutedInk,
-                  ),
-                ),
-                const SizedBox(width: 6),
-                Flexible(
+                Expanded(
                   child: Text(
-                    '${values.length} samples${isStale ? ' · Stale' : ''}',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 10.5,
-                      color: isStale
-                          ? StudioColors.crimsonAccent
-                          : StudioColors.mutedInk,
-                      fontWeight: isStale ? FontWeight.w600 : FontWeight.w400,
+                    title,
+                    style: const TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w600,
+                      color: StudioColors.charcoal,
                     ),
                   ),
                 ),
-                const SizedBox(width: 6),
-                Text(
-                  'Max ${maxVal.toStringAsFixed(0)}$unit',
-                  style: const TextStyle(
-                    fontSize: 10.5,
-                    color: StudioColors.mutedInk,
+                if (latest != null)
+                  Text(
+                    '${latest.toStringAsFixed(0)}$unit',
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w700,
+                      color: isStale ? StudioColors.mutedInk : accentColor,
+                    ),
                   ),
-                ),
               ],
             ),
+            const SizedBox(height: 8),
+            SizedBox(
+              height: 76,
+              width: double.infinity,
+              child: values.isEmpty
+                  ? Center(
+                      child: Text(
+                        emptyLabel,
+                        style: const TextStyle(
+                          fontSize: 11.5,
+                          color: StudioColors.mutedInk,
+                        ),
+                      ),
+                    )
+                  : CustomPaint(
+                      painter: _SparklinePainter(
+                        values: values,
+                        timestampsMs: timestampsMs,
+                        lineColor: isStale
+                            ? StudioColors.mutedInk
+                            : accentColor,
+                      ),
+                    ),
+            ),
+            if (minVal != null && maxVal != null) ...[
+              const SizedBox(height: 6),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Text(
+                    'Min ${minVal.toStringAsFixed(0)}$unit',
+                    style: const TextStyle(
+                      fontSize: 10.5,
+                      color: StudioColors.mutedInk,
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  Flexible(
+                    child: Text(
+                      '${values.length} samples${isStale ? ' · Stale' : ''}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 10.5,
+                        color: isStale
+                            ? StudioColors.crimsonAccent
+                            : StudioColors.mutedInk,
+                        fontWeight: isStale ? FontWeight.w600 : FontWeight.w400,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  Text(
+                    'Max ${maxVal.toStringAsFixed(0)}$unit',
+                    style: const TextStyle(
+                      fontSize: 10.5,
+                      color: StudioColors.mutedInk,
+                    ),
+                  ),
+                ],
+              ),
+            ],
           ],
-        ],
+        ),
       ),
     );
   }
@@ -265,27 +336,36 @@ class DeviceTelemetryChartsPanel extends StatelessWidget {
   }
 
   Widget _buildCharts(String tempPref) {
-    final batteryValues = <double>[
-      for (final s in telemetry.samples)
-        if (s.batteryPercent != null)
-          s.batteryPercent!.toDouble()
-        else if (s.batteryMv != null)
-          s.batteryMv!.toDouble(),
-    ];
+    final batteryValues = <double>[];
+    final batteryTimestamps = <int>[];
+    for (final s in telemetry.samples) {
+      if (s.batteryPercent != null) {
+        batteryValues.add(s.batteryPercent!.toDouble());
+        batteryTimestamps.add(s.timestampMs);
+      } else if (s.batteryMv != null) {
+        batteryValues.add(s.batteryMv!.toDouble());
+        batteryTimestamps.add(s.timestampMs);
+      }
+    }
     final usesPercent = telemetry.samples.any((s) => s.batteryPercent != null);
     final tempUnit = temperatureUnitLabel(
       countryCodeOverride: countryCodeOverride,
       temperatureUnitOverride: tempPref,
     );
-    final tempValues = <double>[
-      for (final s in telemetry.samples)
-        if (s.temperatureC != null)
+    final tempValues = <double>[];
+    final tempTimestamps = <int>[];
+    for (final s in telemetry.samples) {
+      if (s.temperatureC != null) {
+        tempValues.add(
           convertTemperatureFromCelsius(
             s.temperatureC!.toDouble(),
             countryCodeOverride: countryCodeOverride,
             temperatureUnitOverride: tempPref,
           ),
-    ];
+        );
+        tempTimestamps.add(s.timestampMs);
+      }
+    }
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -295,6 +375,8 @@ class DeviceTelemetryChartsPanel extends StatelessWidget {
           title: usesPercent ? 'Battery History (%)' : 'Battery Voltage (mV)',
           unit: usesPercent ? '%' : 'mV',
           values: batteryValues,
+          timestampsMs: batteryTimestamps,
+          ageLabel: telemetry.ageLabel,
           accentColor: StudioColors.sageSuccess,
           isStale: telemetry.isStale,
           emptyLabel: 'No battery readings yet',
@@ -305,6 +387,8 @@ class DeviceTelemetryChartsPanel extends StatelessWidget {
           title: 'Temperature History',
           unit: tempUnit,
           values: tempValues,
+          timestampsMs: tempTimestamps,
+          ageLabel: telemetry.ageLabel,
           accentColor: StudioColors.terracotta,
           isStale: telemetry.isStale,
           emptyLabel: 'No temperature readings yet',
@@ -315,9 +399,14 @@ class DeviceTelemetryChartsPanel extends StatelessWidget {
 }
 
 class _SparklinePainter extends CustomPainter {
-  const _SparklinePainter({required this.values, required this.lineColor});
+  const _SparklinePainter({
+    required this.values,
+    required this.lineColor,
+    this.timestampsMs,
+  });
 
   final List<double> values;
+  final List<int>? timestampsMs;
   final Color lineColor;
 
   @override
@@ -354,27 +443,9 @@ class _SparklinePainter extends CustomPainter {
       return Offset(x, y);
     }
 
-    final linePath = Path();
-    final fillPath = Path();
-    for (var i = 0; i < values.length; i++) {
-      final p = pointAt(i);
-      if (i == 0) {
-        linePath.moveTo(p.dx, p.dy);
-        fillPath.moveTo(p.dx, size.height);
-        fillPath.lineTo(p.dx, p.dy);
-      } else {
-        linePath.lineTo(p.dx, p.dy);
-        fillPath.lineTo(p.dx, p.dy);
-      }
-    }
-    final last = pointAt(values.length - 1);
-    fillPath.lineTo(last.dx, size.height);
-    fillPath.close();
-
     final fillPaint = Paint()
       ..color = lineColor.withValues(alpha: 0.14)
       ..style = PaintingStyle.fill;
-    canvas.drawPath(fillPath, fillPaint);
 
     final strokePaint = Paint()
       ..color = lineColor
@@ -382,9 +453,43 @@ class _SparklinePainter extends CustomPainter {
       ..style = PaintingStyle.stroke
       ..strokeCap = StrokeCap.round
       ..strokeJoin = StrokeJoin.round;
-    canvas.drawPath(linePath, strokePaint);
+
+    final segments = splitSparklineSegments(
+      timestampsMs,
+      sampleCount: values.length,
+    );
+    for (final segment in segments) {
+      if (segment.isEmpty) continue;
+      if (segment.length == 1) {
+        canvas.drawCircle(
+          pointAt(segment.first),
+          3.0,
+          Paint()..color = lineColor,
+        );
+        continue;
+      }
+      final linePath = Path();
+      final fillPath = Path();
+      for (var i = 0; i < segment.length; i++) {
+        final p = pointAt(segment[i]);
+        if (i == 0) {
+          linePath.moveTo(p.dx, p.dy);
+          fillPath.moveTo(p.dx, size.height);
+          fillPath.lineTo(p.dx, p.dy);
+        } else {
+          linePath.lineTo(p.dx, p.dy);
+          fillPath.lineTo(p.dx, p.dy);
+        }
+      }
+      final segLast = pointAt(segment.last);
+      fillPath.lineTo(segLast.dx, size.height);
+      fillPath.close();
+      canvas.drawPath(fillPath, fillPaint);
+      canvas.drawPath(linePath, strokePaint);
+    }
 
     // Terminal point marker.
+    final last = pointAt(values.length - 1);
     canvas.drawCircle(last, 3.5, Paint()..color = lineColor);
   }
 
@@ -392,6 +497,7 @@ class _SparklinePainter extends CustomPainter {
   bool shouldRepaint(covariant _SparklinePainter oldDelegate) {
     return oldDelegate.lineColor != lineColor ||
         oldDelegate.values.length != values.length ||
+        oldDelegate.timestampsMs?.length != timestampsMs?.length ||
         (values.isNotEmpty &&
             oldDelegate.values.isNotEmpty &&
             oldDelegate.values.last != values.last);

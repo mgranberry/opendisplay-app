@@ -1,11 +1,32 @@
 // ignore_for_file: deprecated_member_use
-import 'dart:typed_data';
-
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../android/widget_layout_composer.dart';
 import '../theme/studio_theme.dart';
 import 'widget_layout_editor_controller.dart';
+
+class _NudgeLayoutTileIntent extends Intent {
+  const _NudgeLayoutTileIntent(this.dCol, this.dRow);
+
+  final int dCol;
+  final int dRow;
+}
+
+class _ResizeLayoutTileIntent extends Intent {
+  const _ResizeLayoutTileIntent(this.dColSpan, this.dRowSpan);
+
+  final int dColSpan;
+  final int dRowSpan;
+}
+
+class _CancelLayoutTileIntent extends Intent {
+  const _CancelLayoutTileIntent();
+}
+
+class _DeleteLayoutTileIntent extends Intent {
+  const _DeleteLayoutTileIntent();
+}
 
 /// Visual magnetic snap preview rendered beneath an actively dragged/resized
 /// layout item.
@@ -49,6 +70,10 @@ class WidgetLayoutItemTile extends StatelessWidget {
     required this.onResizeUpdate,
     required this.onResizeEnd,
     required this.onResizeCancel,
+    this.onKeyboardNudge,
+    this.onKeyboardResize,
+    this.onDelete,
+    this.focusNode,
   });
 
   final WidgetLayoutItem item;
@@ -68,74 +93,184 @@ class WidgetLayoutItemTile extends StatelessWidget {
   onResizeUpdate;
   final VoidCallback onResizeEnd;
   final VoidCallback onResizeCancel;
+  final void Function(int dCol, int dRow)? onKeyboardNudge;
+  final void Function(int dColSpan, int dRowSpan)? onKeyboardResize;
+  final VoidCallback? onDelete;
+  final FocusNode? focusNode;
+
+  static const Map<ShortcutActivator, Intent> _shortcuts = {
+    SingleActivator(LogicalKeyboardKey.arrowLeft): _NudgeLayoutTileIntent(
+      -1,
+      0,
+    ),
+    SingleActivator(LogicalKeyboardKey.arrowRight): _NudgeLayoutTileIntent(
+      1,
+      0,
+    ),
+    SingleActivator(LogicalKeyboardKey.arrowUp): _NudgeLayoutTileIntent(0, -1),
+    SingleActivator(LogicalKeyboardKey.arrowDown): _NudgeLayoutTileIntent(0, 1),
+    SingleActivator(LogicalKeyboardKey.arrowLeft, shift: true):
+        _ResizeLayoutTileIntent(-1, 0),
+    SingleActivator(LogicalKeyboardKey.arrowRight, shift: true):
+        _ResizeLayoutTileIntent(1, 0),
+    SingleActivator(LogicalKeyboardKey.arrowUp, shift: true):
+        _ResizeLayoutTileIntent(0, -1),
+    SingleActivator(LogicalKeyboardKey.arrowDown, shift: true):
+        _ResizeLayoutTileIntent(0, 1),
+    SingleActivator(LogicalKeyboardKey.escape): _CancelLayoutTileIntent(),
+    SingleActivator(LogicalKeyboardKey.delete): _DeleteLayoutTileIntent(),
+    SingleActivator(LogicalKeyboardKey.backspace): _DeleteLayoutTileIntent(),
+  };
+
+  void _handleKeyboardNudge(int dCol, int dRow) {
+    final custom = onKeyboardNudge;
+    if (custom != null) {
+      custom(dCol, dRow);
+      return;
+    }
+    final stepX = dCol / metrics.gridColumns;
+    final stepY = dRow / metrics.gridRows;
+    onDragStart();
+    onDragUpdate(stepX, stepY);
+    onDragEnd();
+  }
+
+  void _handleKeyboardResize(int dColSpan, int dRowSpan) {
+    final custom = onKeyboardResize;
+    if (custom != null) {
+      custom(dColSpan, dRowSpan);
+      return;
+    }
+    final edge = dColSpan != 0
+        ? WidgetLayoutResizeEdge.right
+        : WidgetLayoutResizeEdge.bottom;
+    final stepX = dColSpan / metrics.gridColumns;
+    final stepY = dRowSpan / metrics.gridRows;
+    onResizeStart();
+    onResizeUpdate(edge, stepX, stepY);
+    onResizeEnd();
+  }
+
+  void _handleKeyboardCancel() {
+    if (!isActive) return;
+    onDragCancel();
+    onResizeCancel();
+  }
 
   @override
   Widget build(BuildContext context) {
     final px = item.pixelRect(metrics.panelWidth, metrics.panelHeight);
     final cell = item.gridCell(metrics.gridColumns, metrics.gridRows);
+    final reducedMotion = MediaQuery.disableAnimationsOf(context);
 
-    return AnimatedScale(
-      scale: isActive ? 1.03 : 1.0,
-      duration: const Duration(milliseconds: 110),
-      curve: Curves.easeOut,
-      child: Stack(
-        clipBehavior: Clip.none,
-        children: [
-          Positioned.fill(
-            child: GestureDetector(
-              behavior: HitTestBehavior.opaque,
-              onTap: onTap,
-              onPanStart: (_) => onDragStart(),
-              onPanUpdate: (d) => onDragUpdate(
-                d.delta.dx / canvasWidth,
-                d.delta.dy / canvasHeight,
-              ),
-              onPanEnd: (_) => onDragEnd(),
-              onPanCancel: onDragCancel,
-              child: _LayoutItemSurface(
-                item: item,
-                isSelected: isSelected,
-                isActive: isActive,
-                preview: preview,
-                cellLabel:
-                    '${cell.colSpan}×${cell.rowSpan} · ${px.width}×${px.height}',
-              ),
-            ),
+    return Semantics(
+      container: true,
+      selected: isSelected,
+      focusable: true,
+      label:
+          '${item.label}, ${cell.colSpan} by ${cell.rowSpan} grid cells, ${px.width} by ${px.height} pixels',
+      hint: 'Arrow keys to move 1 cell, Shift with Arrow keys to resize, Escape to cancel, Delete to remove',
+      child: FocusableActionDetector(
+        focusNode: focusNode,
+        shortcuts: _shortcuts,
+        actions: <Type, Action<Intent>>{
+          _NudgeLayoutTileIntent: CallbackAction<_NudgeLayoutTileIntent>(
+            onInvoke: (intent) {
+              _handleKeyboardNudge(intent.dCol, intent.dRow);
+              return null;
+            },
           ),
-          if (isActive)
-            Positioned(
-              key: ValueKey('badge-${item.id}'),
-              top: 4,
-              left: 4,
-              child: _LayoutDimensionBadge(
-                label:
-                    '${cell.colSpan}×${cell.rowSpan} · ${px.width}×${px.height}px',
-              ),
-            ),
-          if (isSelected) ...[
-            _positionedEdgeHandle(WidgetLayoutResizeEdge.right),
-            _positionedEdgeHandle(WidgetLayoutResizeEdge.left),
-            _positionedEdgeHandle(WidgetLayoutResizeEdge.bottom),
-            _positionedEdgeHandle(WidgetLayoutResizeEdge.top),
-          ],
-          Positioned(
-            key: ValueKey('resize-pos-${item.id}'),
-            right: 0,
-            bottom: 0,
-            child: _CornerResizeHandle(
-              itemId: item.id,
-              isSelected: isSelected,
-              onStart: onResizeStart,
-              onMove: (delta) => onResizeUpdate(
-                WidgetLayoutResizeEdge.bottomRight,
-                delta.dx / canvasWidth,
-                delta.dy / canvasHeight,
-              ),
-              onEnd: onResizeEnd,
-              onCancel: onResizeCancel,
-            ),
+          _ResizeLayoutTileIntent: CallbackAction<_ResizeLayoutTileIntent>(
+            onInvoke: (intent) {
+              _handleKeyboardResize(intent.dColSpan, intent.dRowSpan);
+              return null;
+            },
           ),
-        ],
+          _CancelLayoutTileIntent: CallbackAction<_CancelLayoutTileIntent>(
+            onInvoke: (_) {
+              _handleKeyboardCancel();
+              return null;
+            },
+          ),
+          _DeleteLayoutTileIntent: CallbackAction<_DeleteLayoutTileIntent>(
+            onInvoke: (_) {
+              onDelete?.call();
+              return null;
+            },
+          ),
+        },
+        onFocusChange: (focused) {
+          if (focused && !isSelected) {
+            onTap();
+          }
+        },
+        child: AnimatedScale(
+          scale: isActive ? 1.03 : 1.0,
+          duration: reducedMotion
+              ? Duration.zero
+              : const Duration(milliseconds: 110),
+          curve: Curves.easeOut,
+          child: Stack(
+            clipBehavior: Clip.none,
+            children: [
+              Positioned.fill(
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: onTap,
+                  onPanStart: (_) => onDragStart(),
+                  onPanUpdate: (d) => onDragUpdate(
+                    d.delta.dx / canvasWidth,
+                    d.delta.dy / canvasHeight,
+                  ),
+                  onPanEnd: (_) => onDragEnd(),
+                  onPanCancel: onDragCancel,
+                  child: _LayoutItemSurface(
+                    item: item,
+                    isSelected: isSelected,
+                    isActive: isActive,
+                    preview: preview,
+                    reducedMotion: reducedMotion,
+                    cellLabel:
+                        '${cell.colSpan}×${cell.rowSpan} · ${px.width}×${px.height}',
+                  ),
+                ),
+              ),
+              if (isActive)
+                Positioned(
+                  key: ValueKey('badge-${item.id}'),
+                  top: 4,
+                  left: 4,
+                  child: _LayoutDimensionBadge(
+                    label:
+                        '${cell.colSpan}×${cell.rowSpan} · ${px.width}×${px.height}px',
+                  ),
+                ),
+              if (isSelected) ...[
+                _positionedEdgeHandle(WidgetLayoutResizeEdge.right),
+                _positionedEdgeHandle(WidgetLayoutResizeEdge.left),
+                _positionedEdgeHandle(WidgetLayoutResizeEdge.bottom),
+                _positionedEdgeHandle(WidgetLayoutResizeEdge.top),
+              ],
+              Positioned(
+                key: ValueKey('resize-pos-${item.id}'),
+                right: 0,
+                bottom: 0,
+                child: _CornerResizeHandle(
+                  itemId: item.id,
+                  isSelected: isSelected,
+                  onStart: onResizeStart,
+                  onMove: (delta) => onResizeUpdate(
+                    WidgetLayoutResizeEdge.bottomRight,
+                    delta.dx / canvasWidth,
+                    delta.dy / canvasHeight,
+                  ),
+                  onEnd: onResizeEnd,
+                  onCancel: onResizeCancel,
+                ),
+              ),
+            ],
+          ),
+        ),
       ),
     );
   }
@@ -145,6 +280,7 @@ class WidgetLayoutItemTile extends StatelessWidget {
         edge == WidgetLayoutResizeEdge.top ||
         edge == WidgetLayoutResizeEdge.bottom;
     final handle = Listener(
+      key: ValueKey('resize-edge-${item.id}-${edge.name}'),
       behavior: HitTestBehavior.opaque,
       onPointerDown: (_) => onResizeStart(),
       onPointerMove: (event) => onResizeUpdate(
@@ -154,17 +290,18 @@ class WidgetLayoutItemTile extends StatelessWidget {
       ),
       onPointerUp: (_) => onResizeEnd(),
       onPointerCancel: (_) => onResizeCancel(),
-      child: Container(
-        width: isHorizontal ? 48 : 32,
-        height: isHorizontal ? 32 : 48,
-        alignment: Alignment.center,
-        child: Container(
-          width: isHorizontal ? 36 : 8,
-          height: isHorizontal ? 8 : 36,
-          decoration: BoxDecoration(
-            color: StudioColors.terracotta,
-            borderRadius: BorderRadius.circular(4),
-            border: Border.all(color: Colors.white, width: 1.4),
+      child: SizedBox(
+        width: isHorizontal ? 48 : 44,
+        height: isHorizontal ? 44 : 48,
+        child: Center(
+          child: Container(
+            width: isHorizontal ? 36 : 8,
+            height: isHorizontal ? 8 : 36,
+            decoration: BoxDecoration(
+              color: StudioColors.terracotta,
+              borderRadius: BorderRadius.circular(4),
+              border: Border.all(color: Colors.white, width: 1.4),
+            ),
           ),
         ),
       ),
@@ -206,6 +343,7 @@ class _LayoutItemSurface extends StatelessWidget {
     required this.isSelected,
     required this.isActive,
     required this.preview,
+    required this.reducedMotion,
     required this.cellLabel,
   });
 
@@ -213,13 +351,16 @@ class _LayoutItemSurface extends StatelessWidget {
   final bool isSelected;
   final bool isActive;
   final Uint8List? preview;
+  final bool reducedMotion;
   final String cellLabel;
 
   @override
   Widget build(BuildContext context) {
     final png = preview;
     return AnimatedContainer(
-      duration: const Duration(milliseconds: 130),
+      duration: reducedMotion
+          ? Duration.zero
+          : const Duration(milliseconds: 130),
       decoration: BoxDecoration(
         color: png != null ? Colors.transparent : Colors.white,
         borderRadius: BorderRadius.circular(isSelected ? 8 : 4),

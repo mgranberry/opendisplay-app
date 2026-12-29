@@ -21,6 +21,7 @@ const RULE: &str = "OD159-GATT";
 const CRYPTO_RULE: &str = "OD193-CRYPTO";
 const DORMANT_RULE: &str = "OD192-DORMANT";
 const EXT_WIRE_RULE: &str = "OD-EXT-WIRE";
+const DART_RIVERPOD_RULE: &str = "OD-DART-RIVERPOD";
 
 const FORBIDDEN_FLAG_MANIFESTS: [&str; 7] = [
     "crates/od-ota/Cargo.toml",
@@ -515,7 +516,9 @@ fn scan_board_dormant_dir(
             let source =
                 fs::read_to_string(&path).map_err(|err| format!("{}: {err}", path.display()))?;
             let mut visitor = RawDormantHalCalls::default();
-            visitor.visit_file(&syn::parse_file(&source).map_err(|err| format!("{}: {err}", path.display()))?);
+            visitor.visit_file(
+                &syn::parse_file(&source).map_err(|err| format!("{}: {err}", path.display()))?,
+            );
             let rel_path = path
                 .strip_prefix(root)
                 .unwrap_or(&path)
@@ -660,6 +663,154 @@ fn scan(root: &Path, dir: &Path, owner: &Path, findings: &mut Vec<Finding>) -> R
     Ok(())
 }
 
+/// Strips Dart `//` line comments and `/* ... */` block comments while
+/// preserving newlines and byte offsets so line/column diagnostics stay exact.
+fn strip_dart_comments(source: &str) -> String {
+    let bytes = source.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    let mut in_single_quote = false;
+    let mut in_double_quote = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single_quote {
+            out.push(b);
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 1;
+                out.push(bytes[i]);
+            } else if b == b'\'' {
+                in_single_quote = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double_quote {
+            out.push(b);
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 1;
+                out.push(bytes[i]);
+            } else if b == b'"' {
+                in_double_quote = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            out.push(b' ');
+            out.push(b' ');
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                out.push(b' ');
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            out.push(b' ');
+            out.push(b' ');
+            i += 2;
+            while i < bytes.len() {
+                if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                    out.push(b' ');
+                    out.push(b' ');
+                    i += 2;
+                    break;
+                }
+                out.push(if bytes[i] == b'\n' { b'\n' } else { b' ' });
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'\'' {
+            in_single_quote = true;
+        } else if b == b'"' {
+            in_double_quote = true;
+        }
+        out.push(b);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| source.to_string())
+}
+
+fn find_ident_column(line: &str, ident: &str) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let mut start = 0;
+    while let Some(pos) = line[start..].find(ident) {
+        let abs = start + pos;
+        let end = abs + ident.len();
+        let before_ok =
+            abs == 0 || !(bytes[abs - 1].is_ascii_alphanumeric() || bytes[abs - 1] == b'_');
+        let after_ok =
+            end == bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+        if before_ok && after_ok {
+            return Some(abs + 1);
+        }
+        start = abs + 1;
+    }
+    None
+}
+
+fn scan_dart_riverpod_dir(
+    root: &Path,
+    dir: &Path,
+    findings: &mut Vec<Finding>,
+) -> Result<(), String> {
+    let mut entries = fs::read_dir(dir)
+        .map_err(|err| format!("{}: {err}", dir.display()))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| err.to_string())?;
+    entries.sort_by_key(|e| e.path());
+    for entry in entries {
+        let path = entry.path();
+        if path.is_dir() {
+            scan_dart_riverpod_dir(root, &path, findings)?;
+        } else if path.extension().is_some_and(|ext| ext == "dart") {
+            let rel_path = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let in_providers_dir = rel_path.starts_with("app/lib/src/providers/");
+            let source =
+                fs::read_to_string(&path).map_err(|err| format!("{}: {err}", path.display()))?;
+            let stripped = strip_dart_comments(&source);
+            for (idx, line) in stripped.lines().enumerate() {
+                let line_no = idx + 1;
+                if let Some(col) = line.find("flutter_riverpod/legacy.dart") {
+                    findings.push(Finding {
+                        rule: DART_RIVERPOD_RULE,
+                        rel_path: rel_path.clone(),
+                        line: line_no,
+                        column: col + 1,
+                        message: "forbidden `flutter_riverpod/legacy.dart` import (POS-06): use Riverpod 2.x Notifier/Provider APIs instead.".to_string(),
+                    });
+                }
+                if let Some(col) = find_ident_column(line, "ChangeNotifierProvider") {
+                    findings.push(Finding {
+                        rule: DART_RIVERPOD_RULE,
+                        rel_path: rel_path.clone(),
+                        line: line_no,
+                        column: col,
+                        message: "forbidden `ChangeNotifierProvider` (POS-06): use `watchExternalChangeNotifier` or a Riverpod `Notifier`.".to_string(),
+                    });
+                }
+                if in_providers_dir {
+                    if let Some(col) = find_ident_column(line, "invalidateSelf") {
+                        findings.push(Finding {
+                            rule: DART_RIVERPOD_RULE,
+                            rel_path: rel_path.clone(),
+                            line: line_no,
+                            column: col,
+                            message: "forbidden `invalidateSelf` inside `app/lib/src/providers/` (POS-06): breaks SSOT provider lifecycle and disposes shared controllers.".to_string(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn check(root: &Path) -> Result<Vec<String>, String> {
     let source = root.join(SOURCE);
     let owner = source.join(OWNER);
@@ -729,6 +880,10 @@ fn check(root: &Path) -> Result<Vec<String>, String> {
         }
     }
     check_crypto_manifests(root, &mut raw_findings)?;
+    let app_lib_dir = root.join("app/lib");
+    if app_lib_dir.is_dir() {
+        scan_dart_riverpod_dir(root, &app_lib_dir, &mut raw_findings)?;
+    }
 
     let mut diagnostics = Vec::new();
     for finding in raw_findings {
@@ -1002,8 +1157,12 @@ mod tests {
         .unwrap();
         let findings = check(&root.0).unwrap();
         assert_eq!(findings.len(), 2);
-        assert!(findings.iter().any(|f| f.contains("devices/od-nrf/Cargo.toml") && f.contains("`sw-aes`")));
-        assert!(findings.iter().any(|f| f.contains("devices/od-esp32/Cargo.toml") && f.contains("`sw-sha256`")));
+        assert!(findings
+            .iter()
+            .any(|f| f.contains("devices/od-nrf/Cargo.toml") && f.contains("`sw-aes`")));
+        assert!(findings
+            .iter()
+            .any(|f| f.contains("devices/od-esp32/Cargo.toml") && f.contains("`sw-sha256`")));
         fs::remove_file(root.0.join("devices/od-nrf/Cargo.toml")).unwrap();
         fs::remove_file(root.0.join("devices/od-esp32/Cargo.toml")).unwrap();
 
@@ -1092,5 +1251,47 @@ mod tests {
         let findings = check(&root.0).unwrap();
         assert_eq!(findings.len(), 2);
         assert!(findings.iter().all(|f| f.contains("OD-EXT-WIRE")));
+    }
+
+    #[test]
+    fn dart_riverpod_rule_forbids_legacy_imports_and_provider_self_invalidation() {
+        let root = temp_repo("dart-riverpod");
+        fs::write(root.0.join(SOURCE).join(OWNER), OWNER_FIXTURE).unwrap();
+
+        let providers_dir = root.0.join("app/lib/src/providers");
+        let screens_dir = root.0.join("app/lib/src/screens");
+        fs::create_dir_all(&providers_dir).unwrap();
+        fs::create_dir_all(&screens_dir).unwrap();
+
+        // Doc comments mentioning invalidateSelf or legacy.dart must not false-positive.
+        fs::write(
+            providers_dir.join("clean.dart"),
+            "/// Never call invalidateSelf() or import flutter_riverpod/legacy.dart.\n/* ChangeNotifierProvider is banned */\nimport 'package:flutter_riverpod/flutter_riverpod.dart';\nfinal okProvider = Provider<int>((ref) => 1);\n",
+        )
+        .unwrap();
+        // invalidateSelf outside app/lib/src/providers/ is not blocked by this scoped check.
+        fs::write(
+            screens_dir.join("screen.dart"),
+            "void refresh(dynamic ref) { ref.invalidateSelf(); }\n",
+        )
+        .unwrap();
+        assert!(check(&root.0).unwrap().is_empty());
+
+        // Legacy import + ChangeNotifierProvider + provider invalidateSelf are all rejected.
+        fs::write(
+            providers_dir.join("bad.dart"),
+            "import 'package:flutter_riverpod/legacy.dart';\nfinal legacyP = ChangeNotifierProvider((ref) => Object());\nfinal selfBad = Provider((ref) { ref.invalidateSelf(); return 0; });\n",
+        )
+        .unwrap();
+        let findings = check(&root.0).unwrap();
+        assert_eq!(findings.len(), 3);
+        assert!(findings.iter().all(|f| f.contains("OD-DART-RIVERPOD")));
+        assert!(findings
+            .iter()
+            .any(|f| f.contains("flutter_riverpod/legacy.dart")));
+        assert!(findings
+            .iter()
+            .any(|f| f.contains("ChangeNotifierProvider")));
+        assert!(findings.iter().any(|f| f.contains("invalidateSelf")));
     }
 }

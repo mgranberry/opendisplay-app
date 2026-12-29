@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../editor/photo_editor_controller.dart';
 import '../editor/photo_editor_screen.dart';
 import '../providers/studio_providers.dart';
 import '../rust/ble.dart' as frb_ble;
@@ -97,15 +98,61 @@ Future<void> openStudioSplitLoupe(
   );
 }
 
+/// Creates a shell-scoped [PhotoEditorController] whose draft state (photo,
+/// crop, rotation, tone sliders, and selected preset) survives `768 px`
+/// breakpoint changes and tab switches to `Displays` (`FE-2`).
+PhotoEditorController createStudioPhotoEditorDraftController(
+  StudioShellController shell, {
+  String? initialDeviceKey,
+}) {
+  return PhotoEditorController(
+    ble: shell.ble,
+    intake: shell.intake,
+    initialDeviceKey: initialDeviceKey,
+    initialPrefs: shell.prefs.prefs,
+    onSendCompleted:
+        ({
+          required String deviceKey,
+          required int width,
+          required int height,
+          required int colorSchemeWire,
+          required String algorithm,
+          required String paletteId,
+          required String fingerprintHex,
+          required Uint8List? previewRgba,
+        }) => shell.lastSentStore.recordSent(
+          deviceKey: deviceKey,
+          width: width,
+          height: height,
+          colorSchemeWire: colorSchemeWire,
+          algorithm: algorithm,
+          paletteId: paletteId,
+          fingerprintHex: fingerprintHex,
+          previewRgba: previewRgba,
+        ),
+  );
+}
+
 /// Pushes [PhotoEditorScreen] wired to [shell]'s real BLE controller, intake
-/// controller, preferences, and last-sent preview store.
+/// controller, preferences, and last-sent preview store. When [draftController]
+/// is provided, the active editor draft survives route pops, tab switches, and
+/// `768 px` responsive breakpoint transitions.
 Future<void> openStudioPhotoEditor(
   BuildContext context,
   StudioShellController shell,
   frb_ble.DiscoveredDisplay? tag, {
   bool autoPickOnEmpty = false,
+  PhotoEditorController? draftController,
 }) async {
   if (!context.mounted) return;
+  if (draftController != null && tag != null) {
+    final matching = draftController.panels
+        .where((p) => p.deviceKey == tag.deviceKey)
+        .firstOrNull;
+    if (matching != null && matching.id != draftController.selectedPanel.id) {
+      unawaited(draftController.selectPanel(matching.id));
+    }
+  }
   await Navigator.of(context).push(
     MaterialPageRoute<void>(
       builder: (_) => _wrapWithInheritedProviderScope(
@@ -114,6 +161,7 @@ Future<void> openStudioPhotoEditor(
         child: PhotoEditorScreen(
           ble: shell.ble,
           intake: shell.intake,
+          controller: draftController,
           initialDeviceKey: tag?.deviceKey,
           initialPrefs: shell.prefs.prefs,
           autoPickOnEmpty: autoPickOnEmpty,

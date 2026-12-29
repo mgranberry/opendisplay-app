@@ -10,8 +10,6 @@ import '../intake/web_image_intake_driver.dart';
 import '../shell/studio_capabilities.dart';
 import 'web_capabilities.dart';
 
-ImageIntakeDriver _createNoopIntakeDriver() => const NoopImageIntakeDriver();
-
 /// Studio runtime platforms supported by the portable shell and gallery
 /// schedule runner (`OD-147`, `OD-151`).
 enum StudioRuntimePlatform {
@@ -122,7 +120,7 @@ class StudioPlatformConfig {
     } else if (isWeb) {
       intakeFactory = createWebImageIntakeDriver;
     } else {
-      intakeFactory = _createNoopIntakeDriver;
+      intakeFactory = createFileSelectorImageIntakeDriver;
     }
     return StudioPlatformConfig(
       platform: platform,
@@ -166,7 +164,7 @@ class StudioPlatformConfig {
     this.webBluetoothAvailable = false,
     this.autoDiscoverOnBoot = false,
     this.clock = DateTime.now,
-    this.createImageIntakeDriver = _createNoopIntakeDriver,
+    this.createImageIntakeDriver = createFileSelectorImageIntakeDriver,
     this.createNotificationMirrorDriver,
     this.createWidgetMirrorDriver,
     this.createQuickSendDriver,
