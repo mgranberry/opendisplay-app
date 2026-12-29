@@ -789,3 +789,75 @@ fn proof_refresh_ticket_attempt_fence() {
     kani::cover!(outcome_choice == 1);
     kani::cover!(outcome_choice == 2);
 }
+
+#[kani::proof]
+#[kani::unwind(5)]
+fn proof_same_owner_start_replaces_receiving_vs_refreshing() {
+    static ETAG_CELL: SharedCommittedEtag = SharedCommittedEtag::new();
+
+    let (mut device, owner, foreign) = setup_active_direct(&ETAG_CELL, Some(0x1111_2222));
+    let in_refreshing: bool = kani::any();
+    let is_foreign: bool = kani::any();
+    let is_malformed: bool = kani::any();
+
+    if in_refreshing {
+        let mut data = [0u8; 18];
+        data[1] = wire::CMD_DIRECT_WRITE_DATA as u8;
+        let Ok(_) = device.on_request(owner, &data) else {
+            panic!("data");
+        };
+        let Ok(end_r) = device.on_request(owner, &[0x00, wire::CMD_DIRECT_WRITE_END as u8]) else {
+            panic!("end");
+        };
+        assert!(end_r.refresh_pending);
+    }
+
+    let before_transfer_gen = device
+        .owner_lease
+        .as_ref()
+        .map(|l| l.transfer_gen)
+        .unwrap_or(TransferGen::new(0));
+    let before_phase = device.core.mux.receiver.phase();
+    let caller = if is_foreign { foreign } else { owner };
+
+    if is_malformed {
+        // Reserved flag bit 0x20 on 0x0085 must NEVER disturb an active transfer.
+        let bad_drive = [0x00u8, 0x85, 0x01, 0x00, 0x20, 0x00, 0x00];
+        let Ok((reply, _)) = device.handle_drive_write_start(caller, &bad_drive, &[]) else {
+            panic!("malformed drive start");
+        };
+        assert!(!reply.is_ack());
+        assert!(!reply.abort_pending);
+        assert!(device.core.mux.receiver.phase() == before_phase);
+        assert!(device.owner_lease.as_ref().map(|l| l.transfer_gen) == Some(before_transfer_gen));
+        kani::cover!(is_foreign);
+        kani::cover!(!is_foreign);
+    } else {
+        let Ok(reply) = device.on_request(caller, &[0x00, wire::CMD_DIRECT_WRITE_START as u8])
+        else {
+            panic!("start request");
+        };
+        if is_foreign || in_refreshing {
+            assert!(!reply.is_ack());
+            assert!(!reply.abort_pending);
+            assert!(!reply.begin_frame_pending);
+            assert!(device.core.mux.receiver.phase() == before_phase);
+            assert!(
+                device.owner_lease.as_ref().map(|l| l.transfer_gen) == Some(before_transfer_gen)
+            );
+            kani::cover!(is_foreign);
+            kani::cover!(!is_foreign && in_refreshing);
+        } else {
+            // Same-owner Receiving replacement: aborts prior, starts fresh, bumps transfer_gen!
+            assert!(reply.is_ack());
+            assert!(reply.abort_pending);
+            assert!(reply.begin_frame_pending);
+            assert!(device.core.mux.receiver.phase() == DirectReceivePhase::Receiving);
+            assert!(
+                device.owner_lease.as_ref().map(|l| l.transfer_gen) != Some(before_transfer_gen)
+            );
+            kani::cover!(true);
+        }
+    }
+    device.disconnect(owner);
+}

@@ -6,7 +6,10 @@
 //! when the transfer multiplexer is idle, so compressed `DisplayMode` inspection
 //! can never clobber an active display upload's inflater state.
 
-use od_proto::direct::DriveStartConfig;
+use od_proto::direct::{
+    DisplayedBaselineState, DriveRegion, DriveStartConfig, VerifiedBaselineClaim,
+};
+use od_proto::drive_modes::PartialRect;
 use od_proto::generated::wire_constants as wire;
 use od_proto::response::ResponseEncoder;
 
@@ -111,10 +114,27 @@ pub const fn is_compressed_subst_refused(
     }
 }
 
+/// Verified target region carried inside [`AdmittedDriveStart`] (`OD-203` `R03`).
+///
+/// Structurally guarantees no `Rectangle` can enter panel I/O without a
+/// [`VerifiedBaselineClaim`] minted by the authoritative [`DisplayedBaselineState`].
+pub(crate) enum AdmittedDriveRegion {
+    Full {
+        #[allow(dead_code)]
+        verified_prior: Option<VerifiedBaselineClaim>,
+    },
+    Rectangle {
+        #[allow(dead_code)]
+        verified_prior: VerifiedBaselineClaim,
+        rect: PartialRect,
+    },
+}
+
 /// Validated `CMD_DRIVE_WRITE_START` parameters ready for [`crate::transfer_mux::TransferMux`]
 /// to hand off to either `DirectReceiver` or `PipeReceiver`.
 pub(crate) struct AdmittedDriveStart {
     pub(crate) config: DriveStartConfig,
+    pub(crate) region: AdmittedDriveRegion,
     pub(crate) passes: u8,
     pub(crate) expected_bytes: u32,
     pub(crate) panel_display: DisplayConfiguration,
@@ -122,6 +142,15 @@ pub(crate) struct AdmittedDriveStart {
     pub(crate) initial_offset: usize,
     pub(crate) is_pipelined: bool,
     pub(crate) temperature_c: i8,
+}
+
+impl AdmittedDriveStart {
+    pub(crate) const fn rect(&self) -> Option<PartialRect> {
+        match self.region {
+            AdmittedDriveRegion::Full { .. } => None,
+            AdmittedDriveRegion::Rectangle { rect, .. } => Some(rect),
+        }
+    }
 }
 
 /// Decoded `CMD_DRIVE_WRITE_START` (`0x0085`) frame preserving recognized `mode`
@@ -229,6 +258,35 @@ fn validate_drive_rect(
     })
 }
 
+/// Pure plane-count / `skip_old_plane` resolver (`OD-203` `R07`, `G12`).
+///
+/// Separated so Kani can prove directly that `rect.is_some()` NEVER sets
+/// `skip_old_plane = true` regardless of `uncompressed_size`.
+pub(crate) fn resolve_expected_bytes(
+    base_bytes: usize,
+    requires_old_and_new_planes: bool,
+    has_rect: bool,
+    uncompressed_size: Option<u32>,
+    old_etag: Option<u32>,
+) -> Option<(usize, bool)> {
+    if !requires_old_and_new_planes {
+        return Some((base_bytes, false));
+    }
+    // Stock opendisplay.org web UI sends 1-plane (NEW only) full-frame 0x0085
+    // for mode 1 (`partial`) — both compressed (`uncompressed_size == base_bytes`)
+    // and uncompressed (`uncompressed_size == None && old_etag == None`) — relying on
+    // controller 0x26 OLD RAM. Never apply this compatibility exception to `RECT`
+    // (`OD-203` `R07`, `G12`); windowed FAST sequence updates always require OLD + NEW.
+    let is_single_plane_full = !has_rect
+        && (uncompressed_size == u32::try_from(base_bytes).ok()
+            || (uncompressed_size.is_none() && old_etag.is_none()));
+    if is_single_plane_full {
+        Some((base_bytes, true))
+    } else {
+        base_bytes.checked_mul(2).map(|two| (two, false))
+    }
+}
+
 fn compute_expected_bytes(
     mode_meta: &od_proto::drive_modes::ConfiguredDriveMode,
     config: &DriveStartConfig,
@@ -246,26 +304,17 @@ fn compute_expected_bytes(
     let base_bytes = expected_display
         .frame_len()
         .and_then(|n| n.checked_mul(usize::from(mode_meta.passes())))?;
-    if !mode_meta.requires_old_and_new_planes() {
-        return Some((base_bytes, false));
-    }
-    // Stock opendisplay.org web UI sends 1-plane (NEW only) full-frame 0x0085
-    // for mode 1 (`partial`) — both compressed (`uncompressed_size == base_bytes`)
-    // and uncompressed (`uncompressed_size == None && old_etag == None`) — relying on
-    // controller 0x26 OLD RAM. Never apply this compatibility exception to `RECT`
-    // (`OD-203` `R07`, `G12`); windowed FAST sequence updates always require OLD + NEW.
-    let is_single_plane_full = config.rect.is_none()
-        && (config.uncompressed_size == u32::try_from(base_bytes).ok()
-            || (config.uncompressed_size.is_none() && config.old_etag.is_none()));
-    if is_single_plane_full {
-        Some((base_bytes, true))
-    } else {
-        base_bytes.checked_mul(2).map(|two| (two, false))
-    }
+    resolve_expected_bytes(
+        base_bytes,
+        mode_meta.requires_old_and_new_planes(),
+        config.rect.is_some(),
+        config.uncompressed_size,
+        config.old_etag,
+    )
 }
 
-/// Validate `CMD_DRIVE_WRITE_START` against `config_blob`, live temperature, and
-/// board frame capacity. Must only be called when `TransferMux` is idle so
+/// Validate `CMD_DRIVE_WRITE_START` against `config_blob`, `baseline`, live temperature,
+/// and board frame capacity. Must only be called when `TransferMux` is idle so
 /// `inflater` is unowned.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn admit_drive_write_start(
@@ -274,6 +323,7 @@ pub(crate) fn admit_drive_write_start(
     initial_offset: usize,
     request_len: usize,
     config_blob: &[u8],
+    baseline: DisplayedBaselineState,
     temperature_c: i8,
     capacity: usize,
     inflater: &mut DeviceInflater,
@@ -335,12 +385,53 @@ pub(crate) fn admit_drive_write_start(
         }
     };
 
-    if let Some(r) = effective_config.rect {
-        if let Err(code) = validate_drive_rect(&mode_meta, r) {
-            let (reply, off) = drive_start_nack(code, effective_config.mode, request_len)?;
+    // Verify nonzero baseline claim and mint `VerifiedBaselineClaim` BEFORE rectangle
+    // mode/geometry checks (`OD-203` `R03`, matching `opendisplay_protocol.h:1548-1560`).
+    let parsed_region = match effective_config.validated_region() {
+        Ok(r) => r,
+        Err(code) => {
+            let (reply, off) =
+                drive_start_nack(u32::from(code), effective_config.mode, request_len)?;
             return Ok(DriveAdmissionOutcome::Rejected(reply, off));
         }
-    }
+    };
+    let admitted_region = match parsed_region {
+        DriveRegion::Rectangle { prior_claim, rect } => {
+            let Some(verified_prior) = baseline.verify_claim(prior_claim) else {
+                let (reply, off) = drive_start_nack(
+                    wire::OD_ERR_DRIVE_ETAG_MISMATCH,
+                    effective_config.mode,
+                    request_len,
+                )?;
+                return Ok(DriveAdmissionOutcome::Rejected(reply, off));
+            };
+            if let Err(code) = validate_drive_rect(&mode_meta, rect) {
+                let (reply, off) = drive_start_nack(code, effective_config.mode, request_len)?;
+                return Ok(DriveAdmissionOutcome::Rejected(reply, off));
+            }
+            AdmittedDriveRegion::Rectangle {
+                verified_prior,
+                rect,
+            }
+        }
+        DriveRegion::Full { prior_claim } => {
+            let verified_prior = match prior_claim {
+                Some(claim) => {
+                    let Some(verified) = baseline.verify_claim(claim) else {
+                        let (reply, off) = drive_start_nack(
+                            wire::OD_ERR_DRIVE_ETAG_MISMATCH,
+                            effective_config.mode,
+                            request_len,
+                        )?;
+                        return Ok(DriveAdmissionOutcome::Rejected(reply, off));
+                    };
+                    Some(verified)
+                }
+                None => None,
+            };
+            AdmittedDriveRegion::Full { verified_prior }
+        }
+    };
 
     let Some((expected_bytes, skip_old_plane)) =
         compute_expected_bytes(&mode_meta, &effective_config)
@@ -408,6 +499,7 @@ pub(crate) fn admit_drive_write_start(
 
     Ok(DriveAdmissionOutcome::Admitted(AdmittedDriveStart {
         config: effective_config,
+        region: admitted_region,
         passes: mode_meta.passes(),
         expected_bytes: expected_u32,
         panel_display,
@@ -579,5 +671,55 @@ mod kani_proofs {
         kani::cover!((flags & 0x04) != 0 && reserved != 0 && preflight == Some(5));
         kani::cover!((flags & 0x04) == 0 && reserved != 0 && preflight == Some(1));
         kani::cover!((flags & 0x04) == 0 && reserved == 0 && preflight.is_none());
+    }
+
+    /// `OD-203` `R07` (`G12`): declared compressed size can NEVER alter required
+    /// plane layout (`skip_old_plane`) when `rect.is_some()`.
+    #[kani::proof]
+    fn proof_drive_geometry_determined_before_size() {
+        let base_bytes: usize = kani::any();
+        kani::assume(base_bytes > 0 && base_bytes <= 100_000);
+        let requires_old_and_new: bool = kani::any();
+        let has_rect: bool = kani::any();
+        let has_comp: bool = kani::any();
+        let comp_size: u32 = kani::any();
+        let has_etag: bool = kani::any();
+        let etag_val: u32 = kani::any();
+
+        let uncompressed_size = if has_comp { Some(comp_size) } else { None };
+        let old_etag = if has_etag { Some(etag_val) } else { None };
+
+        let Some((expected, skip_old)) = resolve_expected_bytes(
+            base_bytes,
+            requires_old_and_new,
+            has_rect,
+            uncompressed_size,
+            old_etag,
+        ) else {
+            panic!("bounded base_bytes * 2 cannot overflow");
+        };
+
+        if !requires_old_and_new {
+            assert!(!skip_old);
+            assert!(expected == base_bytes);
+        } else if has_rect {
+            // Core R07 invariant: RECT + OLD/NEW mode ALWAYS requires 2 * base_bytes,
+            // even when `uncompressed_size == Some(base_bytes)`.
+            assert!(!skip_old);
+            assert!(expected == base_bytes * 2);
+            kani::cover!(has_comp && comp_size == base_bytes as u32);
+        } else if has_comp && comp_size == base_bytes as u32 {
+            assert!(skip_old);
+            assert!(expected == base_bytes);
+            kani::cover!(true);
+        } else if !has_comp && !has_etag {
+            assert!(skip_old);
+            assert!(expected == base_bytes);
+            kani::cover!(true);
+        } else {
+            assert!(!skip_old);
+            assert!(expected == base_bytes * 2);
+            kani::cover!(true);
+        }
     }
 }

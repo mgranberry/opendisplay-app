@@ -5,7 +5,8 @@ use core::num::NonZeroU32;
 
 use crate::direct::{
     validate_drive_acceptance, DirectError, DirectEvent, DirectRefreshMode, DirectSecurity,
-    DirectTransfer, DriveStartConfig, PartialNack, PartialStartConfig, PARTIAL_FLAG_COMPRESSED,
+    DirectTransfer, DriveDelivery, DriveEncoding, DriveRegion, DriveRequest, PartialNack,
+    PartialStartConfig, WaveformSource, PARTIAL_FLAG_COMPRESSED,
 };
 use crate::drive_modes::PartialRect;
 use crate::generated::wire_constants as wire;
@@ -224,34 +225,36 @@ impl DirectSender {
         mode: u8,
         out: &mut [u8],
     ) -> Result<usize, ImageUploadError<E>> {
-        let mut flags = 0u8;
-        let uncompressed_size = if self.encoding == UploadEncoding::Compressed {
-            flags |= wire::DRIVE_WRITE_FLAG_COMPRESSED as u8;
-            Some(self.uncompressed_size)
-        } else {
-            None
+        let prior_claim = self.old_etag.and_then(NonZeroU32::new);
+        let region = match (self.drive_mode_supports_rect, self.partial_rect) {
+            (true, Some(rect)) => {
+                let Some(prior_claim) = prior_claim else {
+                    return Err(ImageUploadError::Direct(DirectError::InvalidDriveArgs));
+                };
+                DriveRegion::Rectangle { prior_claim, rect }
+            }
+            _ => DriveRegion::Full { prior_claim },
         };
-        let old_etag = self.old_etag;
-        if old_etag.is_some() {
-            flags |= wire::DRIVE_WRITE_FLAG_ETAG as u8;
-        }
-        let wire_rect = if self.drive_mode_supports_rect {
-            self.partial_rect
-        } else {
-            None
+        let encoding = match (self.encoding, NonZeroU32::new(self.uncompressed_size)) {
+            (UploadEncoding::Compressed, Some(uncompressed_size)) => {
+                DriveEncoding::Zlib { uncompressed_size }
+            }
+            (UploadEncoding::Compressed, None) => {
+                return Err(ImageUploadError::Direct(DirectError::InvalidSize));
+            }
+            (UploadEncoding::Uncompressed, _) => DriveEncoding::Raw,
         };
-        if wire_rect.is_some() {
-            flags |= wire::DRIVE_WRITE_FLAG_RECT as u8;
-        }
-        let cfg = DriveStartConfig {
+        let req = DriveRequest {
             mode,
             refresh: self.refresh_mode,
-            flags,
-            reserved: 0,
-            old_etag,
-            rect: wire_rect,
-            uncompressed_size,
+            region,
+            encoding,
+            delivery: DriveDelivery::Direct,
+            waveform: WaveformSource::Configured,
         };
+        let cfg = req
+            .to_config()
+            .map_err(|_| ImageUploadError::Direct(DirectError::InvalidDriveArgs))?;
         let required = DIRECT_OPCODE_WIRE_LEN.saturating_add(cfg.header_len());
         if required > self.max_payload {
             return Err(ImageUploadError::Direct(DirectError::StartTooLarge));

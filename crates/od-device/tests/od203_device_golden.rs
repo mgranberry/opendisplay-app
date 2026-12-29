@@ -597,4 +597,68 @@ fn r11_same_owner_start_replaces_receiving_but_not_refreshing_and_malformed_pres
             .data_offset,
         Some(2)
     );
+
+    // Preflight-invalid 0x0085 (G05 RECT without ETAG) from owner also leaves active transfer untouched!
+    let (bad_rect, _) = dev
+        .handle_drive_write_start(
+            owner,
+            &[
+                0x00, 0x85, 0x01, 0x01, 0x10, 0x00, 0x00, 0, 0, 0, 0, 16, 0, 8, 0,
+            ],
+            &blob[..blob_len],
+        )
+        .unwrap();
+    assert_eq!(bad_rect.response(), &[0xFF, 0x85, 0x01, 0x01]);
+    assert!(!bad_rect.abort_pending);
+    assert_eq!(
+        dev.on_request(owner, &[0x00, 0x71, 7, 7])
+            .unwrap()
+            .data_offset,
+        Some(4)
+    );
+
+    // Via `dispatch_upload_start_with_sink`, same-owner replacement calls `sink.abort()`
+    // ONCE and clears `out.reply.abort_pending` so downstream BLE/TCP loops never double-abort!
+    dev.abort_upload(owner);
+    let mut scratch = [0u8; 1024];
+    let mut chunk_buf = [0u8; 64];
+    let mut sink = RecordingSink::default();
+    let out1 = block_on(dev.dispatch_upload_start_with_sink(
+        owner,
+        &[0x00, 0x70],
+        &blob[..blob_len],
+        20,
+        display,
+        false,
+        &mut scratch,
+        &mut chunk_buf,
+        &mut sink,
+    ))
+    .unwrap()
+    .unwrap();
+    assert!(out1.reply.begin_frame_pending);
+    assert!(!out1.reply.abort_pending);
+    assert_eq!(sink.abort_calls, 0);
+    assert_eq!(sink.begin_calls, 1);
+
+    let out2 = block_on(dev.dispatch_upload_start_with_sink(
+        owner,
+        &[0x00, 0x70],
+        &blob[..blob_len],
+        21,
+        display,
+        false,
+        &mut scratch,
+        &mut chunk_buf,
+        &mut sink,
+    ))
+    .unwrap()
+    .unwrap();
+    assert!(out2.reply.begin_frame_pending);
+    assert!(
+        !out2.reply.abort_pending,
+        "dispatch_upload_start_with_sink must clear abort_pending after running sink.abort()"
+    );
+    assert_eq!(sink.abort_calls, 1);
+    assert_eq!(sink.begin_calls, 2);
 }

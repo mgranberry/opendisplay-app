@@ -1,7 +1,8 @@
 //! Pipe transfer state machine for START, DATA, and END commands.
 
 use crate::direct::{
-    validate_drive_acceptance, DriveAcceptanceMismatch, DriveStartAck, DriveStartConfig,
+    validate_drive_acceptance, DriveAcceptanceMismatch, DriveRequest, DriveStartAck,
+    DriveStartConfig,
 };
 use crate::generated::wire_constants as wire;
 use crate::response::{DecodeError, Response, ResponseDecoder, SessionPhase};
@@ -563,42 +564,17 @@ impl PipeTransfer {
         client_max_frame: u16,
         out: &mut [u8],
     ) -> Result<usize, PipeError> {
-        if !cfg.is_valid()
-            || (cfg.flags & (wire::DRIVE_WRITE_FLAG_PIPELINED as u8)) == 0
-            || (cfg.flags & (wire::DRIVE_WRITE_FLAG_RECT as u8)) != 0
-            || cfg.rect.is_some()
-            || planned_passes == 0
+        let req = DriveRequest::try_from_config(cfg, true).map_err(|_| PipeError::InvalidConfig)?;
+        if planned_passes == 0
             || total_size == 0
             || client_max_frame <= wire::PIPE_FRAME_OVERHEAD as u16
             || client_max_frame > PIPE_MAX_FRAME_IP
         {
             return Err(PipeError::InvalidConfig);
         }
-        let needed = 2usize
-            .checked_add(cfg.header_len())
-            .ok_or(PipeError::BufferTooShort)?;
-        let slot = out.get_mut(..needed).ok_or(PipeError::BufferTooShort)?;
-        let mut w = WireWriter::new(slot);
-        w.u16_be(wire::CMD_DRIVE_WRITE_START as u16)
+        let needed = req
+            .encode_frame(&[], out)
             .map_err(|_| PipeError::BufferTooShort)?;
-        w.u8(cfg.mode).map_err(|_| PipeError::BufferTooShort)?;
-        w.u8(cfg.refresh as u8)
-            .map_err(|_| PipeError::BufferTooShort)?;
-        w.u8(cfg.flags).map_err(|_| PipeError::BufferTooShort)?;
-        w.u16_le(cfg.reserved)
-            .map_err(|_| PipeError::BufferTooShort)?;
-        if let Some(old_etag) = cfg.old_etag {
-            w.u32_be(old_etag).map_err(|_| PipeError::BufferTooShort)?;
-        }
-        if let Some(rect) = cfg.rect {
-            w.u16_le(rect.x).map_err(|_| PipeError::BufferTooShort)?;
-            w.u16_le(rect.y).map_err(|_| PipeError::BufferTooShort)?;
-            w.u16_le(rect.w).map_err(|_| PipeError::BufferTooShort)?;
-            w.u16_le(rect.h).map_err(|_| PipeError::BufferTooShort)?;
-        }
-        if let Some(size) = cfg.uncompressed_size {
-            w.u32_le(size).map_err(|_| PipeError::BufferTooShort)?;
-        }
 
         let pipe_flags = if (cfg.flags & (wire::DRIVE_WRITE_FLAG_COMPRESSED as u8)) != 0 {
             wire::PIPE_FLAG_COMPRESSED as u8
@@ -1284,5 +1260,32 @@ mod proofs {
         assert_eq!(end_len, 3);
         assert_eq!(&out[..3], &[0x00, 0x72, 0x00]);
         assert_eq!(tx.handle_frame(&[0x00, 0x72]), Ok(PipeEvent::EndAcked));
+    }
+
+    #[kani::proof]
+    fn proof_drive_ack_gates_data() {
+        let planned_mode: u8 = kani::any();
+        let planned_passes: u8 = kani::any();
+        kani::assume(planned_passes > 0);
+        let ack_mode: u8 = kani::any();
+        let ack_passes: u8 = kani::any();
+        let temp_c: u8 = kani::any();
+
+        let mut tx = PipeTransfer::kani_at_drive_phase(true, 16);
+        tx.drive_planned = Some((planned_mode, planned_passes));
+
+        let res = tx.handle_frame(&[0x00, 0x85, ack_mode, ack_passes, temp_c]);
+        if ack_mode != planned_mode || ack_passes != planned_passes {
+            assert!(matches!(res, Err(PipeError::DriveAcceptanceMismatch(_))));
+            assert!(tx.negotiated().is_none());
+            let mut out = [0u8; 32];
+            assert!(tx.next_data_frame(&[1, 2, 3, 4], &mut out) == Err(PipeError::WrongPhase));
+            kani::cover!(ack_mode != planned_mode);
+            kani::cover!(ack_mode == planned_mode && ack_passes != planned_passes);
+        } else {
+            assert!(matches!(res, Ok(PipeEvent::Negotiated(_))));
+            assert!(tx.negotiated().is_some());
+            kani::cover!(true);
+        }
     }
 }

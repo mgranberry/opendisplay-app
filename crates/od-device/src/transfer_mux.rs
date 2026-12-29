@@ -494,6 +494,12 @@ impl TransferMux {
                 }
             };
 
+        // Run pure wire-flag preflight BEFORE touching any active transfer (`R11` / `R13`).
+        let is_pipelined = config.flags & (wire::DRIVE_WRITE_FLAG_PIPELINED as u8) != 0;
+        if let Err(code) = config.preflight_wire_flags(is_pipelined) {
+            return drive_admission::drive_start_nack(u32::from(code), config.mode, request.len());
+        }
+
         let mut replaced_prior = false;
         if self.active != ActiveProtocol::Idle {
             if !allow_same_owner_replace || self.is_refreshing() {
@@ -514,6 +520,7 @@ impl TransferMux {
             initial_offset,
             request.len(),
             config_blob,
+            prior_baseline,
             temperature_c,
             capacity,
             &mut self.inflater,
@@ -545,7 +552,7 @@ impl TransferMux {
     ) -> Result<DeviceReply, DeviceError> {
         let mut reply =
             DeviceReply::with_lifecycle(reply_bytes, started, false, abort_pending, false, None)?;
-        reply.partial_rect = admitted.config.rect;
+        reply.partial_rect = admitted.rect();
         reply.skip_old_plane = admitted.skip_old_plane;
         if started {
             reply.drive_mode = Some(admitted.config.mode);
@@ -1652,6 +1659,9 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
 
         if outcome.reply.abort_pending {
             sink.abort().await;
+            // Clear after executing `sink.abort()` here so callers (e.g. BLE/TCP
+            // upload loops) do NOT double-abort the replacement transfer (`OD-203`).
+            outcome.reply.abort_pending = false;
         }
         if !outcome.reply.begin_frame_pending {
             return Ok(Some(outcome));

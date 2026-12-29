@@ -1,6 +1,6 @@
 //! Direct (`0x0070`–`0x0072`) and 1-bpp partial (`0x0076`) fallback transfers.
 
-use core::num::NonZeroU32;
+use core::num::{NonZeroU16, NonZeroU32};
 
 use crate::drive_modes::PartialRect;
 use crate::generated::wire_constants as wire;
@@ -256,6 +256,169 @@ pub enum DriveRegion {
         prior_claim: NonZeroU32,
         rect: PartialRect,
     },
+}
+
+/// Typed `0x0085` payload encoding (`OD-203` `R15`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DriveEncoding {
+    Raw,
+    Zlib { uncompressed_size: NonZeroU32 },
+}
+
+/// Typed `0x0085` waveform source (`OD-203` `R15`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaveformSource {
+    Configured,
+    Inline { length: NonZeroU16 },
+}
+
+/// Typed `0x0085` delivery transport (`OD-203` `R15`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DriveDelivery {
+    Direct,
+    Pipelined,
+}
+
+/// Single typed `CMD_DRIVE_WRITE_START` (`0x0085`) request & checked wire codec (`OD-203` `R15`).
+///
+/// Terminates raw `flags: u8` construction and eliminates duplicate `0x0085`
+/// serialization across Direct and Pipe senders.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DriveRequest {
+    pub mode: u8,
+    pub refresh: DirectRefreshMode,
+    pub region: DriveRegion,
+    pub encoding: DriveEncoding,
+    pub delivery: DriveDelivery,
+    pub waveform: WaveformSource,
+}
+
+impl DriveRequest {
+    /// Converts a wire [`DriveStartConfig`] into a validated [`DriveRequest`],
+    /// enforcing `expect_pipelined`, nonzero `RECT` claims (`R03`), `RECT + PIPELINED`
+    /// prohibition (`R08`), and `INLINE_LUT` / reserved bits.
+    pub const fn try_from_config(
+        cfg: DriveStartConfig,
+        expect_pipelined: bool,
+    ) -> Result<Self, u8> {
+        if let Err(code) = cfg.preflight_wire_flags(expect_pipelined) {
+            return Err(code);
+        }
+        let region = match cfg.validated_region() {
+            Ok(r) => r,
+            Err(code) => return Err(code),
+        };
+        let encoding = match cfg.uncompressed_size {
+            Some(sz) => match NonZeroU32::new(sz) {
+                Some(nz) => DriveEncoding::Zlib {
+                    uncompressed_size: nz,
+                },
+                None => return Err(wire::OD_ERR_DRIVE_BAD_ARGS as u8),
+            },
+            None => DriveEncoding::Raw,
+        };
+        let delivery = if expect_pipelined {
+            DriveDelivery::Pipelined
+        } else {
+            DriveDelivery::Direct
+        };
+        Ok(Self {
+            mode: cfg.mode,
+            refresh: cfg.refresh,
+            region,
+            encoding,
+            delivery,
+            waveform: WaveformSource::Configured,
+        })
+    }
+
+    /// Converts this typed [`DriveRequest`] into its canonical [`DriveStartConfig`],
+    /// rejecting illegal `RECT + PIPELINED` (`R08`) and `Inline` LUT (`OD_ERR_DRIVE_UNSUPPORTED`).
+    pub const fn to_config(self) -> Result<DriveStartConfig, u8> {
+        if matches!(
+            (self.region, self.delivery),
+            (DriveRegion::Rectangle { .. }, DriveDelivery::Pipelined)
+        ) {
+            return Err(wire::OD_ERR_DRIVE_UNSUPPORTED as u8);
+        }
+        let mut flags = match self.delivery {
+            DriveDelivery::Direct => 0u8,
+            DriveDelivery::Pipelined => wire::DRIVE_WRITE_FLAG_PIPELINED as u8,
+        };
+        let (old_etag, rect) = match self.region {
+            DriveRegion::Full { prior_claim } => {
+                if let Some(claim) = prior_claim {
+                    flags |= wire::DRIVE_WRITE_FLAG_ETAG as u8;
+                    (Some(claim.get()), None)
+                } else {
+                    (None, None)
+                }
+            }
+            DriveRegion::Rectangle { prior_claim, rect } => {
+                flags |= (wire::DRIVE_WRITE_FLAG_ETAG | wire::DRIVE_WRITE_FLAG_RECT) as u8;
+                (Some(prior_claim.get()), Some(rect))
+            }
+        };
+        let uncompressed_size = match self.encoding {
+            DriveEncoding::Raw => None,
+            DriveEncoding::Zlib { uncompressed_size } => {
+                flags |= wire::DRIVE_WRITE_FLAG_COMPRESSED as u8;
+                Some(uncompressed_size.get())
+            }
+        };
+        let reserved = match self.waveform {
+            WaveformSource::Configured => 0u16,
+            WaveformSource::Inline { length } => {
+                flags |= DRIVE_WRITE_FLAG_INLINE_LUT;
+                length.get()
+            }
+        };
+        Ok(DriveStartConfig {
+            mode: self.mode,
+            refresh: self.refresh,
+            flags,
+            reserved,
+            old_etag,
+            rect,
+            uncompressed_size,
+        })
+    }
+
+    /// Single checked `0x0085` frame encoder shared by Direct and Pipe senders (`OD-203` `R15`).
+    pub(crate) fn encode_frame(
+        self,
+        initial_data: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, crate::wire::BufferTooShort> {
+        let Ok(cfg) = self.to_config() else {
+            return Err(crate::wire::BufferTooShort);
+        };
+        let needed = OPCODE_LEN
+            .checked_add(cfg.header_len())
+            .and_then(|n| n.checked_add(initial_data.len()))
+            .ok_or(crate::wire::BufferTooShort)?;
+        let slot = out.get_mut(..needed).ok_or(crate::wire::BufferTooShort)?;
+        let mut w = WireWriter::new(slot);
+        w.u16_be(wire::CMD_DRIVE_WRITE_START as u16)?;
+        w.u8(cfg.mode)?;
+        w.u8(cfg.refresh as u8)?;
+        w.u8(cfg.flags)?;
+        w.u16_le(cfg.reserved)?;
+        if let Some(old_etag) = cfg.old_etag {
+            w.u32_be(old_etag)?;
+        }
+        if let Some(rect) = cfg.rect {
+            w.u16_le(rect.x)?;
+            w.u16_le(rect.y)?;
+            w.u16_le(rect.w)?;
+            w.u16_le(rect.h)?;
+        }
+        if let Some(size) = cfg.uncompressed_size {
+            w.u32_le(size)?;
+        }
+        w.write(initial_data)?;
+        Ok(needed)
+    }
 }
 
 /// Parameters for `CMD_DRIVE_WRITE_START` (`0x0085`).
@@ -699,45 +862,21 @@ impl DirectTransfer {
         Ok(needed)
     }
 
-    /// Encodes `CMD_DRIVE_WRITE_START` (`0x0085`).
+    /// Encodes `CMD_DRIVE_WRITE_START` (`0x0085`) for Direct delivery (`PIPELINED` rejected).
     pub fn start_drive(
         &mut self,
         cfg: DriveStartConfig,
         initial_data: &[u8],
         out: &mut [u8],
     ) -> Result<usize, DirectError> {
-        if !cfg.is_valid() {
-            return Err(DirectError::InvalidDriveArgs);
-        }
+        let req =
+            DriveRequest::try_from_config(cfg, false).map_err(|_| DirectError::InvalidDriveArgs)?;
         let lengths = StartFormat::Drive(cfg.header_len()).lengths(initial_data.len())?;
         if lengths.payload > wire::CONFIG_CHUNK_SIZE as usize {
             return Err(DirectError::StartTooLarge);
         }
-        let needed = lengths.frame;
-        let slot = out.get_mut(..needed).ok_or(DirectError::BufferTooShort)?;
-        let mut w = WireWriter::new(slot);
-        w.u16_be(wire::CMD_DRIVE_WRITE_START as u16)
-            .map_err(|_| DirectError::BufferTooShort)?;
-        w.u8(cfg.mode).map_err(|_| DirectError::BufferTooShort)?;
-        w.u8(cfg.refresh as u8)
-            .map_err(|_| DirectError::BufferTooShort)?;
-        w.u8(cfg.flags).map_err(|_| DirectError::BufferTooShort)?;
-        w.u16_le(cfg.reserved)
-            .map_err(|_| DirectError::BufferTooShort)?;
-        if let Some(old_etag) = cfg.old_etag {
-            w.u32_be(old_etag)
-                .map_err(|_| DirectError::BufferTooShort)?;
-        }
-        if let Some(rect) = cfg.rect {
-            w.u16_le(rect.x).map_err(|_| DirectError::BufferTooShort)?;
-            w.u16_le(rect.y).map_err(|_| DirectError::BufferTooShort)?;
-            w.u16_le(rect.w).map_err(|_| DirectError::BufferTooShort)?;
-            w.u16_le(rect.h).map_err(|_| DirectError::BufferTooShort)?;
-        }
-        if let Some(size) = cfg.uncompressed_size {
-            w.u32_le(size).map_err(|_| DirectError::BufferTooShort)?;
-        }
-        w.write(initial_data)
+        let needed = req
+            .encode_frame(initial_data, out)
             .map_err(|_| DirectError::BufferTooShort)?;
 
         self.phase = Phase::WaitStart;

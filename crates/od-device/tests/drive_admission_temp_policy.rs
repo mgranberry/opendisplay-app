@@ -747,23 +747,27 @@ fn inline_lut_flag_fails_closed_with_unsupported_before_mode_or_temp_checks() {
         },
     ]);
 
+    // Helper to build raw `0x0085` wire frames (since `DirectTransfer::start_drive` now
+    // rejects `INLINE_LUT` / `reserved != 0` / `PIPELINED` at the sender boundary).
+    let raw_drive_frame = |mode: u8, flags: u8, reserved: u16, extra: &[u8]| -> Vec<u8> {
+        let mut frame = vec![
+            0x00,
+            wire::CMD_DRIVE_WRITE_START as u8,
+            mode,
+            DirectRefreshMode::Full as u8,
+            flags,
+        ];
+        frame.extend_from_slice(&reserved.to_le_bytes());
+        frame.extend_from_slice(extra);
+        frame
+    };
+
     // 1) Direct with INLINE_LUT + reserved=64 (even when mode 2 is out of temp range -> must
     //    reject UNSUPPORTED naming requested mode 2, NOT TEMP_RANGE and NOT mode 0).
     let mut core = new_core();
     core.set_temperature_c(10);
-    let cfg_inline = DriveStartConfig {
-        mode: 2,
-        refresh: DirectRefreshMode::Full,
-        flags: FLAG_INLINE_LUT,
-        reserved: 64,
-        old_etag: None,
-        rect: None,
-        uncompressed_size: None,
-    };
-    let (req, n) = encode_direct_start(cfg_inline, &[0x00, 0x01, 0x02]);
-    let (reply, _) = core
-        .handle_drive_write_start(&req[..n], &blob[..len])
-        .unwrap();
+    let req = raw_drive_frame(2, FLAG_INLINE_LUT, 64, &[0x00, 0x01, 0x02]);
+    let (reply, _) = core.handle_drive_write_start(&req, &blob[..len]).unwrap();
     assert!(!reply.begin_frame_pending);
     assert_eq!(reply.drive_mode, None);
     assert_eq!(
@@ -778,19 +782,8 @@ fn inline_lut_flag_fails_closed_with_unsupported_before_mode_or_temp_checks() {
 
     // 2) Direct with INLINE_LUT + reserved=0 (inline_len == 0) fails closed with BAD_ARGS
     //    per upstream Firmware_Unified/shared/core/od_cmd_drive.c:329-334.
-    let cfg_inline_zero = DriveStartConfig {
-        mode: 0,
-        refresh: DirectRefreshMode::Full,
-        flags: FLAG_INLINE_LUT,
-        reserved: 0,
-        old_etag: None,
-        rect: None,
-        uncompressed_size: None,
-    };
-    let (req, n) = encode_direct_start(cfg_inline_zero, &[]);
-    let (reply, _) = core
-        .handle_drive_write_start(&req[..n], &blob[..len])
-        .unwrap();
+    let req = raw_drive_frame(0, FLAG_INLINE_LUT, 0, &[]);
+    let (reply, _) = core.handle_drive_write_start(&req, &blob[..len]).unwrap();
     assert!(!reply.begin_frame_pending);
     assert_eq!(
         reply.response(),
@@ -803,19 +796,13 @@ fn inline_lut_flag_fails_closed_with_unsupported_before_mode_or_temp_checks() {
     );
 
     // 3) Pipelined with INLINE_LUT fails closed with UNSUPPORTED.
-    let cfg_pipe_inline = DriveStartConfig {
-        mode: 2,
-        refresh: DirectRefreshMode::Full,
-        flags: (wire::DRIVE_WRITE_FLAG_PIPELINED as u8) | FLAG_INLINE_LUT,
-        reserved: 32,
-        old_etag: None,
-        rect: None,
-        uncompressed_size: None,
-    };
-    let (req, n) = encode_direct_start(cfg_pipe_inline, &[]);
-    let (reply, _) = core
-        .handle_drive_write_start(&req[..n], &blob[..len])
-        .unwrap();
+    let req = raw_drive_frame(
+        2,
+        (wire::DRIVE_WRITE_FLAG_PIPELINED as u8) | FLAG_INLINE_LUT,
+        32,
+        &[],
+    );
+    let (reply, _) = core.handle_drive_write_start(&req, &blob[..len]).unwrap();
     assert!(!reply.begin_frame_pending);
     assert_eq!(
         reply.response(),
@@ -828,19 +815,8 @@ fn inline_lut_flag_fails_closed_with_unsupported_before_mode_or_temp_checks() {
     );
 
     // 4) Non-zero reserved WITHOUT INLINE_LUT fails closed with BAD_ARGS.
-    let cfg_bad_rsv = DriveStartConfig {
-        mode: 0,
-        refresh: DirectRefreshMode::Full,
-        flags: 0,
-        reserved: 1,
-        old_etag: None,
-        rect: None,
-        uncompressed_size: None,
-    };
-    let (req, n) = encode_direct_start(cfg_bad_rsv, &[]);
-    let (reply, _) = core
-        .handle_drive_write_start(&req[..n], &blob[..len])
-        .unwrap();
+    let req = raw_drive_frame(0, 0, 1, &[]);
+    let (reply, _) = core.handle_drive_write_start(&req, &blob[..len]).unwrap();
     assert!(!reply.begin_frame_pending);
     assert_eq!(
         reply.response(),

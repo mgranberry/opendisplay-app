@@ -16,9 +16,11 @@ pub use source::{
     SliceUploadSource, UploadSource,
 };
 
+use core::num::NonZeroU32;
+
 use crate::direct::{
-    DirectError, DirectRefreshMode, DirectSecurity, DriveStartConfig, TransferCapabilities,
-    TransferRoute, PARTIAL_PIXEL_ALIGNMENT,
+    DirectError, DirectRefreshMode, DirectSecurity, DriveDelivery, DriveEncoding, DriveRegion,
+    DriveRequest, TransferCapabilities, TransferRoute, WaveformSource, PARTIAL_PIXEL_ALIGNMENT,
 };
 use crate::drive_modes::{PartialRect, PartialWireLayout, ValidatedConfiguredPartial};
 use crate::generated::wire_constants as wire;
@@ -789,26 +791,24 @@ impl ImageUpload {
             UpdateKind::Fast => DirectRefreshMode::Fast,
             UpdateKind::Partial => DirectRefreshMode::Partial,
         };
-        let mut flags = wire::DRIVE_WRITE_FLAG_PIPELINED as u8;
-        let uncompressed_size = if op.plan.encoding == UploadEncoding::Compressed {
-            flags |= wire::DRIVE_WRITE_FLAG_COMPRESSED as u8;
-            Some(op.uncompressed_size)
-        } else {
-            None
+        let encoding = match (op.plan.encoding, NonZeroU32::new(op.uncompressed_size)) {
+            (UploadEncoding::Compressed, Some(uncompressed_size)) => {
+                DriveEncoding::Zlib { uncompressed_size }
+            }
+            _ => DriveEncoding::Raw,
         };
-        let old_etag = op.plan.old_etag;
-        if old_etag.is_some() {
-            flags |= wire::DRIVE_WRITE_FLAG_ETAG as u8;
-        }
-        // `RECT + PIPELINED` is forbidden by the protocol (`OD-203` `R08`).
-        let cfg = DriveStartConfig {
+        let req = DriveRequest {
             mode,
             refresh: direct_refresh,
-            flags,
-            reserved: 0,
-            old_etag,
-            rect: None,
-            uncompressed_size,
+            region: DriveRegion::Full {
+                prior_claim: op.plan.old_etag.and_then(NonZeroU32::new),
+            },
+            encoding,
+            delivery: DriveDelivery::Pipelined,
+            waveform: WaveformSource::Configured,
+        };
+        let Ok(cfg) = req.to_config() else {
+            unreachable!("Full + Pipelined DriveRequest is always valid");
         };
         Engine::Pipe(PipeSender::new_drive_pipelined_with_passes(
             cfg,
