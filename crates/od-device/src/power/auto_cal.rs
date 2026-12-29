@@ -355,7 +355,8 @@ mod kani_proofs {
     /// `2008` scaling equivalence across symbolic `pin_mv <= 3600`.
     #[kani::proof]
     fn proof_battery_auto_cal_bypass_gating_and_nordic_equivalence() {
-        // 1. Nordic 706 <-> standard 2008 exact round-trip & scaling equivalence (<= 2 mV).
+        // 1. Nordic 706 <-> standard 2008 exact round-trip & scaling equivalence (<= 7 mV,
+        //    matching the exact 10-bit raw10 floor quantization step: 3.5156 mV/LSB * 2.008).
         let std_from_706 = nordic_factor_to_standard_scale(706);
         assert!(std_from_706 == 2008);
         assert!(standard_scale_to_nordic_factor(std_from_706) == 706);
@@ -369,7 +370,8 @@ mod kani_proofs {
         let diff = tel_n
             .scale_nordic_adc_mv(pin_mv)
             .abs_diff(tel_s.scale_adc_mv(pin_mv));
-        assert!(diff <= 2);
+        assert!(diff <= 7);
+        kani::cover!(diff == 7, "10-bit raw10 floor quantization bound");
 
         // Symbolic Nordic factor conversion always lands in [1000, 6000].
         let sym_nordic: u16 = kani::any();
