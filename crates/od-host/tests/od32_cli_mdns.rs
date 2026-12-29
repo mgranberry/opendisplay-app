@@ -627,6 +627,7 @@ fn cli_ota_resolves_mdns_mac_and_instance_to_nondefault_port() {
     let mut image: Vec<u8> = (0..1024u32).map(|i| ((i * 7) ^ 0x5A) as u8).collect();
     image[0..4].copy_from_slice(&0x2004_0000u32.to_le_bytes());
     image[4..8].copy_from_slice(&0x0000_3101u32.to_le_bytes());
+    image[64..80].copy_from_slice(od_ota::family::RODIE_NRF_IMAGE_MARKER);
     let tmp_path = std::env::temp_dir().join(format!("od32-mdns-ota-{}.bin", std::process::id()));
     std::fs::write(&tmp_path, &image).expect("write temp OTA image");
 
