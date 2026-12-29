@@ -118,6 +118,21 @@ class HaDashboardController extends ChangeNotifier {
   bool _disposed = false;
   int _nextElementSeq = 1;
   int _previewGeneration = 0;
+  int _connectionEpoch = 0;
+  Future<void>? _storeOpQueue;
+
+  Future<void> _runSerializedStoreOp(Future<void> Function() op) {
+    final prev = _storeOpQueue;
+    final next = prev == null ? Future<void>.sync(op) : prev.then((_) => op());
+    late final Future<void> tracked;
+    tracked = next.catchError((_) {}).whenComplete(() {
+      if (identical(_storeOpQueue, tracked)) {
+        _storeOpQueue = null;
+      }
+    });
+    _storeOpQueue = tracked;
+    return next;
+  }
 
   HaConnectionConfig? _config;
   HaConnectionStatus _connectionStatus = const HaDisconnected();
@@ -186,8 +201,9 @@ class HaDashboardController extends ChangeNotifier {
   /// Loads any persisted connection config and renders the initial Rust ODL
   /// preview (offline-ready even without a Home Assistant connection).
   Future<void> initialize() async {
+    final epoch = _connectionEpoch;
     final loaded = await _store.load();
-    if (_disposed) return;
+    if (_disposed || epoch != _connectionEpoch) return;
     if (loaded != null) {
       _config = loaded;
       _selectedDeviceId = loaded.defaultHaDeviceId ?? '';
@@ -223,6 +239,7 @@ class HaDashboardController extends ChangeNotifier {
       return false;
     }
 
+    final epoch = ++_connectionEpoch;
     final normalized = nextConfig.copyWith(baseUrl: validation.normalizedUrl);
     _config = normalized;
     _connectionStatus = const HaConnecting();
@@ -230,16 +247,16 @@ class HaDashboardController extends ChangeNotifier {
 
     try {
       final apiMsg = await _client.verifyConnection(normalized);
-      if (_disposed) return false;
+      if (_disposed || epoch != _connectionEpoch) return false;
       final states = await _client.fetchStates(normalized);
-      if (_disposed) return false;
+      if (_disposed || epoch != _connectionEpoch) return false;
       List<HaOpenDisplayDevice> devices = const [];
       try {
         devices = await _client.discoverOpenDisplayDevices(normalized);
       } catch (_) {
         // Template discovery is best-effort; manual device_id remains usable.
       }
-      if (_disposed) return false;
+      if (_disposed || epoch != _connectionEpoch) return false;
 
       _entities = states;
       _entityById = {for (final s in states) s.entityId: s};
@@ -254,9 +271,12 @@ class HaDashboardController extends ChangeNotifier {
       );
       _config = updatedConfig;
       if (persist) {
-        await _store.save(updatedConfig);
+        await _runSerializedStoreOp(() async {
+          if (_disposed || epoch != _connectionEpoch) return;
+          await _store.save(updatedConfig);
+        });
       }
-      if (_disposed) return false;
+      if (_disposed || epoch != _connectionEpoch) return false;
 
       _connectionStatus = HaConnected(
         host: updatedConfig.displayHost,
@@ -268,7 +288,7 @@ class HaDashboardController extends ChangeNotifier {
       await refreshPreview();
       return true;
     } on HaClientException catch (err) {
-      if (_disposed) return false;
+      if (_disposed || epoch != _connectionEpoch) return false;
       _connectionStatus = HaConnectionFailed(
         message: err.message,
         corsConfigSnippet: err.corsConfigSnippet,
@@ -276,7 +296,7 @@ class HaDashboardController extends ChangeNotifier {
       _safeNotify();
       return false;
     } catch (err) {
-      if (_disposed) return false;
+      if (_disposed || epoch != _connectionEpoch) return false;
       _connectionStatus = HaConnectionFailed(message: err.toString());
       _safeNotify();
       return false;
@@ -292,8 +312,10 @@ class HaDashboardController extends ChangeNotifier {
 
   /// Clears stored credentials and returns to offline authoring mode.
   Future<void> disconnectAndForget() async {
-    await _store.clear();
-    if (_disposed) return;
+    // Synchronously bump epoch and clear in-memory credentials before awaiting
+    // storage so any in-flight connectAndRefresh() or setSelectedDeviceId()
+    // cannot resurrect or re-persist the forgotten token.
+    _connectionEpoch += 1;
     _config = null;
     _entities = const [];
     _entityById = const {};
@@ -301,6 +323,8 @@ class HaDashboardController extends ChangeNotifier {
     _connectionStatus = const HaDisconnected();
     _sendStatus = const HaSendIdle();
     _safeNotify();
+    await _runSerializedStoreOp(() => _store.clear());
+    if (_disposed) return;
     await refreshPreview();
   }
 
@@ -310,12 +334,18 @@ class HaDashboardController extends ChangeNotifier {
     _selectedDeviceId = trimmed;
     final cfg = _config;
     if (cfg != null && cfg.isComplete) {
+      final epoch = _connectionEpoch;
       final updated = cfg.copyWith(
         defaultHaDeviceId: trimmed.isEmpty ? null : trimmed,
         clearDefaultDeviceId: trimmed.isEmpty,
       );
       _config = updated;
-      unawaited(_store.save(updated));
+      unawaited(
+        _runSerializedStoreOp(() async {
+          if (_disposed || epoch != _connectionEpoch) return;
+          await _store.save(updated);
+        }),
+      );
     }
     _safeNotify();
   }
@@ -722,6 +752,7 @@ class HaDashboardController extends ChangeNotifier {
       return null;
     }
 
+    final epoch = _connectionEpoch;
     _sendStatus = const HaSending();
     _safeNotify();
 
@@ -738,12 +769,12 @@ class HaDashboardController extends ChangeNotifier {
         measuredPalette: _measuredPalette,
         dryRun: _dryRun,
       );
-      if (_disposed) return null;
+      if (_disposed || epoch != _connectionEpoch) return null;
       _sendStatus = HaSendSucceeded(receipt);
       _safeNotify();
       return receipt;
     } on HaClientException catch (err) {
-      if (_disposed) return null;
+      if (_disposed || epoch != _connectionEpoch) return null;
       _sendStatus = HaSendFailed(
         message: err.message,
         corsConfigSnippet: err.corsConfigSnippet,
@@ -751,7 +782,7 @@ class HaDashboardController extends ChangeNotifier {
       _safeNotify();
       return null;
     } catch (err) {
-      if (_disposed) return null;
+      if (_disposed || epoch != _connectionEpoch) return null;
       _sendStatus = HaSendFailed(message: err.toString());
       _safeNotify();
       return null;
@@ -767,6 +798,7 @@ class HaDashboardController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _connectionEpoch += 1;
     _previewImage?.dispose();
     _previewImage = null;
     if (_ownsClient) {

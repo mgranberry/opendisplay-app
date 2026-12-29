@@ -45,6 +45,24 @@ class WebKvStorageException implements Exception {
       'WebKvStorageException($operation on $storeName): $message';
 }
 
+/// Mutation plan returned synchronously inside a single IndexedDB `readwrite`
+/// transaction by [WebBlobKvStore.updateStringAtomic].
+class WebKvAtomicMutation {
+  const WebKvAtomicMutation({
+    this.putStringValue,
+    this.putBytesKey,
+    this.putBytes,
+    this.deleteKey,
+    this.abort = false,
+  });
+
+  final String? putStringValue;
+  final String? putBytesKey;
+  final Uint8List? putBytes;
+  final String? deleteKey;
+  final bool abort;
+}
+
 /// Abstract browser-durable key-value / binary blob store backed by IndexedDB
 /// on Web and injectable in-memory in unit tests.
 ///
@@ -65,6 +83,18 @@ abstract class WebBlobKvStore {
     required Uint8List bytes,
     required String stringKey,
     required String stringValue,
+  });
+
+  /// Atomically reads [key] and applies the [WebKvAtomicMutation] returned by
+  /// [transform] inside a single `readwrite` transaction.
+  ///
+  /// IndexedDB serializes overlapping `readwrite` transactions on the same
+  /// object store across all browser tabs, guaranteeing [transform] always
+  /// observes the latest committed value before writing.
+  Future<String?> updateStringAtomic(
+    String storeName, {
+    required String key,
+    required WebKvAtomicMutation Function(String? current) transform,
   });
 
   Future<void> delete(String storeName, String key);
@@ -114,6 +144,31 @@ class InMemoryWebBlobKvStore implements WebBlobKvStore {
   }) async {
     _byteBucket(storeName)[bytesKey] = Uint8List.fromList(bytes);
     _stringBucket(storeName)[stringKey] = stringValue;
+  }
+
+  @override
+  Future<String?> updateStringAtomic(
+    String storeName, {
+    required String key,
+    required WebKvAtomicMutation Function(String? current) transform,
+  }) async {
+    final current = _stringBucket(storeName)[key];
+    final mutation = transform(current);
+    if (mutation.abort) return current;
+    if (mutation.putBytesKey != null && mutation.putBytes != null) {
+      _byteBucket(storeName)[mutation.putBytesKey!] = Uint8List.fromList(
+        mutation.putBytes!,
+      );
+    }
+    if (mutation.deleteKey != null) {
+      _byteBucket(storeName).remove(mutation.deleteKey!);
+      _stringBucket(storeName).remove(mutation.deleteKey!);
+    }
+    if (mutation.putStringValue != null) {
+      _stringBucket(storeName)[key] = mutation.putStringValue!;
+      return mutation.putStringValue;
+    }
+    return current;
   }
 
   @override

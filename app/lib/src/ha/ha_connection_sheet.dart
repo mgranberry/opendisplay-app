@@ -114,6 +114,7 @@ class _HaConnectionDialogState extends State<HaConnectionDialog> {
   late final TextEditingController _tokenController;
   bool _obscureToken = true;
   bool _submitting = false;
+  bool _isSameSavedOrigin = false;
   String? _localError;
   String? _mixedContentWarning;
   String? _corsSnippet;
@@ -141,18 +142,19 @@ class _HaConnectionDialogState extends State<HaConnectionDialog> {
       _urlController.text,
       browserOrigin: currentBrowserOrigin(),
     );
+    final saved = widget.controller.config;
+    final sameOrigin =
+        saved != null &&
+        saved.token.isNotEmpty &&
+        res.normalizedUrl != null &&
+        saved.matchesOriginOf(res.normalizedUrl!);
     setState(() {
       _mixedContentWarning = res.warning;
+      _isSameSavedOrigin = sameOrigin;
     });
   }
 
   Future<void> _connect() async {
-    final existingToken = widget.controller.config?.token;
-    final enteredToken = _tokenController.text.trim();
-    final resolvedToken = enteredToken.isNotEmpty
-        ? RedactedHaToken(enteredToken)
-        : (existingToken ?? RedactedHaToken.empty);
-
     final validation = validateHaBaseUrl(
       _urlController.text,
       browserOrigin: currentBrowserOrigin(),
@@ -164,9 +166,22 @@ class _HaConnectionDialogState extends State<HaConnectionDialog> {
       });
       return;
     }
+
+    final savedConfig = widget.controller.config;
+    final hasSavedToken = savedConfig?.token.isNotEmpty ?? false;
+    final resolvedToken = resolveHaTokenForTargetUrl(
+      targetBaseUrl: validation.normalizedUrl!,
+      enteredToken: _tokenController.text,
+      savedConfig: savedConfig,
+    );
     if (resolvedToken.isEmpty) {
+      final originChanged =
+          hasSavedToken &&
+          !savedConfig!.matchesOriginOf(validation.normalizedUrl!);
       setState(() {
-        _localError = 'Paste a Long-Lived Access Token from Home Assistant Profile -> Security.';
+        _localError = originChanged
+            ? 'Server URL changed — enter a Long-Lived Access Token for the new Home Assistant server.'
+            : 'Paste a Long-Lived Access Token from Home Assistant Profile -> Security.';
         _corsSnippet = null;
       });
       return;
@@ -257,9 +272,11 @@ class _HaConnectionDialogState extends State<HaConnectionDialog> {
                 obscureText: _obscureToken,
                 decoration: InputDecoration(
                   labelText: 'Long-Lived Access Token',
-                  hintText: hasSavedToken
+                  hintText: (hasSavedToken && _isSameSavedOrigin)
                       ? 'Leave blank to keep saved token'
-                      : 'Profile -> Security -> Long-Lived Access Tokens',
+                      : (hasSavedToken
+                            ? 'Server changed — enter a token for the new server'
+                            : 'Profile -> Security -> Long-Lived Access Tokens'),
                   border: const OutlineInputBorder(),
                   isDense: true,
                   suffixIcon: IconButton(

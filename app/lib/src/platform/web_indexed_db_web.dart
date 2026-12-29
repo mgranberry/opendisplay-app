@@ -337,6 +337,134 @@ class _BrowserIndexedDbStore implements WebBlobKvStore {
   }
 
   @override
+  Future<String?> updateStringAtomic(
+    String storeName, {
+    required String key,
+    required WebKvAtomicMutation Function(String? current) transform,
+  }) async {
+    final db = await _openDb();
+    final tx = db.callMethod<JSObject>(
+      'transaction'.toJS,
+      storeName.toJS,
+      'readwrite'.toJS,
+    );
+    final store = tx.callMethod<JSObject>('objectStore'.toJS, storeName.toJS);
+    final getReq = store.callMethod<JSObject>('get'.toJS, key.toJS);
+
+    final completer = Completer<String?>();
+    String? committedValue;
+
+    void failFrom(JSObject source, String fallback) {
+      if (!completer.isCompleted) {
+        completer.completeError(
+          WebKvStorageException(
+            operation: 'updateStringAtomic',
+            storeName: storeName,
+            message: _extractJsErrorMessage(source, fallback),
+          ),
+        );
+      }
+    }
+
+    getReq.setProperty(
+      'onsuccess'.toJS,
+      ((JSAny? _) {
+        final raw = getReq.getProperty('result'.toJS);
+        final current =
+            (raw != null && !raw.isUndefinedOrNull && raw.isA<JSString>())
+            ? (raw as JSString).toDart
+            : null;
+        final WebKvAtomicMutation mutation;
+        try {
+          mutation = transform(current);
+        } catch (err) {
+          try {
+            tx.callMethod<JSAny?>('abort'.toJS);
+          } catch (_) {}
+          if (!completer.isCompleted) {
+            completer.completeError(
+              WebKvStorageException(
+                operation: 'updateStringAtomic',
+                storeName: storeName,
+                message: 'Atomic transform failed: $err',
+              ),
+            );
+          }
+          return;
+        }
+        if (mutation.abort) {
+          committedValue = current;
+          return;
+        }
+        if (mutation.putBytesKey != null && mutation.putBytes != null) {
+          final putBytesReq = store.callMethod<JSObject>(
+            'put'.toJS,
+            mutation.putBytes!.toJS,
+            mutation.putBytesKey!.toJS,
+          );
+          putBytesReq.setProperty(
+            'onerror'.toJS,
+            ((JSAny? _) => failFrom(
+              putBytesReq,
+              'IndexedDB putBytes failed',
+            )).toJS,
+          );
+        }
+        if (mutation.deleteKey != null) {
+          final delReq = store.callMethod<JSObject>(
+            'delete'.toJS,
+            mutation.deleteKey!.toJS,
+          );
+          delReq.setProperty(
+            'onerror'.toJS,
+            ((JSAny? _) => failFrom(delReq, 'IndexedDB delete failed')).toJS,
+          );
+        }
+        if (mutation.putStringValue != null) {
+          committedValue = mutation.putStringValue;
+          final putStrReq = store.callMethod<JSObject>(
+            'put'.toJS,
+            mutation.putStringValue!.toJS,
+            key.toJS,
+          );
+          putStrReq.setProperty(
+            'onerror'.toJS,
+            ((JSAny? _) => failFrom(
+              putStrReq,
+              'IndexedDB putString failed',
+            )).toJS,
+          );
+        } else {
+          committedValue = current;
+        }
+      }).toJS,
+    );
+
+    getReq.setProperty(
+      'onerror'.toJS,
+      ((JSAny? _) => failFrom(getReq, 'IndexedDB get failed')).toJS,
+    );
+    tx.setProperty(
+      'oncomplete'.toJS,
+      ((JSAny? _) {
+        if (!completer.isCompleted) {
+          completer.complete(committedValue);
+        }
+      }).toJS,
+    );
+    tx.setProperty(
+      'onerror'.toJS,
+      ((JSAny? _) => failFrom(tx, 'IndexedDB transaction failed')).toJS,
+    );
+    tx.setProperty(
+      'onabort'.toJS,
+      ((JSAny? _) => failFrom(tx, 'IndexedDB transaction aborted')).toJS,
+    );
+
+    return completer.future;
+  }
+
+  @override
   Future<void> delete(String storeName, String key) async {
     await _runRequest(
       storeName,

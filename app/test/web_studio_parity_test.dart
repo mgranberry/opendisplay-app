@@ -9,6 +9,7 @@ import 'package:opendisplay_studio/src/bridge/studio_prefs_controller.dart';
 import 'package:opendisplay_studio/src/bridge/web_storage_adapters.dart';
 import 'package:opendisplay_studio/src/gallery/gallery_asset_store.dart';
 import 'package:opendisplay_studio/src/gallery/gallery_settings.dart';
+import 'package:opendisplay_studio/src/gallery/playlist_models.dart';
 import 'package:opendisplay_studio/src/gallery/web_indexed_db_stores.dart';
 import 'package:opendisplay_studio/src/intake/image_intake.dart';
 import 'package:opendisplay_studio/src/intake/web_firmware_picker.dart';
@@ -730,6 +731,137 @@ void main() {
       },
     );
 
+    test('P1-9: concurrent browser tabs preserve each other\'s committed playlists and gallery assets via atomic read-modify-write', () async {
+      final sharedKv = InMemoryWebBlobKvStore();
+
+      // Seed initial state shared by both tabs.
+      final seedAssets = IndexedDbGalleryAssetStore(kvStore: sharedKv);
+      final seedPlaylists = IndexedDbPlaylistStateStore(kvStore: sharedKv);
+      await seedAssets.hydrate();
+      await seedPlaylists.hydrate();
+      seedAssets.retainBytes(
+        assetId: 'seed_img',
+        bytes: Uint8List.fromList([1, 2, 3]),
+        playlistId: 'pl_shared',
+      );
+      seedPlaylists.save(
+        PlaylistSchedulerSnapshot(
+          nextSlotId: 2,
+          nextAttemptId: 2,
+          lanes: const {},
+          playlists: {
+            'pl_shared': PlaylistDefinition(
+              id: 'pl_shared',
+              name: 'Shared',
+              assetIds: const ['seed_img'],
+              targetIds: const ['dev-1'],
+              interval: const Duration(minutes: 15),
+              playbackMode: PlaylistPlaybackMode.ordered,
+              groupSettings: const ImageRenderOverrides(),
+            ),
+          },
+        ),
+      );
+      await seedAssets.flush();
+      await seedPlaylists.flush();
+
+      // Tab A and Tab B both hydrate the same initial revision.
+      final tabAAssets = IndexedDbGalleryAssetStore(kvStore: sharedKv);
+      final tabAPlaylists = IndexedDbPlaylistStateStore(kvStore: sharedKv);
+      final tabBAssets = IndexedDbGalleryAssetStore(kvStore: sharedKv);
+      final tabBPlaylists = IndexedDbPlaylistStateStore(kvStore: sharedKv);
+
+      await Future.wait([
+        tabAAssets.hydrate(),
+        tabAPlaylists.hydrate(),
+        tabBAssets.hydrate(),
+        tabBPlaylists.hydrate(),
+      ]);
+
+      // Tab A adds asset_a and playlist pl_a, and commits.
+      tabAAssets.retainBytes(
+        assetId: 'asset_a',
+        bytes: Uint8List.fromList([10, 20, 30]),
+        playlistId: 'pl_a',
+      );
+      final snapA = tabAPlaylists.load()!;
+      tabAPlaylists.save(
+        PlaylistSchedulerSnapshot(
+          nextSlotId: 3,
+          nextAttemptId: 3,
+          lanes: snapA.lanes,
+          playlists: {
+            ...snapA.playlists,
+            'pl_a': PlaylistDefinition(
+              id: 'pl_a',
+              name: 'Tab A Playlist',
+              assetIds: const ['asset_a'],
+              targetIds: const ['dev-1'],
+              interval: const Duration(minutes: 10),
+              playbackMode: PlaylistPlaybackMode.ordered,
+              groupSettings: const ImageRenderOverrides(),
+            ),
+          },
+        ),
+      );
+      await tabAAssets.flush();
+      await tabAPlaylists.flush();
+
+      // Tab B (still holding its stale hydrated view) adds asset_b and pl_b
+      // and commits. Neither Tab A's asset nor playlist may be overwritten!
+      tabBAssets.retainBytes(
+        assetId: 'asset_b',
+        bytes: Uint8List.fromList([40, 50, 60]),
+        playlistId: 'pl_b',
+      );
+      final snapB = tabBPlaylists.load()!;
+      tabBPlaylists.save(
+        PlaylistSchedulerSnapshot(
+          nextSlotId: 4,
+          nextAttemptId: 4,
+          lanes: snapB.lanes,
+          playlists: {
+            ...snapB.playlists,
+            'pl_b': PlaylistDefinition(
+              id: 'pl_b',
+              name: 'Tab B Playlist',
+              assetIds: const ['asset_b'],
+              targetIds: const ['dev-2'],
+              interval: const Duration(minutes: 20),
+              playbackMode: PlaylistPlaybackMode.ordered,
+              groupSettings: const ImageRenderOverrides(),
+            ),
+          },
+        ),
+      );
+      await tabBAssets.flush();
+      await tabBPlaylists.flush();
+
+      // Reload in a fresh Tab C and verify ALL committed data survived!
+      final reloadedAssets = IndexedDbGalleryAssetStore(kvStore: sharedKv);
+      final reloadedPlaylists = IndexedDbPlaylistStateStore(kvStore: sharedKv);
+      await reloadedAssets.hydrate();
+      final merged = await reloadedPlaylists.hydrate();
+
+      expect(
+        reloadedAssets.retainedAssetIds,
+        containsAll(const ['seed_img', 'asset_a', 'asset_b']),
+      );
+      expect(
+        (await reloadedAssets.loadAsset('asset_a')).bytes,
+        equals(const [10, 20, 30]),
+      );
+      expect(
+        (await reloadedAssets.loadAsset('asset_b')).bytes,
+        equals(const [40, 50, 60]),
+      );
+      expect(merged, isNotNull);
+      expect(
+        merged!.playlists.keys,
+        containsAll(const ['pl_shared', 'pl_a', 'pl_b']),
+      );
+    });
+
     test('FE-1: WebKvStorageException on read quarantines StudioPlaylistHost '
         'without overwriting persisted data and recovers on retry', () async {
       final kv = _InstrumentedWebBlobKvStore();
@@ -866,5 +998,16 @@ class _InstrumentedWebBlobKvStore extends InMemoryWebBlobKvStore {
       stringKey: stringKey,
       stringValue: stringValue,
     );
+  }
+
+  @override
+  Future<String?> updateStringAtomic(
+    String storeName, {
+    required String key,
+    required WebKvAtomicMutation Function(String? current) transform,
+  }) async {
+    atomicPutCount++;
+    putStringKeys.add(key);
+    return super.updateStringAtomic(storeName, key: key, transform: transform);
   }
 }

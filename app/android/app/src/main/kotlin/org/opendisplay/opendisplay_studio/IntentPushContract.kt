@@ -21,6 +21,7 @@ object IntentPushContract {
     const val EXTRA_LOCALE_BLURB = "com.twofortyfouram.locale.intent.extra.STRING_BLURB"
 
     const val EXTRA_DEVICE_ID = "device_id"
+    const val EXTRA_PUSH_TOKEN = "push_token"
     const val EXTRA_DITHER_PRESET = "dither_preset"
     const val EXTRA_DITHER_MODE = "dither_mode"
     const val EXTRA_REFRESH_MODE = "refresh_mode"
@@ -36,11 +37,14 @@ object IntentPushContract {
     // Internal marker when IntentPushReceiver wakes MainActivity on cold start.
     const val EXTRA_WAKE_FOR_QUEUED_PUSH = "od_intent_push_wake"
 
-    // Hard payload caps enforced before waking Flutter or touching device I/O.
+    // Hard payload & memory caps enforced before waking Flutter or touching device I/O.
     const val MAX_IMAGE_BYTES = 16 * 1024 * 1024 // 16 MiB
     const val MAX_ODL_JSON_BYTES = 256 * 1024 // 256 KiB
     const val MAX_DEVICE_ID_LENGTH = 128
-    const val MAX_QUEUED_REQUESTS = 16
+    const val MAX_QUEUED_REQUESTS = 4
+    const val MAX_TOTAL_BUFFERED_BYTES = 24 * 1024 * 1024 // 24 MiB aggregate across queued + in-flight + reserved
+    const val CONTENT_READ_TIMEOUT_MS = 5_000L // Strictly below Android's 10 s broadcast ANR window
+    const val MAX_CONCURRENT_INTAKE_READS = 4
 
     // ResultReceiver result codes & bundle keys.
     const val RESULT_OK = Activity.RESULT_OK
@@ -67,10 +71,52 @@ object IntentPushContract {
         return scheme != null && scheme.equals("content", ignoreCase = true)
     }
 
-    fun normalizeDeviceId(raw: String?): Pair<String?, String?> {
-        if (raw == null) return null to null
+    /**
+     * Rejects empty authorities and Studio's own package/FileProvider
+     * authorities so an external caller cannot abuse Studio as a confused
+     * deputy to read app-internal files.
+     */
+    fun isForbiddenUriAuthority(authority: String?, ownPackageName: String): Boolean {
+        val auth = authority?.trim()?.lowercase() ?: return true
+        if (auth.isEmpty()) return true
+        val own = ownPackageName.trim().lowercase()
+        if (own.isEmpty()) return false
+        return auth == own || auth.startsWith("$own.")
+    }
+
+    /**
+     * Pure check for whether an incoming intent carries an explicit per-intent
+     * read grant (`FLAG_GRANT_READ_URI_PERMISSION`) bound to a grant-bearing
+     * URI slot (`intent.data` or `ClipData`) matching [targetUriString].
+     */
+    fun hasExplicitGrantForUri(
+        intentFlags: Int,
+        flagGrantReadUriPermission: Int,
+        targetUriString: String,
+        intentDataUriString: String?,
+        clipDataUriStrings: List<String>,
+    ): Boolean {
+        if ((intentFlags and flagGrantReadUriPermission) == 0) return false
+        if (intentDataUriString == targetUriString) return true
+        return targetUriString in clipDataUriStrings
+    }
+
+    fun normalizeDeviceId(raw: String?, required: Boolean = true): Pair<String?, String?> {
+        if (raw == null) {
+            return if (required) {
+                null to "device_id is required for external pushes"
+            } else {
+                null to null
+            }
+        }
         val trimmed = raw.trim()
-        if (trimmed.isEmpty()) return null to null
+        if (trimmed.isEmpty()) {
+            return if (required) {
+                null to "device_id is required for external pushes"
+            } else {
+                null to null
+            }
+        }
         if (trimmed.length > MAX_DEVICE_ID_LENGTH) {
             return null to "device_id exceeds $MAX_DEVICE_ID_LENGTH characters"
         }

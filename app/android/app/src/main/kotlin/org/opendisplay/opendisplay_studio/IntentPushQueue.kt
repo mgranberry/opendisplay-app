@@ -13,8 +13,23 @@ import java.util.ArrayDeque
 data class QueuedIntentPushRequest(
     val method: String,
     val arguments: Map<String, Any?>,
+    val payloadBytes: Int = 0,
     val resultReceiver: ResultReceiver? = null,
 )
+
+/**
+ * Outcome of [IntentPushQueue.enqueue].
+ */
+enum class IntentPushEnqueueResult {
+    /** Enqueued and a live Flutter engine is attached (or draining into one). */
+    ENQUEUED_LIVE_ENGINE,
+
+    /** Enqueued and caller should start [IntentPushBackgroundService]. */
+    ENQUEUED_NEEDS_HEADLESS,
+
+    /** Rejected before queueing because item-count or aggregate byte budget is full. */
+    REJECTED_BUDGET_EXCEEDED,
+}
 
 /**
  * Process-wide single-owner queue bridging Android BroadcastReceiver/Activity
@@ -24,30 +39,112 @@ data class QueuedIntentPushRequest(
  * Guarantees:
  * - Cold-start intents are buffered until Dart registers its handler and
  *   signals `"ready"` on `org.opendisplay.studio/intent_push`.
- * - Bounded FIFO capacity (`IntentPushContract.MAX_QUEUED_REQUESTS`) prevents
- *   unbounded memory growth.
- * - Generation-token fencing on [inFlightRequest] guarantees each caller's
- *   [ResultReceiver] is completed at most once and is NEVER stranded if the
- *   Flutter engine detaches mid-flight (`status = "engine_detached"`).
+ * - Strict bounded capacity: max [IntentPushContract.MAX_QUEUED_REQUESTS] items
+ *   AND max [IntentPushContract.MAX_TOTAL_BUFFERED_BYTES] aggregate bytes across
+ *   queued, in-flight, and pre-read reserved payloads.
+ * - Non-null channel ownership on [detachChannel] so headless teardown can
+ *   NEVER detach an unrelated foreground [MainActivity] engine.
+ * - Draining engine handoff: when a new engine attaches while another engine
+ *   has an [inFlightRequest], the queue parks the replacement engine in a
+ *   pending handoff slot until the active transfer finishes and the retiring
+ *   engine detaches (preventing overlapping physical BLE I/O).
  */
 object IntentPushQueue {
     private val lock = Any()
     private val pending = ArrayDeque<QueuedIntentPushRequest>()
-    private val mainHandler = Handler(Looper.getMainLooper())
+    private val reservations = HashMap<Long, Int>()
+    private val mainHandler: Handler by lazy { Handler(Looper.getMainLooper()) }
 
     private var attachedChannel: MethodChannel? = null
     private var attachedIsHeadless: Boolean = false
     private var onHeadlessIdleCallback: (() -> Unit)? = null
     private var dartReady: Boolean = false
+
+    // Replacement channel parked while `inFlightRequest` drains on `attachedChannel`.
+    private var pendingChannel: MethodChannel? = null
+    private var pendingIsHeadless: Boolean = false
+    private var pendingOnHeadlessIdle: (() -> Unit)? = null
+    private var pendingDartReady: Boolean = false
+
     private var inFlightRequest: QueuedIntentPushRequest? = null
     private var activeDispatchToken: Long = 0L
+    private var nextReservationToken: Long = 1L
+
+    private var queuedBytes: Int = 0
+    private var inFlightBytes: Int = 0
+    private var reservedBytes: Int = 0
+
+    // Injectable poster for deterministic JVM unit tests (defaults to mainLooper).
+    @Volatile
+    internal var mainThreadPoster: (Runnable) -> Unit = { runnable ->
+        mainHandler.post(runnable)
+    }
 
     fun hasLiveForegroundEngine(): Boolean = synchronized(lock) {
-        attachedChannel != null && !attachedIsHeadless
+        (attachedChannel != null && !attachedIsHeadless) ||
+            (pendingChannel != null && !pendingIsHeadless)
     }
 
     fun hasPendingWork(): Boolean = synchronized(lock) {
         pending.isNotEmpty() || inFlightRequest != null
+    }
+
+    fun totalBufferedBytes(): Int = synchronized(lock) {
+        queuedBytes + inFlightBytes + reservedBytes
+    }
+
+    fun remainingByteBudget(): Int = synchronized(lock) {
+        (IntentPushContract.MAX_TOTAL_BUFFERED_BYTES - (queuedBytes + inFlightBytes + reservedBytes))
+            .coerceAtLeast(0)
+    }
+
+    fun canAcceptNewRequest(): Boolean = synchronized(lock) {
+        pending.size < IntentPushContract.MAX_QUEUED_REQUESTS &&
+            (queuedBytes + inFlightBytes + reservedBytes) < IntentPushContract.MAX_TOTAL_BUFFERED_BYTES
+    }
+
+    /**
+     * Reserves [bytes] against the aggregate [IntentPushContract.MAX_TOTAL_BUFFERED_BYTES]
+     * budget BEFORE reading/allocating a payload from a content provider.
+     *
+     * Returns a positive reservation token on success, or `null` if the queue
+     * count or aggregate byte budget would be exceeded.
+     */
+    fun tryReserveBytes(bytes: Int): Long? = synchronized(lock) {
+        if (bytes < 0) return null
+        if (pending.size >= IntentPushContract.MAX_QUEUED_REQUESTS) return null
+        if (queuedBytes + inFlightBytes + reservedBytes + bytes > IntentPushContract.MAX_TOTAL_BUFFERED_BYTES) {
+            return null
+        }
+        val token = nextReservationToken++
+        reservations[token] = bytes
+        reservedBytes += bytes
+        token
+    }
+
+    /**
+     * Grows an existing reservation [token] by [additionalBytes] during streaming
+     * reads. Returns `false` if the aggregate budget would be exceeded.
+     */
+    fun growReservation(token: Long, additionalBytes: Int): Boolean = synchronized(lock) {
+        if (additionalBytes <= 0) return true
+        val current = reservations[token] ?: return false
+        if (queuedBytes + inFlightBytes + reservedBytes + additionalBytes >
+            IntentPushContract.MAX_TOTAL_BUFFERED_BYTES
+        ) {
+            return false
+        }
+        reservations[token] = current + additionalBytes
+        reservedBytes += additionalBytes
+        true
+    }
+
+    /**
+     * Releases an uncommitted reservation (e.g. if reading/validation failed).
+     */
+    fun releaseReservation(token: Long) = synchronized(lock) {
+        val prev = reservations.remove(token) ?: return
+        reservedBytes = (reservedBytes - prev).coerceAtLeast(0)
     }
 
     fun attachChannel(
@@ -55,114 +152,195 @@ object IntentPushQueue {
         isHeadless: Boolean = false,
         onHeadlessIdle: (() -> Unit)? = null,
     ) {
-        val stranded: QueuedIntentPushRequest?
+        var idleToNotify: (() -> Unit)? = null
         synchronized(lock) {
-            stranded = inFlightRequest
-            inFlightRequest = null
-            activeDispatchToken += 1L
+            if (attachedChannel === channel) {
+                attachedIsHeadless = isHeadless
+                onHeadlessIdleCallback = if (isHeadless) onHeadlessIdle else null
+                return
+            }
+
+            // If another engine currently has an in-flight physical transfer,
+            // park the replacement channel in draining handoff state rather than
+            // abandoning the active transfer and allowing overlapping BLE I/O.
+            if (attachedChannel != null && inFlightRequest != null) {
+                pendingChannel = channel
+                pendingIsHeadless = isHeadless
+                pendingOnHeadlessIdle = if (isHeadless) onHeadlessIdle else null
+                pendingDartReady = false
+                return
+            }
+
+            // No in-flight transfer on the old engine. If the old engine was
+            // headless, notify it to shut down cleanly and immediately switch.
+            if (attachedChannel != null && attachedIsHeadless) {
+                idleToNotify = onHeadlessIdleCallback
+            }
             attachedChannel = channel
             attachedIsHeadless = isHeadless
             onHeadlessIdleCallback = if (isHeadless) onHeadlessIdle else null
             dartReady = false
+            pendingChannel = null
+            pendingIsHeadless = false
+            pendingOnHeadlessIdle = null
+            pendingDartReady = false
         }
-        if (stranded != null) {
-            IntentPushContract.sendResult(
-                receiver = stranded.resultReceiver,
-                ok = false,
-                status = "engine_detached",
-                error = "Previous Flutter engine was replaced while push was in flight",
-            )
+        if (idleToNotify != null) {
+            mainThreadPoster(Runnable { idleToNotify?.invoke() })
         }
     }
 
-    fun detachChannel(channel: MethodChannel?) {
-        val stranded: QueuedIntentPushRequest?
+    /**
+     * Detaches [channel] ONLY if it is the currently attached or pending-handoff
+     * channel. Requires a non-null [MethodChannel] so headless teardown can never
+     * detach an unrelated foreground engine.
+     */
+    fun detachChannel(channel: MethodChannel) {
+        var stranded: QueuedIntentPushRequest? = null
+        var shouldDrainPromoted = false
+        var promotedIdleCallback: (() -> Unit)? = null
+
         synchronized(lock) {
-            if (channel != null && attachedChannel !== channel) {
+            if (pendingChannel === channel) {
+                pendingChannel = null
+                pendingIsHeadless = false
+                pendingOnHeadlessIdle = null
+                pendingDartReady = false
                 return
             }
+            if (attachedChannel !== channel) {
+                return
+            }
+
             stranded = inFlightRequest
             inFlightRequest = null
+            inFlightBytes = 0
             activeDispatchToken += 1L
-            attachedChannel = null
-            attachedIsHeadless = false
-            onHeadlessIdleCallback = null
-            dartReady = false
+
+            val nextCh = pendingChannel
+            if (nextCh != null) {
+                attachedChannel = nextCh
+                attachedIsHeadless = pendingIsHeadless
+                onHeadlessIdleCallback = pendingOnHeadlessIdle
+                dartReady = pendingDartReady
+                pendingChannel = null
+                pendingIsHeadless = false
+                pendingOnHeadlessIdle = null
+                pendingDartReady = false
+
+                if (dartReady) {
+                    if (pending.isNotEmpty()) {
+                        shouldDrainPromoted = true
+                    } else if (attachedIsHeadless) {
+                        promotedIdleCallback = onHeadlessIdleCallback
+                    }
+                }
+            } else {
+                attachedChannel = null
+                attachedIsHeadless = false
+                onHeadlessIdleCallback = null
+                dartReady = false
+            }
         }
+
         if (stranded != null) {
             IntentPushContract.sendResult(
-                receiver = stranded.resultReceiver,
+                receiver = stranded!!.resultReceiver,
                 ok = false,
                 status = "engine_detached",
                 error = "Flutter engine detached while push was in flight",
             )
         }
+        if (shouldDrainPromoted) {
+            mainThreadPoster(Runnable { drainNextOnMain() })
+        } else if (promotedIdleCallback != null) {
+            mainThreadPoster(Runnable { promotedIdleCallback?.invoke() })
+        }
     }
 
     fun markDartReady(channel: MethodChannel) {
-        val shouldDrain: Boolean
-        val idleCallback: (() -> Unit)?
+        var shouldDrain = false
+        var idleCallback: (() -> Unit)? = null
         synchronized(lock) {
+            if (pendingChannel === channel) {
+                pendingDartReady = true
+                return
+            }
             if (attachedChannel !== channel) return
             dartReady = true
             if (inFlightRequest == null && pending.isNotEmpty()) {
                 shouldDrain = true
-                idleCallback = null
             } else if (inFlightRequest == null && pending.isEmpty() && attachedIsHeadless) {
-                shouldDrain = false
                 idleCallback = onHeadlessIdleCallback
-            } else {
-                shouldDrain = false
-                idleCallback = null
             }
         }
         if (shouldDrain) {
-            mainHandler.post { drainNextOnMain() }
+            mainThreadPoster(Runnable { drainNextOnMain() })
         } else if (idleCallback != null) {
-            mainHandler.post { idleCallback.invoke() }
+            mainThreadPoster(Runnable { idleCallback?.invoke() })
         }
     }
 
     /**
-     * Enqueues a validated push request.
-     *
-     * Returns `true` when an attached Flutter engine (foreground or headless)
-     * will handle it, or `false` when the caller should start
-     * [IntentPushBackgroundService] for headless execution.
+     * Enqueues a validated push request, optionally consuming a pre-read
+     * [reservationToken]. Rejects cleanly without allocating/evicting past
+     * [IntentPushContract.MAX_QUEUED_REQUESTS] or
+     * [IntentPushContract.MAX_TOTAL_BUFFERED_BYTES].
      */
-    fun enqueue(request: QueuedIntentPushRequest): Boolean {
-        var overflowed: QueuedIntentPushRequest? = null
-        val hasAttachedEngine: Boolean
+    fun enqueue(
+        request: QueuedIntentPushRequest,
+        reservationToken: Long? = null,
+    ): IntentPushEnqueueResult {
+        val result: IntentPushEnqueueResult
         val shouldDispatchNow: Boolean
 
         synchronized(lock) {
-            if (pending.size >= IntentPushContract.MAX_QUEUED_REQUESTS) {
-                overflowed = pending.removeFirst()
+            if (reservationToken != null) {
+                val prev = reservations.remove(reservationToken)
+                if (prev != null) {
+                    reservedBytes = (reservedBytes - prev).coerceAtLeast(0)
+                }
             }
-            pending.addLast(request)
-            hasAttachedEngine = attachedChannel != null
-            shouldDispatchNow = hasAttachedEngine && dartReady && inFlightRequest == null
+
+            val reqBytes = request.payloadBytes.coerceAtLeast(0)
+            if (pending.size >= IntentPushContract.MAX_QUEUED_REQUESTS ||
+                queuedBytes + inFlightBytes + reservedBytes + reqBytes >
+                IntentPushContract.MAX_TOTAL_BUFFERED_BYTES
+            ) {
+                result = IntentPushEnqueueResult.REJECTED_BUDGET_EXCEEDED
+                shouldDispatchNow = false
+            } else {
+                pending.addLast(request)
+                queuedBytes += reqBytes
+                val hasEngine = attachedChannel != null || pendingChannel != null
+                result = if (hasEngine) {
+                    IntentPushEnqueueResult.ENQUEUED_LIVE_ENGINE
+                } else {
+                    IntentPushEnqueueResult.ENQUEUED_NEEDS_HEADLESS
+                }
+                shouldDispatchNow = attachedChannel != null &&
+                    pendingChannel == null &&
+                    dartReady &&
+                    inFlightRequest == null
+            }
         }
 
-        overflowed?.let { dropped ->
+        if (result == IntentPushEnqueueResult.REJECTED_BUDGET_EXCEEDED) {
             IntentPushContract.sendResult(
-                receiver = dropped.resultReceiver,
+                receiver = request.resultReceiver,
                 ok = false,
-                status = "queue_overflow",
-                error = "Intent push queue exceeded ${IntentPushContract.MAX_QUEUED_REQUESTS} pending items",
+                status = "queue_full",
+                error = "Intent push queue memory or item budget exceeded",
             )
+        } else if (shouldDispatchNow) {
+            mainThreadPoster(Runnable { drainNextOnMain() })
         }
-
-        if (shouldDispatchNow) {
-            mainHandler.post { drainNextOnMain() }
-        }
-        return hasAttachedEngine
+        return result
     }
 
     /**
      * Removes [request] from the pending queue if it has not yet started and
-     * notifies its [ResultReceiver] with [status]/[error]. Used when the OS
-     * rejects starting [IntentPushBackgroundService] under background limits.
+     * notifies its [ResultReceiver] with [status]/[error].
      */
     fun failPendingRequest(
         request: QueuedIntentPushRequest,
@@ -170,7 +348,11 @@ object IntentPushQueue {
         error: String,
     ) {
         val removed = synchronized(lock) {
-            pending.remove(request)
+            val ok = pending.remove(request)
+            if (ok) {
+                queuedBytes = (queuedBytes - request.payloadBytes.coerceAtLeast(0)).coerceAtLeast(0)
+            }
+            ok
         }
         if (removed) {
             IntentPushContract.sendResult(
@@ -183,14 +365,22 @@ object IntentPushQueue {
     }
 
     /**
-     * Fails all remaining pending items (e.g. headless timeout or service
-     * teardown) so no caller [ResultReceiver] is left stranded.
+     * Fails all remaining pending items ONLY if no live foreground engine is
+     * attached (preventing headless service teardown from failing requests
+     * owned by a live foreground [MainActivity]).
      */
-    fun failAllPending(status: String, error: String) {
+    fun failAllPendingIfNoForegroundEngine(status: String, error: String) {
         val drained = ArrayList<QueuedIntentPushRequest>()
         synchronized(lock) {
+            if ((attachedChannel != null && !attachedIsHeadless) ||
+                (pendingChannel != null && !pendingIsHeadless)
+            ) {
+                return
+            }
             while (pending.isNotEmpty()) {
-                drained.add(pending.removeFirst())
+                val item = pending.removeFirst()
+                queuedBytes = (queuedBytes - item.payloadBytes.coerceAtLeast(0)).coerceAtLeast(0)
+                drained.add(item)
             }
         }
         for (req in drained) {
@@ -209,11 +399,19 @@ object IntentPushQueue {
         val token: Long
         synchronized(lock) {
             val active = attachedChannel
-            if (active == null || !dartReady || inFlightRequest != null || pending.isEmpty()) {
+            if (active == null ||
+                pendingChannel != null ||
+                !dartReady ||
+                inFlightRequest != null ||
+                pending.isEmpty()
+            ) {
                 return
             }
             channel = active
             next = pending.removeFirst()
+            val bytes = next.payloadBytes.coerceAtLeast(0)
+            queuedBytes = (queuedBytes - bytes).coerceAtLeast(0)
+            inFlightBytes = bytes
             activeDispatchToken += 1L
             token = activeDispatchToken
             inFlightRequest = next
@@ -280,6 +478,7 @@ object IntentPushQueue {
     ): Boolean = synchronized(lock) {
         if (activeDispatchToken == token && inFlightRequest === expected) {
             inFlightRequest = null
+            inFlightBytes = 0
             true
         } else {
             false
@@ -287,26 +486,70 @@ object IntentPushQueue {
     }
 
     private fun scheduleNextOrIdle() {
-        val hasMore: Boolean
-        val idleCallback: (() -> Unit)?
+        var hasMore = false
+        var idleCallback: (() -> Unit)? = null
         synchronized(lock) {
-            if (attachedChannel != null && dartReady && inFlightRequest == null) {
+            if (inFlightRequest != null) return
+
+            // If a replacement engine is waiting for the old engine to drain:
+            // - If the old engine is headless, invoke its idle callback so Dart
+            //   runs `ble.close()` and detaches via `detachChannel(oldChannel)`,
+            //   which will then promote `pendingChannel`.
+            // - If the old engine is NOT headless (e.g. foreground replaced by
+            //   a new Activity engine), promote immediately now that the
+            //   in-flight transfer has completed cleanly.
+            val waiting = pendingChannel
+            if (waiting != null) {
+                if (attachedIsHeadless) {
+                    idleCallback = onHeadlessIdleCallback
+                } else {
+                    attachedChannel = waiting
+                    attachedIsHeadless = pendingIsHeadless
+                    onHeadlessIdleCallback = pendingOnHeadlessIdle
+                    dartReady = pendingDartReady
+                    pendingChannel = null
+                    pendingIsHeadless = false
+                    pendingOnHeadlessIdle = null
+                    pendingDartReady = false
+                    if (dartReady) {
+                        if (pending.isNotEmpty()) {
+                            hasMore = true
+                        } else if (attachedIsHeadless) {
+                            idleCallback = onHeadlessIdleCallback
+                        }
+                    }
+                }
+            } else if (attachedChannel != null && dartReady) {
                 if (pending.isNotEmpty()) {
                     hasMore = true
-                    idleCallback = null
-                } else {
-                    hasMore = false
-                    idleCallback = if (attachedIsHeadless) onHeadlessIdleCallback else null
+                } else if (attachedIsHeadless) {
+                    idleCallback = onHeadlessIdleCallback
                 }
-            } else {
-                hasMore = false
-                idleCallback = null
             }
         }
         if (hasMore) {
-            mainHandler.post { drainNextOnMain() }
+            mainThreadPoster(Runnable { drainNextOnMain() })
         } else if (idleCallback != null) {
-            mainHandler.post { idleCallback.invoke() }
+            mainThreadPoster(Runnable { idleCallback?.invoke() })
         }
+    }
+
+    internal fun resetForTest() = synchronized(lock) {
+        pending.clear()
+        reservations.clear()
+        attachedChannel = null
+        attachedIsHeadless = false
+        onHeadlessIdleCallback = null
+        dartReady = false
+        pendingChannel = null
+        pendingIsHeadless = false
+        pendingOnHeadlessIdle = null
+        pendingDartReady = false
+        inFlightRequest = null
+        activeDispatchToken = 0L
+        nextReservationToken = 1L
+        queuedBytes = 0
+        inFlightBytes = 0
+        reservedBytes = 0
     }
 }

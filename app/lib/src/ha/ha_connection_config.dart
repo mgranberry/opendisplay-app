@@ -101,6 +101,47 @@ HaBaseUrlValidation validateHaBaseUrl(String raw, {String? browserOrigin}) {
   return HaBaseUrlValidation.valid(normalized, warning: warning);
 }
 
+/// Returns the canonical origin (`scheme://host:effectivePort`) for a Home
+/// Assistant base URL, normalizing scheme/host case and explicit default ports
+/// (`80` for `http`, `443` for `https`). Returns `null` if [rawUrl] is invalid.
+String? canonicalHaOrigin(String rawUrl) {
+  final uri = Uri.tryParse(rawUrl.trim());
+  if (uri == null ||
+      (uri.scheme != 'http' && uri.scheme != 'https') ||
+      uri.host.isEmpty) {
+    return null;
+  }
+  final scheme = uri.scheme.toLowerCase();
+  final host = uri.host.toLowerCase();
+  final port = uri.hasPort ? uri.port : (scheme == 'https' ? 443 : 80);
+  return '$scheme://$host:$port';
+}
+
+/// Resolves the bearer token to use for [targetBaseUrl] given an optional
+/// [savedConfig] and the user's [enteredToken].
+///
+/// A saved token is ONLY reused when [enteredToken] is blank AND
+/// [targetBaseUrl] has the exact same canonical origin (scheme, host, and
+/// effective port) as [savedConfig]. Changing scheme, host, or port requires
+/// explicit fresh credential entry so the saved bearer token is never leaked
+/// to a different endpoint or downgraded from HTTPS to HTTP.
+RedactedHaToken resolveHaTokenForTargetUrl({
+  required String targetBaseUrl,
+  required String enteredToken,
+  required HaConnectionConfig? savedConfig,
+}) {
+  final trimmed = enteredToken.trim();
+  if (trimmed.isNotEmpty) {
+    return RedactedHaToken(trimmed);
+  }
+  if (savedConfig != null &&
+      savedConfig.token.isNotEmpty &&
+      savedConfig.matchesOriginOf(targetBaseUrl)) {
+    return savedConfig.token;
+  }
+  return RedactedHaToken.empty;
+}
+
 /// Local Home Assistant connection configuration.
 @immutable
 class HaConnectionConfig {
@@ -115,6 +156,17 @@ class HaConnectionConfig {
   final String? defaultHaDeviceId;
 
   bool get isComplete => baseUrl.trim().isNotEmpty && token.isNotEmpty;
+
+  /// Canonical origin (`scheme://host:effectivePort`) bound to this credential.
+  String? get canonicalOrigin => canonicalHaOrigin(baseUrl);
+
+  /// Returns `true` iff [otherBaseUrl] resolves to the exact same canonical
+  /// origin (scheme, host, and effective port) as this saved configuration.
+  bool matchesOriginOf(String otherBaseUrl) {
+    final mine = canonicalOrigin;
+    final other = canonicalHaOrigin(otherBaseUrl);
+    return mine != null && other != null && mine == other;
+  }
 
   String get displayHost {
     final uri = Uri.tryParse(baseUrl);

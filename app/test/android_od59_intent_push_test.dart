@@ -389,6 +389,7 @@ void main() {
     test('parses Tasker FIRE_SETTING bundles for both image and odl', () {
       final imgRes = parseAndroidPushPayload({
         'action_type': 'image',
+        'device_id': 'AA:BB:CC:DD:EE:01',
         'image_bytes': _validJpegBytes(seed: 3),
         'dither_preset': 'atkinson',
         'refresh_mode': 'full',
@@ -397,10 +398,12 @@ void main() {
       final img =
           (imgRes as AndroidPushParseOk).request as AndroidPushImageRequest;
       expect(img.source, 'tasker');
+      expect(img.deviceId, 'AA:BB:CC:DD:EE:01');
       expect(img.ditherPreset, 'atkinson');
 
       final odlRes = parseAndroidPushPayload({
         'action_type': 'odl',
+        'device_id': 'Kitchen Tag',
         'odl_json': _sampleOdlJson(),
         'refresh_mode': 'fast',
       });
@@ -408,7 +411,23 @@ void main() {
       final odl =
           (odlRes as AndroidPushParseOk).request as AndroidPushOdlRequest;
       expect(odl.source, 'tasker');
+      expect(odl.deviceId, 'Kitchen Tag');
       expect(odl.refreshMode, 'fast');
+    });
+
+    test('P1-1: rejects missing or blank device_id instead of falling back to selectedTag', () {
+      final missingImg = parseAndroidPushPayload({
+        'image_bytes': _validPngBytes(),
+      }, methodHint: 'image');
+      expect(missingImg, isA<AndroidPushParseError>());
+      expect((missingImg as AndroidPushParseError).status, 'missing_device_id');
+
+      final blankOdl = parseAndroidPushPayload({
+        'device_id': '   ',
+        'odl_json': _sampleOdlJson(),
+      }, methodHint: 'odl');
+      expect(blankOdl, isA<AndroidPushParseError>());
+      expect((blankOdl as AndroidPushParseError).status, 'missing_device_id');
     });
 
     test(
@@ -426,6 +445,7 @@ void main() {
           0x0A,
         ]);
         final imgRes = parseAndroidPushPayload({
+          'device_id': 'AA:BB:CC:DD:EE:01',
           'image_bytes': oversizedImg,
         }, methodHint: 'image');
         expect(imgRes, isA<AndroidPushParseError>());
@@ -438,6 +458,7 @@ void main() {
           ],
         });
         final odlRes = parseAndroidPushPayload({
+          'device_id': 'AA:BB:CC:DD:EE:01',
           'odl_json': oversizedOdl,
         }, methodHint: 'odl');
         expect(odlRes, isA<AndroidPushParseError>());
@@ -447,20 +468,21 @@ void main() {
 
     test('rejects malformed, empty, and invalid-option payloads', () {
       expect(
-        (parseAndroidPushPayload(
-          {},
-          methodHint: 'image',
-        ) as AndroidPushParseError).status,
+        (parseAndroidPushPayload({
+          'device_id': 'AA:BB:CC:DD:EE:01',
+        }, methodHint: 'image') as AndroidPushParseError).status,
         'empty_image',
       );
       expect(
         (parseAndroidPushPayload({
+          'device_id': 'AA:BB:CC:DD:EE:01',
           'image_bytes': Uint8List.fromList([0x01, 0x02, 0x03, 0x04]),
         }, methodHint: 'image') as AndroidPushParseError).status,
         'invalid_image_format',
       );
       expect(
         (parseAndroidPushPayload({
+          'device_id': 'AA:BB:CC:DD:EE:01',
           'image_bytes': _validPngBytes(),
           'dither_preset': 'bogus_algo',
         }, methodHint: 'image') as AndroidPushParseError).status,
@@ -468,6 +490,7 @@ void main() {
       );
       expect(
         (parseAndroidPushPayload({
+          'device_id': 'AA:BB:CC:DD:EE:01',
           'image_bytes': _validPngBytes(),
           'refresh_mode': 'warp_speed',
         }, methodHint: 'image') as AndroidPushParseError).status,
@@ -475,24 +498,28 @@ void main() {
       );
       expect(
         (parseAndroidPushPayload({
+          'device_id': 'AA:BB:CC:DD:EE:01',
           'odl_json': '{not valid json',
         }, methodHint: 'odl') as AndroidPushParseError).status,
         'invalid_odl_json',
       );
       expect(
         (parseAndroidPushPayload({
+          'device_id': 'AA:BB:CC:DD:EE:01',
           'odl_json': '{"elements": []}',
         }, methodHint: 'odl') as AndroidPushParseError).status,
         'invalid_odl_schema',
       );
       expect(
         (parseAndroidPushPayload({
+          'device_id': 'AA:BB:CC:DD:EE:01',
           'odl_json': '{"elements": [{"type": "video"}]}',
         }, methodHint: 'odl') as AndroidPushParseError).status,
         'invalid_odl_schema',
       );
       expect(
         (parseAndroidPushPayload({
+          'device_id': 'AA:BB:CC:DD:EE:01',
           'action_type': 'explode',
         }) as AndroidPushParseError).status,
         'invalid_action',
@@ -585,9 +612,10 @@ void main() {
           expect(ble.uploadCalls.last.refreshMode, 'fast');
           expect(ble.uploadCalls.last.trigger, 'android_intent');
 
-          // 2. ACTION_PUSH_ODL targeting default active display (Desk Tag).
+          // 2. ACTION_PUSH_ODL targeting Desk Tag explicitly (never implicit selectedTag).
           final odlReply = await _invokeIntentPushChannel(tester, 'pushOdl', {
             'odl_json': _sampleOdlJson(text: 'Status OK'),
+            'device_id': 'Desk Tag',
             'refresh_mode': 'partial',
             'source': 'intent',
           });
@@ -600,6 +628,21 @@ void main() {
           expect(ble.uploadCalls.last.rgba, isNotNull);
           expect(ble.uploadCalls.last.refreshMode, 'partial');
           expect(ble.uploadCalls.last.trigger, 'android_intent');
+
+          // 2b. Omitting device_id MUST fail closed with missing_device_id even
+          // when _ble.selectedTag is set.
+          final implicitTargetReply = await _invokeIntentPushChannel(
+            tester,
+            'pushOdl',
+            {
+              'odl_json': _sampleOdlJson(text: 'Should reject'),
+              'refresh_mode': 'partial',
+              'source': 'intent',
+            },
+          ) as Map;
+          expect(implicitTargetReply['ok'], isFalse);
+          expect(implicitTargetReply['status'], 'missing_device_id');
+          expect(ble.uploadCalls.length, 2);
 
           // 3. Tasker FIRE_SETTING bundle for image and ODL.
           final taskerImgReply = await _invokeIntentPushChannel(
@@ -640,6 +683,7 @@ void main() {
             tester,
             'pushImage',
             {
+              'device_id': 'AA:BB:CC:DD:EE:01',
               'image_bytes': Uint8List.fromList([0x00, 0x11, 0x22, 0x33]),
             },
           ) as Map;
@@ -650,6 +694,7 @@ void main() {
             tester,
             'pushOdl',
             {
+              'device_id': 'AA:BB:CC:DD:EE:01',
               'odl_json': jsonEncode({
                 'elements': [
                   {

@@ -11,6 +11,7 @@ import android.view.ViewGroup
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -38,6 +39,7 @@ class TaskerPluginEditActivity : Activity() {
     private lateinit var ditherLabel: TextView
     private lateinit var ditherSpinner: Spinner
     private lateinit var refreshSpinner: Spinner
+    private lateinit var authorizePushCheckbox: CheckBox
     private lateinit var errorText: TextView
 
     private val actionTypes = listOf(
@@ -89,7 +91,7 @@ class TaskerPluginEditActivity : Activity() {
         }
         root.addView(actionTypeSpinner, fullWidthParams(gap))
 
-        root.addView(sectionLabel("Target Display ID (optional; blank = active display)"))
+        root.addView(sectionLabel("Target Display ID (required)"))
         deviceIdInput = EditText(this).apply {
             hint = "e.g. AA:BB:CC:DD:EE:FF or Kitchen Tag"
             setText(initialDeviceId)
@@ -148,6 +150,12 @@ class TaskerPluginEditActivity : Activity() {
             )
         }
         root.addView(refreshSpinner, fullWidthParams(gap))
+
+        authorizePushCheckbox = CheckBox(this).apply {
+            text = "Authorize this Tasker action with Studio's external push token"
+            isChecked = IntentPushAuthStore.isEnabled(this@TaskerPluginEditActivity)
+        }
+        root.addView(authorizePushCheckbox, fullWidthParams(gap))
 
         errorText = TextView(this).apply {
             setTextColor(0xFFB00020.toInt())
@@ -228,19 +236,28 @@ class TaskerPluginEditActivity : Activity() {
 
     private fun saveAndFinish() {
         val actionType = actionTypes[actionTypeSpinner.selectedItemPosition]
-        val (deviceId, deviceErr) = IntentPushContract.normalizeDeviceId(deviceIdInput.text?.toString())
-        if (deviceErr != null) {
-            showValidationError(deviceErr)
+        val (deviceId, deviceErr) = IntentPushContract.normalizeDeviceId(
+            deviceIdInput.text?.toString(),
+            required = true,
+        )
+        if (deviceErr != null || deviceId == null) {
+            showValidationError(deviceErr ?: "Target Display ID is required")
             return
         }
+        if (!authorizePushCheckbox.isChecked) {
+            showValidationError("Enable external push authorization to allow Tasker to trigger uploads")
+            return
+        }
+        val pushToken = IntentPushAuthStore.setEnabled(this, true)
+            ?: IntentPushAuthStore.regenerateToken(this)
+
         val refreshMode = IntentPushContract.SUPPORTED_REFRESH_MODES[refreshSpinner.selectedItemPosition]
         val ditherPreset = IntentPushContract.SUPPORTED_DITHER_PRESETS[ditherSpinner.selectedItemPosition]
 
         val pluginBundle = Bundle().apply {
             putString(IntentPushContract.KEY_ACTION_TYPE, actionType)
-            if (deviceId != null) {
-                putString(IntentPushContract.EXTRA_DEVICE_ID, deviceId)
-            }
+            putString(IntentPushContract.EXTRA_DEVICE_ID, deviceId)
+            putString(IntentPushContract.EXTRA_PUSH_TOKEN, pushToken)
             putString(IntentPushContract.EXTRA_REFRESH_MODE, refreshMode)
         }
 

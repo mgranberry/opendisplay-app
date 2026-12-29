@@ -11,10 +11,17 @@ import android.os.ResultReceiver
 import org.json.JSONException
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.io.Closeable
 import java.io.FileNotFoundException
 import java.io.IOException
 import java.io.InputStream
+import java.nio.charset.StandardCharsets
 import java.util.concurrent.Executors
+import java.util.concurrent.Semaphore
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * BroadcastReceiver handling external Android Intents and Tasker/Locale plugin
@@ -23,65 +30,182 @@ import java.util.concurrent.Executors
  * - `org.opendisplay.studio.ACTION_PUSH_ODL`
  * - `com.twofortyfouram.locale.intent.action.FIRE_SETTING`
  *
- * All payload validation (URI scheme, byte caps, image magic, ODL JSON syntax)
- * happens before waking Flutter or touching device I/O. All `InputStream` and
- * `AssetFileDescriptor` handles are closed deterministically via `.use {}`.
+ * Security & reliability invariants:
+ * - Every external push is gated by opt-in [IntentPushAuthStore] shared-token
+ *   authentication (disabled by default) and requires an explicit `device_id`.
+ * - Content URIs must reject Studio's own authority and carry an explicit
+ *   per-intent `FLAG_GRANT_READ_URI_PERMISSION` grant via `intent.data` or
+ *   `ClipData` (preventing confused-deputy reads via ambient persistable grants).
+ * - Content-provider open/read is bounded by a `5 s` per-request watchdog that
+ *   closes stalled descriptors, interrupts the worker, and finishes
+ *   `PendingResult` strictly below Android's 10 s broadcast ANR window.
+ * - Aggregate payload memory is reserved in [IntentPushQueue] BEFORE reading
+ *   so total queued + in-flight + reserved bytes never exceeds 24 MiB.
  */
 class IntentPushReceiver : BroadcastReceiver() {
     companion object {
-        private val ioExecutor = Executors.newSingleThreadExecutor { runnable ->
-            Thread(runnable, "od-intent-push-io").apply { isDaemon = true }
+        private val workerSeq = AtomicInteger(1)
+        private val intakeSlots = Semaphore(IntentPushContract.MAX_CONCURRENT_INTAKE_READS)
+
+        private val ioExecutor = Executors.newFixedThreadPool(
+            IntentPushContract.MAX_CONCURRENT_INTAKE_READS,
+        ) { runnable ->
+            Thread(runnable, "od-intent-push-io-${workerSeq.getAndIncrement()}").apply {
+                isDaemon = true
+            }
         }
 
-        internal fun handleIncomingIntent(context: Context, intent: Intent) {
-            val action = intent.action ?: return
-            val receiver = getResultReceiverCompat(intent)
-            when (action) {
-                IntentPushContract.ACTION_PUSH_IMAGE -> {
-                    val uri = getUriExtraCompat(intent, Intent.EXTRA_STREAM) ?: intent.data
-                    processImagePush(
-                        context = context,
-                        uri = uri,
-                        rawDeviceId = intent.getStringExtra(IntentPushContract.EXTRA_DEVICE_ID),
-                        rawDitherPreset = intent.getStringExtra(IntentPushContract.EXTRA_DITHER_PRESET)
-                            ?: intent.getStringExtra(IntentPushContract.EXTRA_DITHER_MODE),
-                        rawRefreshMode = intent.getStringExtra(IntentPushContract.EXTRA_REFRESH_MODE),
-                        source = "intent",
-                        resultReceiver = receiver,
-                    )
-                }
+        private val deadlineScheduler = Executors.newSingleThreadScheduledExecutor { runnable ->
+            Thread(runnable, "od-intent-push-watchdog").apply { isDaemon = true }
+        }
 
-                IntentPushContract.ACTION_PUSH_ODL -> {
-                    processOdlPush(
-                        context = context,
-                        rawOdlJson = intent.getStringExtra(IntentPushContract.EXTRA_ODL_JSON),
-                        rawDeviceId = intent.getStringExtra(IntentPushContract.EXTRA_DEVICE_ID),
-                        rawRefreshMode = intent.getStringExtra(IntentPushContract.EXTRA_REFRESH_MODE),
-                        source = "intent",
-                        resultReceiver = receiver,
-                    )
-                }
+        private class SingleShotResponder(private val receiver: ResultReceiver?) {
+            private val completed = AtomicBoolean(false)
 
-                IntentPushContract.ACTION_LOCALE_FIRE_SETTING -> {
-                    val bundle = intent.getBundleExtra(IntentPushContract.EXTRA_LOCALE_BUNDLE)
-                    if (bundle == null) {
-                        IntentPushContract.sendResult(
-                            receiver,
-                            ok = false,
-                            status = "invalid_bundle",
-                            error = "Missing Tasker/Locale EXTRA_BUNDLE",
-                        )
-                        return
+            fun send(ok: Boolean, status: String, error: String? = null) {
+                if (completed.compareAndSet(false, true)) {
+                    IntentPushContract.sendResult(receiver, ok, status, error)
+                }
+            }
+
+            fun isCompleted(): Boolean = completed.get()
+
+            /**
+             * Returns a [ResultReceiver] wrapper only if not already completed,
+             * preserving single-completion semantics for queued requests.
+             */
+            fun claimForQueue(): ResultReceiver? {
+                return if (completed.compareAndSet(false, true)) receiver else null
+            }
+        }
+
+        internal fun handleIncomingIntent(
+            context: Context,
+            intent: Intent,
+            onComplete: (() -> Unit)? = null,
+        ) {
+            val action = intent.action
+            if (action == null) {
+                onComplete?.invoke()
+                return
+            }
+            val responder = SingleShotResponder(getResultReceiverCompat(intent))
+            val activeCloseable = AtomicReference<Closeable?>(null)
+            val workerThread = Thread.currentThread()
+            val timedOut = AtomicBoolean(false)
+
+            val watchdog = deadlineScheduler.schedule(
+                {
+                    timedOut.set(true)
+                    try {
+                        activeCloseable.getAndSet(null)?.close()
+                    } catch (_: Throwable) {
                     }
-                    processLocaleFireSetting(context, bundle, receiver)
+                    workerThread.interrupt()
+                    responder.send(
+                        ok = false,
+                        status = "read_timeout",
+                        error = "Content provider read exceeded ${IntentPushContract.CONTENT_READ_TIMEOUT_MS / 1000}s deadline",
+                    )
+                    onComplete?.invoke()
+                },
+                IntentPushContract.CONTENT_READ_TIMEOUT_MS,
+                TimeUnit.MILLISECONDS,
+            )
+
+            try {
+                when (action) {
+                    IntentPushContract.ACTION_PUSH_IMAGE -> {
+                        val suppliedToken = intent.getStringExtra(IntentPushContract.EXTRA_PUSH_TOKEN)
+                        if (!verifyCallerAuth(context, suppliedToken, responder)) return
+
+                        val uri = getUriExtraCompat(intent, Intent.EXTRA_STREAM) ?: intent.data
+                        processImagePush(
+                            context = context,
+                            intent = intent,
+                            uri = uri,
+                            rawDeviceId = intent.getStringExtra(IntentPushContract.EXTRA_DEVICE_ID),
+                            rawDitherPreset = intent.getStringExtra(IntentPushContract.EXTRA_DITHER_PRESET)
+                                ?: intent.getStringExtra(IntentPushContract.EXTRA_DITHER_MODE),
+                            rawRefreshMode = intent.getStringExtra(IntentPushContract.EXTRA_REFRESH_MODE),
+                            source = "intent",
+                            responder = responder,
+                            activeCloseable = activeCloseable,
+                            timedOut = timedOut,
+                        )
+                    }
+
+                    IntentPushContract.ACTION_PUSH_ODL -> {
+                        val suppliedToken = intent.getStringExtra(IntentPushContract.EXTRA_PUSH_TOKEN)
+                        if (!verifyCallerAuth(context, suppliedToken, responder)) return
+
+                        processOdlPush(
+                            context = context,
+                            rawOdlJson = intent.getStringExtra(IntentPushContract.EXTRA_ODL_JSON),
+                            rawDeviceId = intent.getStringExtra(IntentPushContract.EXTRA_DEVICE_ID),
+                            rawRefreshMode = intent.getStringExtra(IntentPushContract.EXTRA_REFRESH_MODE),
+                            source = "intent",
+                            responder = responder,
+                        )
+                    }
+
+                    IntentPushContract.ACTION_LOCALE_FIRE_SETTING -> {
+                        val bundle = intent.getBundleExtra(IntentPushContract.EXTRA_LOCALE_BUNDLE)
+                        if (bundle == null) {
+                            responder.send(
+                                ok = false,
+                                status = "invalid_bundle",
+                                error = "Missing Tasker/Locale EXTRA_BUNDLE",
+                            )
+                            return
+                        }
+                        val suppliedToken = bundle.getString(IntentPushContract.EXTRA_PUSH_TOKEN)
+                            ?: intent.getStringExtra(IntentPushContract.EXTRA_PUSH_TOKEN)
+                        if (!verifyCallerAuth(context, suppliedToken, responder)) return
+
+                        processLocaleFireSetting(
+                            context = context,
+                            intent = intent,
+                            bundle = bundle,
+                            responder = responder,
+                            activeCloseable = activeCloseable,
+                            timedOut = timedOut,
+                        )
+                    }
+                }
+            } finally {
+                watchdog.cancel(false)
+                // Clear interrupt flag on pooled worker thread before reuse.
+                Thread.interrupted()
+                onComplete?.invoke()
+            }
+        }
+
+        private fun verifyCallerAuth(
+            context: Context,
+            suppliedToken: String?,
+            responder: SingleShotResponder,
+        ): Boolean {
+            return when (val outcome = IntentPushAuthStore.verifyToken(context, suppliedToken)) {
+                is IntentPushAuthStore.AuthOutcome.Authorized -> true
+                is IntentPushAuthStore.AuthOutcome.Rejected -> {
+                    responder.send(
+                        ok = false,
+                        status = "unauthorized",
+                        error = outcome.error,
+                    )
+                    false
                 }
             }
         }
 
         private fun processLocaleFireSetting(
             context: Context,
+            intent: Intent,
             bundle: Bundle,
-            resultReceiver: ResultReceiver?,
+            responder: SingleShotResponder,
+            activeCloseable: AtomicReference<Closeable?>,
+            timedOut: AtomicBoolean,
         ) {
             val actionType = bundle.getString(IntentPushContract.KEY_ACTION_TYPE)
                 ?.trim()
@@ -95,13 +219,16 @@ class IntentPushReceiver : BroadcastReceiver() {
                     val uri = if (uriStr.isNullOrEmpty()) null else Uri.parse(uriStr)
                     processImagePush(
                         context = context,
+                        intent = intent,
                         uri = uri,
                         rawDeviceId = rawDeviceId,
                         rawDitherPreset = bundle.getString(IntentPushContract.EXTRA_DITHER_PRESET)
                             ?: bundle.getString(IntentPushContract.EXTRA_DITHER_MODE),
                         rawRefreshMode = rawRefreshMode,
                         source = "tasker",
-                        resultReceiver = resultReceiver,
+                        responder = responder,
+                        activeCloseable = activeCloseable,
+                        timedOut = timedOut,
                     )
                 }
 
@@ -112,13 +239,12 @@ class IntentPushReceiver : BroadcastReceiver() {
                         rawDeviceId = rawDeviceId,
                         rawRefreshMode = rawRefreshMode,
                         source = "tasker",
-                        resultReceiver = resultReceiver,
+                        responder = responder,
                     )
                 }
 
                 else -> {
-                    IntentPushContract.sendResult(
-                        resultReceiver,
+                    responder.send(
                         ok = false,
                         status = "invalid_action",
                         error = "Unsupported Tasker action_type: ${actionType ?: "<missing>"}",
@@ -127,18 +253,29 @@ class IntentPushReceiver : BroadcastReceiver() {
             }
         }
 
+        private fun collectClipDataUriStrings(intent: Intent): List<String> {
+            val clip = intent.clipData ?: return emptyList()
+            val out = ArrayList<String>(clip.itemCount)
+            for (i in 0 until clip.itemCount) {
+                clip.getItemAt(i)?.uri?.toString()?.let { out.add(it) }
+            }
+            return out
+        }
+
         private fun processImagePush(
             context: Context,
+            intent: Intent,
             uri: Uri?,
             rawDeviceId: String?,
             rawDitherPreset: String?,
             rawRefreshMode: String?,
             source: String,
-            resultReceiver: ResultReceiver?,
+            responder: SingleShotResponder,
+            activeCloseable: AtomicReference<Closeable?>,
+            timedOut: AtomicBoolean,
         ) {
             if (uri == null) {
-                IntentPushContract.sendResult(
-                    resultReceiver,
+                responder.send(
                     ok = false,
                     status = "missing_uri",
                     error = "Image push requires a content:// URI via EXTRA_STREAM or intent.data",
@@ -146,27 +283,61 @@ class IntentPushReceiver : BroadcastReceiver() {
                 return
             }
             if (!IntentPushContract.isAllowedContentUriScheme(uri.scheme)) {
-                IntentPushContract.sendResult(
-                    resultReceiver,
+                responder.send(
                     ok = false,
                     status = "invalid_uri_scheme",
                     error = "Only content:// URIs are allowed (got scheme '${uri.scheme ?: "none"}')",
                 )
                 return
             }
-            val (deviceId, deviceErr) = IntentPushContract.normalizeDeviceId(rawDeviceId)
-            if (deviceErr != null) {
-                IntentPushContract.sendResult(resultReceiver, false, "invalid_device_id", deviceErr)
+            if (IntentPushContract.isForbiddenUriAuthority(uri.authority, context.packageName)) {
+                responder.send(
+                    ok = false,
+                    status = "forbidden_uri_authority",
+                    error = "Content URI authority '${uri.authority ?: "<missing>"}' is not permitted",
+                )
+                return
+            }
+            val hasExplicitGrant = IntentPushContract.hasExplicitGrantForUri(
+                intentFlags = intent.flags,
+                flagGrantReadUriPermission = Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                targetUriString = uri.toString(),
+                intentDataUriString = intent.data?.toString(),
+                clipDataUriStrings = collectClipDataUriStrings(intent),
+            )
+            if (!hasExplicitGrant) {
+                responder.send(
+                    ok = false,
+                    status = "uri_grant_required",
+                    error = "Image content:// URI requires FLAG_GRANT_READ_URI_PERMISSION on intent.data or ClipData",
+                )
+                return
+            }
+
+            val (deviceId, deviceErr) = IntentPushContract.normalizeDeviceId(rawDeviceId, required = true)
+            if (deviceErr != null || deviceId == null) {
+                val status = if (rawDeviceId.isNullOrBlank()) "missing_device_id" else "invalid_device_id"
+                responder.send(false, status, deviceErr ?: "device_id is required")
                 return
             }
             val (ditherPreset, ditherErr) = IntentPushContract.normalizeDitherPreset(rawDitherPreset)
             if (ditherErr != null) {
-                IntentPushContract.sendResult(resultReceiver, false, "invalid_dither_preset", ditherErr)
+                responder.send(false, "invalid_dither_preset", ditherErr)
                 return
             }
             val (refreshMode, refreshErr) = IntentPushContract.normalizeRefreshMode(rawRefreshMode)
             if (refreshErr != null) {
-                IntentPushContract.sendResult(resultReceiver, false, "invalid_refresh_mode", refreshErr)
+                responder.send(false, "invalid_refresh_mode", refreshErr)
+                return
+            }
+
+            // Pre-flight queue capacity before opening the content provider.
+            if (!IntentPushQueue.canAcceptNewRequest()) {
+                responder.send(
+                    ok = false,
+                    status = "queue_full",
+                    error = "Intent push queue memory or item budget exceeded",
+                )
                 return
             }
 
@@ -177,8 +348,7 @@ class IntentPushReceiver : BroadcastReceiver() {
                 null
             }
             if (mimeType != null && !mimeType.startsWith("image/")) {
-                IntentPushContract.sendResult(
-                    resultReceiver,
+                responder.send(
                     ok = false,
                     status = "unsupported_mime",
                     error = "Unsupported MIME type: $mimeType",
@@ -186,52 +356,81 @@ class IntentPushReceiver : BroadcastReceiver() {
                 return
             }
 
-            val readOutcome = readBoundedContentUri(resolver, uri, IntentPushContract.MAX_IMAGE_BYTES)
-            val bytes = readOutcome.bytes
-            if (bytes == null) {
-                IntentPushContract.sendResult(
-                    resultReceiver,
+            // Reserve 0 bytes up front to track incremental allocations against
+            // IntentPushQueue's 24 MiB aggregate budget.
+            val reservationToken = IntentPushQueue.tryReserveBytes(0)
+            if (reservationToken == null) {
+                responder.send(
                     ok = false,
-                    status = readOutcome.errorStatus ?: "read_failed",
-                    error = readOutcome.errorMessage ?: "Unable to read image content URI",
-                )
-                return
-            }
-            if (bytes.isEmpty()) {
-                IntentPushContract.sendResult(
-                    resultReceiver,
-                    ok = false,
-                    status = "empty_image",
-                    error = "Image payload is empty",
-                )
-                return
-            }
-            if (!IntentPushContract.hasSupportedImageMagic(bytes)) {
-                IntentPushContract.sendResult(
-                    resultReceiver,
-                    ok = false,
-                    status = "invalid_image_format",
-                    error = "Payload does not match a supported image format (PNG, JPEG, GIF, WebP, BMP)",
+                    status = "queue_full",
+                    error = "Intent push queue memory or item budget exceeded",
                 )
                 return
             }
 
-            val args = linkedMapOf<String, Any?>(
-                "image_bytes" to bytes,
-                "device_id" to deviceId,
-                "dither_preset" to ditherPreset,
-                "refresh_mode" to refreshMode,
-                "mime_type" to mimeType,
-                "source" to source,
-            )
-            enqueueAndWakeIfNeeded(
-                context = context,
-                request = QueuedIntentPushRequest(
-                    method = "pushImage",
-                    arguments = args,
-                    resultReceiver = resultReceiver,
-                ),
-            )
+            var reservationConsumed = false
+            try {
+                val readOutcome = readBoundedContentUri(
+                    resolver = resolver,
+                    uri = uri,
+                    maxBytes = IntentPushContract.MAX_IMAGE_BYTES,
+                    reservationToken = reservationToken,
+                    activeCloseable = activeCloseable,
+                    timedOut = timedOut,
+                )
+                if (timedOut.get() || responder.isCompleted()) return
+
+                val bytes = readOutcome.bytes
+                if (bytes == null) {
+                    responder.send(
+                        ok = false,
+                        status = readOutcome.errorStatus ?: "read_failed",
+                        error = readOutcome.errorMessage ?: "Unable to read image content URI",
+                    )
+                    return
+                }
+                if (bytes.isEmpty()) {
+                    responder.send(
+                        ok = false,
+                        status = "empty_image",
+                        error = "Image payload is empty",
+                    )
+                    return
+                }
+                if (!IntentPushContract.hasSupportedImageMagic(bytes)) {
+                    responder.send(
+                        ok = false,
+                        status = "invalid_image_format",
+                        error = "Payload does not match a supported image format (PNG, JPEG, GIF, WebP, BMP)",
+                    )
+                    return
+                }
+
+                val claimedReceiver = responder.claimForQueue()
+                val args = linkedMapOf<String, Any?>(
+                    "image_bytes" to bytes,
+                    "device_id" to deviceId,
+                    "dither_preset" to ditherPreset,
+                    "refresh_mode" to refreshMode,
+                    "mime_type" to mimeType,
+                    "source" to source,
+                )
+                reservationConsumed = true
+                enqueueAndWakeIfNeeded(
+                    context = context,
+                    request = QueuedIntentPushRequest(
+                        method = "pushImage",
+                        arguments = args,
+                        payloadBytes = bytes.size,
+                        resultReceiver = claimedReceiver,
+                    ),
+                    reservationToken = reservationToken,
+                )
+            } finally {
+                if (!reservationConsumed) {
+                    IntentPushQueue.releaseReservation(reservationToken)
+                }
+            }
         }
 
         private fun processOdlPush(
@@ -240,12 +439,17 @@ class IntentPushReceiver : BroadcastReceiver() {
             rawDeviceId: String?,
             rawRefreshMode: String?,
             source: String,
-            resultReceiver: ResultReceiver?,
+            responder: SingleShotResponder,
         ) {
+            val (deviceId, deviceErr) = IntentPushContract.normalizeDeviceId(rawDeviceId, required = true)
+            if (deviceErr != null || deviceId == null) {
+                val status = if (rawDeviceId.isNullOrBlank()) "missing_device_id" else "invalid_device_id"
+                responder.send(false, status, deviceErr ?: "device_id is required")
+                return
+            }
             val (validatedJson, odlErr) = IntentPushContract.validateOdlJsonBytes(rawOdlJson)
             if (odlErr != null || validatedJson == null) {
-                IntentPushContract.sendResult(
-                    resultReceiver,
+                responder.send(
                     ok = false,
                     status = odlErr?.first ?: "invalid_odl_json",
                     error = odlErr?.second ?: "Invalid ODL JSON payload",
@@ -255,8 +459,7 @@ class IntentPushReceiver : BroadcastReceiver() {
             try {
                 JSONObject(validatedJson)
             } catch (err: JSONException) {
-                IntentPushContract.sendResult(
-                    resultReceiver,
+                responder.send(
                     ok = false,
                     status = "invalid_odl_json",
                     error = err.message ?: "Malformed ODL JSON object",
@@ -264,17 +467,14 @@ class IntentPushReceiver : BroadcastReceiver() {
                 return
             }
 
-            val (deviceId, deviceErr) = IntentPushContract.normalizeDeviceId(rawDeviceId)
-            if (deviceErr != null) {
-                IntentPushContract.sendResult(resultReceiver, false, "invalid_device_id", deviceErr)
-                return
-            }
             val (refreshMode, refreshErr) = IntentPushContract.normalizeRefreshMode(rawRefreshMode)
             if (refreshErr != null) {
-                IntentPushContract.sendResult(resultReceiver, false, "invalid_refresh_mode", refreshErr)
+                responder.send(false, "invalid_refresh_mode", refreshErr)
                 return
             }
 
+            val payloadSize = validatedJson.toByteArray(StandardCharsets.UTF_8).size
+            val claimedReceiver = responder.claimForQueue()
             val args = linkedMapOf<String, Any?>(
                 "odl_json" to validatedJson,
                 "device_id" to deviceId,
@@ -286,7 +486,8 @@ class IntentPushReceiver : BroadcastReceiver() {
                 request = QueuedIntentPushRequest(
                     method = "pushOdl",
                     arguments = args,
-                    resultReceiver = resultReceiver,
+                    payloadBytes = payloadSize,
+                    resultReceiver = claimedReceiver,
                 ),
             )
         }
@@ -294,16 +495,20 @@ class IntentPushReceiver : BroadcastReceiver() {
         private fun enqueueAndWakeIfNeeded(
             context: Context,
             request: QueuedIntentPushRequest,
+            reservationToken: Long? = null,
         ) {
-            val deliveredToLiveEngine = IntentPushQueue.enqueue(request)
-            if (!deliveredToLiveEngine) {
-                val startError = IntentPushBackgroundService.startForQueuedWork(context)
-                if (startError != null) {
-                    IntentPushQueue.failPendingRequest(
-                        request = request,
-                        status = "background_restricted",
-                        error = startError,
-                    )
+            when (IntentPushQueue.enqueue(request, reservationToken)) {
+                IntentPushEnqueueResult.ENQUEUED_LIVE_ENGINE -> Unit
+                IntentPushEnqueueResult.REJECTED_BUDGET_EXCEEDED -> Unit
+                IntentPushEnqueueResult.ENQUEUED_NEEDS_HEADLESS -> {
+                    val startError = IntentPushBackgroundService.startForQueuedWork(context)
+                    if (startError != null) {
+                        IntentPushQueue.failPendingRequest(
+                            request = request,
+                            status = "background_restricted",
+                            error = startError,
+                        )
+                    }
                 }
             }
         }
@@ -318,6 +523,9 @@ class IntentPushReceiver : BroadcastReceiver() {
             resolver: ContentResolver,
             uri: Uri,
             maxBytes: Int,
+            reservationToken: Long,
+            activeCloseable: AtomicReference<Closeable?>,
+            timedOut: AtomicBoolean,
         ): BoundedReadResult {
             return try {
                 val afd = try {
@@ -326,17 +534,35 @@ class IntentPushReceiver : BroadcastReceiver() {
                     null
                 }
                 if (afd != null) {
-                    afd.use { descriptor ->
-                        val declaredLength = descriptor.length
-                        if (declaredLength > maxBytes.toLong()) {
-                            return BoundedReadResult(
-                                errorStatus = "payload_too_large",
-                                errorMessage = "Image exceeds 16 MiB limit ($declaredLength bytes)",
-                            )
+                    activeCloseable.set(afd)
+                    try {
+                        afd.use { descriptor ->
+                            if (timedOut.get()) {
+                                return BoundedReadResult(
+                                    errorStatus = "read_timeout",
+                                    errorMessage = "Content provider read timed out",
+                                )
+                            }
+                            val declaredLength = descriptor.length
+                            if (declaredLength > maxBytes.toLong()) {
+                                return BoundedReadResult(
+                                    errorStatus = "payload_too_large",
+                                    errorMessage = "Image exceeds 16 MiB limit ($declaredLength bytes)",
+                                )
+                            }
+                            if (declaredLength > 0 && declaredLength > IntentPushQueue.remainingByteBudget().toLong()) {
+                                return BoundedReadResult(
+                                    errorStatus = "queue_full",
+                                    errorMessage = "Image exceeds remaining queue memory budget",
+                                )
+                            }
+                            descriptor.createInputStream().use { input ->
+                                activeCloseable.set(input)
+                                readBoundedStream(input, maxBytes, reservationToken, timedOut)
+                            }
                         }
-                        descriptor.createInputStream().use { input ->
-                            readBoundedStream(input, maxBytes)
-                        }
+                    } finally {
+                        activeCloseable.set(null)
                     }
                 } else {
                     val stream = resolver.openInputStream(uri)
@@ -344,8 +570,13 @@ class IntentPushReceiver : BroadcastReceiver() {
                             errorStatus = "stream_unavailable",
                             errorMessage = "Content URI stream unavailable",
                         )
-                    stream.use { input ->
-                        readBoundedStream(input, maxBytes)
+                    activeCloseable.set(stream)
+                    try {
+                        stream.use { input ->
+                            readBoundedStream(input, maxBytes, reservationToken, timedOut)
+                        }
+                    } finally {
+                        activeCloseable.set(null)
                     }
                 }
             } catch (sec: SecurityException) {
@@ -354,18 +585,30 @@ class IntentPushReceiver : BroadcastReceiver() {
                     errorMessage = sec.message ?: "Permission denied reading content URI",
                 )
             } catch (io: IOException) {
-                BoundedReadResult(
-                    errorStatus = "read_failed",
-                    errorMessage = io.message ?: "I/O error reading content URI",
-                )
+                if (timedOut.get()) {
+                    BoundedReadResult(
+                        errorStatus = "read_timeout",
+                        errorMessage = "Content provider read timed out",
+                    )
+                } else {
+                    BoundedReadResult(
+                        errorStatus = "read_failed",
+                        errorMessage = io.message ?: "I/O error reading content URI",
+                    )
+                }
             }
         }
 
-        private fun readBoundedStream(input: InputStream, maxBytes: Int): BoundedReadResult {
+        private fun readBoundedStream(
+            input: InputStream,
+            maxBytes: Int,
+            reservationToken: Long,
+            timedOut: AtomicBoolean,
+        ): BoundedReadResult {
             val out = ByteArrayOutputStream()
             val buf = ByteArray(16 * 1024)
             var total = 0
-            while (true) {
+            while (!timedOut.get() && !Thread.currentThread().isInterrupted) {
                 val read = input.read(buf)
                 if (read < 0) break
                 total += read
@@ -375,7 +618,19 @@ class IntentPushReceiver : BroadcastReceiver() {
                         errorMessage = "Image exceeds 16 MiB limit",
                     )
                 }
+                if (!IntentPushQueue.growReservation(reservationToken, read)) {
+                    return BoundedReadResult(
+                        errorStatus = "queue_full",
+                        errorMessage = "Intent push queue memory budget exceeded while reading",
+                    )
+                }
                 out.write(buf, 0, read)
+            }
+            if (timedOut.get() || Thread.currentThread().isInterrupted) {
+                return BoundedReadResult(
+                    errorStatus = "read_timeout",
+                    errorMessage = "Content provider read timed out",
+                )
             }
             return BoundedReadResult(bytes = out.toByteArray())
         }
@@ -412,14 +667,39 @@ class IntentPushReceiver : BroadcastReceiver() {
             return
         }
 
+        if (!intakeSlots.tryAcquire()) {
+            IntentPushContract.sendResult(
+                receiver = getResultReceiverCompat(intent),
+                ok = false,
+                status = "busy",
+                error = "Too many concurrent intent push reads in progress",
+            )
+            return
+        }
+
         val pendingResult = goAsync()
-        val appContext = context.applicationContext
-        ioExecutor.execute {
-            try {
-                handleIncomingIntent(appContext, intent)
-            } finally {
-                pendingResult.finish()
+        val finished = AtomicBoolean(false)
+        val finishOnce = {
+            if (finished.compareAndSet(false, true)) {
+                try {
+                    pendingResult.finish()
+                } catch (_: Throwable) {
+                }
             }
+        }
+        val appContext = context.applicationContext
+        try {
+            ioExecutor.execute {
+                try {
+                    handleIncomingIntent(appContext, intent, onComplete = finishOnce)
+                } finally {
+                    finishOnce()
+                    intakeSlots.release()
+                }
+            }
+        } catch (_: Throwable) {
+            finishOnce()
+            intakeSlots.release()
         }
     }
 }

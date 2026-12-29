@@ -199,7 +199,7 @@ class MainActivity : FlutterActivity() {
         quickSendMethodChannel?.setMethodCallHandler(null)
         quickSendMethodChannel = null
         intentPushMethodChannel?.setMethodCallHandler(null)
-        IntentPushQueue.detachChannel(intentPushMethodChannel)
+        intentPushMethodChannel?.let { IntentPushQueue.detachChannel(it) }
         intentPushMethodChannel = null
         companionMethodChannel?.setMethodCallHandler(null)
         companionMethodChannel = null
@@ -397,6 +397,38 @@ class MainActivity : FlutterActivity() {
                     "ready" -> {
                         IntentPushQueue.markDartReady(ch)
                         result.success(true)
+                    }
+                    "getExternalPushAuthConfig" -> {
+                        val enabled = IntentPushAuthStore.isEnabled(applicationContext)
+                        val token = IntentPushAuthStore.getToken(applicationContext)
+                        result.success(
+                            mapOf(
+                                "enabled" to enabled,
+                                "hasToken" to (token != null),
+                                "token" to token,
+                            ),
+                        )
+                    }
+                    "setExternalPushAuthEnabled" -> {
+                        val enabled = call.argument<Boolean>("enabled") ?: false
+                        val token = IntentPushAuthStore.setEnabled(applicationContext, enabled)
+                        result.success(
+                            mapOf(
+                                "enabled" to enabled,
+                                "hasToken" to (token != null),
+                                "token" to token,
+                            ),
+                        )
+                    }
+                    "regenerateExternalPushToken" -> {
+                        val token = IntentPushAuthStore.regenerateToken(applicationContext)
+                        result.success(
+                            mapOf(
+                                "enabled" to IntentPushAuthStore.isEnabled(applicationContext),
+                                "hasToken" to true,
+                                "token" to token,
+                            ),
+                        )
                     }
                     else -> result.notImplemented()
                 }

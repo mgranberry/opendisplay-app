@@ -318,7 +318,12 @@ AndroidPushParseResult _parseOdlPayload({
 }
 
 Object _parseDeviceId(Object? raw) {
-  if (raw == null) return const _ParsedField<String?>(null);
+  if (raw == null) {
+    return const AndroidPushParseError(
+      status: 'missing_device_id',
+      error: 'External push requires an explicit device_id',
+    );
+  }
   if (raw is! String) {
     return const AndroidPushParseError(
       status: 'invalid_device_id',
@@ -326,7 +331,12 @@ Object _parseDeviceId(Object? raw) {
     );
   }
   final trimmed = raw.trim();
-  if (trimmed.isEmpty) return const _ParsedField<String?>(null);
+  if (trimmed.isEmpty) {
+    return const AndroidPushParseError(
+      status: 'missing_device_id',
+      error: 'External push requires an explicit device_id',
+    );
+  }
   if (trimmed.length > kAndroidPushMaxDeviceIdLength) {
     return const AndroidPushParseError(
       status: 'invalid_device_id',
@@ -435,7 +445,7 @@ frb_odl.OdlPreviewRequest buildOdlPreviewRequestFromJson(
         y: _intOrNull(el['y']) ?? 0,
         xEnd: _intOrNull(el['x_end'] ?? el['xEnd']),
         yEnd: _intOrNull(el['y_end'] ?? el['yEnd']),
-        text: (el['value'] ?? el['text'])?.toString(),
+        text: (el['value'] ?? el['text'] ?? el['data'])?.toString(),
         size: _intOrNull(el['size']),
         color: el['color']?.toString(),
         fill: el['fill']?.toString(),
@@ -661,7 +671,7 @@ class AndroidIntentPushBridge {
   }
 
   frb_ble.DiscoveredDisplay? _findVisibleTarget(String? deviceId) {
-    if (deviceId == null) return _ble.selectedTag;
+    if (deviceId == null || deviceId.trim().isEmpty) return null;
     final needle = deviceId.trim().toLowerCase();
     for (final tag in _ble.visibleTags) {
       if (tag.deviceKey == deviceId) return tag;

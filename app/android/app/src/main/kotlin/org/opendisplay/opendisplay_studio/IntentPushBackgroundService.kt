@@ -76,6 +76,8 @@ class IntentPushBackgroundService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var running = false
     private var destroyed = false
+    private var ownsHeadlessQueue = false
+    private var teardownCompleted = false
 
     private val timeoutRunnable = Runnable {
         if (!destroyed && running) {
@@ -90,7 +92,7 @@ class IntentPushBackgroundService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (!startForegroundCompat("Pushing content to e-paper display…")) {
-            IntentPushQueue.failAllPending(
+            IntentPushQueue.failAllPendingIfNoForegroundEngine(
                 status = "background_restricted",
                 error = "Unable to enter foreground service state for background push",
             )
@@ -146,6 +148,7 @@ class IntentPushBackgroundService : Service() {
                 messenger,
                 IntentPushContract.CHANNEL_NAME,
             ).also { ch ->
+                ownsHeadlessQueue = true
                 IntentPushQueue.attachChannel(
                     channel = ch,
                     isHeadless = true,
@@ -193,6 +196,8 @@ class IntentPushBackgroundService : Service() {
 
     private fun teardownAndStop(failStatus: String?, failError: String?) {
         mainHandler.removeCallbacks(timeoutRunnable)
+        val wasOwned = ownsHeadlessQueue
+        ownsHeadlessQueue = false
         running = false
 
         val ch = intentPushChannel
@@ -201,11 +206,20 @@ class IntentPushBackgroundService : Service() {
             ch?.setMethodCallHandler(null)
         } catch (_: Throwable) {
         }
-        IntentPushQueue.detachChannel(ch)
-
-        if (failStatus != null && failError != null) {
-            IntentPushQueue.failAllPending(failStatus, failError)
+        if (ch != null) {
+            IntentPushQueue.detachChannel(ch)
         }
+
+        // Only fail pending items if this headless session actually owned the
+        // queue AND no live foreground engine is currently attached.
+        if (wasOwned && failStatus != null && failError != null) {
+            IntentPushQueue.failAllPendingIfNoForegroundEngine(failStatus, failError)
+        }
+
+        if (teardownCompleted) {
+            return
+        }
+        teardownCompleted = true
 
         val reg = channelRegistration
         channelRegistration = null

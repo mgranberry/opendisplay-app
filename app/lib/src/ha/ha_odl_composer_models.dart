@@ -450,6 +450,7 @@ class HaOdlElement {
         kind: 'qrcode',
         x: x,
         y: y,
+        text: hasEntityBinding ? resolvePreviewText(liveStates) : qrData,
         size: size.clamp(32, 160),
         color: color,
         background: background,
