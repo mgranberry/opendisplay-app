@@ -75,27 +75,25 @@ class OpenDisplayStudioApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return ProviderScope(
-      child: MaterialApp(
-        title: 'OpenDisplay Studio',
-        debugShowCheckedModeBanner: false,
-        theme: buildStudioTheme(),
-        home: StudioShellPage(
-          platformConfig: platformConfig,
-          capabilities: capabilities,
-          initialDestination: initialDestination,
-          bridge: bridge,
-          bleController: bleController,
-          intakeController: intakeController,
-          mockStore: mockStore,
-          prefsController: prefsController,
-          lastSentPreviewStore: lastSentPreviewStore,
-          autoDiscoverOnBoot: autoDiscoverOnBoot,
-          quickSendDriver: quickSendDriver,
-          notificationMirrorDriver: notificationMirrorDriver,
-          widgetMirrorDriver: widgetMirrorDriver,
-          mirrorRuleStore: mirrorRuleStore,
-        ),
+    return MaterialApp(
+      title: 'OpenDisplay Studio',
+      debugShowCheckedModeBanner: false,
+      theme: buildStudioTheme(),
+      home: StudioShellPage(
+        platformConfig: platformConfig,
+        capabilities: capabilities,
+        initialDestination: initialDestination,
+        bridge: bridge,
+        bleController: bleController,
+        intakeController: intakeController,
+        mockStore: mockStore,
+        prefsController: prefsController,
+        lastSentPreviewStore: lastSentPreviewStore,
+        autoDiscoverOnBoot: autoDiscoverOnBoot,
+        quickSendDriver: quickSendDriver,
+        notificationMirrorDriver: notificationMirrorDriver,
+        widgetMirrorDriver: widgetMirrorDriver,
+        mirrorRuleStore: mirrorRuleStore,
       ),
     );
   }
@@ -240,19 +238,6 @@ class _StudioShellPageState extends State<StudioShellPage>
         );
       },
     );
-    final hasScope =
-        context.findAncestorWidgetOfExactType<UncontrolledProviderScope>() !=
-        null;
-    if (hasScope) {
-      return ProviderScope(
-        overrides: [
-          studioShellControllerProvider.overrideWith(
-            (ref) => watchExternalChangeNotifier(ref, _shell),
-          ),
-        ],
-        child: content,
-      );
-    }
     return ProviderScope(
       overrides: buildStudioProviderOverrides(shell: _shell),
       child: content,

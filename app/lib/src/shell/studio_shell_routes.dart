@@ -3,8 +3,10 @@ import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../editor/photo_editor_screen.dart';
+import '../providers/studio_providers.dart';
 import '../rust/ble.dart' as frb_ble;
 import '../screens/settings_screen.dart';
 import '../widgets/dither_loupe_controller.dart';
@@ -119,18 +121,21 @@ Future<void> openStudioSettingsPage(
   if (!context.mounted) return;
   await Navigator.of(context).push(
     MaterialPageRoute<void>(
-      builder: (routeContext) => Scaffold(
-        appBar: AppBar(title: const Text('Settings')),
-        body: ListenableBuilder(
-          listenable: shell,
-          builder: (context, _) => SettingsScreen(
-            wide: MediaQuery.sizeOf(context).width >= 820,
-            controller: shell.controller,
-            ble: shell.ble,
-            decodedPreview: shell.controllerPreviewSlot.image,
-            prefsController: shell.prefs,
-            capabilities: shell.capabilities,
-            onShowSnack: onShowSnack,
+      builder: (routeContext) => ProviderScope(
+        overrides: buildStudioProviderOverrides(shell: shell),
+        child: Scaffold(
+          appBar: AppBar(title: const Text('Settings')),
+          body: ListenableBuilder(
+            listenable: shell,
+            builder: (context, _) => SettingsScreen(
+              wide: MediaQuery.sizeOf(context).width >= 820,
+              controller: shell.controller,
+              ble: shell.ble,
+              decodedPreview: shell.controllerPreviewSlot.image,
+              prefsController: shell.prefs,
+              capabilities: shell.capabilities,
+              onShowSnack: onShowSnack,
+            ),
           ),
         ),
       ),

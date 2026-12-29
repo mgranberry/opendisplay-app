@@ -466,60 +466,68 @@ class _DeliveryHistoryCard extends StatelessWidget {
       key: const Key('playlist-history-card'),
       child: Padding(
         padding: const EdgeInsets.all(16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text('Delivery history', style: theme.textTheme.titleMedium),
-            const SizedBox(height: 8),
-            if (rows.isEmpty)
-              const Text('No targets assigned.')
-            else
-              for (final row in rows)
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 10),
-                  child: Column(
-                    key: Key('playlist-history-target-${row.targetId}'),
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        '${row.targetId} (${row.active?.phase.name ?? 'idle'})',
-                        style: theme.textTheme.titleSmall,
-                      ),
-                      Text(
-                        'Last attempted: '
-                        '${_formatEntry(row.record.lastAttemptedAssetId, row.record.lastAttemptedAtUtc, row.record.lastAttemptedSlotId)}',
-                        key: Key('history-attempted-${row.targetId}'),
-                        style: theme.textTheme.bodySmall,
-                      ),
-                      Text(
-                        'Last completed: '
-                        '${_formatEntry(row.record.lastCompletedAssetId, row.record.lastCompletedAtUtc, row.record.lastCompletedSlotId)}',
-                        key: Key('history-completed-${row.targetId}'),
-                        style: theme.textTheme.bodySmall,
-                      ),
-                      if (row.record.lastError != null)
+        child: ValueListenableBuilder<String>(
+          valueListenable: studioClockFormat,
+          builder: (context, clockPref, _) => Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text('Delivery history', style: theme.textTheme.titleMedium),
+              const SizedBox(height: 8),
+              if (rows.isEmpty)
+                const Text('No targets assigned.')
+              else
+                for (final row in rows)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 10),
+                    child: Column(
+                      key: Key('playlist-history-target-${row.targetId}'),
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
                         Text(
-                          'Last error: ${row.record.lastError}',
-                          key: Key('history-error-${row.targetId}'),
-                          style: theme.textTheme.bodySmall?.copyWith(
-                            color: theme.colorScheme.error,
-                          ),
+                          '${row.targetId} (${row.active?.phase.name ?? 'idle'})',
+                          style: theme.textTheme.titleSmall,
                         ),
-                    ],
+                        Text(
+                          'Last attempted: '
+                          '${_formatEntry(row.record.lastAttemptedAssetId, row.record.lastAttemptedAtUtc, row.record.lastAttemptedSlotId, clockPref)}',
+                          key: Key('history-attempted-${row.targetId}'),
+                          style: theme.textTheme.bodySmall,
+                        ),
+                        Text(
+                          'Last completed: '
+                          '${_formatEntry(row.record.lastCompletedAssetId, row.record.lastCompletedAtUtc, row.record.lastCompletedSlotId, clockPref)}',
+                          key: Key('history-completed-${row.targetId}'),
+                          style: theme.textTheme.bodySmall,
+                        ),
+                        if (row.record.lastError != null)
+                          Text(
+                            'Last error: ${row.record.lastError}',
+                            key: Key('history-error-${row.targetId}'),
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              color: theme.colorScheme.error,
+                            ),
+                          ),
+                      ],
+                    ),
                   ),
-                ),
-          ],
+            ],
+          ),
         ),
       ),
     );
   }
 
-  String _formatEntry(String? assetId, DateTime? atUtc, int? slotId) {
+  String _formatEntry(
+    String? assetId,
+    DateTime? atUtc,
+    int? slotId,
+    String clockPref,
+  ) {
     if (assetId == null) return 'none';
     final slotLabel = slotId == null ? '' : ' (slot #$slotId)';
     final timeLabel = atUtc == null
         ? ''
-        : ' @ ${formatClockDateTime(atUtc.toLocal())}';
+        : ' @ ${formatClockDateTime(atUtc.toLocal(), clockFormatOverride: clockPref)}';
     return '$assetId$slotLabel$timeLabel';
   }
 }

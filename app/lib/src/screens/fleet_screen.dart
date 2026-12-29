@@ -2,14 +2,15 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../battery/battery_soc.dart';
 import '../ble/universal_ble_adapter.dart';
 import '../fleet/claim_tag_sheet.dart';
-import '../fleet/fleet_bridge.dart';
 import '../fleet/fleet_controller.dart';
 import '../fleet/fleet_models.dart';
 import '../fleet/telemetry_charts.dart';
+import '../providers/studio_providers.dart';
 import '../rust/ble.dart' as frb_ble;
 import '../theme/studio_theme.dart';
 import '../widgets/display_badges.dart';
@@ -23,7 +24,7 @@ part 'fleet_sidebar.dart';
 /// Responsive `My Tags` (mobile `< 768 px`) / `My Tag Fleet & Claiming`
 /// (desktop `>= 768 px`) view backed by `OD-33` SQLite vault and bounded
 /// telemetry history (`OD-50`).
-class FleetScreen extends StatefulWidget {
+class FleetScreen extends ConsumerStatefulWidget {
   const FleetScreen({
     super.key,
     required this.ble,
@@ -44,27 +45,21 @@ class FleetScreen extends StatefulWidget {
   final ValueChanged<String>? onSendPhotoToDisplay;
 
   @override
-  State<FleetScreen> createState() => _FleetScreenState();
+  ConsumerState<FleetScreen> createState() => _FleetScreenState();
 }
 
-class _FleetScreenState extends State<FleetScreen> {
+class _FleetScreenState extends ConsumerState<FleetScreen> {
   late final TextEditingController _searchController = TextEditingController(
     text: widget.searchQuery,
   );
-  FleetController? _ownedFleet;
 
-  FleetController get _fleet => widget.fleetController ?? _ownedFleet!;
+  FleetController get _fleet =>
+      widget.fleetController ?? ref.read(fleetControllerProvider);
 
   @override
   void initState() {
     super.initState();
     widget.ble.addListener(_onBleChanged);
-    if (widget.fleetController == null) {
-      _ownedFleet = FleetController(
-        bridge: RustFleetVaultBridge(liveClaim: widget.ble.claimDeviceSec2),
-      );
-      unawaited(_ownedFleet!.refresh());
-    }
   }
 
   void _onBleChanged() {
@@ -88,23 +83,12 @@ class _FleetScreenState extends State<FleetScreen> {
         selection: TextSelection.collapsed(offset: widget.searchQuery.length),
       );
     }
-    if (oldWidget.fleetController == null && widget.fleetController != null) {
-      _ownedFleet?.dispose();
-      _ownedFleet = null;
-    } else if (oldWidget.fleetController != null &&
-        widget.fleetController == null) {
-      _ownedFleet = FleetController(
-        bridge: RustFleetVaultBridge(liveClaim: widget.ble.claimDeviceSec2),
-      );
-      unawaited(_ownedFleet!.refresh());
-    }
   }
 
   @override
   void dispose() {
     widget.ble.removeListener(_onBleChanged);
     _searchController.dispose();
-    _ownedFleet?.dispose();
     super.dispose();
   }
 

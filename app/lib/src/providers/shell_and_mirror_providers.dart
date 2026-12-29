@@ -22,7 +22,7 @@ final studioCapabilitiesProvider = Provider<StudioCapabilities>((ref) {
 
 /// Active [PlaylistRuntime] when mounted inside [StudioShellPage].
 final playlistRuntimeProvider = Provider<PlaylistRuntime?>((ref) {
-  return null;
+  return ref.watch(studioShellControllerProvider)?.playlistHost.activeRuntime;
 }, dependencies: [studioShellControllerProvider]);
 
 /// Active [AndroidMirrorFeature] when mounted inside [StudioShellPage].

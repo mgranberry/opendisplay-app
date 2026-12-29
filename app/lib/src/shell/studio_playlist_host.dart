@@ -38,6 +38,11 @@ class StudioPlaylistHost {
   );
 
   PlaylistRuntime? _runtime;
+
+  /// Returns the currently active [PlaylistRuntime] without lazily creating
+  /// disk-backed stores if playlists have not been initialized yet.
+  PlaylistRuntime? get activeRuntime =>
+      (_runtime != null && !_runtime!.isDisposed) ? _runtime : null;
   FileGalleryAssetStore? _fileAssetStore;
   String? _warmedDataDir;
 

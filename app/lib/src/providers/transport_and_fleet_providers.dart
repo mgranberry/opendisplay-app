@@ -18,15 +18,14 @@ final bleBridgeControllerProvider = Provider<BleBridgeController>((ref) {
 
 /// Single Riverpod SSOT for [FleetController] — eliminates per-screen shadow
 /// `_ownedFleet` instances and manual `didUpdateWidget` listener rebinding.
-final fleetControllerProvider = Provider<FleetController>((ref) {
+final fleetControllerProvider = ChangeNotifierProvider<FleetController>((ref) {
   final ble = ref.watch(bleBridgeControllerProvider);
   final controller = FleetController(
     bridge: RustFleetVaultBridge(liveClaim: ble.claimDeviceSec2),
   );
   unawaited(controller.refresh());
-  ref.onDispose(controller.dispose);
   return controller;
-});
+}, dependencies: [bleBridgeControllerProvider]);
 
 /// Single Riverpod SSOT for [ImageIntakeController].
 final imageIntakeControllerProvider = Provider<ImageIntakeController>((ref) {

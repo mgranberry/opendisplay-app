@@ -117,18 +117,25 @@ final studioAppPrefsProvider = Provider<frb_prefs.StudioAppPrefs>((ref) {
   controller.addListener(listener);
   ref.onDispose(() => controller.removeListener(listener));
   return controller.prefs;
-});
+}, dependencies: [studioPrefsControllerProvider]);
 
 /// Reactive [StudioUnitsFormatter] derived from [studioAppPrefsProvider] and
 /// locale overrides.
-final studioUnitsFormatterProvider = Provider<StudioUnitsFormatter>((ref) {
-  final prefs = ref.watch(studioAppPrefsProvider);
-  final countryCode = ref.watch(studioLocaleCountryCodeProvider);
-  final always24h = ref.watch(studioAlwaysUse24HourFormatProvider);
-  return StudioUnitsFormatter(
-    temperatureUnit: prefs.temperatureUnit,
-    clockFormat: prefs.clockFormat,
-    countryCodeOverride: countryCode,
-    alwaysUse24HourFormat: always24h,
-  );
-});
+final studioUnitsFormatterProvider = Provider<StudioUnitsFormatter>(
+  (ref) {
+    final prefs = ref.watch(studioAppPrefsProvider);
+    final countryCode = ref.watch(studioLocaleCountryCodeProvider);
+    final always24h = ref.watch(studioAlwaysUse24HourFormatProvider);
+    return StudioUnitsFormatter(
+      temperatureUnit: prefs.temperatureUnit,
+      clockFormat: prefs.clockFormat,
+      countryCodeOverride: countryCode,
+      alwaysUse24HourFormat: always24h,
+    );
+  },
+  dependencies: [
+    studioAppPrefsProvider,
+    studioLocaleCountryCodeProvider,
+    studioAlwaysUse24HourFormatProvider,
+  ],
+);
