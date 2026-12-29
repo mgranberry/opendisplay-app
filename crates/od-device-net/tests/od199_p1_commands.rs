@@ -7,8 +7,8 @@ use core::num::{NonZeroU16, NonZeroU32};
 
 use futures::executor::block_on;
 use od_device::control::{
-    ControlCommitError, DeepSleepError, DeviceControl, DeviceIdentConfig, FeedbackOutcome,
-    NoopBoardCrypto,
+    ControlCommitError, DeepSleepAck, DeepSleepCycleStatus, DeepSleepError, DeepSleepRequest,
+    DeviceControl, DeviceIdentConfig, FeedbackOutcome, NoopBoardCrypto,
 };
 use od_device::ota::{NoopOtaSink, OtaReceiver};
 use od_device::security::{ConnectionSecurity, DeviceSecurityConfig};
@@ -63,7 +63,7 @@ struct TestControl {
     allow_write: bool,
     dfu_supported: bool,
     clear_calls: usize,
-    deep_sleep_calls: Vec<Option<NonZeroU16>>,
+    deep_sleep_calls: Vec<DeepSleepRequest>,
     led_activates: Vec<(u8, LedFlashPattern)>,
     led_stops: Vec<u8>,
     buzzer_plays: Vec<(u8, u8, Vec<u8>)>,
@@ -114,7 +114,7 @@ impl DeviceControl for TestControl {
         Ok(())
     }
 
-    async fn clear_config(&mut self) -> Result<(), ControlCommitError> {
+    async fn clear_config(&mut self, _scratch: &mut [u8]) -> Result<(), ControlCommitError> {
         self.clear_calls += 1;
         Ok(())
     }
@@ -123,9 +123,15 @@ impl DeviceControl for TestControl {
         self.allow_write
     }
 
-    fn deep_sleep(&mut self, wake_seconds: Option<NonZeroU16>) -> Result<(), DeepSleepError> {
-        self.deep_sleep_calls.push(wake_seconds);
-        Ok(())
+    fn deep_sleep(&mut self, req: DeepSleepRequest) -> Result<DeepSleepAck, DeepSleepError> {
+        self.deep_sleep_calls.push(req);
+        match req {
+            DeepSleepRequest::Short { .. } => Ok(DeepSleepAck::Short),
+            DeepSleepRequest::Extended { cycle_seconds, .. } => Ok(DeepSleepAck::Extended {
+                status: DeepSleepCycleStatus::Rtc,
+                cycle_seconds: cycle_seconds.map_or(300, NonZeroU32::get),
+            }),
+        }
     }
 
     fn supports_dfu(&self) -> bool {
@@ -344,13 +350,10 @@ fn busy_upload_rejects_p1_commands_without_disturbing_transfer() {
         &mut sec,
     );
     assert_eq!(out, FrameOutcome::Continue);
+    // Busy on CMD_DEEP_SLEEP emits bare [0xFF, 0x53] (never OD_ERR_PANEL_BUSY in 0x53 namespace).
     assert_eq!(
         rep,
-        vec![vec![
-            wire::RESP_NACK as u8,
-            wire::CMD_DEEP_SLEEP as u8,
-            wire::OD_ERR_PANEL_BUSY as u8,
-        ]]
+        vec![vec![wire::RESP_NACK as u8, wire::CMD_DEEP_SLEEP as u8]]
     );
 
     let (out, rep) = dispatch_one(
@@ -378,13 +381,10 @@ fn busy_upload_rejects_p1_commands_without_disturbing_transfer() {
         &mut sec,
     );
     assert_eq!(out, FrameOutcome::Continue);
+    // CMD_CONFIG_CLEAR failures emit bare [0xFF, 0x45] per opendisplay_protocol.h:557.
     assert_eq!(
         rep,
-        vec![vec![
-            wire::RESP_NACK as u8,
-            wire::CMD_CONFIG_CLEAR as u8,
-            wire::OD_ERR_CONFIG_WRITE_BUSY as u8,
-        ]]
+        vec![vec![wire::RESP_NACK as u8, wire::CMD_CONFIG_CLEAR as u8]]
     );
 
     let (out, rep) = dispatch_one(
@@ -440,7 +440,12 @@ fn enter_dfu_deep_sleep_and_feedback_happy_paths_through_dispatch_frame() {
         rep,
         vec![vec![wire::RESP_ACK as u8, wire::CMD_DEEP_SLEEP as u8]]
     );
-    assert_eq!(control.deep_sleep_calls, vec![NonZeroU16::new(60)]);
+    assert_eq!(
+        control.deep_sleep_calls,
+        vec![DeepSleepRequest::Short {
+            wake_seconds: NonZeroU16::new(60)
+        }]
+    );
 
     let mut buz_frame = [0u8; 32];
     let buz_len = encode_lifecycle_command(

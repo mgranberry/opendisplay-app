@@ -1,7 +1,7 @@
 //! Atomic board power, battery, charger, transfer, and button telemetry (`OD-194`).
 
-use core::num::NonZeroU16;
-use core::sync::atomic::{AtomicBool, AtomicI16, AtomicU16, AtomicU8, Ordering};
+use core::num::NonZeroU32;
+use core::sync::atomic::{AtomicBool, AtomicI16, AtomicU16, AtomicU32, AtomicU8, Ordering};
 
 use od_proto::battery::{capacity_estimator_or_default, power_mode_or_default};
 use od_proto::generated::wire_constants::{CapacityEstimator, PowerMode};
@@ -51,7 +51,7 @@ pub struct BoardTelemetry {
     min_wake_time_seconds: AtomicU16,
     power_off_requested: AtomicBool,
     deep_sleep_requested: AtomicBool,
-    deep_sleep_wake_seconds: AtomicU16,
+    deep_sleep_wake_seconds: AtomicU32,
     ble_connected: AtomicBool,
     ble_transfer_active: AtomicBool,
     ip_transfer_active: AtomicBool,
@@ -86,7 +86,7 @@ impl BoardTelemetry {
             min_wake_time_seconds: AtomicU16::new(0),
             power_off_requested: AtomicBool::new(false),
             deep_sleep_requested: AtomicBool::new(false),
-            deep_sleep_wake_seconds: AtomicU16::new(0),
+            deep_sleep_wake_seconds: AtomicU32::new(0),
             ble_connected: AtomicBool::new(false),
             ble_transfer_active: AtomicBool::new(false),
             ip_transfer_active: AtomicBool::new(false),
@@ -173,9 +173,9 @@ impl BoardTelemetry {
     }
 
     /// Latch a `CMD_DEEP_SLEEP` request with an optional timed wake override (`OD-199`).
-    pub fn request_deep_sleep(&self, wake_seconds: Option<NonZeroU16>) {
+    pub fn request_deep_sleep(&self, wake_seconds: Option<NonZeroU32>) {
         self.deep_sleep_wake_seconds
-            .store(wake_seconds.map_or(0, NonZeroU16::get), Ordering::Relaxed);
+            .store(wake_seconds.map_or(0, NonZeroU32::get), Ordering::Relaxed);
         self.deep_sleep_requested.store(true, Ordering::Release);
     }
 
@@ -191,11 +191,11 @@ impl BoardTelemetry {
     }
 
     /// Consumes a pending `CMD_DEEP_SLEEP` request, returning `Some(override_wake_seconds)`.
-    pub fn take_deep_sleep_requested(&self) -> Option<Option<NonZeroU16>> {
+    pub fn take_deep_sleep_requested(&self) -> Option<Option<NonZeroU32>> {
         if !self.deep_sleep_requested.load(Ordering::Acquire) {
             return None;
         }
-        let secs = NonZeroU16::new(self.deep_sleep_wake_seconds.load(Ordering::Relaxed));
+        let secs = NonZeroU32::new(self.deep_sleep_wake_seconds.load(Ordering::Relaxed));
         self.deep_sleep_requested.store(false, Ordering::Release);
         self.deep_sleep_wake_seconds.store(0, Ordering::Relaxed);
         Some(secs)

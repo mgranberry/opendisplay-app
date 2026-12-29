@@ -298,7 +298,7 @@ enum PollOutcome {
 }
 
 enum SleepDecision {
-    DeepSleep(Option<core::num::NonZeroU16>),
+    DeepSleep(Option<core::num::NonZeroU32>),
     NextPoll(Instant),
 }
 
@@ -682,7 +682,7 @@ async fn enter_power_off(
 
 #[allow(clippy::too_many_arguments)]
 fn enter_deep_sleep(
-    override_wake_seconds: Option<core::num::NonZeroU16>,
+    override_wake_seconds: Option<core::num::NonZeroU32>,
     ready: &mut StatelessReady<'_>,
     pwr_latch: Option<Output<'static>>,
     sd_cs: Option<Output<'static>>,
@@ -693,8 +693,8 @@ fn enter_deep_sleep(
 ) -> ! {
     esp_println::println!("entering deep sleep");
     let sleep_secs = override_wake_seconds
-        .map(core::num::NonZeroU16::get)
-        .unwrap_or_else(|| app::TELEMETRY.deep_sleep_time_seconds());
+        .map(core::num::NonZeroU32::get)
+        .unwrap_or_else(|| u32::from(app::TELEMETRY.deep_sleep_time_seconds()));
     let wake_after_ms = NonZeroU64::new(u64::from(sleep_secs) * 1_000);
     let ctx = DeepSleepWakeContext::wakeable(
         od_esp32::power::ESP_MAX_RTC_GPIO_PIN,

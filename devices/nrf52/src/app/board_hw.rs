@@ -641,6 +641,7 @@ pub(crate) struct WiredBoard {
     pub(crate) internal_vdd: bool,
     pub(crate) sleep_plan: SleepPinPlan,
     pub(crate) reserved_pins: PinReservationSet<32>,
+    pub(crate) validated_leds: [Option<od_device::config::ResolvedLedConfig>; 4],
     pub(crate) preserve_xiao_qspi_csn: bool,
     pub(crate) input_count: usize,
 }
@@ -732,6 +733,35 @@ pub(crate) fn wire_board_hardware(
             Output::new(pin, idle_level, OutputDrive::Standard)
         });
 
+    // Validate and reserve FlexTLV `LedConfig` (0x21) pins against silicon-reserved
+    // pads (XL1/XL2 32 kHz LFCLK, NFC, nRESET, XIAO QSPI), `NRF52840_MAX_PIN`, and
+    // already-claimed SPI/EPD/power/ADC/button pins so `CMD_LED_ACTIVATE`/`STOP`
+    // can never clobber critical hardware.
+    let mut validated_leds = [None; 4];
+    for inst in 0u8..4 {
+        if let Some(mut led) = od_device::config::find_led_config(active_config, inst) {
+            let mut any_valid = false;
+            for pin in &mut led.pins {
+                let p = *pin;
+                if p == od_device::config::PIN_UNUSED {
+                    continue;
+                }
+                if p <= NRF52840_MAX_PIN
+                    && pin_pool[p as usize].is_some()
+                    && reserved_pins.try_claim(p)
+                {
+                    let _ = pin_pool[p as usize].take();
+                    any_valid = true;
+                } else {
+                    *pin = od_device::config::PIN_UNUSED;
+                }
+            }
+            if any_valid {
+                validated_leds[usize::from(inst)] = Some(led);
+            }
+        }
+    }
+
     // Disconnect input buffers and pulls on every unclaimed, unreserved GPIO left in
     // `pin_pool` so any pins configured by the UF2 bootloader cannot float or leak in
     // System ON. On USB boot, early-boot LED pins (P0.06/P0.26/P0.30) are disconnected
@@ -756,6 +786,7 @@ pub(crate) fn wire_board_hardware(
         internal_vdd,
         sleep_plan,
         reserved_pins,
+        validated_leds,
         preserve_xiao_qspi_csn,
         input_count,
     }

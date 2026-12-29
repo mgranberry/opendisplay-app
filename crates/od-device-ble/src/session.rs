@@ -133,11 +133,17 @@ impl<S: DisplaySink, P: ConfigPersistence> od_device::control::DeviceControl
             })
     }
 
-    async fn clear_config(&mut self) -> Result<(), od_device::control::ControlCommitError> {
-        self.persistence.clear_config().await.map_err(|e| match e {
-            ConfigCommitError::Busy => od_device::control::ControlCommitError::Busy,
-            ConfigCommitError::Failed => od_device::control::ControlCommitError::Failed,
-        })
+    async fn clear_config(
+        &mut self,
+        scratch: &mut [u8],
+    ) -> Result<(), od_device::control::ControlCommitError> {
+        self.persistence
+            .clear_config(scratch)
+            .await
+            .map_err(|e| match e {
+                ConfigCommitError::Busy => od_device::control::ControlCommitError::Busy,
+                ConfigCommitError::Failed => od_device::control::ControlCommitError::Failed,
+            })
     }
 
     fn allow_write(&self) -> bool {
@@ -158,9 +164,9 @@ impl<S: DisplaySink, P: ConfigPersistence> od_device::control::DeviceControl
 
     fn deep_sleep(
         &mut self,
-        wake_seconds: Option<core::num::NonZeroU16>,
-    ) -> Result<(), od_device::control::DeepSleepError> {
-        self.persistence.deep_sleep(wake_seconds)
+        req: od_device::control::DeepSleepRequest,
+    ) -> Result<od_device::control::DeepSleepAck, od_device::control::DeepSleepError> {
+        self.persistence.deep_sleep(req)
     }
 
     fn supports_dfu(&self) -> bool {

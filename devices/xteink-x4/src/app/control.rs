@@ -2,14 +2,17 @@
 //! persistence adapters shared by BLE (`ConfigPersistence`) and Wi-Fi
 //! (`DeviceControl`) (`OD-181`).
 
-use core::num::NonZeroU16;
+use core::num::NonZeroU32;
 
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_time::Instant;
-use od_device::config::DevicePowerConfig;
+use od_device::config::{build_factory_config_preserving_security, DevicePowerConfig};
 #[cfg(feature = "wifi")]
 use od_device::control::MSD_PAYLOAD_LEN;
-use od_device::control::{BoardCrypto, DeepSleepError, MsdTelemetry, TransferTimings};
+use od_device::control::{
+    BoardCrypto, DeepSleepAck, DeepSleepCycleStatus, DeepSleepError, DeepSleepRequest,
+    MsdTelemetry, TransferTimings,
+};
 use od_device::security::{BoardClaimWindow, ClaimWindow};
 use od_device::storage::{BootRecovery, PersistentConfigStore, MAX_PERSISTED_CONFIG_LEN};
 use od_device_ble::offline_erase::OfflineEraseFlash;
@@ -117,13 +120,55 @@ impl BleRuntimeHooks for X4BleHooks {
         }
     }
 
-    fn deep_sleep(&mut self, wake_seconds: Option<NonZeroU16>) -> Result<(), DeepSleepError> {
-        if TELEMETRY.snapshot().usb_powered {
-            return Err(DeepSleepError::NotBattery);
+    fn deep_sleep(&mut self, req: DeepSleepRequest) -> Result<DeepSleepAck, DeepSleepError> {
+        let configured_cycle = u32::from(TELEMETRY.deep_sleep_time_seconds());
+        // Per `opendisplay_protocol.h:1003,1008`, refuse untimed sleep when
+        // `deep_sleep_time_seconds == 0` (always for extended form; whenever
+        // effective sleep seconds == 0 for short form).
+        match req {
+            DeepSleepRequest::Short { wake_seconds } => {
+                let effective = wake_seconds
+                    .map(|s| u32::from(s.get()))
+                    .unwrap_or(configured_cycle);
+                if effective == 0 {
+                    return Err(DeepSleepError::Disabled);
+                }
+                if TELEMETRY.snapshot().usb_powered {
+                    return Err(DeepSleepError::NotBattery);
+                }
+                TELEMETRY.request_deep_sleep(NonZeroU32::new(effective));
+                crate::notify_wake_opportunity();
+                Ok(DeepSleepAck::Short)
+            }
+            DeepSleepRequest::Extended {
+                first_seconds,
+                cycle_seconds,
+                persist,
+            } => {
+                if configured_cycle == 0 {
+                    return Err(DeepSleepError::Disabled);
+                }
+                if TELEMETRY.snapshot().usb_powered {
+                    return Err(DeepSleepError::NotBattery);
+                }
+                if persist {
+                    return Err(DeepSleepError::PersistFailed);
+                }
+                let effective_cycle = cycle_seconds.map_or(configured_cycle, NonZeroU32::get);
+                let effective_first = first_seconds.map_or(effective_cycle, NonZeroU32::get);
+                let status = if cycle_seconds.is_some() {
+                    DeepSleepCycleStatus::Rtc
+                } else {
+                    DeepSleepCycleStatus::Unchanged
+                };
+                TELEMETRY.request_deep_sleep(NonZeroU32::new(effective_first));
+                crate::notify_wake_opportunity();
+                Ok(DeepSleepAck::Extended {
+                    status,
+                    cycle_seconds: effective_cycle,
+                })
+            }
         }
-        TELEMETRY.request_deep_sleep(wake_seconds);
-        crate::notify_wake_opportunity();
-        Ok(())
     }
 
     #[cfg(feature = "sleep-diagnostics")]
@@ -270,8 +315,8 @@ impl BleRuntimeHooks for X4ConfigPersistence<'_> {
         self.hooks.power_off()
     }
 
-    fn deep_sleep(&mut self, wake_seconds: Option<NonZeroU16>) -> Result<(), DeepSleepError> {
-        self.hooks.deep_sleep(wake_seconds)
+    fn deep_sleep(&mut self, req: DeepSleepRequest) -> Result<DeepSleepAck, DeepSleepError> {
+        self.hooks.deep_sleep(req)
     }
 
     #[cfg(feature = "sleep-diagnostics")]
@@ -341,15 +386,43 @@ impl ConfigPersistence for X4ConfigPersistence<'_> {
         Ok(())
     }
 
-    async fn clear_config(&mut self) -> Result<(), ConfigCommitError> {
+    async fn clear_config(&mut self, scratch: &mut [u8]) -> Result<(), ConfigCommitError> {
         let flash = self.flash.as_mut().ok_or(ConfigCommitError::Failed)?;
-        flash
-            .clear_config(&mut self.store)
-            .await
-            .map_err(|err| match err {
-                od_device_ble::offline_erase::Error::NotPrepared => ConfigCommitError::Busy,
-                _ => ConfigCommitError::Failed,
-            })?;
+        if od_device::security::DeviceSecurityConfig::from_blob(self.hooks.active_config)
+            .is_locked()
+        {
+            // Preserve claimed SEC2 `0x27` SecurityConfig across `CMD_CONFIG_CLEAR`
+            // so clearing user config cannot bypass `0x0057` `OD_SEC2_KEY_UNCLAIM`.
+            let mid = scratch.len() / 2;
+            let (def_buf, merged_buf) = scratch.split_at_mut(mid);
+            let def_len = build_x4_config(def_buf).map_err(|_| ConfigCommitError::Failed)?;
+            let merged_len = build_factory_config_preserving_security(
+                &def_buf[..def_len],
+                self.hooks.active_config,
+                merged_buf,
+            )
+            .ok()
+            .flatten()
+            .ok_or(ConfigCommitError::Failed)?;
+            self.store
+                .commit_async(flash, &merged_buf[..merged_len])
+                .await
+                .map_err(|err| match err {
+                    od_device::storage::StorageError::Busy
+                    | od_device::storage::StorageError::Flash(
+                        od_device_ble::offline_erase::Error::NotPrepared,
+                    ) => ConfigCommitError::Busy,
+                    _ => ConfigCommitError::Failed,
+                })?;
+        } else {
+            flash
+                .clear_config(&mut self.store)
+                .await
+                .map_err(|err| match err {
+                    od_device_ble::offline_erase::Error::NotPrepared => ConfigCommitError::Busy,
+                    _ => ConfigCommitError::Failed,
+                })?;
+        }
         self.committed_new_config = true;
         Ok(())
     }
@@ -483,12 +556,15 @@ impl od_device::control::DeviceControl for SharedWifiControl {
         })
     }
 
-    async fn clear_config(&mut self) -> Result<(), od_device::control::ControlCommitError> {
+    async fn clear_config(
+        &mut self,
+        scratch: &mut [u8],
+    ) -> Result<(), od_device::control::ControlCommitError> {
         let mut inner = self.mutex.lock().await;
         if !self.hooks.allow_write() {
             return Err(od_device::control::ControlCommitError::Busy);
         }
-        inner.clear_config().await.map_err(|e| match e {
+        inner.clear_config(scratch).await.map_err(|e| match e {
             ConfigCommitError::Busy => od_device::control::ControlCommitError::Busy,
             ConfigCommitError::Failed => od_device::control::ControlCommitError::Failed,
         })
@@ -516,8 +592,8 @@ impl od_device::control::DeviceControl for SharedWifiControl {
         self.hooks.power_off()
     }
 
-    fn deep_sleep(&mut self, wake_seconds: Option<NonZeroU16>) -> Result<(), DeepSleepError> {
-        self.hooks.deep_sleep(wake_seconds)
+    fn deep_sleep(&mut self, req: DeepSleepRequest) -> Result<DeepSleepAck, DeepSleepError> {
+        self.hooks.deep_sleep(req)
     }
 
     fn on_transfer_timings(&mut self, t: &TransferTimings) {

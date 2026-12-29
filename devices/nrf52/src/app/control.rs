@@ -2,15 +2,16 @@
 //! persistence adapters shared by BLE (`ConfigPersistence`) and Thread
 //! (`DeviceControl`) (`OD-181`).
 
-use core::num::NonZeroU16;
-
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_time::Instant;
-use od_device::config::{find_led_config, DevicePowerConfig, PIN_UNUSED};
+use od_device::config::{
+    build_factory_config_preserving_security, DevicePowerConfig, ResolvedLedConfig, PIN_UNUSED,
+};
 #[cfg(feature = "thread")]
 use od_device::control::MSD_PAYLOAD_LEN;
 use od_device::control::{
-    BoardCrypto, DeepSleepError, FeedbackOutcome, MsdTelemetry, TransferTimings,
+    BoardCrypto, DeepSleepAck, DeepSleepError, DeepSleepRequest, FeedbackOutcome, MsdTelemetry,
+    TransferTimings,
 };
 use od_proto::generated::wire_constants as wire;
 use od_proto::lifecycle::LedFlashPattern;
@@ -121,6 +122,7 @@ pub(super) fn log_transfer_timings(t: &TransferTimings) {
 pub(super) struct NrfBleHooks<'l> {
     pub(super) active_config: &'static [u8],
     pub(super) has_wake_source: bool,
+    pub(super) validated_leds: [Option<ResolvedLedConfig>; 4],
     pub(super) crypto: NrfBoardCrypto,
     pub(super) sleep_lock: &'l od_device::power::SleepLock,
     ble_connected_guard: od_device::power::LatchedSleepLock<'l>,
@@ -131,12 +133,14 @@ impl<'l> NrfBleHooks<'l> {
     pub(super) const fn new(
         active_config: &'static [u8],
         has_wake_source: bool,
+        validated_leds: [Option<ResolvedLedConfig>; 4],
         crypto: NrfBoardCrypto,
         sleep_lock: &'l od_device::power::SleepLock,
     ) -> Self {
         Self {
             active_config,
             has_wake_source,
+            validated_leds,
             crypto,
             sleep_lock,
             ble_connected_guard: od_device::power::LatchedSleepLock::new(
@@ -179,17 +183,21 @@ impl BleRuntimeHooks for NrfBleHooks<'_> {
         true
     }
 
-    fn deep_sleep(&mut self, wake_seconds: Option<NonZeroU16>) -> Result<(), DeepSleepError> {
+    fn deep_sleep(&mut self, req: DeepSleepRequest) -> Result<DeepSleepAck, DeepSleepError> {
+        // Capability precedence (`opendisplay_protocol.h:1005-1008`): check
+        // `Unsupported` before `NotBattery` so timed/extended deep sleep on
+        // nRF52840 (System OFF has no RTC wake) never masquerades as `NotBattery`.
+        if !self.has_wake_source
+            || !matches!(req, DeepSleepRequest::Short { wake_seconds: None })
+        {
+            return Err(DeepSleepError::Unsupported);
+        }
         if od_nrf::power::usb_vbus_present() {
             return Err(DeepSleepError::NotBattery);
         }
-        // nRF52840 System OFF wakes only on GPIO SENSE (no RTC timer wake).
-        if !self.has_wake_source || wake_seconds.is_some() {
-            return Err(DeepSleepError::Unsupported);
-        }
         TELEMETRY.request_deep_sleep(None);
         crate::POWER_OFF_WAKE.signal(());
-        Ok(())
+        Ok(DeepSleepAck::Short)
     }
 
     fn supports_dfu(&self) -> bool {
@@ -201,7 +209,12 @@ impl BleRuntimeHooks for NrfBleHooks<'_> {
     }
 
     fn led_activate(&mut self, instance: u8, pattern: LedFlashPattern) -> FeedbackOutcome {
-        let Some(cfg) = find_led_config(self.active_config, instance) else {
+        let Some(cfg) = self
+            .validated_leds
+            .get(usize::from(instance))
+            .copied()
+            .flatten()
+        else {
             return FeedbackOutcome::Unsupported;
         };
         let is_single = cfg.led_type == wire::OD_LED_TYPE_SINGLE as u8;
@@ -223,7 +236,12 @@ impl BleRuntimeHooks for NrfBleHooks<'_> {
     }
 
     fn led_stop(&mut self, instance: u8) -> FeedbackOutcome {
-        let Some(cfg) = find_led_config(self.active_config, instance) else {
+        let Some(cfg) = self
+            .validated_leds
+            .get(usize::from(instance))
+            .copied()
+            .flatten()
+        else {
             return FeedbackOutcome::Unsupported;
         };
         for (idx, &pin) in cfg.pins.iter().enumerate() {
@@ -360,6 +378,7 @@ impl<'d> NrfConfigPersistence<'d> {
             hooks: NrfBleHooks::new(
                 active_config,
                 false,
+                [None; 4],
                 NrfBoardCrypto::new(crypto, 0xA5),
                 sleep_lock,
             ),
@@ -390,8 +409,8 @@ impl BleRuntimeHooks for NrfConfigPersistence<'_> {
         self.hooks.power_off()
     }
 
-    fn deep_sleep(&mut self, wake_seconds: Option<NonZeroU16>) -> Result<(), DeepSleepError> {
-        self.hooks.deep_sleep(wake_seconds)
+    fn deep_sleep(&mut self, req: DeepSleepRequest) -> Result<DeepSleepAck, DeepSleepError> {
+        self.hooks.deep_sleep(req)
     }
 
     fn supports_dfu(&self) -> bool {
@@ -480,7 +499,7 @@ impl ConfigPersistence for NrfConfigPersistence<'_> {
         res.map(|_| ())
     }
 
-    async fn clear_config(&mut self) -> Result<(), ConfigCommitError> {
+    async fn clear_config(&mut self, scratch: &mut [u8]) -> Result<(), ConfigCommitError> {
         let Ok(sleep_guard) = self.hooks.sleep_lock.acquire_linear_no_deep_sleep() else {
             return Err(ConfigCommitError::Busy);
         };
@@ -492,14 +511,39 @@ impl ConfigPersistence for NrfConfigPersistence<'_> {
             sleep_guard.release();
             return Err(ConfigCommitError::Failed);
         }
-        let res = self
-            .store
-            .clear_async(flash)
-            .await
-            .map_err(|err| match err {
-                od_device::storage::StorageError::Busy => ConfigCommitError::Busy,
-                _ => ConfigCommitError::Failed,
-            });
+        let res = if od_device::security::DeviceSecurityConfig::from_blob(self.hooks.active_config)
+            .is_locked()
+        {
+            // Preserve claimed SEC2 `0x27` SecurityConfig across `CMD_CONFIG_CLEAR`
+            // so clearing user config cannot bypass `0x0057` `OD_SEC2_KEY_UNCLAIM`.
+            let mid = scratch.len() / 2;
+            let (def_buf, merged_buf) = scratch.split_at_mut(mid);
+            let def_len = encode_default_en04_config(def_buf);
+            match build_factory_config_preserving_security(
+                &def_buf[..def_len],
+                self.hooks.active_config,
+                merged_buf,
+            ) {
+                Ok(Some(merged_len)) => self
+                    .store
+                    .commit_async(flash, &merged_buf[..merged_len])
+                    .await
+                    .map(|_| ())
+                    .map_err(|err| match err {
+                        od_device::storage::StorageError::Busy => ConfigCommitError::Busy,
+                        _ => ConfigCommitError::Failed,
+                    }),
+                _ => Err(ConfigCommitError::Failed),
+            }
+        } else {
+            self.store
+                .clear_async(flash)
+                .await
+                .map_err(|err| match err {
+                    od_device::storage::StorageError::Busy => ConfigCommitError::Busy,
+                    _ => ConfigCommitError::Failed,
+                })
+        };
         sleep_guard.release();
         res
     }
@@ -622,12 +666,15 @@ impl od_device::control::DeviceControl for NrfThreadControl<'_, '_> {
         })
     }
 
-    async fn clear_config(&mut self) -> Result<(), od_device::control::ControlCommitError> {
+    async fn clear_config(
+        &mut self,
+        scratch: &mut [u8],
+    ) -> Result<(), od_device::control::ControlCommitError> {
         let mut inner = self.mutex.lock().await;
         if !self.hooks.allow_write() {
             return Err(od_device::control::ControlCommitError::Busy);
         }
-        inner.clear_config().await.map_err(|e| match e {
+        inner.clear_config(scratch).await.map_err(|e| match e {
             ConfigCommitError::Busy => od_device::control::ControlCommitError::Busy,
             ConfigCommitError::Failed => od_device::control::ControlCommitError::Failed,
         })
@@ -655,8 +702,8 @@ impl od_device::control::DeviceControl for NrfThreadControl<'_, '_> {
         self.hooks.power_off()
     }
 
-    fn deep_sleep(&mut self, wake_seconds: Option<NonZeroU16>) -> Result<(), DeepSleepError> {
-        self.hooks.deep_sleep(wake_seconds)
+    fn deep_sleep(&mut self, req: DeepSleepRequest) -> Result<DeepSleepAck, DeepSleepError> {
+        self.hooks.deep_sleep(req)
     }
 
     fn supports_dfu(&self) -> bool {
@@ -695,6 +742,10 @@ impl BootConfig<'_> {
 
     pub fn set_has_wake_source(&mut self, has_wake_source: bool) {
         self.persistence.hooks.has_wake_source = has_wake_source;
+    }
+
+    pub fn set_validated_leds(&mut self, validated_leds: [Option<ResolvedLedConfig>; 4]) {
+        self.persistence.hooks.validated_leds = validated_leds;
     }
 }
 

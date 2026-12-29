@@ -223,8 +223,11 @@ impl<C: DeviceControl, D: DisplaySink> DeviceControl for SinkValidatedControl<'_
         self.control.commit_config(blob).await
     }
 
-    async fn clear_config(&mut self) -> Result<(), od_device::control::ControlCommitError> {
-        self.control.clear_config().await
+    async fn clear_config(
+        &mut self,
+        scratch: &mut [u8],
+    ) -> Result<(), od_device::control::ControlCommitError> {
+        self.control.clear_config(scratch).await
     }
 
     fn allow_write(&self) -> bool {
@@ -249,9 +252,9 @@ impl<C: DeviceControl, D: DisplaySink> DeviceControl for SinkValidatedControl<'_
 
     fn deep_sleep(
         &mut self,
-        wake_seconds: Option<core::num::NonZeroU16>,
-    ) -> Result<(), od_device::control::DeepSleepError> {
-        self.control.deep_sleep(wake_seconds)
+        req: od_device::control::DeepSleepRequest,
+    ) -> Result<od_device::control::DeepSleepAck, od_device::control::DeepSleepError> {
+        self.control.deep_sleep(req)
     }
 
     fn supports_dfu(&self) -> bool {

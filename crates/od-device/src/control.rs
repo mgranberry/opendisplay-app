@@ -8,13 +8,14 @@
 //! (`0x0053`), `CMD_LED_ACTIVATE` (`0x0073`), `CMD_LED_STOP` (`0x0075`),
 //! `CMD_BUZZER` (`0x0077`), and `CMD_REBOOT` (`0x000F`).
 
-use core::num::NonZeroU16;
+use core::num::{NonZeroU16, NonZeroU32};
 
 use od_proto::config_read::{FIRST_DATA_LEN, NEXT_DATA_LEN};
 use od_proto::generated::wire_constants as wire;
 use od_proto::identity::{DeviceIdentity, DisplayIdentity, FirmwareTarget, IdentityTail};
 use od_proto::lifecycle::{decode_lifecycle_command, LedFlashPattern, LifecycleCommand};
 use od_proto::response::{ConfigReadChunk, EncodeError, ResponseEncoder};
+use od_proto::wire::WireReader;
 
 pub use od_crypto_rust::sec2::ecdh::P256Provider;
 pub use od_crypto_rust::BlockCipher128;
@@ -546,7 +547,7 @@ pub enum ControlCommitError {
 }
 
 /// Typed rejection reason for `CMD_DEEP_SLEEP` (`0x0053`), mapping 1:1 to
-/// upstream `OD_ERR_DEEP_SLEEP_*` / `OD_ERR_PANEL_BUSY` wire codes (`OD-199`).
+/// upstream `OD_ERR_DEEP_SLEEP_*` (`0x00..=0x04`) wire codes (`OD-199`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeepSleepError {
     Unsupported,
@@ -554,11 +555,10 @@ pub enum DeepSleepError {
     NotBattery,
     BadArgs,
     PersistFailed,
-    Busy,
 }
 
 impl DeepSleepError {
-    /// Wire error byte appended to `[RESP_NACK, CMD_DEEP_SLEEP, code]`.
+    /// Wire error byte placed at byte 2 of the 4-byte `[RESP_NACK, 0x53, err, 0x00]` reply.
     #[inline]
     pub const fn wire_code(self) -> u8 {
         match self {
@@ -567,9 +567,108 @@ impl DeepSleepError {
             Self::NotBattery => wire::OD_ERR_DEEP_SLEEP_NOT_BATTERY as u8,
             Self::BadArgs => wire::OD_ERR_DEEP_SLEEP_BAD_ARGS as u8,
             Self::PersistFailed => wire::OD_ERR_DEEP_SLEEP_PERSIST_FAILED as u8,
-            Self::Busy => wire::OD_ERR_PANEL_BUSY as u8,
         }
     }
+}
+
+/// Decoded `CMD_DEEP_SLEEP` (`0x0053`) request matching `opendisplay_protocol.h`
+/// short form (0/1/2+ bytes) and v2.7 12-byte extended form (`OD-199`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeepSleepRequest {
+    /// Short form: `wake_seconds = None` when payload len < 2 or `first == 0x0000`.
+    Short { wake_seconds: Option<NonZeroU16> },
+    /// v2.7 12-byte extended form (`ver == OD_DEEP_SLEEP_EXT_VERSION`).
+    Extended {
+        first_seconds: Option<NonZeroU32>,
+        cycle_seconds: Option<NonZeroU32>,
+        persist: bool,
+    },
+}
+
+/// Cycle status byte returned in the 6-byte extended `CMD_DEEP_SLEEP` ACK.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeepSleepCycleStatus {
+    Rtc,
+    Persisted,
+    Unchanged,
+}
+
+impl DeepSleepCycleStatus {
+    #[inline]
+    pub const fn wire_code(self) -> u8 {
+        match self {
+            Self::Rtc => wire::OD_DEEP_SLEEP_CYCLE_RTC as u8,
+            Self::Persisted => wire::OD_DEEP_SLEEP_CYCLE_PERSISTED as u8,
+            Self::Unchanged => wire::OD_DEEP_SLEEP_CYCLE_UNCHANGED as u8,
+        }
+    }
+}
+
+/// Accepted reply shape for `CMD_DEEP_SLEEP` (`0x0053`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeepSleepAck {
+    /// 2-byte ACK `[0x00, 0x53]` for short-form requests.
+    Short,
+    /// 6-byte ACK `[0x00, 0x53, status, cycle_le:4]` for v2.7 extended requests.
+    Extended {
+        status: DeepSleepCycleStatus,
+        cycle_seconds: u32,
+    },
+}
+
+/// Decodes the payload after `[0x00, 0x53]` according to `opendisplay_protocol.h`:
+/// - `len < 12` or `payload[2] != OD_DEEP_SLEEP_EXT_VERSION` -> short form
+///   (`len < 2` or `first == 0` => `wake_seconds: None`).
+/// - `len >= 12` and `payload[2] == OD_DEEP_SLEEP_EXT_VERSION` -> v2.7 extended
+///   form `[first:2 BE][ver:1][flags:1][cycle:4 LE][first32:4 LE]` with range
+///   and reserved-bit validation.
+pub fn decode_deep_sleep_request(payload: &[u8]) -> Result<DeepSleepRequest, DeepSleepError> {
+    let ext_len = wire::OD_DEEP_SLEEP_EXT_LEN as usize;
+    let ext_ver = wire::OD_DEEP_SLEEP_EXT_VERSION as u8;
+    if payload.len() < ext_len || payload[2] != ext_ver {
+        if payload.len() < 2 {
+            return Ok(DeepSleepRequest::Short { wake_seconds: None });
+        }
+        let mut r = WireReader::new(payload);
+        let first = r.u16_be().map_err(|_| DeepSleepError::BadArgs)?;
+        return Ok(DeepSleepRequest::Short {
+            wake_seconds: NonZeroU16::new(first),
+        });
+    }
+
+    let mut r = WireReader::new(payload);
+    let first16 = r.u16_be().map_err(|_| DeepSleepError::BadArgs)?;
+    let _ver = r.u8().map_err(|_| DeepSleepError::BadArgs)?;
+    let flags = r.u8().map_err(|_| DeepSleepError::BadArgs)?;
+    let cycle = r.u32_le().map_err(|_| DeepSleepError::BadArgs)?;
+    let first32 = r.u32_le().map_err(|_| DeepSleepError::BadArgs)?;
+
+    if (flags & (wire::OD_DEEP_SLEEP_FLAG_RESERVED as u8)) != 0 {
+        return Err(DeepSleepError::BadArgs);
+    }
+    let persist = (flags & (wire::OD_DEEP_SLEEP_FLAG_PERSIST as u8)) != 0;
+    let min_s = wire::OD_DEEP_SLEEP_MIN_SECONDS;
+    let max_s = wire::OD_DEEP_SLEEP_MAX_SECONDS;
+    if cycle != 0 && !(min_s..=max_s).contains(&cycle) {
+        return Err(DeepSleepError::BadArgs);
+    }
+    if persist && (cycle == 0 || cycle > wire::OD_DEEP_SLEEP_PERSIST_MAX_SECONDS) {
+        return Err(DeepSleepError::BadArgs);
+    }
+    let first_eff = if first32 != 0 {
+        first32
+    } else {
+        u32::from(first16)
+    };
+    if first_eff != 0 && !(min_s..=max_s).contains(&first_eff) {
+        return Err(DeepSleepError::BadArgs);
+    }
+
+    Ok(DeepSleepRequest::Extended {
+        first_seconds: NonZeroU32::new(first_eff),
+        cycle_seconds: NonZeroU32::new(cycle),
+        persist,
+    })
 }
 
 /// Typed hardware outcome for LED (`0x0073`/`0x0075`) and buzzer (`0x0077`)
@@ -599,7 +698,11 @@ pub trait DeviceControl {
     fn current_config(&self) -> &[u8];
     async fn commit_config(&mut self, blob: &[u8]) -> Result<(), ControlCommitError>;
     /// Clears persisted configuration back to factory defaults (`CMD_CONFIG_CLEAR`).
-    async fn clear_config(&mut self) -> Result<(), ControlCommitError> {
+    ///
+    /// When the device is SEC2-locked (`0x27` `SecurityConfig`), implementations
+    /// MUST preserve the active `0x27` `SecurityConfig` TLV using `scratch` rather
+    /// than silently unclaiming the device.
+    async fn clear_config(&mut self, _scratch: &mut [u8]) -> Result<(), ControlCommitError> {
         Err(ControlCommitError::Failed)
     }
     fn allow_write(&self) -> bool {
@@ -615,8 +718,8 @@ pub trait DeviceControl {
     fn power_off(&mut self) -> bool {
         false
     }
-    /// Requests deep sleep with an optional timed wake duration (`CMD_DEEP_SLEEP`).
-    fn deep_sleep(&mut self, _wake_seconds: Option<NonZeroU16>) -> Result<(), DeepSleepError> {
+    /// Requests deep sleep (`CMD_DEEP_SLEEP` short or v2.7 extended form).
+    fn deep_sleep(&mut self, _req: DeepSleepRequest) -> Result<DeepSleepAck, DeepSleepError> {
         Err(DeepSleepError::Unsupported)
     }
     /// Returns `true` when this board supports `CMD_ENTER_DFU` (`0x0051`).
@@ -668,6 +771,7 @@ async fn handle_config_clear<C, E, SendFn>(
     busy: bool,
     control: &mut C,
     config_writer: &ConfigWriteReassembler,
+    scratch: &mut TransferScratch<'_>,
     send_reply: &mut SendFn,
 ) -> Result<CommandOutcome, E>
 where
@@ -676,46 +780,23 @@ where
 {
     let op = wire::CommandOpcode(wire::CMD_CONFIG_CLEAR as u16);
     let mut status_buf = [0u8; 3];
-    if frame.len() != 2 || is_config_read_only(control.current_config()) {
+    // Per `opendisplay_protocol.h` (`0x0045`), failures emit bare `[0xFF, 0x45]`.
+    if frame.len() != 2
+        || is_config_read_only(control.current_config())
+        || busy
+        || config_writer.is_active()
+        || !control.allow_write()
+    {
         let n = ResponseEncoder::encode_nack(op, &[], &mut status_buf).unwrap_or(0);
         send_reply(&status_buf[..n]).await?;
         return Ok(CommandOutcome::SingleReply { len: n });
     }
-    if busy || config_writer.is_active() {
-        let n = ResponseEncoder::encode_nack(
-            op,
-            &[wire::OD_ERR_CONFIG_WRITE_BUSY as u8],
-            &mut status_buf,
-        )
-        .unwrap_or(0);
-        send_reply(&status_buf[..n]).await?;
-        return Ok(CommandOutcome::SingleReply { len: n });
-    }
-    if !control.allow_write() {
-        let n = ResponseEncoder::encode_nack(
-            op,
-            &[wire::OD_ERR_CONFIG_WRITE_FAILED as u8],
-            &mut status_buf,
-        )
-        .unwrap_or(0);
-        send_reply(&status_buf[..n]).await?;
-        return Ok(CommandOutcome::SingleReply { len: n });
-    }
-    let clear_res = control.clear_config().await;
+    let clear_res = control.clear_config(scratch.as_mut_slice()).await;
     let reply_len = match clear_res {
         Ok(()) => ResponseEncoder::encode_ack(op, &[], &mut status_buf).unwrap_or(0),
-        Err(ControlCommitError::Busy) => ResponseEncoder::encode_nack(
-            op,
-            &[wire::OD_ERR_CONFIG_WRITE_BUSY as u8],
-            &mut status_buf,
-        )
-        .unwrap_or(0),
-        Err(ControlCommitError::Failed) => ResponseEncoder::encode_nack(
-            op,
-            &[wire::OD_ERR_CONFIG_WRITE_FAILED as u8],
-            &mut status_buf,
-        )
-        .unwrap_or(0),
+        Err(ControlCommitError::Busy | ControlCommitError::Failed) => {
+            ResponseEncoder::encode_nack(op, &[], &mut status_buf).unwrap_or(0)
+        }
     };
     let send_res = send_reply(&status_buf[..reply_len]).await;
     finalize_config_clear(clear_res, reply_len, send_res)
@@ -772,34 +853,43 @@ where
     SendFn: core::ops::AsyncFnMut(&[u8]) -> Result<(), E>,
 {
     let op = wire::CommandOpcode(wire::CMD_DEEP_SLEEP as u16);
-    let mut status_buf = [0u8; 3];
-    let Ok(LifecycleCommand::DeepSleep { wake_seconds }) = decode_lifecycle_command(frame) else {
-        let n = ResponseEncoder::encode_nack(
-            op,
-            &[DeepSleepError::BadArgs.wire_code()],
-            &mut status_buf,
-        )
-        .unwrap_or(0);
-        send_reply(&status_buf[..n]).await?;
-        return Ok(CommandOutcome::SingleReply { len: n });
-    };
+    let mut reply_buf = [0u8; 7];
+    // Reject busy state with bare `[0xFF, 0x53]` so `OD_ERR_PANEL_BUSY` never
+    // pollutes the `OD_ERR_DEEP_SLEEP_*` (`0x00..=0x04`) 4-byte NACK namespace.
     if busy || config_writer.is_active() {
-        let n =
-            ResponseEncoder::encode_nack(op, &[DeepSleepError::Busy.wire_code()], &mut status_buf)
-                .unwrap_or(0);
-        send_reply(&status_buf[..n]).await?;
+        let n = ResponseEncoder::encode_nack(op, &[], &mut reply_buf).unwrap_or(0);
+        send_reply(&reply_buf[..n]).await?;
         return Ok(CommandOutcome::SingleReply { len: n });
     }
-    match control.deep_sleep(wake_seconds) {
-        Ok(()) => {
-            let n = ResponseEncoder::encode_ack(op, &[], &mut status_buf).unwrap_or(0);
-            send_reply(&status_buf[..n]).await?;
+    let req = match decode_deep_sleep_request(&frame[2..]) {
+        Ok(req) => req,
+        Err(err) => {
+            let n = ResponseEncoder::encode_nack(op, &[err.wire_code(), 0x00], &mut reply_buf)
+                .unwrap_or(0);
+            send_reply(&reply_buf[..n]).await?;
+            return Ok(CommandOutcome::SingleReply { len: n });
+        }
+    };
+    match control.deep_sleep(req) {
+        Ok(DeepSleepAck::Short) => {
+            let n = ResponseEncoder::encode_ack(op, &[], &mut reply_buf).unwrap_or(0);
+            send_reply(&reply_buf[..n]).await?;
+            Ok(CommandOutcome::Close)
+        }
+        Ok(DeepSleepAck::Extended {
+            status,
+            cycle_seconds,
+        }) => {
+            let cyc = cycle_seconds.to_le_bytes();
+            let payload = [status.wire_code(), cyc[0], cyc[1], cyc[2], cyc[3]];
+            let n = ResponseEncoder::encode_ack(op, &payload, &mut reply_buf).unwrap_or(0);
+            send_reply(&reply_buf[..n]).await?;
             Ok(CommandOutcome::Close)
         }
         Err(err) => {
-            let n =
-                ResponseEncoder::encode_nack(op, &[err.wire_code()], &mut status_buf).unwrap_or(0);
-            send_reply(&status_buf[..n]).await?;
+            let n = ResponseEncoder::encode_nack(op, &[err.wire_code(), 0x00], &mut reply_buf)
+                .unwrap_or(0);
+            send_reply(&reply_buf[..n]).await?;
             Ok(CommandOutcome::SingleReply { len: n })
         }
     }
@@ -1005,6 +1095,7 @@ where
             busy_for_config_write,
             control,
             config_writer,
+            scratch,
             &mut send_reply,
         )
         .await;
@@ -1212,8 +1303,8 @@ mod tests {
             allow_write: bool,
             clear_res: Result<(), ControlCommitError>,
             clear_calls: usize,
-            deep_sleep_res: Result<(), DeepSleepError>,
-            deep_sleep_calls: std::vec::Vec<Option<NonZeroU16>>,
+            deep_sleep_res: Result<DeepSleepAck, DeepSleepError>,
+            deep_sleep_calls: std::vec::Vec<DeepSleepRequest>,
             dfu_supported: bool,
             led_outcome: FeedbackOutcome,
             led_activate_calls: std::vec::Vec<(u8, LedFlashPattern)>,
@@ -1230,7 +1321,7 @@ mod tests {
                     allow_write: true,
                     clear_res: Ok(()),
                     clear_calls: 0,
-                    deep_sleep_res: Ok(()),
+                    deep_sleep_res: Ok(DeepSleepAck::Short),
                     deep_sleep_calls: std::vec::Vec::new(),
                     dfu_supported: true,
                     led_outcome: FeedbackOutcome::Accepted,
@@ -1270,7 +1361,10 @@ mod tests {
             async fn commit_config(&mut self, _blob: &[u8]) -> Result<(), ControlCommitError> {
                 Ok(())
             }
-            async fn clear_config(&mut self) -> Result<(), ControlCommitError> {
+            async fn clear_config(
+                &mut self,
+                _scratch: &mut [u8],
+            ) -> Result<(), ControlCommitError> {
                 self.clear_calls += 1;
                 self.clear_res
             }
@@ -1279,9 +1373,9 @@ mod tests {
             }
             fn deep_sleep(
                 &mut self,
-                wake_seconds: Option<NonZeroU16>,
-            ) -> Result<(), DeepSleepError> {
-                self.deep_sleep_calls.push(wake_seconds);
+                req: DeepSleepRequest,
+            ) -> Result<DeepSleepAck, DeepSleepError> {
+                self.deep_sleep_calls.push(req);
                 self.deep_sleep_res
             }
             fn supports_dfu(&self) -> bool {
@@ -1338,15 +1432,20 @@ mod tests {
             (reply, res)
         }
 
-        // 1. CMD_DEEP_SLEEP: indefinite, timed, malformed (0s / 1-byte), busy, NotBattery.
+        // 1. CMD_DEEP_SLEEP: short form (0B, 1B, 0x0000, timed, forward-compat tail),
+        //    v2.7 12B extended form, 4-byte scoped NACKs, and bare NACK on busy.
         let mut ctrl = StubControl::default();
         let (rep, res) = run_cmd(&[0x00, wire::CMD_DEEP_SLEEP as u8], false, &mut ctrl, false);
         assert_eq!(rep, [wire::RESP_ACK as u8, wire::CMD_DEEP_SLEEP as u8]);
         assert_eq!(res, Ok(CommandOutcome::Close));
-        assert_eq!(ctrl.deep_sleep_calls, std::vec![None]);
+        assert_eq!(
+            ctrl.deep_sleep_calls.last().copied(),
+            Some(DeepSleepRequest::Short { wake_seconds: None })
+        );
 
+        // 1-byte payload -> short form no-override (NOT error per opendisplay_protocol.h)
         let (rep, res) = run_cmd(
-            &[0x00, wire::CMD_DEEP_SLEEP as u8, 0x01, 0x2C],
+            &[0x00, wire::CMD_DEEP_SLEEP as u8, 0x99],
             false,
             &mut ctrl,
             false,
@@ -1355,39 +1454,124 @@ mod tests {
         assert_eq!(res, Ok(CommandOutcome::Close));
         assert_eq!(
             ctrl.deep_sleep_calls.last().copied(),
-            Some(NonZeroU16::new(300))
+            Some(DeepSleepRequest::Short { wake_seconds: None })
         );
 
-        // wake_seconds == 0 -> OD_ERR_DEEP_SLEEP_BAD_ARGS
+        // [0x00, 0x53, 0x00, 0x00] -> short form no-override (NOT error!)
         let (rep, res) = run_cmd(
             &[0x00, wire::CMD_DEEP_SLEEP as u8, 0x00, 0x00],
             false,
             &mut ctrl,
             false,
         );
+        assert_eq!(rep, [wire::RESP_ACK as u8, wire::CMD_DEEP_SLEEP as u8]);
+        assert_eq!(res, Ok(CommandOutcome::Close));
+        assert_eq!(
+            ctrl.deep_sleep_calls.last().copied(),
+            Some(DeepSleepRequest::Short { wake_seconds: None })
+        );
+
+        // Short timed + forward-compat tail (len < 12 or ver != 0x01) -> Short(300)
+        let (rep, res) = run_cmd(
+            &[0x00, wire::CMD_DEEP_SLEEP as u8, 0x01, 0x2C, 0x02, 0xFF],
+            false,
+            &mut ctrl,
+            false,
+        );
+        assert_eq!(rep, [wire::RESP_ACK as u8, wire::CMD_DEEP_SLEEP as u8]);
+        assert_eq!(res, Ok(CommandOutcome::Close));
+        assert_eq!(
+            ctrl.deep_sleep_calls.last().copied(),
+            Some(DeepSleepRequest::Short {
+                wake_seconds: NonZeroU16::new(300)
+            })
+        );
+
+        // v2.7 12-byte extended form -> 6-byte extended ACK [0x00, 0x53, status, cycle_le:4]
+        let mut ext = [0u8; 14];
+        ext[0] = 0x00;
+        ext[1] = wire::CMD_DEEP_SLEEP as u8;
+        ext[2..4].copy_from_slice(&0u16.to_be_bytes());
+        ext[4] = wire::OD_DEEP_SLEEP_EXT_VERSION as u8;
+        ext[5] = 0x00; // flags (non-persist)
+        ext[6..10].copy_from_slice(&3600u32.to_le_bytes()); // cycle = 3600s
+        ext[10..14].copy_from_slice(&120u32.to_le_bytes()); // first32 = 120s
+        ctrl.deep_sleep_res = Ok(DeepSleepAck::Extended {
+            status: DeepSleepCycleStatus::Rtc,
+            cycle_seconds: 3600,
+        });
+        let (rep, res) = run_cmd(&ext, false, &mut ctrl, false);
+        assert_eq!(
+            rep,
+            [
+                wire::RESP_ACK as u8,
+                wire::CMD_DEEP_SLEEP as u8,
+                wire::OD_DEEP_SLEEP_CYCLE_RTC as u8,
+                0x10,
+                0x0E,
+                0x00,
+                0x00,
+            ]
+        );
+        assert_eq!(res, Ok(CommandOutcome::Close));
+        assert_eq!(
+            ctrl.deep_sleep_calls.last().copied(),
+            Some(DeepSleepRequest::Extended {
+                first_seconds: NonZeroU32::new(120),
+                cycle_seconds: NonZeroU32::new(3600),
+                persist: false,
+            })
+        );
+
+        // v2.7 extended form with reserved flag bit -> 4-byte scoped NACK [0xFF, 0x53, 0x03, 0x00]
+        ext[5] = 0x02;
+        let (rep, res) = run_cmd(&ext, false, &mut ctrl, false);
         assert_eq!(
             rep,
             [
                 wire::RESP_NACK as u8,
                 wire::CMD_DEEP_SLEEP as u8,
-                wire::OD_ERR_DEEP_SLEEP_BAD_ARGS as u8
+                wire::OD_ERR_DEEP_SLEEP_BAD_ARGS as u8,
+                0x00,
             ]
         );
-        assert_eq!(res, Ok(CommandOutcome::SingleReply { len: 3 }));
+        assert_eq!(res, Ok(CommandOutcome::SingleReply { len: 4 }));
 
-        // Busy -> OD_ERR_PANEL_BUSY
+        // v2.7 extended form with persist && cycle > 65535 -> 4-byte scoped BAD_ARGS
+        ext[5] = wire::OD_DEEP_SLEEP_FLAG_PERSIST as u8;
+        ext[6..10].copy_from_slice(&70_000u32.to_le_bytes());
+        let (rep, _) = run_cmd(&ext, false, &mut ctrl, false);
+        assert_eq!(
+            rep,
+            [
+                wire::RESP_NACK as u8,
+                wire::CMD_DEEP_SLEEP as u8,
+                wire::OD_ERR_DEEP_SLEEP_BAD_ARGS as u8,
+                0x00,
+            ]
+        );
+
+        // v2.7 extended form with out-of-range first_eff (< 60) -> 4-byte scoped BAD_ARGS
+        ext[5] = 0x00;
+        ext[6..10].copy_from_slice(&3600u32.to_le_bytes());
+        ext[10..14].copy_from_slice(&30u32.to_le_bytes());
+        let (rep, _) = run_cmd(&ext, false, &mut ctrl, false);
+        assert_eq!(
+            rep,
+            [
+                wire::RESP_NACK as u8,
+                wire::CMD_DEEP_SLEEP as u8,
+                wire::OD_ERR_DEEP_SLEEP_BAD_ARGS as u8,
+                0x00,
+            ]
+        );
+
+        // Busy -> bare 2-byte NACK [0xFF, 0x53] (never OD_ERR_PANEL_BUSY inside 0x53 namespace!)
         let (rep, res) = run_cmd(&[0x00, wire::CMD_DEEP_SLEEP as u8], true, &mut ctrl, false);
-        assert_eq!(
-            rep,
-            [
-                wire::RESP_NACK as u8,
-                wire::CMD_DEEP_SLEEP as u8,
-                wire::OD_ERR_PANEL_BUSY as u8
-            ]
-        );
-        assert_eq!(res, Ok(CommandOutcome::SingleReply { len: 3 }));
+        assert_eq!(rep, [wire::RESP_NACK as u8, wire::CMD_DEEP_SLEEP as u8]);
+        assert_eq!(res, Ok(CommandOutcome::SingleReply { len: 2 }));
 
-        // NotBattery -> OD_ERR_DEEP_SLEEP_NOT_BATTERY
+        // NotBattery -> 4-byte scoped NACK [0xFF, 0x53, 0x02, 0x00]
         ctrl.deep_sleep_res = Err(DeepSleepError::NotBattery);
         let (rep, res) = run_cmd(&[0x00, wire::CMD_DEEP_SLEEP as u8], false, &mut ctrl, false);
         assert_eq!(
@@ -1395,10 +1579,11 @@ mod tests {
             [
                 wire::RESP_NACK as u8,
                 wire::CMD_DEEP_SLEEP as u8,
-                wire::OD_ERR_DEEP_SLEEP_NOT_BATTERY as u8
+                wire::OD_ERR_DEEP_SLEEP_NOT_BATTERY as u8,
+                0x00,
             ]
         );
-        assert_eq!(res, Ok(CommandOutcome::SingleReply { len: 3 }));
+        assert_eq!(res, Ok(CommandOutcome::SingleReply { len: 4 }));
 
         // 2. CMD_CONFIG_CLEAR: happy path (including lost ACK), trailing byte, busy, low-batt, read-only.
         let mut ctrl = StubControl::default();
@@ -1415,7 +1600,7 @@ mod tests {
         ));
         assert_eq!(ctrl.clear_calls, 1);
 
-        // Trailing byte -> bare NACK
+        // Trailing byte, busy, low-battery, and read-only all emit bare [0xFF, 0x45] per spec.
         let (rep, res) = run_cmd(
             &[0x00, wire::CMD_CONFIG_CLEAR as u8, 0x01],
             false,
@@ -1426,23 +1611,14 @@ mod tests {
         assert_eq!(res, Ok(CommandOutcome::SingleReply { len: 2 }));
         assert_eq!(ctrl.clear_calls, 1);
 
-        // Busy -> OD_ERR_CONFIG_WRITE_BUSY
         let (rep, _) = run_cmd(
             &[0x00, wire::CMD_CONFIG_CLEAR as u8],
             true,
             &mut ctrl,
             false,
         );
-        assert_eq!(
-            rep,
-            [
-                wire::RESP_NACK as u8,
-                wire::CMD_CONFIG_CLEAR as u8,
-                wire::OD_ERR_CONFIG_WRITE_BUSY as u8
-            ]
-        );
+        assert_eq!(rep, [wire::RESP_NACK as u8, wire::CMD_CONFIG_CLEAR as u8]);
 
-        // Low battery -> OD_ERR_CONFIG_WRITE_FAILED
         ctrl.allow_write = false;
         let (rep, _) = run_cmd(
             &[0x00, wire::CMD_CONFIG_CLEAR as u8],
@@ -1450,14 +1626,7 @@ mod tests {
             &mut ctrl,
             false,
         );
-        assert_eq!(
-            rep,
-            [
-                wire::RESP_NACK as u8,
-                wire::CMD_CONFIG_CLEAR as u8,
-                wire::OD_ERR_CONFIG_WRITE_FAILED as u8
-            ]
-        );
+        assert_eq!(rep, [wire::RESP_NACK as u8, wire::CMD_CONFIG_CLEAR as u8]);
         ctrl.allow_write = true;
 
         // Read-only config flag -> bare NACK

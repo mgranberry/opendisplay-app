@@ -1,11 +1,10 @@
 //! Platform persistence and crypto hooks for OpenDisplay BLE devices.
 
-use core::num::NonZeroU16;
-
 use embassy_sync::blocking_mutex::raw::RawMutex;
 use embassy_sync::mutex::Mutex;
 use od_device::control::{
-    BoardCrypto, DeepSleepError, FeedbackOutcome, MsdTelemetry, NoopBoardCrypto, TransferTimings,
+    BoardCrypto, DeepSleepAck, DeepSleepError, DeepSleepRequest, FeedbackOutcome, MsdTelemetry,
+    NoopBoardCrypto, TransferTimings,
 };
 use od_proto::lifecycle::LedFlashPattern;
 
@@ -74,7 +73,7 @@ pub trait BleRuntimeHooks {
     fn power_off(&mut self) -> bool {
         false
     }
-    fn deep_sleep(&mut self, _wake_seconds: Option<NonZeroU16>) -> Result<(), DeepSleepError> {
+    fn deep_sleep(&mut self, _req: DeepSleepRequest) -> Result<DeepSleepAck, DeepSleepError> {
         Err(DeepSleepError::Unsupported)
     }
     fn supports_dfu(&self) -> bool {
@@ -130,7 +129,7 @@ pub trait BleRuntimeHooks {
 pub trait ConfigPersistence: BleRuntimeHooks {
     async fn commit_config(&mut self, blob: &[u8]) -> Result<(), ConfigCommitError>;
     /// Clears persisted configuration back to factory defaults (`CMD_CONFIG_CLEAR`).
-    async fn clear_config(&mut self) -> Result<(), ConfigCommitError> {
+    async fn clear_config(&mut self, _scratch: &mut [u8]) -> Result<(), ConfigCommitError> {
         Err(ConfigCommitError::Failed)
     }
     /// Pre-advertising hook run once before BLE advertising starts.
@@ -203,8 +202,8 @@ impl<M: RawMutex, P, H: BleRuntimeHooks> BleRuntimeHooks for SharedConfigPersist
         self.hooks.power_off()
     }
 
-    fn deep_sleep(&mut self, wake_seconds: Option<NonZeroU16>) -> Result<(), DeepSleepError> {
-        self.hooks.deep_sleep(wake_seconds)
+    fn deep_sleep(&mut self, req: DeepSleepRequest) -> Result<DeepSleepAck, DeepSleepError> {
+        self.hooks.deep_sleep(req)
     }
 
     fn supports_dfu(&self) -> bool {
@@ -275,12 +274,12 @@ impl<M: RawMutex, P: ConfigPersistence, H: BleRuntimeHooks> ConfigPersistence
         inner.commit_config(blob).await
     }
 
-    async fn clear_config(&mut self) -> Result<(), ConfigCommitError> {
+    async fn clear_config(&mut self, scratch: &mut [u8]) -> Result<(), ConfigCommitError> {
         let mut inner = self.mutex.lock().await;
         if !self.hooks.allow_write() {
             return Err(ConfigCommitError::Busy);
         }
-        inner.clear_config().await
+        inner.clear_config(scratch).await
     }
 
     async fn mark_healthy(&mut self) {
@@ -346,8 +345,8 @@ impl<H: BleRuntimeHooks + ?Sized> BleRuntimeHooks for &mut H {
         (**self).power_off()
     }
 
-    fn deep_sleep(&mut self, wake_seconds: Option<NonZeroU16>) -> Result<(), DeepSleepError> {
-        (**self).deep_sleep(wake_seconds)
+    fn deep_sleep(&mut self, req: DeepSleepRequest) -> Result<DeepSleepAck, DeepSleepError> {
+        (**self).deep_sleep(req)
     }
 
     fn supports_dfu(&self) -> bool {
@@ -412,8 +411,8 @@ impl<P: ConfigPersistence + ?Sized> ConfigPersistence for &mut P {
         (**self).commit_config(blob).await
     }
 
-    async fn clear_config(&mut self) -> Result<(), ConfigCommitError> {
-        (**self).clear_config().await
+    async fn clear_config(&mut self, scratch: &mut [u8]) -> Result<(), ConfigCommitError> {
+        (**self).clear_config(scratch).await
     }
 
     async fn mark_healthy(&mut self) {

@@ -266,6 +266,7 @@ async fn main(spawner: Spawner) {
                 qspi_present,
             );
             boot_cfg.set_has_wake_source(board.sleep_plan.can_enter_deep_sleep());
+            boot_cfg.set_validated_leds(board.validated_leds);
             app::board_hw::sample_initial_telemetry(&mut board, mpsl).await;
 
             usb_println!(

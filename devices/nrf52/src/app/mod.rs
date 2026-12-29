@@ -434,6 +434,7 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
         };
         let crypto = persistence.hooks.crypto.crypto;
         let sleep_lock = persistence.hooks.sleep_lock;
+        let validated_leds = persistence.hooks.validated_leds;
         let persistence_mutex = embassy_sync::mutex::Mutex::<
             embassy_sync::blocking_mutex::raw::NoopRawMutex,
             _,
@@ -444,6 +445,7 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
             NrfBleHooks::new(
                 active_blob,
                 has_wake_source,
+                validated_leds,
                 NrfBoardCrypto::new(crypto, 0xA5),
                 sleep_lock,
             ),
@@ -471,6 +473,7 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
                 hooks: NrfBleHooks::new(
                     active_blob,
                     has_wake_source,
+                    validated_leds,
                     NrfBoardCrypto::new(crypto, 0x5A),
                     sleep_lock,
                 ),
@@ -631,6 +634,7 @@ pub async fn run_thread_only<'d, SPI, DC, RST, BUSY, PWR, P>(
     let crypto = persistence.hooks.crypto.crypto;
     let sleep_lock = persistence.hooks.sleep_lock;
     let ready_flag = core::sync::atomic::AtomicBool::new(false);
+    let validated_leds = persistence.hooks.validated_leds;
     let persistence_mutex = embassy_sync::mutex::Mutex::<
         embassy_sync::blocking_mutex::raw::NoopRawMutex,
         _,
@@ -640,6 +644,7 @@ pub async fn run_thread_only<'d, SPI, DC, RST, BUSY, PWR, P>(
         hooks: NrfBleHooks::new(
             active_blob,
             has_wake_source,
+            validated_leds,
             NrfBoardCrypto::new(crypto, 0x5A),
             sleep_lock,
         ),

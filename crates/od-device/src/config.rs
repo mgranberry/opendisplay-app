@@ -1006,6 +1006,42 @@ pub fn is_config_read_only(blob: &[u8]) -> bool {
     (mfr.firmware_flags() & (wire::OD_FW_FLAG_CONFIG_READ_ONLY as u8)) != 0
 }
 
+/// Builds a factory-default FlexTLV config blob that preserves the active
+/// `SecurityConfig` (`0x27`) TLV when the device is currently locked/claimed
+/// (`CMD_CONFIG_CLEAR`, `OD-199`).
+///
+/// Returns `Ok(None)` when `active_blob` is not locked (caller should clear/erase
+/// persisted slots normally), `Ok(Some(len))` when a merged blob was written to
+/// `out[..len]`, or `Err(())` if `default_blob` / `active_blob` is malformed or
+/// `out` is too small.
+pub fn build_factory_config_preserving_security(
+    default_blob: &[u8],
+    active_blob: &[u8],
+    out: &mut [u8],
+) -> Result<Option<usize>, od_proto::config::ConfigError> {
+    if !crate::security::DeviceSecurityConfig::from_blob(active_blob).is_locked() {
+        return Ok(None);
+    }
+    let active_env = FlexEnvelope::parse(active_blob)?;
+    let sec_pkt = active_env
+        .tlvs()
+        .get::<od_proto::generated::tlv_schema::SecurityConfig>()?
+        .ok_or(od_proto::config::ConfigError::InvalidBody)?;
+
+    let default_payload = decode_config(default_blob)?;
+    let mut builder = od_proto::config::FlexBuilder::new(out)?;
+    let mut reader = PacketReader::new(default_payload);
+    while let Ok(Some(pkt)) = reader.next_packet() {
+        if pkt.id == od_proto::generated::tlv_schema::SecurityConfig::<()>::ID {
+            continue;
+        }
+        builder.push_raw(pkt.id, pkt.body)?;
+    }
+    builder.push(&sec_pkt)?;
+    let finished = builder.finish()?;
+    Ok(Some(finished.len()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1772,6 +1808,47 @@ mod tests {
         assert_eq!(found_buz.enable_pin, PIN_UNUSED);
         assert_eq!(found_buz.duty_percent, 50);
         assert_eq!(find_buzzer_config(slice, 1), None);
+    }
+
+    #[test]
+    fn config_clear_helper_preserves_locked_sec2_key_and_resets_user_tlvs() {
+        use od_proto::generated::tlv_schema::SecurityConfig;
+
+        let mut default_sys = SystemConfig::zeroed();
+        default_sys.set_ic_type(1);
+        let (def_buf, def_len) =
+            encode_packets_for_test(&[(SystemConfig::<()>::ID, default_sys.as_bytes())]);
+        let def_blob = &def_buf[..def_len];
+
+        // Unlocked active config -> returns Ok(None) so slots can be wiped.
+        let mut out = [0u8; 256];
+        assert_eq!(
+            build_factory_config_preserving_security(def_blob, def_blob, &mut out),
+            Ok(None)
+        );
+
+        // Locked active config with custom LED + SecurityConfig(0x27) -> resets LED, keeps 0x27.
+        let mut led = LedConfig::zeroed();
+        led.set_led_1_r(26);
+        let mut sec = SecurityConfig::zeroed();
+        sec.set_encryption_enabled(1);
+        sec.set_encryption_key(&[0xAB; 16]);
+        let (act_buf, act_len) = encode_packets_for_test(&[
+            (SystemConfig::<()>::ID, default_sys.as_bytes()),
+            (LedConfig::<()>::ID, led.as_bytes()),
+            (SecurityConfig::<()>::ID, sec.as_bytes()),
+        ]);
+        let act_blob = &act_buf[..act_len];
+
+        let merged_len = build_factory_config_preserving_security(def_blob, act_blob, &mut out)
+            .expect("merge ok")
+            .expect("locked produces merged blob");
+        let merged = &out[..merged_len];
+        // Custom LED TLV was reset; SecurityConfig (0x27) key was preserved!
+        assert_eq!(find_led_config(merged, 0), None);
+        let preserved_sec = crate::security::DeviceSecurityConfig::from_blob(merged);
+        assert!(preserved_sec.is_locked());
+        assert_eq!(preserved_sec.encryption_key, [0xAB; 16]);
     }
 }
 

@@ -764,7 +764,7 @@ mod tests {
         assert_eq!(telemetry.take_deep_sleep_requested(), Some(None));
         assert!(!telemetry.is_deep_sleep_requested());
 
-        let wake = core::num::NonZeroU16::new(120);
+        let wake = core::num::NonZeroU32::new(86_400);
         telemetry.request_deep_sleep(wake);
         assert!(telemetry.is_deep_sleep_requested());
         assert_eq!(telemetry.take_deep_sleep_requested(), Some(wake));
