@@ -2,7 +2,7 @@
 //! `ConfiguredDriveMode::single_pass_hold_spec` validation.
 
 use od_proto::config::{encode_config, FlexEnvelope};
-use od_proto::drive_modes::{ConfiguredDriveMode, HoldCodeSpec};
+use od_proto::drive_modes::{ConfiguredDriveMode, HoldCodeSpec, PanelCode};
 use od_proto::generated::tlv_schema::{DisplayConfig, DisplayMode};
 use od_proto::generated::wire_constants as wire;
 
@@ -126,8 +126,8 @@ fn valid_single_pass_hold_spec_and_rejections() {
     assert_eq!(
         m.single_pass_hold_spec(),
         Some(HoldCodeSpec {
-            hold_code: 3,
-            held_k_code: Some(2),
+            hold_code: PanelCode::from_raw(3),
+            held_k_code: Some(PanelCode::from_raw(2)),
         })
     );
 

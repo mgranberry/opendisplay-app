@@ -1048,17 +1048,13 @@ impl PipeReceiver {
         expected_bytes: u32,
         inflater: &mut I,
     ) -> Result<bool, (u8, PipeReceiveReject)> {
-        if !cfg.is_valid() || (cfg.flags & (wire::DRIVE_WRITE_FLAG_PIPELINED as u8)) == 0 {
-            return Err((
-                wire::OD_ERR_DRIVE_BAD_ARGS as u8,
-                PipeReceiveReject::InvalidCommand,
-            ));
-        }
-        if (cfg.flags & 0x04) != 0 {
-            return Err((
-                wire::OD_ERR_DRIVE_UNSUPPORTED as u8,
-                PipeReceiveReject::UnsupportedCommand,
-            ));
+        if let Err(err_code) = cfg.preflight_wire_flags(true) {
+            let reject = if u32::from(err_code) == wire::OD_ERR_DRIVE_UNSUPPORTED {
+                PipeReceiveReject::UnsupportedCommand
+            } else {
+                PipeReceiveReject::InvalidCommand
+            };
+            return Err((err_code, reject));
         }
         if let Some(old_etag) = cfg.old_etag {
             if old_etag != 0 && self.committed_etag != Some(old_etag) {

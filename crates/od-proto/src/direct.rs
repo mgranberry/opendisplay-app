@@ -20,7 +20,7 @@ const LEGACY_COMPRESSION_REFUSAL: [u8; 2] = [0xff, 0xff];
 // BLE routes clamp further to their negotiated GATT `max_payload`.
 const MAX_DIRECT_DATA_UNENCRYPTED: usize = (wire::OD_LAN_MAX_PAYLOAD as usize) - OPCODE_LEN;
 const MAX_DIRECT_DATA_ENCRYPTED: usize = 154;
-pub(crate) const PARTIAL_PIXEL_ALIGNMENT: u16 = 8;
+pub const PARTIAL_PIXEL_ALIGNMENT: u16 = 8;
 /// `CMD_PARTIAL_WRITE_START` (`0x0076`) flag bit 0: payload stream is zlib-compressed
 /// (`OD_PARTIAL_FLAG_COMPRESSED` / `OD_PARTIAL_ALLOWED_FLAGS` in `od_xfer_partial.c`).
 pub const PARTIAL_FLAG_COMPRESSED: u8 = 0x01;
@@ -109,6 +109,31 @@ pub struct PartialStartConfig {
     pub is_1bpp: bool,
 }
 
+/// `CMD_DRIVE_WRITE_START` (`0x0085`) flag bit 2 (`INLINE_LUT`): per-update
+/// host-built inline waveform table prefix (`reserved` LE byte length).
+pub const DRIVE_WRITE_FLAG_INLINE_LUT: u8 = 0x04;
+
+/// Single authoritative 4-quadrant preflight for `CMD_DRIVE_WRITE_START` (`0x0085`)
+/// `INLINE_LUT` (`0x04`) and `reserved` (`inline_len`) wire fields, matching upstream
+/// `Firmware_Unified/shared/core/od_cmd_drive.c`:
+/// - `INLINE_LUT && reserved == 0` -> `Some(OD_ERR_DRIVE_BAD_ARGS)`
+/// - `INLINE_LUT && reserved != 0` -> `Some(OD_ERR_DRIVE_UNSUPPORTED)`
+/// - `!INLINE_LUT && reserved != 0` -> `Some(OD_ERR_DRIVE_BAD_ARGS)`
+/// - `!INLINE_LUT && reserved == 0` -> `None`
+pub const fn preflight_inline_lut_flags(flags: u8, reserved: u16) -> Option<u32> {
+    if (flags & DRIVE_WRITE_FLAG_INLINE_LUT) != 0 {
+        if reserved == 0 {
+            Some(wire::OD_ERR_DRIVE_BAD_ARGS)
+        } else {
+            Some(wire::OD_ERR_DRIVE_UNSUPPORTED)
+        }
+    } else if reserved != 0 {
+        Some(wire::OD_ERR_DRIVE_BAD_ARGS)
+    } else {
+        None
+    }
+}
+
 /// Parameters for `CMD_DRIVE_WRITE_START` (`0x0085`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DriveStartConfig {
@@ -156,6 +181,38 @@ impl DriveStartConfig {
         self.old_etag.is_some() == has_etag
             && self.rect.is_some() == has_rect
             && self.uncompressed_size.is_some() == has_comp
+    }
+
+    /// Single authoritative preflight for `CMD_DRIVE_WRITE_START` (`0x0085`) wire flags
+    /// and `reserved` (`inline_len`) shared by `DirectReceiver`, `PipeReceiver`, and
+    /// `od-device::drive_admission`.
+    pub const fn preflight_wire_flags(&self, expect_pipelined: bool) -> Result<(), u8> {
+        if (self.flags & (wire::DRIVE_WRITE_FLAG_RESERVED as u8)) != 0 {
+            return Err(wire::OD_ERR_DRIVE_BAD_ARGS as u8);
+        }
+        if matches!(self.uncompressed_size, Some(0)) {
+            return Err(wire::OD_ERR_DRIVE_BAD_ARGS as u8);
+        }
+        let has_etag = (self.flags & (wire::DRIVE_WRITE_FLAG_ETAG as u8)) != 0;
+        let has_rect = (self.flags & (wire::DRIVE_WRITE_FLAG_RECT as u8)) != 0;
+        let has_comp = (self.flags & (wire::DRIVE_WRITE_FLAG_COMPRESSED as u8)) != 0;
+        if self.old_etag.is_some() != has_etag
+            || self.rect.is_some() != has_rect
+            || self.uncompressed_size.is_some() != has_comp
+        {
+            return Err(wire::OD_ERR_DRIVE_BAD_ARGS as u8);
+        }
+        if let Some(err) = preflight_inline_lut_flags(self.flags, self.reserved) {
+            return Err(err as u8);
+        }
+        let is_pipelined = (self.flags & (wire::DRIVE_WRITE_FLAG_PIPELINED as u8)) != 0;
+        if expect_pipelined && !is_pipelined {
+            return Err(wire::OD_ERR_DRIVE_BAD_ARGS as u8);
+        }
+        if !expect_pipelined && is_pipelined {
+            return Err(wire::OD_ERR_DRIVE_UNSUPPORTED as u8);
+        }
+        Ok(())
     }
 }
 
@@ -734,5 +791,66 @@ impl DirectTransfer {
 impl Default for DirectTransfer {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// Prove the 4-quadrant `(INLINE_LUT, reserved)` + `PIPELINED` + `RESERVED_0xE0`
+    /// preflight table on [`DriveStartConfig::preflight_wire_flags`].
+    #[kani::proof]
+    fn proof_drive_start_preflight_wire_flags_four_quadrant() {
+        let flags: u8 = kani::any();
+        let reserved: u16 = kani::any();
+        let expect_pipelined: bool = kani::any();
+        let has_etag = (flags & 0x01) != 0;
+        let has_rect = (flags & 0x02) != 0;
+        let has_comp = (flags & 0x10) != 0;
+
+        let cfg = DriveStartConfig {
+            mode: 1,
+            refresh: DirectRefreshMode::Full,
+            flags,
+            reserved,
+            old_etag: has_etag.then_some(1),
+            rect: has_rect.then_some(PartialRect {
+                x: 0,
+                y: 0,
+                w: 8,
+                h: 4,
+            }),
+            uncompressed_size: has_comp.then_some(16),
+        };
+
+        let res = cfg.preflight_wire_flags(expect_pipelined);
+        let reserved_bits = (flags & 0xE0) != 0;
+        let inline_lut = (flags & 0x04) != 0;
+        let pipelined = (flags & 0x08) != 0;
+
+        let expected: Result<(), u8> = if reserved_bits {
+            Err(0x05) // OD_ERR_DRIVE_BAD_ARGS
+        } else if inline_lut && reserved == 0 {
+            Err(0x05) // OD_ERR_DRIVE_BAD_ARGS
+        } else if inline_lut && reserved != 0 {
+            Err(0x06) // OD_ERR_DRIVE_UNSUPPORTED
+        } else if !inline_lut && reserved != 0 {
+            Err(0x05) // OD_ERR_DRIVE_BAD_ARGS
+        } else if expect_pipelined && !pipelined {
+            Err(0x05) // OD_ERR_DRIVE_BAD_ARGS
+        } else if !expect_pipelined && pipelined {
+            Err(0x06) // OD_ERR_DRIVE_UNSUPPORTED
+        } else {
+            Ok(())
+        };
+
+        assert!(res == expected);
+        kani::cover!(res.is_ok());
+        kani::cover!(res == Err(0x05));
+        kani::cover!(res == Err(0x06));
+        kani::cover!(inline_lut && reserved == 0 && res == Err(0x05));
+        kani::cover!(inline_lut && reserved != 0 && res == Err(0x06));
+        kani::cover!(!inline_lut && reserved != 0 && res == Err(0x05));
     }
 }

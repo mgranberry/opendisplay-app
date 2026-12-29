@@ -70,8 +70,10 @@
 //! accept_normal(verify);
 //! ```
 
+#[cfg(kani)]
+use od_proto::direct::PARTIAL_PIXEL_ALIGNMENT;
 use od_proto::direct::{DirectSecurity, TransferCapabilities};
-use od_proto::drive_modes::{DriveModeCapabilities, PartialRect, PartialState};
+use od_proto::drive_modes::{DriveModeCapabilities, PartialRect, PartialState, PartialWireLayout};
 use od_proto::upload_policy::{
     plan_upload, CompressionPolicy, UpdateKind, UploadBaseline, UploadPath, UploadPolicyError,
     UploadPolicyRequest,
@@ -482,6 +484,8 @@ pub struct UploadPlanInput {
     pub supports_fast_refresh: bool,
     pub partial_requires_full_frame: bool,
     pub drive_mode_supports_rect: bool,
+    pub partial_wire_layout: PartialWireLayout,
+    pub partial_rect_alignment: u16,
     pub drive_pipe_unsupported: bool,
     pub security: DirectSecurity,
     pub require_auth: bool,
@@ -513,6 +517,8 @@ pub struct ResolvedUploadPlan {
     pub supports_fast_refresh: bool,
     pub partial_requires_full_frame: bool,
     pub drive_mode_supports_rect: bool,
+    pub partial_wire_layout: PartialWireLayout,
+    pub partial_rect_alignment: u16,
     pub security: DirectSecurity,
     pub require_auth: bool,
     pub prefer_compression: bool,
@@ -627,6 +633,8 @@ pub fn plan_upload_attempt(input: &UploadPlanInput) -> Result<ResolvedUploadPlan
         supports_fast_refresh: input.supports_fast_refresh,
         partial_requires_full_frame: input.partial_requires_full_frame,
         drive_mode_supports_rect: input.drive_mode_supports_rect,
+        partial_wire_layout: input.partial_wire_layout,
+        partial_rect_alignment: input.partial_rect_alignment,
         security: input.security,
         require_auth: input.require_auth,
         prefer_compression: input.prefer_compression,
@@ -831,10 +839,8 @@ pub(super) fn upload_plan_input_from_spec(
     now_ms: u64,
     config: &CoordinatorConfig,
     max_payload: usize,
-    capabilities: TransferCapabilities,
+    effective: super::types::EffectiveUploadCapabilities,
     supports_fast_refresh: bool,
-    partial_requires_full_frame: bool,
-    drive_mode_supports_rect: bool,
     drive_pipe_unsupported: bool,
     partial_state: PartialState,
     spec: &UploadImageSpec,
@@ -846,10 +852,12 @@ pub(super) fn upload_plan_input_from_spec(
         inactivity_timeout_ms: config.upload_inactivity_timeout_ms,
         refresh_timeout_ms: config.refresh_timeout_ms,
         max_payload,
-        capabilities,
+        capabilities: effective.transfer_caps,
         supports_fast_refresh,
-        partial_requires_full_frame,
-        drive_mode_supports_rect,
+        partial_requires_full_frame: effective.partial_requires_full_frame,
+        drive_mode_supports_rect: effective.drive_mode_supports_rect,
+        partial_wire_layout: effective.partial_wire_layout,
+        partial_rect_alignment: effective.partial_rect_alignment,
         drive_pipe_unsupported,
         security: spec.security,
         require_auth: spec.require_auth,
@@ -1062,6 +1070,8 @@ mod kani_proofs {
             supports_fast_refresh,
             partial_requires_full_frame,
             drive_mode_supports_rect,
+            partial_wire_layout: PartialWireLayout::LEGACY_TWO_PLANE_1BPP,
+            partial_rect_alignment: PARTIAL_PIXEL_ALIGNMENT,
             drive_pipe_unsupported,
             security: if encrypted {
                 DirectSecurity::Encrypted

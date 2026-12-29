@@ -18,9 +18,9 @@ pub use source::{
 
 use crate::direct::{
     DirectError, DirectRefreshMode, DirectSecurity, DriveStartConfig, TransferCapabilities,
-    TransferRoute,
+    TransferRoute, PARTIAL_PIXEL_ALIGNMENT,
 };
-use crate::drive_modes::PartialRect;
+use crate::drive_modes::{PartialRect, PartialWireLayout, ValidatedConfiguredPartial};
 use crate::generated::wire_constants as wire;
 use crate::pipe::{
     PipeDisposition, PipeError, PipeEvent, PipePartial, PipeRefreshMode, PipeStartConfig,
@@ -52,8 +52,6 @@ pub const DIRECT_END_WIRE_LEN: usize = 3;
 /// `CMD_DIRECT_WRITE_END` with explicit refresh mode and 4-byte ETag (`7` bytes).
 pub const DIRECT_END_ETAG_WIRE_LEN: usize = 7;
 
-const PARTIAL_PIXELS_PER_BYTE: u16 = 8;
-const PARTIAL_PLANE_COUNT: u32 = 2;
 const DEFAULT_PIPE_REQ_WINDOW: u8 = 16;
 const DEFAULT_PIPE_REQ_ACK_EVERY: u8 = 4;
 
@@ -446,6 +444,12 @@ pub struct ImageUploadContext {
     /// support. When `false`, full-frame `0x0085` partials omit `DRIVE_WRITE_FLAG_RECT` for
     /// compatibility with upstream `Firmware_Unified` (`od_drive_rect.c`).
     pub drive_mode_supports_rect: bool,
+    /// Wire density and plane count used to validate partial-update payload byte lengths.
+    /// Defaults to [`PartialWireLayout::LEGACY_TWO_PLANE_1BPP`] (1 bpp, 2 planes).
+    pub partial_wire_layout: PartialWireLayout,
+    /// Required X/width alignment (in pixels) for partial-update rectangles.
+    /// Defaults to [`PARTIAL_PIXEL_ALIGNMENT`] (`8`).
+    pub partial_rect_alignment: u16,
     pub max_payload: usize,
     pub security: DirectSecurity,
     pub require_auth: bool,
@@ -467,6 +471,8 @@ impl ImageUploadContext {
             supports_fast_refresh,
             partial_requires_full_frame: false,
             drive_mode_supports_rect: true,
+            partial_wire_layout: PartialWireLayout::LEGACY_TWO_PLANE_1BPP,
+            partial_rect_alignment: PARTIAL_PIXEL_ALIGNMENT,
             max_payload,
             security,
             require_auth: false,
@@ -606,9 +612,23 @@ impl ImageUpload {
         let plan = plan_upload(&context.capabilities, &policy_req)?;
 
         if let Some(rect) = plan.partial_rect {
-            let expected_partial = u32::from(rect.w / PARTIAL_PIXELS_PER_BYTE)
-                .saturating_mul(u32::from(rect.h))
-                .saturating_mul(PARTIAL_PLANE_COUNT);
+            if rect
+                .validate_alignment(
+                    request.width,
+                    request.height,
+                    context.partial_rect_alignment,
+                )
+                .is_err()
+            {
+                return Err(ImageUploadInitError::Policy(
+                    UploadPolicyError::InvalidPartialRect,
+                ));
+            }
+            let Some(expected_partial) = context.partial_wire_layout.expected_bytes(rect) else {
+                return Err(ImageUploadInitError::Policy(
+                    UploadPolicyError::InvalidPartialRect,
+                ));
+            };
             if request.uncompressed_size != expected_partial {
                 return Err(ImageUploadInitError::PartialSizeMismatch {
                     expected: expected_partial,
@@ -663,6 +683,27 @@ impl ImageUpload {
         upload.engine = Self::build_engine(op, &context);
         upload.active_encoding = op.plan.encoding;
         Ok(upload)
+    }
+
+    /// Constructs a configured-drive partial [`ImageUpload`] from a [`ValidatedConfiguredPartial`]
+    /// witness, automatically applying its validated rectangle, alignment, and wire byte density.
+    pub fn new_with_validated_partial(
+        mut request: ImageUploadRequest,
+        validated: ValidatedConfiguredPartial,
+        drive_pipe_unsupported: bool,
+        mut context: ImageUploadContext,
+    ) -> Result<Self, ImageUploadInitError> {
+        request.kind = UpdateKind::Partial;
+        request.partial_rect = Some(validated.rect());
+        context.partial_wire_layout = validated.wire_layout();
+        context.partial_rect_alignment = validated.alignment();
+        context.drive_mode_supports_rect = validated.supports_rectangle();
+        Self::new_with_drive_mode(
+            request,
+            validated.mode_index(),
+            drive_pipe_unsupported || validated.supports_rectangle(),
+            context,
+        )
     }
 
     fn build_engine(op: PlannedOperation, ctx: &ImageUploadContext) -> Engine {

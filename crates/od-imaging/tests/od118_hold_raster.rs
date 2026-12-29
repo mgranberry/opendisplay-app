@@ -4,7 +4,7 @@ use od_imaging::{
     pack_hold_code_rect, ColorScheme, DisplayRect, HoldCodeError, ScanlinePlan, ScanlineRequest,
     ScanlineSource,
 };
-use od_proto::drive_modes::HoldCodeSpec;
+use od_proto::drive_modes::{HoldCodeSpec, PanelCode};
 
 struct SliceSource<'a> {
     full_width: usize,
@@ -75,8 +75,8 @@ fn sparse_diagonal_and_disjoint_widgets_2bpp_with_held_k() {
     let current_snapshot = current.clone();
 
     let spec = HoldCodeSpec {
-        hold_code: 3,
-        held_k_code: Some(2),
+        hold_code: PanelCode::from_raw(3),
+        held_k_code: Some(PanelCode::from_raw(2)),
     };
     let rect = DisplayRect::checked_new(0, 0, w, h, w, h).unwrap();
     let mut prior_src = SliceSource {
@@ -101,6 +101,7 @@ fn sparse_diagonal_and_disjoint_widgets_2bpp_with_held_k() {
         w,
         h,
         rect,
+        8,
         ColorScheme::Bwry2Bpp,
         spec,
         &mut prior_row,
@@ -143,7 +144,7 @@ fn spectra6_subrect_hold_raster_maps_changed_panel_codes_and_rejects_invalid() {
     current[2 * 8 + 5] = 5;
 
     let spec = HoldCodeSpec {
-        hold_code: 7,
+        hold_code: PanelCode::from_raw(7),
         held_k_code: None,
     };
     let rect = DisplayRect::checked_new(2, 1, 4, 2, w, h).unwrap();
@@ -169,6 +170,7 @@ fn spectra6_subrect_hold_raster_maps_changed_panel_codes_and_rejects_invalid() {
         w,
         h,
         rect,
+        2,
         ColorScheme::Spectra6Nibble,
         spec,
         &mut prior_row,
@@ -183,6 +185,24 @@ fn spectra6_subrect_hold_raster_maps_changed_panel_codes_and_rejects_invalid() {
     // Row 1 of rect (y=2, x=2..6): (5,2) changed to palette 5 -> panel code 6; rest hold 7
     assert_eq!(decoded, vec![5, 7, 7, 7, 7, 7, 7, 6]);
 
+    // Reject configured alignment mismatch (e.g. 4-px rect when mode requires 8-px alignment)
+    assert_eq!(
+        pack_hold_code_rect(
+            &mut prior_src,
+            &mut current_src,
+            w,
+            h,
+            rect,
+            8,
+            ColorScheme::Spectra6Nibble,
+            spec,
+            &mut prior_row,
+            &mut current_row,
+            &mut out,
+        ),
+        Err(HoldCodeError::InvalidRect)
+    );
+
     // Reject 1-bpp Mono
     assert_eq!(
         pack_hold_code_rect(
@@ -191,9 +211,10 @@ fn spectra6_subrect_hold_raster_maps_changed_panel_codes_and_rejects_invalid() {
             w,
             h,
             rect,
+            2,
             ColorScheme::Mono1Bpp,
             HoldCodeSpec {
-                hold_code: 1,
+                hold_code: PanelCode::from_raw(1),
                 held_k_code: None
             },
             &mut prior_row,
@@ -211,9 +232,10 @@ fn spectra6_subrect_hold_raster_maps_changed_panel_codes_and_rejects_invalid() {
             w,
             h,
             DisplayRect::checked_new(0, 0, 4, 2, w, h).unwrap(),
+            4,
             ColorScheme::Bwry2Bpp,
             HoldCodeSpec {
-                hold_code: 4,
+                hold_code: PanelCode::from_raw(4),
                 held_k_code: None
             },
             &mut prior_row,
@@ -244,6 +266,7 @@ fn spectra6_subrect_hold_raster_maps_changed_panel_codes_and_rejects_invalid() {
             w,
             h,
             rect,
+            2,
             ColorScheme::Spectra6Nibble,
             spec,
             &mut prior_row,

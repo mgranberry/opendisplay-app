@@ -1720,11 +1720,22 @@ fn pipe_receiver_drive_pipelined_limits_idle_sack_and_upload_faults() {
         }
     );
 
-    // Reserved bit 0x04 -> UnsupportedCommand NACK.
-    let mut res_bit = base_cfg;
-    res_bit.flags |= 0x04;
+    // INLINE_LUT (0x04) with reserved == 0 -> InvalidCommand (OD_ERR_DRIVE_BAD_ARGS);
+    // INLINE_LUT (0x04) with reserved > 0 -> UnsupportedCommand (OD_ERR_DRIVE_UNSUPPORTED).
+    let mut inline_zero = base_cfg;
+    inline_zero.flags |= od_proto::direct::DRIVE_WRITE_FLAG_INLINE_LUT;
     assert_eq!(
-        prx.begin_drive_pipelined(res_bit, 1, 8, 21, &mut no_inf, &mut reply)
+        prx.begin_drive_pipelined(inline_zero, 1, 8, 21, &mut no_inf, &mut reply)
+            .unwrap()
+            .event,
+        PipeReceiveEvent::Rejected {
+            reason: PipeReceiveReject::InvalidCommand
+        }
+    );
+    let mut inline_nonzero = inline_zero;
+    inline_nonzero.reserved = 16;
+    assert_eq!(
+        prx.begin_drive_pipelined(inline_nonzero, 1, 8, 21, &mut no_inf, &mut reply)
             .unwrap()
             .event,
         PipeReceiveEvent::Rejected {

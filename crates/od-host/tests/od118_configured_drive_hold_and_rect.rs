@@ -29,6 +29,7 @@ use od_imaging::{ColorScheme, FrameLayout};
 use od_proto::direct_receiver::{
     DirectReceiveEvent, DirectReceiver, DirectReceiverConfig, NoInflater as DirectNoInflater,
 };
+use od_proto::drive_modes::PartialWireLayout;
 use od_proto::generated::wire_constants as wire;
 use od_proto::pipe_receiver::{
     PipeReceiveEvent, PipeReceivePhase, PipeReceiver, PipeReceiverConfig,
@@ -43,6 +44,7 @@ struct TransportState {
     panel_width: u16,
     panel_height: u16,
     expected_bytes: u32,
+    drive_modes: Vec<DriveModeSummary>,
     direct_rx: DirectReceiver,
     pipe_rx: PipeReceiver,
     pipe_reorder: Vec<u8>,
@@ -56,7 +58,12 @@ struct ScriptedDriveTransport {
 }
 
 impl ScriptedDriveTransport {
-    fn new(width: u16, height: u16, expected_bytes: u32) -> Self {
+    fn new(
+        width: u16,
+        height: u16,
+        expected_bytes: u32,
+        drive_modes: Vec<DriveModeSummary>,
+    ) -> Self {
         let direct_rx = DirectReceiver::new(DirectReceiverConfig {
             panel_width: width,
             panel_height: height,
@@ -90,6 +97,7 @@ impl ScriptedDriveTransport {
                 panel_width: width,
                 panel_height: height,
                 expected_bytes,
+                drive_modes,
                 direct_rx,
                 pipe_rx,
                 pipe_reorder: vec![0u8; 8 * 244],
@@ -246,7 +254,20 @@ impl AsyncTransport for ScriptedDriveTransport {
                             panic!("expected DriveWriteStart");
                         };
                         let expected = match cfg.rect {
-                            Some(r) => (u32::from(r.w) * u32::from(r.h)) / 4,
+                            Some(r) => {
+                                let mode = st
+                                    .drive_modes
+                                    .iter()
+                                    .find(|m| m.mode_index == cfg.mode)
+                                    .expect("configured drive mode present");
+                                PartialWireLayout::from_wire_scheme(
+                                    mode.color_scheme,
+                                    mode.requires_old_and_new_planes,
+                                )
+                                .expect("valid wire layout")
+                                .expected_bytes(r)
+                                .expect("expected partial bytes")
+                            }
                             None => st.expected_bytes,
                         };
                         let res = st
@@ -401,7 +422,20 @@ fn setup_display(
     height: u16,
     drive_modes: Vec<DriveModeSummary>,
 ) -> (Display, TestDriver, ScriptedDriveTransport) {
-    let expected_bytes = (u32::from(width) * u32::from(height)) / 4; // 2-bpp BWRY
+    let expected_bytes = drive_modes
+        .first()
+        .and_then(|m| {
+            PartialWireLayout::from_wire_scheme(m.color_scheme, m.requires_old_and_new_planes)
+        })
+        .and_then(|layout| {
+            layout.expected_bytes(PartialRect {
+                x: 0,
+                y: 0,
+                w: width,
+                h: height,
+            })
+        })
+        .unwrap_or_else(|| (u32::from(width) * u32::from(height)) / 4);
     let mut coord = Coordinator::new(CoordinatorConfig::default(), MemoryStorage::default());
     let device_id = coord
         .ingest_discovery_at(
@@ -431,7 +465,7 @@ fn setup_display(
         .find(|d| d.device_id == device_id)
         .unwrap();
     snap.panel = Some((width, height));
-    snap.drive_modes = drive_modes;
+    snap.drive_modes = drive_modes.clone();
     coord.seed_cached_snapshot(device_id, &snap);
     coord.set_transfer_capabilities(
         device_id,
@@ -442,7 +476,7 @@ fn setup_display(
             is_1bpp: false,
         },
     );
-    let transport = ScriptedDriveTransport::new(width, height, expected_bytes);
+    let transport = ScriptedDriveTransport::new(width, height, expected_bytes, drive_modes);
     let clock = ManualClock::new();
     let (display, driver) = Display::new(
         device_id,
@@ -808,6 +842,318 @@ fn uncertain_disconnect_invalidates_baseline_conservatively() {
                 transport.take_tx_frames().is_empty(),
                 "must not transmit any frame on MissingBaseline"
             );
+        },
+        driver.run(),
+    );
+}
+
+fn make_gray16_frame(width: u16, height: u16, pixels: Vec<u8>) -> IndexedFrame {
+    IndexedFrame {
+        width,
+        height,
+        scheme: ColorScheme::Gray16Bpp4,
+        layout: FrameLayout::default(),
+        pixels,
+    }
+}
+
+#[test]
+fn gray16_4bpp_rect_streams_exact_16_byte_wire_payload() {
+    let (w, h) = (16u16, 8u16);
+    let modes = vec![
+        DriveModeSummary {
+            mode_index: 0,
+            name: "gray16_full".into(),
+            color_scheme: wire::ColorScheme::Gray16 as u8,
+            passes: 1,
+            ..Default::default()
+        },
+        DriveModeSummary {
+            mode_index: 2,
+            name: "gray16_rect".into(),
+            color_scheme: wire::ColorScheme::Gray16 as u8,
+            passes: 1,
+            requires_old_and_new_planes: false,
+            supports_rectangle: true,
+            rectangle_requires_full_frame: false,
+            rectangle_alignment: 8,
+            ..Default::default()
+        },
+    ];
+    let (display, driver, transport) = setup_display(w, h, modes);
+    let base = make_gray16_frame(w, h, vec![15u8; usize::from(w) * usize::from(h)]);
+    let mut after_px = vec![15u8; usize::from(w) * usize::from(h)];
+    for y in 2..6usize {
+        for x in 8..16usize {
+            after_px[y * usize::from(w) + x] = 0x0A; // Gray16 code 10
+        }
+    }
+    let after = make_gray16_frame(w, h, after_px);
+
+    drive_until_ready(
+        async {
+            let full_opts = UpdateOptions {
+                establish_baseline: true,
+                compression: CompressionPolicy::ForceUncompressed,
+                drive_mode: Some(0),
+                ..UpdateOptions::default()
+            };
+            display
+                .update_with_options(UpdateKind::Full, &base, full_opts)
+                .await
+                .expect("gray16 full");
+            transport.take_tx_frames();
+            transport.take_delivered_bytes();
+
+            let rect = PartialRect {
+                x: 8,
+                y: 2,
+                w: 8,
+                h: 4,
+            };
+            let rect_opts = UpdateOptions {
+                compression: CompressionPolicy::ForceUncompressed,
+                drive_mode: Some(2),
+                ..UpdateOptions::default()
+            };
+            let outcome = display
+                .update_with_options(
+                    UpdateKind::Partial,
+                    Region::new(rect, &after).unwrap(),
+                    rect_opts,
+                )
+                .await
+                .expect("gray16 4bpp 8x4 RECT must succeed with 16-byte payload");
+            assert!(outcome.committed_etag.is_some());
+
+            // 8x4 @ 4bpp single-plane = 16 bytes, each byte packing two 0xA nibbles (0xAA).
+            let delivered = transport.take_delivered_bytes();
+            assert_eq!(delivered, vec![0xAA; 16]);
+        },
+        driver.run(),
+    );
+}
+
+#[test]
+fn scheme_mismatch_rejected_before_transmit() {
+    let (w, h) = (16u16, 8u16);
+    let modes = vec![
+        DriveModeSummary {
+            mode_index: 0,
+            name: "gray16_full".into(),
+            color_scheme: wire::ColorScheme::Gray16 as u8,
+            passes: 1,
+            ..Default::default()
+        },
+        DriveModeSummary {
+            mode_index: 2,
+            name: "gray16_rect".into(),
+            color_scheme: wire::ColorScheme::Gray16 as u8,
+            passes: 1,
+            requires_old_and_new_planes: false,
+            supports_rectangle: true,
+            rectangle_requires_full_frame: false,
+            rectangle_alignment: 8,
+            ..Default::default()
+        },
+    ];
+    let (display, driver, transport) = setup_display(w, h, modes);
+    let gray_base = make_gray16_frame(w, h, vec![15u8; usize::from(w) * usize::from(h)]);
+    let bwry_wrong = make_bwry_frame(w, h, vec![2u8; usize::from(w) * usize::from(h)]);
+
+    drive_until_ready(
+        async {
+            // 1. BWRY frame submitted to Gray16 Full mode -> rejected before any TX.
+            let full_opts = UpdateOptions {
+                establish_baseline: true,
+                compression: CompressionPolicy::ForceUncompressed,
+                drive_mode: Some(0),
+                ..UpdateOptions::default()
+            };
+            let err_full = display
+                .update_with_options(UpdateKind::Full, &bwry_wrong, full_opts.clone())
+                .await
+                .expect_err("BWRY frame on Gray16 full mode must fail closed");
+            assert!(matches!(err_full, UpdateError::InvalidSource(_)));
+            assert!(
+                transport.take_tx_frames().is_empty(),
+                "must not transmit on full scheme mismatch"
+            );
+
+            // Establish valid Gray16 baseline.
+            display
+                .update_with_options(UpdateKind::Full, &gray_base, full_opts)
+                .await
+                .expect("gray16 full baseline");
+            transport.take_tx_frames();
+            transport.take_delivered_bytes();
+
+            // 2. BWRY frame submitted to Gray16 RECT mode -> rejected before any TX.
+            let rect = PartialRect {
+                x: 8,
+                y: 2,
+                w: 8,
+                h: 4,
+            };
+            let rect_opts = UpdateOptions {
+                compression: CompressionPolicy::ForceUncompressed,
+                drive_mode: Some(2),
+                ..UpdateOptions::default()
+            };
+            let err_rect = display
+                .update_with_options(
+                    UpdateKind::Partial,
+                    Region::new(rect, &bwry_wrong).unwrap(),
+                    rect_opts,
+                )
+                .await
+                .expect_err("BWRY frame on Gray16 RECT mode must fail closed");
+            assert!(matches!(err_rect, UpdateError::InvalidSource(_)));
+            assert!(
+                transport.take_tx_frames().is_empty(),
+                "must not transmit on partial scheme mismatch"
+            );
+        },
+        driver.run(),
+    );
+}
+
+#[test]
+fn non_default_16px_alignment_rejects_8px_rect_for_hold_and_single_plane_modes() {
+    let (w, h) = (32u16, 8u16);
+    let modes = vec![
+        DriveModeSummary {
+            mode_index: 0,
+            name: "bwry_full".into(),
+            color_scheme: wire::ColorScheme::Bwry as u8,
+            passes: 1,
+            ..Default::default()
+        },
+        DriveModeSummary {
+            mode_index: 1,
+            name: "bwry_hold_rect_16px".into(),
+            color_scheme: wire::ColorScheme::Bwry as u8,
+            passes: 1,
+            requires_old_and_new_planes: false,
+            supports_rectangle: true,
+            rectangle_requires_full_frame: false,
+            rectangle_alignment: 16,
+            hold_code_mask: Some(0x08),
+            held_k_code: Some(0x02),
+            single_pass_hold_code: Some(3),
+            single_pass_held_k_code: Some(2),
+        },
+        DriveModeSummary {
+            mode_index: 2,
+            name: "bwry_area_16px".into(),
+            color_scheme: wire::ColorScheme::Bwry as u8,
+            passes: 1,
+            requires_old_and_new_planes: false,
+            supports_rectangle: true,
+            rectangle_requires_full_frame: false,
+            rectangle_alignment: 16,
+            ..Default::default()
+        },
+    ];
+    let (display, driver, transport) = setup_display(w, h, modes);
+    let base = make_bwry_frame(w, h, vec![1u8; usize::from(w) * usize::from(h)]);
+    let mut after_px = vec![1u8; usize::from(w) * usize::from(h)];
+    for y in 2..6usize {
+        for x in 16..32usize {
+            after_px[y * usize::from(w) + x] = 2;
+        }
+    }
+    let after = make_bwry_frame(w, h, after_px);
+
+    drive_until_ready(
+        async {
+            let full_opts = UpdateOptions {
+                establish_baseline: true,
+                compression: CompressionPolicy::ForceUncompressed,
+                drive_mode: Some(0),
+                ..UpdateOptions::default()
+            };
+            display
+                .update_with_options(UpdateKind::Full, &base, full_opts)
+                .await
+                .expect("full baseline");
+            transport.take_tx_frames();
+            transport.take_delivered_bytes();
+
+            let unaligned_w8 = PartialRect {
+                x: 0,
+                y: 0,
+                w: 8,
+                h: 4,
+            };
+            let unaligned_x8 = PartialRect {
+                x: 8,
+                y: 0,
+                w: 16,
+                h: 4,
+            };
+
+            // Hold-code RECT mode with 16-px alignment must reject 8-px width and 8-px x.
+            let hold_opts = UpdateOptions {
+                compression: CompressionPolicy::ForceUncompressed,
+                drive_mode: Some(1),
+                ..UpdateOptions::default()
+            };
+            for bad_rect in [unaligned_w8, unaligned_x8] {
+                let err = display
+                    .update_with_options(
+                        UpdateKind::Partial,
+                        Region::new(bad_rect, &after).unwrap(),
+                        hold_opts.clone(),
+                    )
+                    .await
+                    .expect_err("16-px hold RECT mode must reject 8-px rect");
+                assert!(matches!(err, UpdateError::InvalidRect(_)));
+                assert!(
+                    transport.take_tx_frames().is_empty(),
+                    "must not transmit on 16-px alignment rejection"
+                );
+            }
+
+            // Single-plane RECT mode with 16-px alignment must also reject 8-px width and 8-px x.
+            let area_opts = UpdateOptions {
+                compression: CompressionPolicy::ForceUncompressed,
+                drive_mode: Some(2),
+                ..UpdateOptions::default()
+            };
+            for bad_rect in [unaligned_w8, unaligned_x8] {
+                let err = display
+                    .update_with_options(
+                        UpdateKind::Partial,
+                        Region::new(bad_rect, &after).unwrap(),
+                        area_opts.clone(),
+                    )
+                    .await
+                    .expect_err("16-px single-plane RECT mode must reject 8-px rect");
+                assert!(matches!(err, UpdateError::InvalidRect(_)));
+                assert!(
+                    transport.take_tx_frames().is_empty(),
+                    "must not transmit on 16-px alignment rejection"
+                );
+            }
+
+            // Valid 16-px aligned RECT (x=16, w=16, h=4) succeeds on hold-code mode (16*4/4 = 16 B).
+            let aligned_rect = PartialRect {
+                x: 16,
+                y: 2,
+                w: 16,
+                h: 4,
+            };
+            let ok = display
+                .update_with_options(
+                    UpdateKind::Partial,
+                    Region::new(aligned_rect, &after).unwrap(),
+                    hold_opts,
+                )
+                .await
+                .expect("16-px aligned RECT must succeed");
+            assert!(ok.committed_etag.is_some());
+            assert_eq!(transport.take_delivered_bytes(), vec![0xAA; 16]);
         },
         driver.run(),
     );

@@ -74,14 +74,270 @@ pub struct DriveModeCapabilities {
     partial_requires_full_frame: bool,
 }
 
+/// Packed hardware panel/waveform code (post palette-to-panel mapping), distinct
+/// from a logical canonical OpenDisplay palette index (`PaletteIndex`).
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PanelCode(u8);
+
+impl PanelCode {
+    /// Hardware black panel code (`0`).
+    pub const BLACK: Self = Self(0);
+
+    pub const fn from_raw(code: u8) -> Self {
+        Self(code)
+    }
+
+    pub const fn raw(self) -> u8 {
+        self.0
+    }
+}
+
 /// Validated single-pass hold-code substitution parameters for one configured drive mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HoldCodeSpec {
     /// Panel code emitted for unchanged non-black pixels (or all unchanged pixels when
     /// `held_k_code` is `None`).
-    pub hold_code: u8,
-    /// Optional black-specific hold code emitted for unchanged black (index `0`) pixels.
-    pub held_k_code: Option<u8>,
+    pub hold_code: PanelCode,
+    /// Optional black-specific hold code emitted for unchanged black (code `0`) pixels.
+    pub held_k_code: Option<PanelCode>,
+}
+
+/// Wire byte-density and sequential plane count for partial-update payload validation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PartialWireLayout {
+    /// Bits per pixel packed into each wire plane (`1`, `2`, or `4`).
+    pub bits_per_pixel: u8,
+    /// Total sequential wire planes in the partial payload (e.g. `2` for legacy
+    /// 1-bpp `[old, new]` partial, `1` for single-plane 2bpp/4bpp hold or RECT).
+    pub plane_count: u8,
+}
+
+impl PartialWireLayout {
+    /// Legacy two-plane 1-bpp `[old_plane, new_plane]` partial layout (`0x0076` / `0x0080`).
+    pub const LEGACY_TWO_PLANE_1BPP: Self = Self {
+        bits_per_pixel: 1,
+        plane_count: 2,
+    };
+
+    /// Resolves wire density and plane count from a wire `ColorScheme` discriminant and
+    /// whether the mode transmits `[old_plane, new_plane]` differential planes.
+    pub const fn from_wire_scheme(
+        color_scheme: u8,
+        requires_old_and_new_planes: bool,
+    ) -> Option<Self> {
+        let Some(scheme) = wire::ColorScheme::from_wire(color_scheme as u32) else {
+            return None;
+        };
+        let (bits_per_pixel, base_planes) = match scheme {
+            wire::ColorScheme::Mono => (1u8, 1u8),
+            wire::ColorScheme::Bwr | wire::ColorScheme::Bwy | wire::ColorScheme::Gray4 => {
+                (1u8, 2u8)
+            }
+            wire::ColorScheme::Bwry | wire::ColorScheme::Bwry16 => (2u8, 1u8),
+            wire::ColorScheme::Bwgbry
+            | wire::ColorScheme::Gray16
+            | wire::ColorScheme::SevenColor => (4u8, 1u8),
+            _ => return None,
+        };
+        let plane_count = if requires_old_and_new_planes {
+            base_planes * 2
+        } else {
+            base_planes
+        };
+        Some(Self {
+            bits_per_pixel,
+            plane_count,
+        })
+    }
+
+    /// Pixels packed into a single byte for one plane (`8`, `4`, or `2`).
+    pub const fn pixels_per_byte(self) -> Option<u16> {
+        match self.bits_per_pixel {
+            1 => Some(8),
+            2 => Some(4),
+            4 => Some(2),
+            _ => None,
+        }
+    }
+
+    /// Computes the exact expected uncompressed byte length for `rect` using checked arithmetic.
+    pub const fn expected_bytes(self, rect: PartialRect) -> Option<u32> {
+        if self.bits_per_pixel == 0 || self.plane_count == 0 {
+            return None;
+        }
+        let Some(row_bits) = (rect.w as u32).checked_mul(self.bits_per_pixel as u32) else {
+            return None;
+        };
+        let Some(padded_bits) = row_bits.checked_add(7) else {
+            return None;
+        };
+        let row_bytes = padded_bits / 8;
+        let Some(plane_bytes) = row_bytes.checked_mul(rect.h as u32) else {
+            return None;
+        };
+        plane_bytes.checked_mul(self.plane_count as u32)
+    }
+}
+
+/// Validated configured-drive partial-update witness minted exclusively by
+/// [`ConfiguredDriveMode::validate_partial_for_scheme`] or
+/// [`ValidatedConfiguredPartial::validate_mode_contract`].
+///
+/// Witnesses all four invariants in one place so `ImageUpload`, `od-imaging::hold`,
+/// and `od-host::update` can never diverge:
+/// 1. `frame_wire_scheme == mode.color_scheme`
+/// 2. `rect` satisfies rectangle support, panel bounds, `rectangle_alignment`, byte-packing
+///    alignment, and full-frame-only coverage rules
+/// 3. `wire_layout` and `expected_wire_bytes` match the mode's exact wire density & plane count
+/// 4. `hold_spec` is validated for the mode
+///
+/// Forging a witness directly fails to compile because all fields are private:
+/// ```compile_fail
+/// use od_proto::drive_modes::{PartialRect, PartialWireLayout, ValidatedConfiguredPartial};
+/// let _ = ValidatedConfiguredPartial {
+///     mode_index: 1,
+///     wire_scheme: 6,
+///     rect: PartialRect { x: 0, y: 0, w: 8, h: 4 },
+///     alignment: 8,
+///     wire_layout: PartialWireLayout::LEGACY_TWO_PLANE_1BPP,
+///     expected_wire_bytes: 16,
+///     requires_old_and_new_planes: false,
+///     supports_rectangle: true,
+///     hold_spec: None,
+/// };
+/// ```
+///
+/// Compiling twin: minting through [`ValidatedConfiguredPartial::validate_mode_contract`]:
+/// ```
+/// use od_proto::drive_modes::{PartialRect, ValidatedConfiguredPartial};
+/// use od_proto::generated::wire_constants as wire;
+///
+/// let v = ValidatedConfiguredPartial::validate_mode_contract(
+///     1,
+///     wire::ColorScheme::Gray16 as u8,
+///     wire::ColorScheme::Gray16 as u8,
+///     64,
+///     32,
+///     PartialRect { x: 0, y: 0, w: 8, h: 4 },
+///     true,
+///     false,
+///     8,
+///     false,
+///     None,
+/// )
+/// .expect("valid Gray16 8x4 RECT");
+/// assert_eq!(v.expected_wire_bytes(), 16);
+/// assert_eq!(v.alignment(), 8);
+/// ```
+#[must_use]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ValidatedConfiguredPartial {
+    mode_index: u8,
+    wire_scheme: u8,
+    rect: PartialRect,
+    alignment: u16,
+    wire_layout: PartialWireLayout,
+    expected_wire_bytes: u32,
+    requires_old_and_new_planes: bool,
+    supports_rectangle: bool,
+    hold_spec: Option<HoldCodeSpec>,
+}
+
+impl ValidatedConfiguredPartial {
+    /// Single authoritative validation boundary for configured-drive partial updates.
+    #[allow(clippy::too_many_arguments)]
+    pub const fn validate_mode_contract(
+        mode_index: u8,
+        mode_wire_scheme: u8,
+        frame_wire_scheme: u8,
+        panel_width: u16,
+        panel_height: u16,
+        rect: PartialRect,
+        supports_rectangle: bool,
+        full_frame_only: bool,
+        rectangle_alignment: u8,
+        requires_old_and_new_planes: bool,
+        hold_spec: Option<HoldCodeSpec>,
+    ) -> Result<Self, DriveModeError> {
+        if frame_wire_scheme != mode_wire_scheme {
+            return Err(DriveModeError::ColorSchemeMismatch);
+        }
+        let Some(wire_layout) =
+            PartialWireLayout::from_wire_scheme(mode_wire_scheme, requires_old_and_new_planes)
+        else {
+            return Err(DriveModeError::UnsupportedMode);
+        };
+        let Some(ppb) = wire_layout.pixels_per_byte() else {
+            return Err(DriveModeError::UnsupportedMode);
+        };
+        let is_mono_diff =
+            mode_wire_scheme == wire::ColorScheme::Mono as u8 && requires_old_and_new_planes;
+        if !supports_rectangle && hold_spec.is_none() && !is_mono_diff {
+            return Err(DriveModeError::UnsupportedMode);
+        }
+        let alignment = if supports_rectangle || rectangle_alignment != 0 {
+            rectangle_alignment as u16
+        } else {
+            ppb
+        };
+        if let Err(err) = rect.validate_alignment(panel_width, panel_height, alignment) {
+            return Err(err);
+        }
+        if !rect.x.is_multiple_of(ppb) || !rect.w.is_multiple_of(ppb) {
+            return Err(DriveModeError::RectUnaligned);
+        }
+        if (!supports_rectangle || full_frame_only)
+            && (rect.x != 0 || rect.y != 0 || rect.w != panel_width || rect.h != panel_height)
+        {
+            return Err(DriveModeError::UnsupportedMode);
+        }
+        let Some(expected_wire_bytes) = wire_layout.expected_bytes(rect) else {
+            return Err(DriveModeError::RectOutOfBounds);
+        };
+        if expected_wire_bytes == 0 {
+            return Err(DriveModeError::EmptyRect);
+        }
+        Ok(Self {
+            mode_index,
+            wire_scheme: mode_wire_scheme,
+            rect,
+            alignment,
+            wire_layout,
+            expected_wire_bytes,
+            requires_old_and_new_planes,
+            supports_rectangle,
+            hold_spec,
+        })
+    }
+
+    pub const fn mode_index(&self) -> u8 {
+        self.mode_index
+    }
+    pub const fn wire_scheme(&self) -> u8 {
+        self.wire_scheme
+    }
+    pub const fn rect(&self) -> PartialRect {
+        self.rect
+    }
+    pub const fn alignment(&self) -> u16 {
+        self.alignment
+    }
+    pub const fn wire_layout(&self) -> PartialWireLayout {
+        self.wire_layout
+    }
+    pub const fn expected_wire_bytes(&self) -> u32 {
+        self.expected_wire_bytes
+    }
+    pub const fn requires_old_and_new_planes(&self) -> bool {
+        self.requires_old_and_new_planes
+    }
+    pub const fn supports_rectangle(&self) -> bool {
+        self.supports_rectangle
+    }
+    pub const fn hold_spec(&self) -> Option<HoldCodeSpec> {
+        self.hold_spec
+    }
 }
 
 /// Exact metadata for one config-declared drive mode.
@@ -184,8 +440,11 @@ impl ConfiguredDriveMode {
             Some(_) => return None,
         };
         Some(HoldCodeSpec {
-            hold_code,
-            held_k_code,
+            hold_code: PanelCode::from_raw(hold_code),
+            held_k_code: match held_k_code {
+                Some(k) => Some(PanelCode::from_raw(k)),
+                None => None,
+            },
         })
     }
     pub const fn supports_rectangle(&self) -> bool {
@@ -214,6 +473,28 @@ impl ConfiguredDriveMode {
             return Err(DriveModeError::UnsupportedMode);
         }
         Ok(())
+    }
+
+    /// Validates a partial update for `frame_wire_scheme` and `rect` against this mode's
+    /// color scheme, rectangle support, declared alignment, wire density, and hold-code spec.
+    pub const fn validate_partial_for_scheme(
+        &self,
+        frame_wire_scheme: u8,
+        rect: PartialRect,
+    ) -> Result<ValidatedConfiguredPartial, DriveModeError> {
+        ValidatedConfiguredPartial::validate_mode_contract(
+            self.mode_index,
+            self.color_scheme,
+            frame_wire_scheme,
+            self.width,
+            self.height,
+            rect,
+            self.supports_rectangle(),
+            matches!(self.rectangle_support, RectangleModeSupport::FullFrameOnly),
+            self.rectangle_alignment,
+            self.requires_old_and_new_planes(),
+            self.single_pass_hold_spec(),
+        )
     }
     pub const fn width(&self) -> u16 {
         self.width
@@ -572,16 +853,16 @@ mod kani_proofs {
             assert!(passes == 1);
             assert!(!fast_diff);
             assert!(linear_layout);
-            assert!(s.held_k_code != Some(0xFF));
+            assert!(s.held_k_code != Some(PanelCode::from_raw(0xFF)));
             let Some(max_code) = hold_scheme_max_code(color_scheme) else {
                 panic!("valid spec must have a single-plane multi-bit color scheme");
             };
-            assert!(s.hold_code <= max_code);
+            assert!(s.hold_code.raw() <= max_code);
             if let Some(mask) = hold_code_mask {
                 assert!((u32::from(mask) >> (u32::from(max_code) + 1)) == 0);
             }
             if let Some(k) = s.held_k_code {
-                assert!(k <= max_code);
+                assert!(k.raw() <= max_code);
             }
         }
         kani::cover!(spec.is_none());

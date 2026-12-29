@@ -43,6 +43,7 @@ pub enum DriveModeError {
     EmptyRect,
     RectOutOfBounds,
     RectUnaligned,
+    ColorSchemeMismatch,
 }
 
 impl PartialRect {

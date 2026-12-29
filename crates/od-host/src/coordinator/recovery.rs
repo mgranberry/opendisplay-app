@@ -180,8 +180,8 @@ pub(super) fn parse_drive_mode_summaries(
             rectangle_alignment,
             hold_code_mask,
             held_k_code,
-            single_pass_hold_code: hold_spec.map(|s| s.hold_code),
-            single_pass_held_k_code: hold_spec.and_then(|s| s.held_k_code),
+            single_pass_hold_code: hold_spec.map(|s| s.hold_code.raw()),
+            single_pass_held_k_code: hold_spec.and_then(|s| s.held_k_code).map(|k| k.raw()),
         });
     }
     modes

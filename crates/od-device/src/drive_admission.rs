@@ -17,13 +17,7 @@ use crate::inflater_adapter::DeviceInflater;
 /// in OpenDisplay `CMD_DRIVE_WRITE_START` ACKs and temperature-policy checks.
 pub const UNKNOWN_TEMPERATURE_C: i8 = 0x7f;
 
-/// `CMD_DRIVE_WRITE_START` (`0x0085`) flag bit 2 (`INLINE_LUT`): per-update
-/// host-built inline waveform table prefix (`rsv` LE byte length).
-///
-/// Rodie does not yet implement an inline waveform cache, so admission fails
-/// closed with `OD_ERR_DRIVE_UNSUPPORTED` before parsing Flex modes or touching
-/// receiver/panel state.
-pub const DRIVE_WRITE_FLAG_INLINE_LUT: u8 = 0x04;
+pub use od_proto::direct::DRIVE_WRITE_FLAG_INLINE_LUT;
 
 /// Outcome of evaluating a `DisplayMode`'s `temp_policy` at
 /// `CMD_DRIVE_WRITE_START` (`0x0085`) admission time.
@@ -97,23 +91,9 @@ pub const fn evaluate_drive_temp_policy(
 /// Preflight `CMD_DRIVE_WRITE_START` (`0x0085`) `flags` (`INLINE_LUT`) and
 /// `reserved` (`inline_len`) before Flex config or temperature-policy resolution.
 ///
-/// Mirrors upstream `Firmware_Unified/shared/core/od_cmd_drive.c`:
-/// - `INLINE_LUT` (`0x04`) with `reserved == 0` -> `Some(OD_ERR_DRIVE_BAD_ARGS)`
-/// - `INLINE_LUT` (`0x04`) with `reserved != 0` -> `Some(OD_ERR_DRIVE_UNSUPPORTED)`
-/// - `!INLINE_LUT` with `reserved != 0` -> `Some(OD_ERR_DRIVE_BAD_ARGS)`
-/// - `!INLINE_LUT` with `reserved == 0` -> `None`
+/// Delegates to [`od_proto::direct::preflight_inline_lut_flags`] (single SSOT).
 pub const fn preflight_drive_start_flags(flags: u8, reserved: u16) -> Option<u32> {
-    if (flags & DRIVE_WRITE_FLAG_INLINE_LUT) != 0 {
-        if reserved == 0 {
-            Some(wire::OD_ERR_DRIVE_BAD_ARGS)
-        } else {
-            Some(wire::OD_ERR_DRIVE_UNSUPPORTED)
-        }
-    } else if reserved != 0 {
-        Some(wire::OD_ERR_DRIVE_BAD_ARGS)
-    } else {
-        None
-    }
+    od_proto::direct::preflight_inline_lut_flags(flags, reserved)
 }
 
 /// Returns `true` when a compressed `CMD_DRIVE_WRITE_START` substituted to mode `0`
@@ -225,7 +205,8 @@ fn validate_drive_rect(
         {
             wire::OD_ERR_DRIVE_BAD_ARGS
         }
-        od_proto::drive_modes::DriveModeError::EmptyRect => wire::OD_ERR_DRIVE_BAD_ARGS,
+        od_proto::drive_modes::DriveModeError::EmptyRect
+        | od_proto::drive_modes::DriveModeError::ColorSchemeMismatch => wire::OD_ERR_DRIVE_BAD_ARGS,
         od_proto::drive_modes::DriveModeError::UnsupportedMode
         | od_proto::drive_modes::DriveModeError::RectOutOfBounds
         | od_proto::drive_modes::DriveModeError::RectUnaligned => wire::OD_ERR_DRIVE_BAD_SIZE,

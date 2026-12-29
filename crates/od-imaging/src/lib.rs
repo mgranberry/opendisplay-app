@@ -33,7 +33,7 @@ pub use scanline::{
     ScanlineCell, ScanlineError, ScanlinePacker, ScanlinePlan, ScanlineProfileError,
     ScanlineRequest, ScanlineShape, ScanlineSource, ScanlineWriteError,
 };
-pub use scheme::ColorScheme;
+pub use scheme::{ColorScheme, PaletteIndex};
 pub use stream::{
     CompressedFrameStream, CompressedStreamError, CompressedStreamInitError,
     CompressedStreamProgress, NoZlibEncoder, ScanlineUploadGenerator,

@@ -2,7 +2,10 @@
 //! for `od-host`'s portable session multiplexer.
 
 use od_proto::direct::{DirectSecurity, TransferCapabilities, TransferRoute};
-use od_proto::drive_modes::{DriveModeCapabilities, PartialRect, PartialState};
+use od_proto::drive_modes::{
+    DriveModeCapabilities, DriveModeError, HoldCodeSpec, PanelCode, PartialRect, PartialState,
+    PartialWireLayout, ValidatedConfiguredPartial,
+};
 use od_proto::generated::wire_constants as wire;
 use od_proto::identity::{FirmwareTarget, ManufacturerData};
 use serde::{Deserialize, Serialize};
@@ -757,15 +760,52 @@ pub struct DriveModeSummary {
 impl DriveModeSummary {
     /// Returns validated single-pass hold-code substitution parameters when this mode
     /// is a proven single-pass hold-capable mode.
-    pub const fn hold_spec(&self) -> Option<od_proto::drive_modes::HoldCodeSpec> {
+    pub const fn hold_spec(&self) -> Option<HoldCodeSpec> {
         let Some(hold_code) = self.single_pass_hold_code else {
             return None;
         };
-        Some(od_proto::drive_modes::HoldCodeSpec {
-            hold_code,
-            held_k_code: self.single_pass_held_k_code,
+        Some(HoldCodeSpec {
+            hold_code: PanelCode::from_raw(hold_code),
+            held_k_code: match self.single_pass_held_k_code {
+                Some(k) => Some(PanelCode::from_raw(k)),
+                None => None,
+            },
         })
     }
+
+    /// Validates a partial update for `frame_wire_scheme` and `rect` against this mode's
+    /// color scheme, rectangle support, declared alignment, wire density, and hold-code spec.
+    pub const fn validate_partial(
+        &self,
+        frame_wire_scheme: u8,
+        panel_width: u16,
+        panel_height: u16,
+        rect: PartialRect,
+    ) -> Result<ValidatedConfiguredPartial, DriveModeError> {
+        ValidatedConfiguredPartial::validate_mode_contract(
+            self.mode_index,
+            self.color_scheme,
+            frame_wire_scheme,
+            panel_width,
+            panel_height,
+            rect,
+            self.supports_rectangle,
+            self.rectangle_requires_full_frame,
+            self.rectangle_alignment,
+            self.requires_old_and_new_planes,
+            self.hold_spec(),
+        )
+    }
+}
+
+/// Resolved effective upload capabilities for a device and optional FW 3.x `drive_mode`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EffectiveUploadCapabilities {
+    pub transfer_caps: TransferCapabilities,
+    pub partial_requires_full_frame: bool,
+    pub drive_mode_supports_rect: bool,
+    pub partial_wire_layout: PartialWireLayout,
+    pub partial_rect_alignment: u16,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -1,6 +1,19 @@
 //! Color scheme metadata and palette-to-plane code mappings.
 
+use od_proto::drive_modes::PanelCode;
 use od_proto::generated::wire_constants as wire;
+
+/// Validated canonical OpenDisplay palette index (`0..scheme.palette_len()`),
+/// distinct from a hardware [`PanelCode`].
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PaletteIndex(u8);
+
+impl PaletteIndex {
+    pub const fn raw(self) -> u8 {
+        self.0
+    }
+}
 
 // Values follow OD_COLOR_SCHEME_* in the pinned
 // `upstream/opendisplay-protocol/src/opendisplay_structs.h` enum.
@@ -95,6 +108,26 @@ impl ColorScheme {
     /// Map a canonical palette `index` to its packed code for `plane`.
     pub const fn plane_code(self, index: u8, plane: usize) -> Option<u8> {
         palette_plane_code(self, index, plane)
+    }
+
+    /// Validates that `raw` is a legal canonical palette index for `self`.
+    pub const fn validate_palette_index(self, raw: u8) -> Option<PaletteIndex> {
+        if raw < self.palette_len() {
+            Some(PaletteIndex(raw))
+        } else {
+            None
+        }
+    }
+
+    /// Maps a validated [`PaletteIndex`] to its hardware [`PanelCode`] for single-plane schemes.
+    pub const fn single_plane_panel_code(self, idx: PaletteIndex) -> Option<PanelCode> {
+        if self.planes() != 1 {
+            return None;
+        }
+        match palette_plane_code(self, idx.raw(), 0) {
+            Some(code) => Some(PanelCode::from_raw(code)),
+            None => None,
+        }
     }
 
     /// Packs one row of `width` canonical palette indices for `plane` into `out`

@@ -468,7 +468,7 @@ fn map_plan_error(err: UpdatePlanError) -> UpdateError {
             UpdateError::InvalidRect("partial rectangle width and height must be nonzero".into())
         }
         UpdatePlanError::UnalignedRect => {
-            UpdateError::InvalidRect("partial rectangle x and width must be 8-pixel aligned".into())
+            UpdateError::InvalidRect("partial rectangle x and width must be aligned".into())
         }
         UpdatePlanError::OutOfBounds => {
             UpdateError::InvalidRect("partial rectangle exceeds panel bounds".into())
@@ -485,15 +485,75 @@ fn map_plan_error(err: UpdatePlanError) -> UpdateError {
     }
 }
 
+pub(crate) fn map_drive_mode_error(err: od_proto::drive_modes::DriveModeError) -> UpdateError {
+    match err {
+        od_proto::drive_modes::DriveModeError::UnsupportedMode => {
+            UpdateError::Unsupported("drive mode does not support requested partial update".into())
+        }
+        od_proto::drive_modes::DriveModeError::EmptyRect => {
+            UpdateError::InvalidRect("partial rectangle width and height must be nonzero".into())
+        }
+        od_proto::drive_modes::DriveModeError::RectOutOfBounds => {
+            UpdateError::InvalidRect("partial rectangle exceeds panel bounds".into())
+        }
+        od_proto::drive_modes::DriveModeError::RectUnaligned => UpdateError::InvalidRect(
+            "partial rectangle x and width do not match drive mode alignment".into(),
+        ),
+        od_proto::drive_modes::DriveModeError::ColorSchemeMismatch => UpdateError::InvalidSource(
+            "frame color scheme does not match selected drive mode".into(),
+        ),
+    }
+}
+
+/// Validates that `frame.scheme` matches the selected [`DriveModeSummary`]'s wire color scheme.
+///
+/// Multi-pass `Bwry16` (`10`) modes accept `ColorScheme::Bwry2Bpp` frames; all other modes
+/// require an exact match against `ColorScheme::from_display_config(mode.color_scheme)`.
+pub(crate) fn validate_frame_scheme_for_mode(
+    frame: &IndexedFrame,
+    mode: &crate::coordinator::types::DriveModeSummary,
+    is_multipass: bool,
+) -> Result<(), UpdateError> {
+    let expected = if is_multipass
+        && mode.color_scheme == od_proto::generated::wire_constants::ColorScheme::Bwry16 as u8
+    {
+        ColorScheme::Bwry2Bpp
+    } else {
+        ColorScheme::from_display_config(mode.color_scheme).ok_or_else(|| {
+            UpdateError::Unsupported(format!(
+                "drive mode {} declares unsupported color scheme {}",
+                mode.mode_index, mode.color_scheme
+            ))
+        })?
+    };
+    if frame.scheme != expected {
+        return Err(UpdateError::InvalidSource(format!(
+            "frame color scheme {:?} does not match drive mode {} color scheme {:?}",
+            frame.scheme, mode.mode_index, expected
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) fn pack_two_plane_partial(
     old: &IndexedFrame,
     new: &IndexedFrame,
     rect: PartialRect,
 ) -> Result<Vec<u8>, UpdateError> {
+    pack_two_plane_partial_aligned(old, new, rect, 8)
+}
+
+fn pack_two_plane_partial_aligned(
+    old: &IndexedFrame,
+    new: &IndexedFrame,
+    rect: PartialRect,
+    alignment: u16,
+) -> Result<Vec<u8>, UpdateError> {
     validate_matching_frame(old, new)?;
-    let drect =
-        DisplayRect::checked_aligned(rect.x, rect.y, rect.w, rect.h, 8, old.width, old.height)
-            .map_err(map_plan_error)?;
+    let drect = DisplayRect::checked_aligned(
+        rect.x, rect.y, rect.w, rect.h, alignment, old.width, old.height,
+    )
+    .map_err(map_plan_error)?;
     let plane_len = ScanlinePacker::new(drect.w, drect.h, old.scheme, old.layout)
         .map_err(|e| UpdateError::InvalidSource(format!("scanline packer init: {e:?}")))?
         .total_bytes();
@@ -540,10 +600,42 @@ pub(crate) fn pack_two_plane_partial(
     Ok(out)
 }
 
-pub(crate) fn pack_hold_code_partial(
+/// Unified mode-aware packing helper for all configured-drive partial updates
+/// (single-pass hold-code, single-plane RECT, and two-plane differential).
+///
+/// Consumes a [`od_proto::drive_modes::ValidatedConfiguredPartial`] witness so scheme,
+/// alignment, bounds, and exact wire byte length are guaranteed consistent.
+pub(crate) fn pack_configured_drive_partial(
+    old: &IndexedFrame,
+    new: &IndexedFrame,
+    validated: od_proto::drive_modes::ValidatedConfiguredPartial,
+) -> Result<Vec<u8>, UpdateError> {
+    validate_matching_frame(old, new)?;
+    let rect = validated.rect();
+    let alignment = validated.alignment();
+    let out = if let Some(spec) = validated.hold_spec() {
+        pack_hold_code_partial(old, new, rect, alignment, spec)?
+    } else if !validated.requires_old_and_new_planes() && validated.supports_rectangle() {
+        pack_single_plane_rect(new, rect, alignment)?
+    } else {
+        pack_two_plane_partial_aligned(old, new, rect, alignment)?
+    };
+    let expected = validated.expected_wire_bytes() as usize;
+    if out.len() != expected {
+        return Err(UpdateError::InvalidSource(format!(
+            "packed configured partial size {} does not match validated mode size {}",
+            out.len(),
+            expected
+        )));
+    }
+    Ok(out)
+}
+
+fn pack_hold_code_partial(
     old: &IndexedFrame,
     new: &IndexedFrame,
     rect: PartialRect,
+    alignment: u16,
     spec: od_proto::drive_modes::HoldCodeSpec,
 ) -> Result<Vec<u8>, UpdateError> {
     validate_matching_frame(old, new)?;
@@ -552,8 +644,10 @@ pub(crate) fn pack_hold_code_partial(
             "hold-code partial update requires linear frame layout".into(),
         ));
     }
-    let drect = DisplayRect::checked_new(rect.x, rect.y, rect.w, rect.h, old.width, old.height)
-        .map_err(map_plan_error)?;
+    let drect = DisplayRect::checked_aligned(
+        rect.x, rect.y, rect.w, rect.h, alignment, old.width, old.height,
+    )
+    .map_err(map_plan_error)?;
     let total_len = ScanlinePacker::new(drect.w, drect.h, old.scheme, old.layout)
         .map_err(|e| UpdateError::InvalidSource(format!("scanline packer init: {e:?}")))?
         .total_bytes();
@@ -578,6 +672,7 @@ pub(crate) fn pack_hold_code_partial(
         old.width,
         old.height,
         drect,
+        alignment,
         old.scheme,
         spec,
         &mut prior_row,
@@ -588,7 +683,7 @@ pub(crate) fn pack_hold_code_partial(
     Ok(out)
 }
 
-pub(crate) fn pack_single_plane_rect(
+fn pack_single_plane_rect(
     frame: &IndexedFrame,
     rect: PartialRect,
     alignment: u16,
@@ -598,7 +693,7 @@ pub(crate) fn pack_single_plane_rect(
         rect.y,
         rect.w,
         rect.h,
-        alignment.max(1),
+        alignment,
         frame.width,
         frame.height,
     )

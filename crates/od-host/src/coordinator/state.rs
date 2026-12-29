@@ -644,27 +644,28 @@ impl DeviceState {
             .is_some_and(DriveModeCapabilities::partial_requires_full_frame)
     }
 
-    /// Resolves effective `(TransferCapabilities, partial_requires_full_frame, drive_mode_supports_rect)`
-    /// for an upload, overriding primary display `is_1bpp` / `supports_partial` with the selected
-    /// FW 3.x `drive_mode`'s own capabilities when `drive_mode` is `Some(mode_idx)` (e.g., 1-bpp
-    /// mono partial mode on a BWRY/Spectra6 panel).
+    /// Resolves effective upload capabilities, partial wire density, and rectangle
+    /// alignment for an upload, overriding primary display `is_1bpp` / `supports_partial`
+    /// with the selected FW 3.x `drive_mode`'s own capabilities when `drive_mode` is
+    /// `Some(mode_idx)` (e.g., 1-bpp mono partial mode or 4-bpp Gray16 RECT mode).
     pub(crate) fn effective_upload_capabilities(
         &self,
         drive_mode: Option<u8>,
-    ) -> (TransferCapabilities, bool, bool) {
+    ) -> super::types::EffectiveUploadCapabilities {
+        use od_proto::direct::PARTIAL_PIXEL_ALIGNMENT;
+        use od_proto::drive_modes::PartialWireLayout;
+        let default_caps = super::types::EffectiveUploadCapabilities {
+            transfer_caps: self.transfer_caps,
+            partial_requires_full_frame: self.partial_requires_full_frame_effective(),
+            drive_mode_supports_rect: true,
+            partial_wire_layout: PartialWireLayout::LEGACY_TWO_PLANE_1BPP,
+            partial_rect_alignment: PARTIAL_PIXEL_ALIGNMENT,
+        };
         let Some(mode_idx) = drive_mode else {
-            return (
-                self.transfer_caps,
-                self.partial_requires_full_frame_effective(),
-                true,
-            );
+            return default_caps;
         };
         let Some(mode) = self.drive_modes.iter().find(|m| m.mode_index == mode_idx) else {
-            return (
-                self.transfer_caps,
-                self.partial_requires_full_frame_effective(),
-                true,
-            );
+            return default_caps;
         };
         let mode_is_1bpp =
             mode.color_scheme == od_proto::generated::wire_constants::ColorScheme::Mono as u8;
@@ -673,8 +674,18 @@ impl DeviceState {
             || (mode_is_1bpp && mode.requires_old_and_new_planes);
         let mode_requires_full_frame =
             mode.rectangle_requires_full_frame || !mode.supports_rectangle;
-        (
-            TransferCapabilities {
+        let partial_wire_layout = PartialWireLayout::from_wire_scheme(
+            mode.color_scheme,
+            mode.requires_old_and_new_planes,
+        )
+        .unwrap_or(PartialWireLayout::LEGACY_TWO_PLANE_1BPP);
+        let partial_rect_alignment = if mode.rectangle_alignment > 0 {
+            u16::from(mode.rectangle_alignment)
+        } else {
+            PARTIAL_PIXEL_ALIGNMENT
+        };
+        super::types::EffectiveUploadCapabilities {
+            transfer_caps: TransferCapabilities {
                 supports_pipe: self.transfer_caps.supports_pipe,
                 supports_compression: self.transfer_caps.supports_compression,
                 supports_partial: mode_supports_partial,
@@ -682,9 +693,12 @@ impl DeviceState {
                 // are eligible for partial updates even on multi-bit (2bpp/4bpp) color schemes.
                 is_1bpp: mode_is_1bpp || mode.supports_rectangle || mode.hold_spec().is_some(),
             },
-            mode_requires_full_frame,
-            mode.supports_rectangle && !mode.rectangle_requires_full_frame,
-        )
+            partial_requires_full_frame: mode_requires_full_frame,
+            drive_mode_supports_rect: mode.supports_rectangle
+                && !mode.rectangle_requires_full_frame,
+            partial_wire_layout,
+            partial_rect_alignment,
+        }
     }
 
     pub(crate) fn is_route_staged(&self, route_id: RouteId) -> bool {

@@ -1625,3 +1625,244 @@ fn pipe_progress_reports_bytes_across_negotiate_data_retry_ack_and_end() {
     assert_eq!(last.sent, comp_len);
     assert_eq!(last.acknowledged, comp_len);
 }
+
+#[test]
+fn configured_partial_wire_density_alignment_and_validated_witness() {
+    use od_proto::drive_modes::{DriveModeError, PartialWireLayout, ValidatedConfiguredPartial};
+    use od_proto::generated::wire_constants as wire;
+
+    let rect_8x4 = PartialRect {
+        x: 8,
+        y: 2,
+        w: 8,
+        h: 4,
+    };
+
+    // 1. Gray16 4bpp single-plane 8x4 RECT -> 16 bytes (NOT legacy 2-plane 1bpp 8 bytes!).
+    let gray16 = ValidatedConfiguredPartial::validate_mode_contract(
+        2,
+        wire::ColorScheme::Gray16 as u8,
+        wire::ColorScheme::Gray16 as u8,
+        32,
+        16,
+        rect_8x4,
+        true,
+        false,
+        8,
+        false,
+        None,
+    )
+    .expect("valid Gray16 8x4 RECT");
+    assert_eq!(gray16.expected_wire_bytes(), 16);
+    assert_eq!(
+        gray16.wire_layout(),
+        PartialWireLayout {
+            bits_per_pixel: 4,
+            plane_count: 1,
+        }
+    );
+
+    let caps = TransferCapabilities {
+        supports_pipe: true,
+        supports_compression: false,
+        supports_partial: true,
+        is_1bpp: true,
+    };
+    let base_req = ImageUploadRequest {
+        kind: UpdateKind::Partial,
+        width: 32,
+        height: 16,
+        partial_rect: Some(rect_8x4),
+        baseline: UploadBaseline::Verified { etag: 1 },
+        proposed_etag: Some(2),
+        compression: CompressionPolicy::ForceUncompressed,
+        uncompressed_size: 16,
+    };
+    let ctx = ImageUploadContext::new(caps, true, 244, DirectSecurity::Plaintext, 2);
+
+    // Exact 16-byte Gray16 RECT succeeds.
+    assert!(ImageUpload::new_with_validated_partial(base_req, gray16, false, ctx).is_ok());
+
+    // Legacy 8-byte size for Gray16 8x4 RECT fails with exact expected: 16, actual: 8.
+    let mut wrong_size_req = base_req;
+    wrong_size_req.uncompressed_size = 8;
+    assert_eq!(
+        ImageUpload::new_with_validated_partial(wrong_size_req, gray16, false, ctx).unwrap_err(),
+        ImageUploadInitError::PartialSizeMismatch {
+            expected: 16,
+            actual: 8,
+        }
+    );
+
+    // 2. BWRY 2bpp single-plane 8x4 RECT -> 8 bytes; Mono 1bpp single-plane -> 4 bytes.
+    let bwry = ValidatedConfiguredPartial::validate_mode_contract(
+        3,
+        wire::ColorScheme::Bwry as u8,
+        wire::ColorScheme::Bwry as u8,
+        32,
+        16,
+        rect_8x4,
+        true,
+        false,
+        8,
+        false,
+        None,
+    )
+    .expect("valid BWRY 8x4 RECT");
+    assert_eq!(bwry.expected_wire_bytes(), 8);
+
+    let mono_single = ValidatedConfiguredPartial::validate_mode_contract(
+        4,
+        wire::ColorScheme::Mono as u8,
+        wire::ColorScheme::Mono as u8,
+        32,
+        16,
+        rect_8x4,
+        true,
+        false,
+        8,
+        false,
+        None,
+    )
+    .expect("valid Mono single-plane 8x4 RECT");
+    assert_eq!(mono_single.expected_wire_bytes(), 4);
+
+    // 3. Scheme mismatch (BWRY frame vs Gray16 mode) -> ColorSchemeMismatch.
+    assert_eq!(
+        ValidatedConfiguredPartial::validate_mode_contract(
+            2,
+            wire::ColorScheme::Gray16 as u8,
+            wire::ColorScheme::Bwry as u8,
+            32,
+            16,
+            rect_8x4,
+            true,
+            false,
+            8,
+            false,
+            None,
+        ),
+        Err(DriveModeError::ColorSchemeMismatch)
+    );
+
+    // 4. Non-default 16-px alignment rejects 8-px RECT in both witness and ImageUploadContext.
+    assert_eq!(
+        ValidatedConfiguredPartial::validate_mode_contract(
+            2,
+            wire::ColorScheme::Gray16 as u8,
+            wire::ColorScheme::Gray16 as u8,
+            32,
+            16,
+            rect_8x4,
+            true,
+            false,
+            16,
+            false,
+            None,
+        ),
+        Err(DriveModeError::RectUnaligned)
+    );
+    let mut ctx_16 = ctx;
+    ctx_16.partial_wire_layout = gray16.wire_layout();
+    ctx_16.partial_rect_alignment = 16;
+    assert_eq!(
+        ImageUpload::new_with_drive_mode(base_req, 2, true, ctx_16).unwrap_err(),
+        ImageUploadInitError::Policy(UploadPolicyError::InvalidPartialRect)
+    );
+}
+
+#[test]
+fn drive_start_inline_lut_and_reserved_preflight_parity_across_receivers() {
+    use od_proto::direct::{DirectRefreshMode, DriveStartConfig, DRIVE_WRITE_FLAG_INLINE_LUT};
+    use od_proto::direct_receiver::{
+        DirectReceiveEvent, DirectReceiver, DirectReceiverConfig, NoInflater,
+    };
+    use od_proto::generated::wire_constants as wire;
+    use od_proto::pipe_receiver::{PipeReceiveEvent, PipeReceiver, PipeReceiverConfig};
+
+    let make_cfg = |flags: u8, reserved: u16| DriveStartConfig {
+        mode: 1,
+        refresh: DirectRefreshMode::Full,
+        flags,
+        reserved,
+        old_etag: None,
+        rect: None,
+        uncompressed_size: None,
+    };
+
+    // DirectReceiver: 4-quadrant (INLINE_LUT, reserved) table
+    let mut direct_rx = DirectReceiver::new(DirectReceiverConfig {
+        panel_width: 16,
+        panel_height: 8,
+        expected_frame_bytes: 16,
+        supports_compression: false,
+        supports_partial: true,
+        is_1bpp: true,
+        initial_etag: None,
+    })
+    .unwrap();
+    let mut inf = NoInflater;
+    let mut reply = [0u8; 32];
+
+    for (flags, reserved, expected_err) in [
+        (
+            DRIVE_WRITE_FLAG_INLINE_LUT,
+            0u16,
+            wire::OD_ERR_DRIVE_BAD_ARGS as u8,
+        ),
+        (
+            DRIVE_WRITE_FLAG_INLINE_LUT,
+            12u16,
+            wire::OD_ERR_DRIVE_UNSUPPORTED as u8,
+        ),
+        (0u8, 12u16, wire::OD_ERR_DRIVE_BAD_ARGS as u8),
+    ] {
+        let out = direct_rx
+            .begin_drive_write(make_cfg(flags, reserved), 1, 16, 20, &mut inf, &mut reply)
+            .unwrap();
+        assert!(matches!(out.event, DirectReceiveEvent::Rejected { .. }));
+        assert_eq!(
+            reply[2], expected_err,
+            "DirectReceiver mismatch for flags={flags:#x} rsv={reserved}"
+        );
+    }
+
+    // PipeReceiver: exact same 4-quadrant table with PIPELINED set
+    let mut pipe_rx = PipeReceiver::new(PipeReceiverConfig {
+        panel_width: 16,
+        panel_height: 8,
+        expected_frame_bytes: 16,
+        max_window: 8,
+        max_ack_every: 1,
+        max_frame: 244,
+        supports_selective_repeat: true,
+        supports_compression: false,
+        supports_partial: true,
+        is_1bpp: true,
+        initial_etag: None,
+    })
+    .unwrap();
+    let pip = wire::DRIVE_WRITE_FLAG_PIPELINED as u8;
+    for (flags, reserved, expected_err) in [
+        (
+            pip | DRIVE_WRITE_FLAG_INLINE_LUT,
+            0u16,
+            wire::OD_ERR_DRIVE_BAD_ARGS as u8,
+        ),
+        (
+            pip | DRIVE_WRITE_FLAG_INLINE_LUT,
+            12u16,
+            wire::OD_ERR_DRIVE_UNSUPPORTED as u8,
+        ),
+        (pip, 12u16, wire::OD_ERR_DRIVE_BAD_ARGS as u8),
+    ] {
+        let out = pipe_rx
+            .begin_drive_pipelined(make_cfg(flags, reserved), 1, 16, 20, &mut inf, &mut reply)
+            .unwrap();
+        assert!(matches!(out.event, PipeReceiveEvent::Rejected { .. }));
+        assert_eq!(
+            reply[2], expected_err,
+            "PipeReceiver mismatch for flags={flags:#x} rsv={reserved}"
+        );
+    }
+}

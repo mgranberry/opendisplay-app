@@ -19,10 +19,10 @@ use crate::coordinator::types::{
 use crate::coordinator::{Coordinator, WakePlan};
 
 use super::{
-    pack_hold_code_partial, pack_multipass_full, pack_single_plane_rect, pack_two_plane_partial,
-    patch_frame_rect, validate_matching_frame, IndexedFrame, MultipassEncoding, UpdateError,
-    UpdateEvent, UpdateEventKind, UpdateJob, UpdateOptions, UpdateOutcome, UpdateRunId,
-    UpdateSource,
+    map_drive_mode_error, pack_configured_drive_partial, pack_multipass_full,
+    pack_two_plane_partial, patch_frame_rect, validate_frame_scheme_for_mode,
+    validate_matching_frame, IndexedFrame, MultipassEncoding, UpdateError, UpdateEvent,
+    UpdateEventKind, UpdateJob, UpdateOptions, UpdateOutcome, UpdateRunId, UpdateSource,
 };
 
 const MAX_COMMAND_QUEUE: usize = 64;
@@ -391,6 +391,9 @@ impl PreparedSource {
         partial_requires_full_frame: bool,
         drive_mode_summary: Option<&crate::coordinator::types::DriveModeSummary>,
     ) -> Result<Vec<u8>, UpdateError> {
+        if let Some(mode) = drive_mode_summary {
+            validate_frame_scheme_for_mode(&self.after, mode, self.multipass.is_some())?;
+        }
         if kind != UpdateKind::Partial {
             if self.before.is_some() {
                 return Err(UpdateError::InvalidSource(
@@ -437,12 +440,10 @@ impl PreparedSource {
         };
         let target = composite_owned.as_ref().unwrap_or(&self.after);
         if let Some(mode) = drive_mode_summary {
-            if let Some(spec) = mode.hold_spec() {
-                return pack_hold_code_partial(base, target, rect, spec);
-            }
-            if !mode.requires_old_and_new_planes && mode.supports_rectangle {
-                return pack_single_plane_rect(target, rect, u16::from(mode.rectangle_alignment));
-            }
+            let validated = mode
+                .validate_partial(target.scheme as u8, target.width, target.height, rect)
+                .map_err(map_drive_mode_error)?;
+            return pack_configured_drive_partial(base, target, validated);
         }
         pack_two_plane_partial(base, target, rect)
     }
@@ -1085,10 +1086,19 @@ where
         source: PreparedSource,
         options: UpdateOptions,
     ) -> Result<SubmitAck, UpdateError> {
-        let (caps, partial_requires_full_frame, _) = self
+        let effective_caps = self
             .coordinator
             .effective_upload_capabilities(self.device_id, options.drive_mode)
             .ok_or_else(|| UpdateError::Unsupported("unknown device".into()))?;
+        let caps = effective_caps.transfer_caps;
+        let partial_requires_full_frame = effective_caps.partial_requires_full_frame;
+        let drive_mode_summary = options
+            .drive_mode
+            .and_then(|mode_idx| {
+                self.coordinator
+                    .drive_mode_summary(self.device_id, mode_idx)
+            })
+            .cloned();
         let partial_state = self
             .coordinator
             .partial_state(self.device_id)
@@ -1098,6 +1108,10 @@ where
             .coordinator
             .selected_route_payload(self.device_id)
             .unwrap_or(244);
+
+        if let Some(mode) = drive_mode_summary.as_ref() {
+            validate_frame_scheme_for_mode(&source.after, mode, source.multipass.is_some())?;
+        }
 
         if kind == UpdateKind::Partial {
             if let Some(before) = source.before.as_ref() {
@@ -1121,14 +1135,20 @@ where
                 })
             } else {
                 source.partial_rect.or_else(|| {
-                    (source.width >= 8 && source.height >= 1).then_some(PartialRect {
+                    let align = effective_caps.partial_rect_alignment.max(8);
+                    (source.width >= align && source.height >= 1).then_some(PartialRect {
                         x: 0,
                         y: 0,
-                        w: 8,
+                        w: align,
                         h: 1,
                     })
                 })
             };
+            if let (Some(mode), Some(rect)) = (drive_mode_summary.as_ref(), source.partial_rect) {
+                let _ = mode
+                    .validate_partial(source.after.scheme as u8, source.width, source.height, rect)
+                    .map_err(map_drive_mode_error)?;
+            }
             let policy_req = UploadPolicyRequest {
                 kind,
                 width: source.width,
@@ -1167,13 +1187,6 @@ where
         let run_id = UpdateRunId(self.next_run);
         self.next_run += 1;
 
-        let drive_mode_summary = options
-            .drive_mode
-            .and_then(|mode_idx| {
-                self.coordinator
-                    .drive_mode_summary(self.device_id, mode_idx)
-            })
-            .cloned();
         let has_full_frame_hold_baseline = drive_mode_summary
             .as_ref()
             .is_some_and(|m| m.hold_spec().is_some())

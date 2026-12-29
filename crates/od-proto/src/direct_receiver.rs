@@ -1308,12 +1308,8 @@ impl DirectReceiver {
         ) {
             return Err(DirectReceiveError::WrongPhase);
         }
-        if !cfg.is_valid() {
-            return self.reject_drive(wire::OD_ERR_DRIVE_BAD_ARGS as u8, cfg.mode, out);
-        }
-        let unsupported_flags = (wire::DRIVE_WRITE_FLAG_PIPELINED as u8) | 0x04;
-        if (cfg.flags & unsupported_flags) != 0 {
-            return self.reject_drive(wire::OD_ERR_DRIVE_UNSUPPORTED as u8, cfg.mode, out);
+        if let Err(err_code) = cfg.preflight_wire_flags(false) {
+            return self.reject_drive(err_code, cfg.mode, out);
         }
         if let Some(old_etag) = cfg.old_etag {
             if old_etag != 0 && self.committed_etag != Some(old_etag) {

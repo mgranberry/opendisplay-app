@@ -4,7 +4,7 @@
 //! composite pixels in their `SceneBaseline` / prior buffers and never persist hold-coded
 //! rasters as image content.
 
-use od_proto::drive_modes::HoldCodeSpec;
+use od_proto::drive_modes::{HoldCodeSpec, PanelCode};
 
 use crate::layout::FrameLayout;
 use crate::scanline::{ScanlinePacker, ScanlineRequest, ScanlineSource};
@@ -33,17 +33,51 @@ pub enum HoldCodeError<PriorErr, CurrentErr = PriorErr> {
     Current(CurrentErr),
 }
 
-/// Substitutes a single **panel/frame code** for a proven single-pass hold-code drive mode.
+/// Substitutes a single **panel/frame code** ([`PanelCode`]) for a proven single-pass
+/// hold-code drive mode.
 ///
-/// Both `prior_code` and `current_code` are already-mapped panel/frame codes (not raw palette
-/// indices).
+/// Both `prior_code` and `current_code` are already-mapped hardware panel codes (never raw
+/// [`crate::PaletteIndex`] values).
 /// - When `prior_code == current_code` (unchanged): emits `spec.held_k_code` if
-///   `current_code == 0` (black) and `held_k_code` is configured, otherwise `spec.hold_code`.
+///   `current_code == PanelCode::BLACK` and `held_k_code` is configured, otherwise `spec.hold_code`.
 /// - When `prior_code != current_code` (changed): returns `current_code` unchanged.
+///
+/// Passing a logical [`crate::PaletteIndex`] where a [`PanelCode`] is required fails to compile:
+/// ```compile_fail
+/// use od_imaging::{substitute_hold_pixel, ColorScheme};
+/// use od_proto::drive_modes::{HoldCodeSpec, PanelCode};
+///
+/// let spec = HoldCodeSpec { hold_code: PanelCode::from_raw(4), held_k_code: None };
+/// let blue = ColorScheme::Spectra6Nibble.validate_palette_index(4).unwrap();
+/// let _ = substitute_hold_pixel(spec, blue, blue);
+/// ```
+///
+/// Compiling twin: map logical [`crate::PaletteIndex`] values through
+/// [`ColorScheme::single_plane_panel_code`] first:
+/// ```
+/// use od_imaging::{substitute_hold_pixel, ColorScheme};
+/// use od_proto::drive_modes::{HoldCodeSpec, PanelCode};
+///
+/// let spec = HoldCodeSpec { hold_code: PanelCode::from_raw(4), held_k_code: None };
+/// let prior = ColorScheme::Spectra6Nibble
+///     .validate_palette_index(1)
+///     .and_then(|i| ColorScheme::Spectra6Nibble.single_plane_panel_code(i))
+///     .unwrap();
+/// let blue = ColorScheme::Spectra6Nibble
+///     .validate_palette_index(4)
+///     .and_then(|i| ColorScheme::Spectra6Nibble.single_plane_panel_code(i))
+///     .unwrap();
+/// assert_eq!(substitute_hold_pixel(spec, prior, blue), PanelCode::from_raw(5));
+/// assert_eq!(substitute_hold_pixel(spec, blue, blue), PanelCode::from_raw(4));
+/// ```
 #[inline]
-pub const fn substitute_hold_pixel(spec: HoldCodeSpec, prior_code: u8, current_code: u8) -> u8 {
-    if prior_code == current_code {
-        if current_code == BLACK_PIXEL_CODE {
+pub const fn substitute_hold_pixel(
+    spec: HoldCodeSpec,
+    prior_code: PanelCode,
+    current_code: PanelCode,
+) -> PanelCode {
+    if prior_code.raw() == current_code.raw() {
+        if current_code.raw() == PanelCode::BLACK.raw() {
             if let Some(held_k) = spec.held_k_code {
                 return held_k;
             }
@@ -83,6 +117,7 @@ pub fn pack_hold_code_rect<P, C>(
     panel_width: u16,
     panel_height: u16,
     rect: DisplayRect,
+    alignment: u16,
     scheme: ColorScheme,
     spec: HoldCodeSpec,
     prior_row: &mut [u8],
@@ -96,10 +131,10 @@ where
     let Some((bpp, ppb, max_code)) = hold_scheme_packing(scheme) else {
         return Err(HoldCodeError::UnsupportedScheme);
     };
-    if spec.hold_code > max_code || spec.held_k_code.is_some_and(|k| k > max_code) {
+    if spec.hold_code.raw() > max_code || spec.held_k_code.is_some_and(|k| k.raw() > max_code) {
         return Err(HoldCodeError::OutOfRangeHoldCode);
     }
-    if rect.w == 0 || rect.h == 0 {
+    if rect.w == 0 || rect.h == 0 || alignment == 0 {
         return Err(HoldCodeError::InvalidRect);
     }
     let Some(right) = rect.x.checked_add(rect.w) else {
@@ -110,6 +145,8 @@ where
     };
     if right > panel_width
         || bottom > panel_height
+        || !rect.x.is_multiple_of(alignment)
+        || !rect.w.is_multiple_of(alignment)
         || !rect.x.is_multiple_of(ppb)
         || !rect.w.is_multiple_of(ppb)
     {
@@ -159,21 +196,27 @@ where
             while sub < ppb_usize {
                 let p_idx = prior_row[base_px + sub];
                 let c_idx = current_row[base_px + sub];
-                let Some(p_code) = scheme.plane_code(p_idx, 0) else {
+                let Some(p_code) = scheme
+                    .validate_palette_index(p_idx)
+                    .and_then(|idx| scheme.single_plane_panel_code(idx))
+                else {
                     return Err(HoldCodeError::InvalidPaletteIndex {
                         x: rect.x + (base_px + sub) as u16,
                         y: rect.y + dy as u16,
                         index: p_idx,
                     });
                 };
-                let Some(c_code) = scheme.plane_code(c_idx, 0) else {
+                let Some(c_code) = scheme
+                    .validate_palette_index(c_idx)
+                    .and_then(|idx| scheme.single_plane_panel_code(idx))
+                else {
                     return Err(HoldCodeError::InvalidPaletteIndex {
                         x: rect.x + (base_px + sub) as u16,
                         y: rect.y + dy as u16,
                         index: c_idx,
                     });
                 };
-                let code = substitute_hold_pixel(spec, p_code, c_code);
+                let code = substitute_hold_pixel(spec, p_code, c_code).raw();
                 let shift = 8u8 - bpp * ((sub as u8) + 1);
                 packed |= (code & max_code) << shift;
                 sub += 1;
@@ -196,28 +239,28 @@ mod kani_proofs {
     /// `current` iff `prior != current`.
     #[kani::proof]
     fn proof_substitute_hold_pixel_exact_semantics() {
-        let hold_code: u8 = kani::any();
+        let hold_code = PanelCode::from_raw(kani::any());
         let has_held_k: bool = kani::any();
-        let held_k_val: u8 = kani::any();
+        let held_k_val = PanelCode::from_raw(kani::any());
         let spec = HoldCodeSpec {
             hold_code,
             held_k_code: has_held_k.then_some(held_k_val),
         };
-        let prior: u8 = kani::any();
-        let current: u8 = kani::any();
+        let prior = PanelCode::from_raw(kani::any());
+        let current = PanelCode::from_raw(kani::any());
 
         let out = substitute_hold_pixel(spec, prior, current);
         if prior != current {
             assert!(out == current);
-        } else if current == BLACK_PIXEL_CODE && has_held_k {
+        } else if current == PanelCode::BLACK && has_held_k {
             assert!(out == held_k_val);
         } else {
             assert!(out == hold_code);
         }
 
         kani::cover!(prior != current);
-        kani::cover!(prior == current && current == BLACK_PIXEL_CODE && has_held_k);
-        kani::cover!(prior == current && current == BLACK_PIXEL_CODE && !has_held_k);
-        kani::cover!(prior == current && current != BLACK_PIXEL_CODE);
+        kani::cover!(prior == current && current == PanelCode::BLACK && has_held_k);
+        kani::cover!(prior == current && current == PanelCode::BLACK && !has_held_k);
+        kani::cover!(prior == current && current != PanelCode::BLACK);
     }
 }

@@ -271,7 +271,7 @@ impl<S: Storage> Coordinator<S> {
         &self,
         device_id: DeviceId,
         drive_mode: Option<u8>,
-    ) -> Option<(TransferCapabilities, bool, bool)> {
+    ) -> Option<types::EffectiveUploadCapabilities> {
         self.devices
             .get(&device_id)
             .map(|dev| dev.effective_upload_capabilities(drive_mode))

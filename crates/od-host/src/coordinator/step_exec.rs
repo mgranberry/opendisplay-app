@@ -48,8 +48,7 @@ fn perform_direct_fallback(
             CompoundStep::UploadImage(spec) => spec.drive_mode,
             _ => None,
         });
-    let (transfer_caps, partial_requires_full_frame, drive_mode_supports_rect) =
-        dev.effective_upload_capabilities(active_drive_mode);
+    let effective_caps = dev.effective_upload_capabilities(active_drive_mode);
     let active = dev.active.as_mut().ok_or_else(|| {
         (
             FailureReason::Protocol("missing active job for direct fallback".into()),
@@ -129,10 +128,8 @@ fn perform_direct_fallback(
         now_ms,
         config,
         max_payload,
-        transfer_caps,
+        effective_caps,
         supports_fast_refresh,
-        partial_requires_full_frame,
-        drive_mode_supports_rect,
         true,
         partial_state,
         spec,
@@ -324,8 +321,7 @@ impl<S: Storage> Coordinator<S> {
                 CompoundStep::UploadImage(spec) => spec.drive_mode,
                 _ => None,
             });
-        let (transfer_caps, partial_requires_full_frame, drive_mode_supports_rect) =
-            dev.effective_upload_capabilities(active_drive_mode);
+        let effective_caps = dev.effective_upload_capabilities(active_drive_mode);
         let Some(active) = dev.active.as_mut() else {
             return (StepStartAction::NotConnected, false);
         };
@@ -429,10 +425,8 @@ impl<S: Storage> Coordinator<S> {
                     now_ms,
                     &self.config,
                     max_payload,
-                    transfer_caps,
+                    effective_caps,
                     supports_fast_refresh,
-                    partial_requires_full_frame,
-                    drive_mode_supports_rect,
                     drive_pipe_unsupported,
                     partial_state,
                     spec,
