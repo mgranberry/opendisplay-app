@@ -266,6 +266,8 @@ class _StudioShellPageState extends State<StudioShellPage>
             },
             onToggleScan: _shell.toggleScan,
             onSendToSelectedTag: () => unawaited(_shell.sendToSelectedTag()),
+            onFilesDropped: (paths) =>
+                unawaited(_shell.ingestDroppedPaths(paths)),
             child: StudioShell(
               destination: _shell.destination,
               capabilities: _shell.capabilities,

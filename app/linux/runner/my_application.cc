@@ -7,9 +7,38 @@
 struct _MyApplication {
   GtkApplication parent_instance;
   char** dart_entrypoint_arguments;
+  FlMethodChannel* desktop_drop_channel;
 };
 
 G_DEFINE_TYPE(MyApplication, my_application, GTK_TYPE_APPLICATION)
+
+// Forwards OS file drops (text/uri-list) into Flutter StudioShellController.
+static void drag_data_received_cb(GtkWidget* widget,
+                                  GdkDragContext* context,
+                                  gint x,
+                                  gint y,
+                                  GtkSelectionData* selection_data,
+                                  guint info,
+                                  guint time,
+                                  gpointer user_data) {
+  MyApplication* self = MY_APPLICATION(user_data);
+  gboolean success = FALSE;
+  gchar** uris = gtk_selection_data_get_uris(selection_data);
+  if (uris != nullptr && self->desktop_drop_channel != nullptr) {
+    g_autoptr(FlValue) list = fl_value_new_list();
+    for (gsize i = 0; uris[i] != nullptr; ++i) {
+      fl_value_append_take(list, fl_value_new_string(uris[i]));
+    }
+    if (fl_value_get_length(list) > 0) {
+      fl_method_channel_invoke_method(self->desktop_drop_channel,
+                                      "onFilesDropped", list, nullptr, nullptr,
+                                      nullptr);
+      success = TRUE;
+    }
+    g_strfreev(uris);
+  }
+  gtk_drag_finish(context, success, FALSE, time);
+}
 
 // Called when first Flutter frame received.
 static void first_frame_cb(MyApplication* self, FlView* view) {
@@ -56,6 +85,20 @@ static void my_application_activate(GApplication* application) {
 
   fl_register_plugins(FL_PLUGIN_REGISTRY(view));
 
+  g_autoptr(FlStandardMethodCodec) drop_codec = fl_standard_method_codec_new();
+  g_clear_object(&self->desktop_drop_channel);
+  self->desktop_drop_channel = fl_method_channel_new(
+      fl_engine_get_binary_messenger(fl_view_get_engine(view)),
+      "org.opendisplay.studio/desktop_drop", FL_METHOD_CODEC(drop_codec));
+
+  static GtkTargetEntry drop_targets[] = {
+      {const_cast<gchar*>("text/uri-list"), 0, 0},
+  };
+  gtk_drag_dest_set(GTK_WIDGET(view), GTK_DEST_DEFAULT_ALL, drop_targets,
+                    G_N_ELEMENTS(drop_targets), GDK_ACTION_COPY);
+  g_signal_connect(GTK_WIDGET(view), "drag-data-received",
+                   G_CALLBACK(drag_data_received_cb), self);
+
   gtk_widget_grab_focus(GTK_WIDGET(view));
 }
 
@@ -101,6 +144,7 @@ static void my_application_shutdown(GApplication* application) {
 // Implements GObject::dispose.
 static void my_application_dispose(GObject* object) {
   MyApplication* self = MY_APPLICATION(object);
+  g_clear_object(&self->desktop_drop_channel);
   g_clear_pointer(&self->dart_entrypoint_arguments, g_strfreev);
   G_OBJECT_CLASS(my_application_parent_class)->dispose(object);
 }

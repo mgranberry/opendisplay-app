@@ -113,6 +113,7 @@ class StudioShellController extends ChangeNotifier {
       isDefaultProductionWiring: isDefaultProductionWiring,
     );
     _initDesktopWatchedFolder();
+    _initDesktopDropBridge();
 
     _shouldAutoDiscoverOnBoot =
         autoDiscoverOnBoot ??
@@ -143,6 +144,7 @@ class StudioShellController extends ChangeNotifier {
   AndroidMirrorFeature? androidMirror;
   QuickSendCoordinator? quickSendCoordinator;
   DesktopWatchedFolderController? watchedFolder;
+  DesktopDropChannelBridge? desktopDropBridge;
 
   StudioDestination _destination;
   int _colorModeWire = 0xFF;
@@ -270,6 +272,15 @@ class StudioShellController extends ChangeNotifier {
     unawaited(watchedFolder!.start(dirPath));
   }
 
+  void _initDesktopDropBridge() {
+    if (!platformConfig.platform.isDesktop) return;
+    desktopDropBridge = DesktopDropChannelBridge(
+      onFilesDropped: (paths) async {
+        await ingestDroppedPaths(paths);
+      },
+    )..start();
+  }
+
   /// Desktop `Ctrl+V` / `Cmd+V` quick input: pastes an image (or copied image
   /// file path) from the OS clipboard into Photo Studio (`OD-44`).
   Future<DesktopQuickInputResult> pasteImageFromClipboard() async {
@@ -282,7 +293,9 @@ class StudioShellController extends ChangeNotifier {
         message: 'Clipboard image paste is handled by the active platform',
       );
     }
-    final res = await driver.pasteFromClipboard();
+    final res = await driver.pasteFromClipboard(
+      targetKey: ble.selectedTag?.deviceKey,
+    );
     if (_disposed) return res;
     switch (res) {
       case DesktopQuickInputLoaded():
@@ -310,7 +323,10 @@ class StudioShellController extends ChangeNotifier {
         message: 'Dropped file intake is unavailable on this platform',
       );
     }
-    final res = await driver.ingestDroppedPaths(paths);
+    final res = await driver.ingestDroppedPaths(
+      paths,
+      targetKey: ble.selectedTag?.deviceKey,
+    );
     if (_disposed) return res;
     switch (res) {
       case DesktopQuickInputLoaded(:final acceptedCount, :final report):
@@ -429,6 +445,10 @@ class StudioShellController extends ChangeNotifier {
       _selectedDriveMode = null;
       _colorModeWire = 0xFF;
       blePreviewSlot.clear();
+      final driver = intake.driver;
+      if (driver is DesktopImageIntakeDriver) {
+        driver.clearDuplicateGuard();
+      }
       if (selectedKey != null) androidMirror?.onSelectedTagChanged();
     }
     final target = resolvedBleTarget();
@@ -549,6 +569,7 @@ class StudioShellController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    desktopDropBridge?.dispose();
     watchedFolder?.dispose();
     quickSendCoordinator?.dispose();
     androidMirror?.dispose();

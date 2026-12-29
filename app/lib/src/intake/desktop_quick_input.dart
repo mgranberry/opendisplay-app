@@ -299,6 +299,53 @@ String _basename(String path) {
   return idx >= 0 ? normalized.substring(idx + 1) : normalized;
 }
 
+/// MethodChannel used by native desktop runners (Linux GTK, macOS, Windows) to
+/// deliver OS file drag-and-drop / tray-drop URI lists to Flutter (`OD-44`).
+const String kDesktopDropChannelName = 'org.opendisplay.studio/desktop_drop';
+
+/// Single-owner MethodChannel bridge forwarding native OS file drops into
+/// `StudioShellController.ingestDroppedPaths`.
+class DesktopDropChannelBridge {
+  DesktopDropChannelBridge({
+    required Future<void> Function(List<String> paths) onFilesDropped,
+    MethodChannel? channel,
+  }) : _onFilesDropped = onFilesDropped,
+       _channel = channel ?? const MethodChannel(kDesktopDropChannelName);
+
+  final Future<void> Function(List<String> paths) _onFilesDropped;
+  final MethodChannel _channel;
+  bool _started = false;
+  bool _disposed = false;
+
+  void start() {
+    if (_disposed || _started) return;
+    _started = true;
+    _channel.setMethodCallHandler(_handleMethodCall);
+  }
+
+  Future<Object?> _handleMethodCall(MethodCall call) async {
+    if (_disposed || call.method != 'onFilesDropped') return null;
+    final args = call.arguments;
+    if (args is! List<Object?>) return null;
+    final paths = args
+        .whereType<String>()
+        .where((s) => s.trim().isNotEmpty)
+        .toList(growable: false);
+    if (paths.isEmpty) return null;
+    await _onFilesDropped(paths);
+    return true;
+  }
+
+  void dispose() {
+    if (_disposed) return;
+    _disposed = true;
+    if (_started) {
+      _channel.setMethodCallHandler(null);
+      _started = false;
+    }
+  }
+}
+
 /// Desktop [FileSelectorImageIntakeDriver] combining native `file_selector`
 /// picking with CLI file arguments, drag-and-drop / tray-drop paths, and
 /// `Ctrl+V`/`Cmd+V` clipboard image paste (`OD-44`).
@@ -330,16 +377,21 @@ class DesktopImageIntakeDriver extends FileSelectorImageIntakeDriver {
   bool _disposed = false;
   int _batchSeq = 0;
   String? _lastAcceptedFingerprint;
+  String? _lastAcceptedDedupKey;
 
   /// Most recently accepted quick-input content fingerprint (used for
   /// duplicate-send suppression across repeated pastes/drops).
   String? get lastAcceptedFingerprint => _lastAcceptedFingerprint;
 
   /// Clears the duplicate-suppression fingerprint (e.g. when the user switches
-  /// target display or cancels an upload).
+  /// target display, clears intake, or picks another image).
   void clearDuplicateGuard() {
     _lastAcceptedFingerprint = null;
+    _lastAcceptedDedupKey = null;
   }
+
+  static String _dedupKey(String? targetKey, String fingerprint) =>
+      '${targetKey ?? ""}::$fingerprint';
 
   @override
   Stream<ImageIntakeBatch> get incomingShareStream => _incomingCtrl.stream;
@@ -356,6 +408,7 @@ class DesktopImageIntakeDriver extends FileSelectorImageIntakeDriver {
     );
     if (built.firstFingerprint != null) {
       _lastAcceptedFingerprint = built.firstFingerprint;
+      _lastAcceptedDedupKey = _dedupKey(null, built.firstFingerprint!);
     }
     return built.batch;
   }
@@ -365,26 +418,33 @@ class DesktopImageIntakeDriver extends FileSelectorImageIntakeDriver {
     required bool allowMultiple,
     int maxItems = 10,
     ImageRetentionMode retention = ImageRetentionMode.transient,
-  }) {
+  }) async {
     final override = _pickerOverride;
-    if (override != null) {
-      return override.pickVisualMedia(
-        allowMultiple: allowMultiple,
-        maxItems: maxItems,
-        retention: retention,
-      );
+    final batch = override != null
+        ? await override.pickVisualMedia(
+            allowMultiple: allowMultiple,
+            maxItems: maxItems,
+            retention: retention,
+          )
+        : await super.pickVisualMedia(
+            allowMultiple: allowMultiple,
+            maxItems: maxItems,
+            retention: retention,
+          );
+    if (batch != null && batch.items.any((i) => i.isOk)) {
+      // A new file-picker selection supersedes the previous quick-input item so
+      // re-pasting or re-dropping an earlier image is never falsely suppressed.
+      clearDuplicateGuard();
     }
-    return super.pickVisualMedia(
-      allowMultiple: allowMultiple,
-      maxItems: maxItems,
-      retention: retention,
-    );
+    return batch;
   }
 
   @override
-  Future<void> clearTransientIntakeCache() =>
-      _pickerOverride?.clearTransientIntakeCache() ??
-      super.clearTransientIntakeCache();
+  Future<void> clearTransientIntakeCache() {
+    clearDuplicateGuard();
+    return _pickerOverride?.clearTransientIntakeCache() ??
+        super.clearTransientIntakeCache();
+  }
 
   @override
   Future<Uint8List> readItemBytes(IntakeItem item) async {
@@ -398,6 +458,7 @@ class DesktopImageIntakeDriver extends FileSelectorImageIntakeDriver {
   /// desktop drag-and-drop event or system-tray drop) into [incomingShareStream].
   Future<DesktopQuickInputResult> ingestDroppedPaths(
     List<String> rawPaths, {
+    String? targetKey,
     bool deduplicate = true,
   }) async {
     if (_disposed || rawPaths.isEmpty) {
@@ -414,13 +475,15 @@ class DesktopImageIntakeDriver extends FileSelectorImageIntakeDriver {
       return DesktopQuickInputRejected(report: report);
     }
     final fp = built.firstFingerprint!;
-    if (deduplicate && fp == _lastAcceptedFingerprint) {
+    final key = _dedupKey(targetKey, fp);
+    if (deduplicate && key == _lastAcceptedDedupKey) {
       return DesktopQuickInputDuplicateSkipped(
         fingerprint: fp,
         sourceLabel: 'drop',
       );
     }
     _lastAcceptedFingerprint = fp;
+    _lastAcceptedDedupKey = key;
     if (!_disposed) {
       _incomingCtrl.add(built.batch);
     }
@@ -435,6 +498,7 @@ class DesktopImageIntakeDriver extends FileSelectorImageIntakeDriver {
   /// Reads an image (or copied image file path) from the OS clipboard and emits
   /// it on [incomingShareStream].
   Future<DesktopQuickInputResult> pasteFromClipboard({
+    String? targetKey,
     bool deduplicate = true,
   }) async {
     if (_disposed) {
@@ -495,13 +559,15 @@ class DesktopImageIntakeDriver extends FileSelectorImageIntakeDriver {
     }
 
     final fp = computeQuickInputFingerprint(payload.bytes);
-    if (deduplicate && fp == _lastAcceptedFingerprint) {
+    final key = _dedupKey(targetKey, fp);
+    if (deduplicate && key == _lastAcceptedDedupKey) {
       return DesktopQuickInputDuplicateSkipped(
         fingerprint: fp,
         sourceLabel: 'clipboard',
       );
     }
     _lastAcceptedFingerprint = fp;
+    _lastAcceptedDedupKey = key;
 
     final stamp = _clock().millisecondsSinceEpoch;
     final seq = ++_batchSeq;

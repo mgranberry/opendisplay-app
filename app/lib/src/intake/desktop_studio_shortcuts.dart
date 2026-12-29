@@ -32,6 +32,7 @@ class DesktopStudioShortcuts extends StatelessWidget {
     required this.onOpenPhoto,
     required this.onToggleScan,
     required this.onSendToSelectedTag,
+    this.onFilesDropped,
     this.useMetaModifier,
   });
 
@@ -40,6 +41,7 @@ class DesktopStudioShortcuts extends StatelessWidget {
   final VoidCallback onOpenPhoto;
   final VoidCallback onToggleScan;
   final VoidCallback onSendToSelectedTag;
+  final ValueChanged<List<String>>? onFilesDropped;
 
   /// Optional override for testing macOS (`meta: true`) vs Linux/Windows
   /// (`control: true`) shortcut bindings.
@@ -112,7 +114,16 @@ class DesktopStudioShortcuts extends StatelessWidget {
             },
           ),
         },
-        child: Focus(autofocus: true, child: child),
+        child: Focus(
+          autofocus: true,
+          child: onFilesDropped == null
+              ? child
+              : DragTarget<List<String>>(
+                  onAcceptWithDetails: (details) =>
+                      onFilesDropped!(details.data),
+                  builder: (context, _, _) => child,
+                ),
+        ),
       ),
     );
   }

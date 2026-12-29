@@ -47,6 +47,7 @@ class _FakeClipboardReader implements DesktopClipboardImageReader {
 
 class _FakePickerDriver implements ImageIntakeDriver {
   int pickCalls = 0;
+  ImageIntakeBatch? nextBatch;
 
   @override
   Stream<ImageIntakeBatch> get incomingShareStream => const Stream.empty();
@@ -61,7 +62,7 @@ class _FakePickerDriver implements ImageIntakeDriver {
     ImageRetentionMode retention = ImageRetentionMode.transient,
   }) async {
     pickCalls++;
-    return null;
+    return nextBatch;
   }
 
   @override
@@ -517,6 +518,73 @@ void main() {
       driver.dispose();
       fs.dispose();
     });
+
+    test('duplicate guard resets across target display switches, intake.clear(), and picker selection', () async {
+      final fs = _MemoryDesktopFs()
+        ..putFile('/tmp/drop_a.png', _validPngBytes(seed: 71));
+      final picker = _FakePickerDriver();
+      final clipboard = _FakeClipboardReader()
+        ..nextPayload = DesktopClipboardPayload(
+          bytes: _validPngBytes(seed: 71),
+          mimeType: 'image/png',
+          name: 'clip_a.png',
+        );
+      final driver = DesktopImageIntakeDriver(
+        pickerDriver: picker,
+        clipboardReader: clipboard,
+        fs: fs,
+      );
+
+      // Display 1 accepts first paste, suppresses immediate duplicate.
+      expect(
+        await driver.pasteFromClipboard(targetKey: 'AA:BB:CC:DD:EE:01'),
+        isA<DesktopQuickInputLoaded>(),
+      );
+      expect(
+        await driver.pasteFromClipboard(targetKey: 'AA:BB:CC:DD:EE:01'),
+        isA<DesktopQuickInputDuplicateSkipped>(),
+      );
+
+      // Switching to Display 2 allows pasting the same image.
+      expect(
+        await driver.pasteFromClipboard(targetKey: 'AA:BB:CC:DD:EE:02'),
+        isA<DesktopQuickInputLoaded>(),
+      );
+
+      // Clearing transient intake cache resets the duplicate guard.
+      await driver.clearTransientIntakeCache();
+      expect(
+        await driver.pasteFromClipboard(targetKey: 'AA:BB:CC:DD:EE:02'),
+        isA<DesktopQuickInputLoaded>(),
+      );
+
+      // Picking another photo via file_selector resets the duplicate guard.
+      picker.nextBatch = ImageIntakeBatch(
+        source: ImageIntakeSource.localPicker,
+        retention: ImageRetentionMode.transient,
+        items: [
+          IntakeItem(
+            id: 'picked_b',
+            orderIndex: 0,
+            source: ImageIntakeSource.localPicker,
+            retention: ImageRetentionMode.transient,
+            mimeType: 'image/png',
+            byteLength: _validPngBytes(seed: 88).length,
+            inlineBytes: _validPngBytes(seed: 88),
+          ),
+        ],
+      );
+      await driver.pickVisualMedia(allowMultiple: false);
+      expect(
+        await driver.ingestDroppedPaths(const [
+          '/tmp/drop_a.png',
+        ], targetKey: 'AA:BB:CC:DD:EE:02'),
+        isA<DesktopQuickInputLoaded>(),
+      );
+
+      driver.dispose();
+      fs.dispose();
+    });
   });
 
   group(
@@ -678,6 +746,22 @@ void main() {
         await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
         await tester.pumpAndSettle();
         expect(picker.pickCalls, 1);
+
+        // Native desktop drop channel routes OS file drops into StudioShellController.ingestDroppedPaths.
+        fs.putFile('/tmp/native_drop.png', _validPngBytes(seed: 99));
+        const codec = StandardMethodCodec();
+        final encoded = codec.encodeMethodCall(
+          const MethodCall('onFilesDropped', ['file:///tmp/native_drop.png']),
+        );
+        await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+          kDesktopDropChannelName,
+          encoded,
+          (_) {},
+        );
+        await tester.pumpAndSettle();
+
+        expect(intake.selectedBytes, _validPngBytes(seed: 99));
+        expect(find.text('Loaded dropped image into Studio'), findsOneWidget);
 
         // Clean up.
         await tester.pumpWidget(const SizedBox.shrink());
