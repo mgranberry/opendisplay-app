@@ -18,30 +18,23 @@ pub trait EtagSource {
     fn next_etag(&mut self) -> NonZeroU32;
 }
 
-/// Production [`EtagSource`] backed by the operating system CSPRNG (`getrandom`),
-/// retrying zero to guarantee a [`NonZeroU32`] (matching upstream `py-opendisplay/partial.py`).
+/// Production [`EtagSource`] backed by the platform CSPRNG (`getrandom`, using
+/// OS entropy on native targets and `crypto.getRandomValues` via `wasm_js` on
+/// `wasm32`), retrying zero to guarantee a [`NonZeroU32`] (matching upstream
+/// `py-opendisplay/partial.py`).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct OsRandomEtagSource;
 
 impl EtagSource for OsRandomEtagSource {
-    #[cfg(not(target_arch = "wasm32"))]
     fn next_etag(&mut self) -> NonZeroU32 {
         loop {
             let mut bytes = [0u8; 4];
             getrandom::fill(&mut bytes)
-                .expect("OS CSPRNG failed while generating nonzero image ETag");
+                .expect("platform CSPRNG failed while generating nonzero image ETag");
             if let Some(etag) = NonZeroU32::new(u32::from_be_bytes(bytes)) {
                 return etag;
             }
         }
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    fn next_etag(&mut self) -> NonZeroU32 {
-        panic!(
-            "OsRandomEtagSource requires a host CSPRNG; inject a platform EtagSource \
-             via Display::new_with_etag_source on wasm32-unknown-unknown"
-        );
     }
 }
 
