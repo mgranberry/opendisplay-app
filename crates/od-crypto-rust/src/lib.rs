@@ -82,6 +82,14 @@ impl<T: BlockCipher128> BlockCipher128 for &T {
     }
 }
 
+/// Copies `N` bytes starting at `offset` from `slice` without panicking.
+pub(crate) fn take_array<const N: usize>(slice: &[u8], offset: usize) -> Option<[u8; N]> {
+    let sub = slice.get(offset..)?.get(..N)?;
+    let mut out = [0u8; N];
+    out.copy_from_slice(sub);
+    Some(out)
+}
+
 /// Error returned by [`ccm_seal_in_place`] / [`ccm_open_in_place`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CcmError {

@@ -86,7 +86,8 @@ impl V1SessionState {
         out[18] = payload.len() as u8;
         out[19..19 + payload.len()].copy_from_slice(payload);
 
-        let nonce: [u8; CRYPTO_NONCE_LEN] = out[5..18].try_into().expect("13-byte nonce");
+        let nonce: [u8; CRYPTO_NONCE_LEN] =
+            crate::take_array(out, 5).ok_or(HandshakeError::BufferTooSmall)?;
         let aad = opcode.to_be_bytes();
         let pt_end = 19 + payload.len();
         let mut tag = [0u8; CRYPTO_TAG_LEN];
@@ -113,7 +114,9 @@ impl V1SessionState {
         if !ct_eq(&nonce_full[0..8], &self.session_id) {
             return Err(HandshakeError::IntegrityFailure);
         }
-        let counter = u64::from_be_bytes(nonce_full[8..16].try_into().expect("8-byte counter"));
+        let counter = u64::from_be_bytes(
+            crate::take_array(nonce_full, 8).ok_or(HandshakeError::MalformedFrame)?,
+        );
         if counter == 0 || counter <= self.last_rx_counter {
             return Err(HandshakeError::ReplayCounter);
         }
@@ -123,10 +126,10 @@ impl V1SessionState {
         }
         let buf = &mut out_payload[..ct_len];
         buf.copy_from_slice(&frame[18..18 + ct_len]);
-        let nonce: [u8; CRYPTO_NONCE_LEN] = nonce_full[3..16].try_into().expect("13-byte nonce");
-        let tag: [u8; CRYPTO_TAG_LEN] = frame[frame.len() - CRYPTO_TAG_LEN..]
-            .try_into()
-            .expect("12-byte tag");
+        let nonce: [u8; CRYPTO_NONCE_LEN] =
+            crate::take_array(nonce_full, 3).ok_or(HandshakeError::MalformedFrame)?;
+        let tag: [u8; CRYPTO_TAG_LEN] = crate::take_array(frame, frame.len() - CRYPTO_TAG_LEN)
+            .ok_or(HandshakeError::MalformedFrame)?;
         match backend.open_in_place(H2D_KEY_SLOT, &nonce, &frame[0..2], buf, &tag) {
             Ok(()) => {}
             Err(CryptoOpenError::AuthenticationFailed) => {
@@ -535,7 +538,8 @@ impl Sec2ClaimDevice {
         if out.len() < 1 + POINT_LEN + 16 {
             return Err(HandshakeError::BufferTooSmall);
         }
-        let qc: [u8; POINT_LEN] = body[2..2 + POINT_LEN].try_into().expect("64-byte Qc");
+        let qc: [u8; POINT_LEN] =
+            crate::take_array(body, 2).ok_or(HandshakeError::MalformedFrame)?;
         let z = ecdh_z(&qc).map_err(HandshakeError::Backend)?;
         let cd = sec2::commitment_with_engine(engine, &nd, &self.uid, &qd, &qc);
         self.state = ClaimDevState::AwaitNonce {
@@ -590,7 +594,7 @@ impl Sec2ClaimDevice {
         else {
             return Err(HandshakeError::InvalidState);
         };
-        let nc: [u8; 16] = body.try_into().expect("16-byte Nc");
+        let nc: [u8; 16] = crate::take_array(body, 0).ok_or(HandshakeError::MalformedFrame)?;
         let tc = sec2::claim_transcript(self.dflags, &self.uid, &qc, &qd, &nc, &nd);
         let prk = sec2::extract_with_engine(engine, None, &z);
         let k_wrap = sec2::kdf_with_engine(engine, &prk, "OD2/wrap", &tc)
@@ -756,7 +760,8 @@ impl Sec2ClaimClient {
         if out_confirm_body.len() < 16 {
             return Err(HandshakeError::BufferTooSmall);
         }
-        let nd: [u8; 16] = reply_body[..16].try_into().expect("16-byte Nd");
+        let nd: [u8; 16] =
+            crate::take_array(reply_body, 0).ok_or(HandshakeError::MalformedFrame)?;
         let expected_cd = sec2::commitment_with_engine(engine, &nd, &self.uid, &self.qd, &self.qc);
         if !ct_eq(&self.cd, &expected_cd) {
             return Err(HandshakeError::CommitmentMismatch);
@@ -765,9 +770,8 @@ impl Sec2ClaimClient {
         let prk = sec2::extract_with_engine(engine, None, &self.z);
         let k_wrap = sec2::kdf_with_engine(engine, &prk, "OD2/wrap", &tc)
             .map_err(|_| HandshakeError::MalformedFrame)?;
-        let wrapped: [u8; SEC2_WRAPPED_KEY_LEN] = reply_body[16..16 + SEC2_WRAPPED_KEY_LEN]
-            .try_into()
-            .expect("28-byte W");
+        let wrapped: [u8; SEC2_WRAPPED_KEY_LEN] =
+            crate::take_array(reply_body, 16).ok_or(HandshakeError::MalformedFrame)?;
         self.k_new = sec2::unwrap_claim_key_with_engine(engine, &k_wrap, &self.uid, &wrapped)
             .ok_or(HandshakeError::UnwrapFailed)?;
         self.code = sec2::code_from_raw(&sec2::code_raw_with_engine(
@@ -887,10 +891,10 @@ impl Sec2AuthDevice {
         if out.len() < 1 + POINT_LEN + 16 {
             return Err(HandshakeError::BufferTooSmall);
         }
-        let qc: [u8; POINT_LEN] = body[2..2 + POINT_LEN].try_into().expect("64-byte Qc");
-        let nc: [u8; 16] = body[2 + POINT_LEN..2 + POINT_LEN + 16]
-            .try_into()
-            .expect("16-byte Nc");
+        let qc: [u8; POINT_LEN] =
+            crate::take_array(body, 2).ok_or(HandshakeError::MalformedFrame)?;
+        let nc: [u8; 16] =
+            crate::take_array(body, 2 + POINT_LEN).ok_or(HandshakeError::MalformedFrame)?;
         let z = ecdh_z(&qc).map_err(HandshakeError::Backend)?;
         let ta = sec2::auth_transcript(self.dflags, &self.uid, &qc, &qd, &nc, &nd);
         let prk = sec2::extract_with_engine(engine, Some(&self.k_ext), &z);
@@ -1020,10 +1024,10 @@ impl Sec2AuthClient {
             return Err(HandshakeError::BufferTooSmall);
         }
         let dflags = reply_body[0];
-        let qd: [u8; POINT_LEN] = reply_body[1..1 + POINT_LEN].try_into().expect("64-byte Qd");
-        let nd: [u8; 16] = reply_body[1 + POINT_LEN..1 + POINT_LEN + 16]
-            .try_into()
-            .expect("16-byte Nd");
+        let qd: [u8; POINT_LEN] =
+            crate::take_array(reply_body, 1).ok_or(HandshakeError::MalformedFrame)?;
+        let nd: [u8; 16] =
+            crate::take_array(reply_body, 1 + POINT_LEN).ok_or(HandshakeError::MalformedFrame)?;
         let z = ecdh_z(&qd).map_err(HandshakeError::Backend)?;
         let ta = sec2::auth_transcript(dflags, &self.uid, &self.qc, &qd, &self.nc, &nd);
         let prk = sec2::extract_with_engine(engine, Some(&self.k_ext), &z);

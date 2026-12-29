@@ -159,6 +159,30 @@ impl Drop for KeyHierarchy {
     }
 }
 
+/// Fixed-label KDF specialized for an 8-byte UID (`label.len() <= 16`), structurally infallible.
+fn kdf_fixed_uid_with_engine<const LABEL_LEN: usize>(
+    engine: &dyn BlockCipher128,
+    k_in: &[u8; CRYPTO_KEY_LEN],
+    label: &[u8; LABEL_LEN],
+    uid: &[u8; UID_LEN],
+) -> [u8; CRYPTO_KEY_LEN] {
+    let mut buf = [0u8; KDF_IN_MAX];
+    buf[0] = 0x01;
+    let mut n = 1;
+    buf[n..n + LABEL_LEN].copy_from_slice(label);
+    n += LABEL_LEN;
+    buf[n] = 0x00;
+    n += 1;
+    buf[n..n + UID_LEN].copy_from_slice(uid);
+    n += UID_LEN;
+    buf[n] = 0x00;
+    buf[n + 1] = 0x80;
+    n += 2;
+    let out = aes128_cmac_with_engine(engine, k_in, &buf[..n]);
+    buf.zeroize();
+    out
+}
+
 /// Derives `K_ext`, `K_conf`, `K_lan`, and `K_v1_derived` from `K_dev` and `uid`
 /// over any [`BlockCipher128`].
 pub fn key_hierarchy_with_engine(
@@ -167,11 +191,10 @@ pub fn key_hierarchy_with_engine(
     uid: &[u8; UID_LEN],
 ) -> KeyHierarchy {
     KeyHierarchy {
-        k_ext: kdf_with_engine(engine, k_dev, "OD2/k-ext", uid).expect("valid fixed label/uid"),
-        k_conf: kdf_with_engine(engine, k_dev, "OD2/k-conf", uid).expect("valid fixed label/uid"),
-        k_lan: kdf_with_engine(engine, k_dev, "OD2/k-lan", uid).expect("valid fixed label/uid"),
-        k_v1_derived: kdf_with_engine(engine, k_dev, "OD2/v1-compat", uid)
-            .expect("valid fixed label/uid"),
+        k_ext: kdf_fixed_uid_with_engine(engine, k_dev, b"OD2/k-ext", uid),
+        k_conf: kdf_fixed_uid_with_engine(engine, k_dev, b"OD2/k-conf", uid),
+        k_lan: kdf_fixed_uid_with_engine(engine, k_dev, b"OD2/k-lan", uid),
+        k_v1_derived: kdf_fixed_uid_with_engine(engine, k_dev, b"OD2/v1-compat", uid),
     }
 }
 
@@ -192,7 +215,7 @@ pub fn k_v1_at_rest_with_engine(
     if legacy_unrotated {
         *k_dev
     } else {
-        kdf_with_engine(engine, k_dev, "OD2/v1-compat", uid).expect("valid fixed label/uid")
+        kdf_fixed_uid_with_engine(engine, k_dev, b"OD2/v1-compat", uid)
     }
 }
 
@@ -367,8 +390,9 @@ pub fn wrap_claim_key_with_engine(
     let aad = wrap_aad(uid);
     let mut ct = *k_new;
     let mut tag = [0u8; CRYPTO_TAG_LEN];
-    ccm_seal_in_place(engine, k_wrap, &WRAP_NONCE, &aad, &mut ct, &mut tag)
-        .expect("16-byte wrap payload fits AES-128-CCM");
+    // Fixed 16-byte plaintext and 16-byte AAD are statically within AES-128-CCM (L = 2) limits.
+    let res = ccm_seal_in_place(engine, k_wrap, &WRAP_NONCE, &aad, &mut ct, &mut tag);
+    debug_assert!(res.is_ok());
     let mut out = [0u8; CRYPTO_KEY_LEN + CRYPTO_TAG_LEN];
     out[..CRYPTO_KEY_LEN].copy_from_slice(&ct);
     out[CRYPTO_KEY_LEN..].copy_from_slice(&tag);
@@ -398,10 +422,8 @@ pub fn unwrap_claim_key_with_engine(
     let aad = wrap_aad(uid);
     let mut plain = [0u8; CRYPTO_KEY_LEN];
     plain.copy_from_slice(&wrapped[..CRYPTO_KEY_LEN]);
-    let tag: &[u8; CRYPTO_TAG_LEN] = wrapped[CRYPTO_KEY_LEN..]
-        .try_into()
-        .expect("exact tag slice");
-    if ccm_open_in_place(engine, k_wrap, &WRAP_NONCE, &aad, &mut plain, tag).is_ok() {
+    let tag: [u8; CRYPTO_TAG_LEN] = crate::take_array(wrapped, CRYPTO_KEY_LEN)?;
+    if ccm_open_in_place(engine, k_wrap, &WRAP_NONCE, &aad, &mut plain, &tag).is_ok() {
         Some(plain)
     } else {
         plain.zeroize();

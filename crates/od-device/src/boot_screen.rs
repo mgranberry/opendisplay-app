@@ -1618,209 +1618,23 @@ pub async fn render_boot_screen<S: DisplaySink>(
     render_boot_screen_with_scratch(sink, display, info, &mut []).await
 }
 
-/// Render the shared op-art demoscene OpenDisplay boot screen using an optional caller-owned
-/// `scratch` buffer to hide CPU scanline math inside panel `begin_frame()` and `refresh()` waits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScratchStrategy {
+    /// Two full planes (`scratch.len() >= 2 * plane_len`) for ping-pong overlap.
+    PingPong,
+    /// One full plane (`scratch.len() >= plane_len`) for next-frame overlap.
+    SinglePlane,
+    /// Zero or more complete rows (`strip_rows = (scratch.len() / row_bytes).min(h)`).
+    Strip { strip_rows: u16 },
+}
+
+/// Unified frame-0 + optional animated partial-refresh driver over all three scratch strategies.
 ///
-/// - When `animate_partial == true` and `scratch.len() >= 2 * plane_len`, uses a ping-pong
-///   double-buffer pipeline:
+/// Guarantees:
+/// - `sink.abort().await` is called if `begin_frame` succeeded and any `write_chunk` or `refresh` fails.
+/// - `sink.set_keep_awake(false)` is restored on every exit path.
 #[allow(clippy::too_many_arguments)]
-async fn render_ping_pong_animated<S: DisplaySink>(
-    sink: &mut S,
-    display: DisplayConfiguration,
-    row_bytes: usize,
-    plane_len: usize,
-    lines: &FormattedLines,
-    animate_frames: u8,
-    scheme: ColorScheme,
-    scratch: &mut [u8],
-) -> Result<(), S::Error> {
-    let w = display.width;
-    let h = display.height;
-    let (buf_a, rest) = scratch.split_at_mut(plane_len);
-    let buf_b = &mut rest[..plane_len];
-
-    // Frame 0: overlap Frame 0 CPU math with begin_frame() (rail settle + reset + 0x04 BUSY).
-    sink.set_keep_awake(true);
-    sink.select_drive_mode(None);
-    let (bf_res, ()) = join2(
-        sink.begin_frame(display, None),
-        render_plane_into_async(buf_a, row_bytes, w, h, lines, 0, false, scheme, 0),
-    )
-    .await;
-    if let Err(err) = bf_res {
-        sink.set_keep_awake(false);
-        return Err(err);
-    }
-    if let Err(err) = sink.write_chunk(0, buf_a).await {
-        sink.set_keep_awake(false);
-        sink.abort().await;
-        return Err(err);
-    }
-
-    // Overlap Frame 1 CPU math inside Frame 0's ~3.9 s Full refresh BUSY wait!
-    let f1_show_card = animate_frames == 1;
-    let (rf_res, ()) = join2(
-        sink.refresh(RefreshMode::Full),
-        render_plane_into_async(buf_b, row_bytes, w, h, lines, 1, f1_show_card, scheme, 0),
-    )
-    .await;
-    if let Err(err) = rf_res {
-        sink.set_keep_awake(false);
-        return Err(err);
-    }
-
-    let full_rect = PartialRect { x: 0, y: 0, w, h };
-    // Ping-pong: `a_is_old == true` means `buf_a` holds OLD (frame - 1) and `buf_b` holds NEW (frame).
-    let mut a_is_old = true;
-    for frame in 1..=animate_frames {
-        let is_last = frame == animate_frames;
-        sink.set_keep_awake(!is_last);
-        sink.select_drive_mode(None);
-        if sink.begin_frame(display, Some(full_rect)).await.is_err() {
-            sink.abort().await;
-            break;
-        }
-        let (old_buf, new_buf): (&[u8], &[u8]) = if a_is_old {
-            (buf_a, buf_b)
-        } else {
-            (buf_b, buf_a)
-        };
-        if sink.write_chunk(0, old_buf).await.is_err()
-            || sink.write_chunk(plane_len, new_buf).await.is_err()
-        {
-            sink.abort().await;
-            break;
-        }
-        if is_last {
-            if sink.refresh(RefreshMode::Partial).await.is_err() {
-                sink.abort().await;
-                break;
-            }
-            continue;
-        }
-        // Overlap next frame's CPU math inside this frame's ~1.0 s Partial refresh BUSY wait!
-        let next_phase = frame + 1;
-        let next_show_card = next_phase == animate_frames;
-        let next_dst = if a_is_old { &mut *buf_a } else { &mut *buf_b };
-        let (rf_res, ()) = join2(
-            sink.refresh(RefreshMode::Partial),
-            render_plane_into_async(
-                next_dst,
-                row_bytes,
-                w,
-                h,
-                lines,
-                next_phase,
-                next_show_card,
-                scheme,
-                0,
-            ),
-        )
-        .await;
-        if rf_res.is_err() {
-            sink.abort().await;
-            break;
-        }
-        a_is_old = !a_is_old;
-    }
-    sink.set_keep_awake(false);
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn render_single_plane_animated<S: DisplaySink>(
-    sink: &mut S,
-    display: DisplayConfiguration,
-    row_bytes: usize,
-    plane_len: usize,
-    lines: &FormattedLines,
-    animate_frames: u8,
-    scheme: ColorScheme,
-    buf: &mut [u8],
-) -> Result<(), S::Error> {
-    let w = display.width;
-    let h = display.height;
-
-    sink.set_keep_awake(true);
-    sink.select_drive_mode(None);
-    let (bf_res, ()) = join2(
-        sink.begin_frame(display, None),
-        render_plane_into_async(buf, row_bytes, w, h, lines, 0, false, scheme, 0),
-    )
-    .await;
-    if let Err(err) = bf_res {
-        sink.set_keep_awake(false);
-        return Err(err);
-    }
-    if let Err(err) = sink.write_chunk(0, buf).await {
-        sink.set_keep_awake(false);
-        sink.abort().await;
-        return Err(err);
-    }
-
-    let f1_show_card = animate_frames == 1;
-    let (rf_res, ()) = join2(
-        sink.refresh(RefreshMode::Full),
-        render_plane_into_async(buf, row_bytes, w, h, lines, 1, f1_show_card, scheme, 0),
-    )
-    .await;
-    if let Err(err) = rf_res {
-        sink.set_keep_awake(false);
-        return Err(err);
-    }
-
-    let full_rect = PartialRect { x: 0, y: 0, w, h };
-    for frame in 1..=animate_frames {
-        let is_last = frame == animate_frames;
-        sink.set_keep_awake(!is_last);
-        sink.select_drive_mode(None);
-        if sink.begin_frame(display, Some(full_rect)).await.is_err() {
-            sink.abort().await;
-            break;
-        }
-        if stream_plane(sink, w, h, lines, frame - 1, false, scheme, 0, 0)
-            .await
-            .is_err()
-            || sink.write_chunk(plane_len, buf).await.is_err()
-        {
-            sink.abort().await;
-            break;
-        }
-        if is_last {
-            if sink.refresh(RefreshMode::Partial).await.is_err() {
-                sink.abort().await;
-                break;
-            }
-            continue;
-        }
-        let next_phase = frame + 1;
-        let next_show_card = next_phase == animate_frames;
-        let (rf_res, ()) = join2(
-            sink.refresh(RefreshMode::Partial),
-            render_plane_into_async(
-                buf,
-                row_bytes,
-                w,
-                h,
-                lines,
-                next_phase,
-                next_show_card,
-                scheme,
-                0,
-            ),
-        )
-        .await;
-        if rf_res.is_err() {
-            sink.abort().await;
-            break;
-        }
-    }
-    sink.set_keep_awake(false);
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn render_strip_streaming<S: DisplaySink>(
+async fn render_boot_screen_frames<S: DisplaySink>(
     sink: &mut S,
     display: DisplayConfiguration,
     row_bytes: usize,
@@ -1830,163 +1644,324 @@ async fn render_strip_streaming<S: DisplaySink>(
     animate_frames: u8,
     scheme: ColorScheme,
     scratch: &mut [u8],
+    strategy: ScratchStrategy,
 ) -> Result<(), S::Error> {
     let w = display.width;
     let h = display.height;
-    let strip_rows = (scratch.len() / row_bytes).min(usize::from(h)) as u16;
-    let strip_bytes = usize::from(strip_rows) * row_bytes;
-
-    // Frame 0: full crisp baseline (hide card only when partial frames will reveal it!).
     let f0_show_card = !animate_partial;
+
+    // Frame 0: overlap CPU math with begin_frame() when any scratch is available.
     sink.set_keep_awake(animate_partial);
     sink.select_drive_mode(None);
-    if strip_rows > 0 {
-        let strip = &mut scratch[..strip_bytes];
-        let (bf_res, ()) = join2(
-            sink.begin_frame(display, None),
-            render_rows_into_async(
-                strip,
-                row_bytes,
-                w,
-                h,
-                strip_rows,
-                lines,
-                0,
-                f0_show_card,
-                scheme,
-                0,
-            ),
-        )
-        .await;
-        if let Err(err) = bf_res {
-            sink.set_keep_awake(false);
-            return Err(err);
-        }
-        if let Err(err) = sink.write_chunk(0, strip).await {
-            sink.set_keep_awake(false);
-            sink.abort().await;
-            return Err(err);
-        }
-    } else if let Err(err) = sink.begin_frame(display, None).await {
-        sink.set_keep_awake(false);
-        return Err(err);
-    }
-    for plane in 0..scheme.planes() {
-        let start_y = if plane == 0 { strip_rows } else { 0 };
-        if let Err(err) = stream_plane_from_row(
-            sink,
-            w,
-            h,
-            start_y,
-            row_bytes,
-            lines,
-            0,
-            f0_show_card,
-            scheme,
-            plane,
-            plane * plane_len,
-        )
-        .await
-        {
-            sink.set_keep_awake(false);
-            sink.abort().await;
-            return Err(err);
-        }
-    }
-    if let Err(err) = sink.refresh(RefreshMode::Full).await {
-        sink.set_keep_awake(false);
-        return Err(err);
-    }
-
-    if !animate_partial {
-        return Ok(());
-    }
-
-    // Frames 1..=animate_frames: non-blinking 2-plane differential partial animation!
-    let full_rect = PartialRect { x: 0, y: 0, w, h };
-    for frame in 1..=animate_frames {
-        let prev_show_card = false;
-        let cur_show_card = frame == animate_frames;
-        // Allow the final frame's refresh() to run sleep + rail power-off cleanly.
-        sink.set_keep_awake(!cur_show_card);
-        sink.select_drive_mode(None);
-        let old_start_y = if strip_rows > 0 {
-            let strip = &mut scratch[..strip_bytes];
+    let f0_start_y = match strategy {
+        ScratchStrategy::PingPong | ScratchStrategy::SinglePlane => {
             let (bf_res, ()) = join2(
-                sink.begin_frame(display, Some(full_rect)),
-                render_rows_into_async(
-                    strip,
+                sink.begin_frame(display, None),
+                render_plane_into_async(
+                    &mut scratch[..plane_len],
                     row_bytes,
                     w,
                     h,
-                    strip_rows,
                     lines,
-                    frame - 1,
-                    prev_show_card,
+                    0,
+                    false,
                     scheme,
                     0,
                 ),
             )
             .await;
-            if bf_res.is_err() || sink.write_chunk(0, strip).await.is_err() {
+            if let Err(err) = bf_res {
+                sink.set_keep_awake(false);
+                return Err(err);
+            }
+            if let Err(err) = sink.write_chunk(0, &scratch[..plane_len]).await {
                 sink.abort().await;
-                break;
+                sink.set_keep_awake(false);
+                return Err(err);
+            }
+            h
+        }
+        ScratchStrategy::Strip { strip_rows } if strip_rows > 0 => {
+            let strip_bytes = usize::from(strip_rows) * row_bytes;
+            let (bf_res, ()) = join2(
+                sink.begin_frame(display, None),
+                render_rows_into_async(
+                    &mut scratch[..strip_bytes],
+                    row_bytes,
+                    w,
+                    h,
+                    strip_rows,
+                    lines,
+                    0,
+                    f0_show_card,
+                    scheme,
+                    0,
+                ),
+            )
+            .await;
+            if let Err(err) = bf_res {
+                sink.set_keep_awake(false);
+                return Err(err);
+            }
+            if let Err(err) = sink.write_chunk(0, &scratch[..strip_bytes]).await {
+                sink.abort().await;
+                sink.set_keep_awake(false);
+                return Err(err);
             }
             strip_rows
-        } else {
-            if sink.begin_frame(display, Some(full_rect)).await.is_err() {
-                sink.abort().await;
-                break;
+        }
+        ScratchStrategy::Strip { .. } => {
+            if let Err(err) = sink.begin_frame(display, None).await {
+                sink.set_keep_awake(false);
+                return Err(err);
             }
             0
-        };
-        if stream_plane_from_row(
-            sink,
-            w,
-            h,
-            old_start_y,
-            row_bytes,
-            lines,
-            frame - 1,
-            prev_show_card,
-            scheme,
-            0,
-            0,
-        )
-        .await
-        .is_err()
-            || stream_plane_from_row(
+        }
+    };
+
+    if matches!(strategy, ScratchStrategy::Strip { .. }) {
+        for plane in 0..scheme.planes() {
+            let start_y = if plane == 0 { f0_start_y } else { 0 };
+            if let Err(err) = stream_plane_from_row(
                 sink,
                 w,
                 h,
-                0,
+                start_y,
                 row_bytes,
                 lines,
-                frame,
-                cur_show_card,
-                scheme,
                 0,
-                plane_len,
+                f0_show_card,
+                scheme,
+                plane,
+                plane * plane_len,
             )
             .await
-            .is_err()
-        {
-            sink.abort().await;
-            break;
-        }
-        if sink.refresh(RefreshMode::Partial).await.is_err() {
-            sink.abort().await;
-            break;
+            {
+                sink.abort().await;
+                sink.set_keep_awake(false);
+                return Err(err);
+            }
         }
     }
+
+    // Frame 0 refresh: overlap Frame 1 CPU math on PingPong / SinglePlane strategies.
+    let f0_refresh_res = match strategy {
+        ScratchStrategy::PingPong if animate_partial => {
+            let (_, rest) = scratch.split_at_mut(plane_len);
+            let (rf_res, ()) = join2(
+                sink.refresh(RefreshMode::Full),
+                render_plane_into_async(
+                    &mut rest[..plane_len],
+                    row_bytes,
+                    w,
+                    h,
+                    lines,
+                    1,
+                    animate_frames == 1,
+                    scheme,
+                    0,
+                ),
+            )
+            .await;
+            rf_res
+        }
+        ScratchStrategy::SinglePlane if animate_partial => {
+            let (rf_res, ()) = join2(
+                sink.refresh(RefreshMode::Full),
+                render_plane_into_async(
+                    &mut scratch[..plane_len],
+                    row_bytes,
+                    w,
+                    h,
+                    lines,
+                    1,
+                    animate_frames == 1,
+                    scheme,
+                    0,
+                ),
+            )
+            .await;
+            rf_res
+        }
+        _ => sink.refresh(RefreshMode::Full).await,
+    };
+    if let Err(err) = f0_refresh_res {
+        sink.abort().await;
+        sink.set_keep_awake(false);
+        return Err(err);
+    }
+
+    if !animate_partial {
+        sink.set_keep_awake(false);
+        return Ok(());
+    }
+
+    // Frames 1..=animate_frames: non-blinking 2-plane differential partial animation.
+    let full_rect = PartialRect { x: 0, y: 0, w, h };
+    let mut a_is_old = true;
+    for frame in 1..=animate_frames {
+        let is_last = frame == animate_frames;
+        sink.set_keep_awake(!is_last);
+        sink.select_drive_mode(None);
+
+        let write_ok = match strategy {
+            ScratchStrategy::PingPong => {
+                if sink.begin_frame(display, Some(full_rect)).await.is_err() {
+                    sink.abort().await;
+                    break;
+                }
+                let (buf_a, rest) = scratch.split_at_mut(plane_len);
+                let (old_buf, new_buf): (&[u8], &[u8]) = if a_is_old {
+                    (buf_a, &rest[..plane_len])
+                } else {
+                    (&rest[..plane_len], buf_a)
+                };
+                sink.write_chunk(0, old_buf).await.is_ok()
+                    && sink.write_chunk(plane_len, new_buf).await.is_ok()
+            }
+            ScratchStrategy::SinglePlane => {
+                if sink.begin_frame(display, Some(full_rect)).await.is_err() {
+                    sink.abort().await;
+                    break;
+                }
+                stream_plane(sink, w, h, lines, frame - 1, false, scheme, 0, 0)
+                    .await
+                    .is_ok()
+                    && sink
+                        .write_chunk(plane_len, &scratch[..plane_len])
+                        .await
+                        .is_ok()
+            }
+            ScratchStrategy::Strip { strip_rows } => {
+                let old_start_y = if strip_rows > 0 {
+                    let strip_bytes = usize::from(strip_rows) * row_bytes;
+                    let (bf_res, ()) = join2(
+                        sink.begin_frame(display, Some(full_rect)),
+                        render_rows_into_async(
+                            &mut scratch[..strip_bytes],
+                            row_bytes,
+                            w,
+                            h,
+                            strip_rows,
+                            lines,
+                            frame - 1,
+                            false,
+                            scheme,
+                            0,
+                        ),
+                    )
+                    .await;
+                    if bf_res.is_err()
+                        || sink.write_chunk(0, &scratch[..strip_bytes]).await.is_err()
+                    {
+                        sink.abort().await;
+                        break;
+                    }
+                    strip_rows
+                } else {
+                    if sink.begin_frame(display, Some(full_rect)).await.is_err() {
+                        sink.abort().await;
+                        break;
+                    }
+                    0
+                };
+                stream_plane_from_row(
+                    sink,
+                    w,
+                    h,
+                    old_start_y,
+                    row_bytes,
+                    lines,
+                    frame - 1,
+                    false,
+                    scheme,
+                    0,
+                    0,
+                )
+                .await
+                .is_ok()
+                    && stream_plane_from_row(
+                        sink, w, h, 0, row_bytes, lines, frame, is_last, scheme, 0, plane_len,
+                    )
+                    .await
+                    .is_ok()
+            }
+        };
+        if !write_ok {
+            sink.abort().await;
+            break;
+        }
+
+        let rf_ok = if is_last {
+            sink.refresh(RefreshMode::Partial).await.is_ok()
+        } else {
+            let next_phase = frame + 1;
+            let next_show_card = next_phase == animate_frames;
+            match strategy {
+                ScratchStrategy::PingPong => {
+                    let (buf_a, rest) = scratch.split_at_mut(plane_len);
+                    let next_dst = if a_is_old {
+                        buf_a
+                    } else {
+                        &mut rest[..plane_len]
+                    };
+                    let (rf_res, ()) = join2(
+                        sink.refresh(RefreshMode::Partial),
+                        render_plane_into_async(
+                            next_dst,
+                            row_bytes,
+                            w,
+                            h,
+                            lines,
+                            next_phase,
+                            next_show_card,
+                            scheme,
+                            0,
+                        ),
+                    )
+                    .await;
+                    rf_res.is_ok()
+                }
+                ScratchStrategy::SinglePlane => {
+                    let (rf_res, ()) = join2(
+                        sink.refresh(RefreshMode::Partial),
+                        render_plane_into_async(
+                            &mut scratch[..plane_len],
+                            row_bytes,
+                            w,
+                            h,
+                            lines,
+                            next_phase,
+                            next_show_card,
+                            scheme,
+                            0,
+                        ),
+                    )
+                    .await;
+                    rf_res.is_ok()
+                }
+                ScratchStrategy::Strip { .. } => sink.refresh(RefreshMode::Partial).await.is_ok(),
+            }
+        };
+        if !rf_ok {
+            sink.abort().await;
+            break;
+        }
+        if matches!(strategy, ScratchStrategy::PingPong) {
+            a_is_old = !a_is_old;
+        }
+    }
+
     sink.set_keep_awake(false);
     Ok(())
 }
 
-///   - Frame 0 math overlaps with `begin_frame()` (`power_on` + reset + `0x04` `BUSY`).
-///   - Frame `k` math overlaps with Frame `k - 1`'s `refresh()` `BUSY` wait, and `OLD` planes
-///     are reused directly from the opposite ping-pong buffer (zero re-rendering!).
-/// - Otherwise falls back cleanly to the zero-RAM 512 B scanline streaming path.
+/// Render the shared op-art demoscene OpenDisplay boot screen using an optional caller-owned
+/// `scratch` buffer to hide CPU scanline math inside panel `begin_frame()` and `refresh()` waits.
+///
+/// - When `animate_partial == true` and `scratch.len() >= 2 * plane_len`, uses ping-pong double-buffering.
+/// - When `animate_partial == true` and `scratch.len() >= plane_len`, uses single-plane overlap.
+/// - Otherwise falls back cleanly to strip/scanline streaming.
 pub async fn render_boot_screen_with_scratch<S: DisplaySink>(
     sink: &mut S,
     display: DisplayConfiguration,
@@ -2008,34 +1983,16 @@ pub async fn render_boot_screen_with_scratch<S: DisplaySink>(
     let plane_len = row_bytes * usize::from(h);
     let animate_partial =
         display.supports_partial && scheme == ColorScheme::Mono1Bpp && info.animate_frames > 0;
-
-    if animate_partial && scratch.len() >= plane_len * 2 {
-        return render_ping_pong_animated(
-            sink,
-            display,
-            row_bytes,
-            plane_len,
-            &lines,
-            info.animate_frames,
-            scheme,
-            scratch,
-        )
-        .await;
-    }
-    if animate_partial && scratch.len() >= plane_len {
-        return render_single_plane_animated(
-            sink,
-            display,
-            row_bytes,
-            plane_len,
-            &lines,
-            info.animate_frames,
-            scheme,
-            &mut scratch[..plane_len],
-        )
-        .await;
-    }
-    render_strip_streaming(
+    let strategy = if animate_partial && scratch.len() >= plane_len * 2 {
+        ScratchStrategy::PingPong
+    } else if animate_partial && scratch.len() >= plane_len {
+        ScratchStrategy::SinglePlane
+    } else {
+        ScratchStrategy::Strip {
+            strip_rows: (scratch.len() / row_bytes).min(usize::from(h)) as u16,
+        }
+    };
+    render_boot_screen_frames(
         sink,
         display,
         row_bytes,
@@ -2045,6 +2002,7 @@ pub async fn render_boot_screen_with_scratch<S: DisplaySink>(
         info.animate_frames,
         scheme,
         scratch,
+        strategy,
     )
     .await
 }
