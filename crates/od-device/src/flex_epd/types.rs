@@ -50,6 +50,48 @@ pub(super) enum ModeTarget {
     Partial,
 }
 
+/// Validate an optional partial update rectangle against `display` dimensions.
+///
+/// Returns `(resolved_rect, is_sub_rect)` where `is_sub_rect` is `true` when
+/// `partial_rect` targets a strict sub-region of the display (requiring a
+/// `DriveSeqEscape::Window` in the active mode). Rejects zero-area,
+/// out-of-bounds, and `u16`-overflowing rectangles before panel reset.
+pub(super) fn validate_partial_rect(
+    display: DisplayConfiguration,
+    partial_rect: Option<PartialRect>,
+) -> Option<(PartialRect, bool)> {
+    match partial_rect {
+        None => Some((
+            PartialRect {
+                x: 0,
+                y: 0,
+                w: display.width,
+                h: display.height,
+            },
+            false,
+        )),
+        Some(rect) => {
+            if rect.w == 0 || rect.h == 0 {
+                return None;
+            }
+            if !rect
+                .x
+                .checked_add(rect.w)
+                .is_some_and(|e| e <= display.width)
+                || !rect
+                    .y
+                    .checked_add(rect.h)
+                    .is_some_and(|e| e <= display.height)
+            {
+                return None;
+            }
+            let is_sub_rect =
+                rect.x != 0 || rect.y != 0 || rect.w != display.width || rect.h != display.height;
+            Some((rect, is_sub_rect))
+        }
+    }
+}
+
 /// Config acceptance, transfer preflight and execution must agree on how
 /// many bytes can be streamed into each image escape.
 pub(super) fn plane_bytes_for_mode(

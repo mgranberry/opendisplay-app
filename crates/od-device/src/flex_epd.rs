@@ -21,7 +21,10 @@ use sequence::{ExecAction, LUT_VSN1_PATCH_OFFSET};
 use types::compressed_stage_partition;
 #[cfg(any(test, kani))]
 use types::MIN_DMA_STAGE_WITH_COMPRESSED_SEQ;
-use types::{plane_bytes_for_mode, ModeSpan, ModeTarget, PanelInfo, PanelPowerState, PreparedMode};
+use types::{
+    plane_bytes_for_mode, validate_partial_rect, ModeSpan, ModeTarget, PanelInfo, PanelPowerState,
+    PreparedMode,
+};
 pub use types::{
     AlwaysOnPowerGate, FlexEpdError, NoSecondarySpi, OptionalSecondSpi, PanelPowerGate, SecondSpi,
     SecondarySpi,
@@ -84,6 +87,8 @@ pub struct FlexDisplaySink<'a, SPI, DC, RST, BUSY, PWR = AlwaysOnPowerGate, SPI2
     active_vsn1: [u8; 8],
     active_passes: u8,
     current_pass: u8,
+    pass_image_count: u16,
+    planes_remaining_in_pass: u16,
     selected_mode: Option<u8>,
     active_explicit_mode: bool,
     active_is_partial: bool,
@@ -175,6 +180,8 @@ where
             active_vsn1: [0; 8],
             active_passes: 1,
             current_pass: 0,
+            pass_image_count: 0,
+            planes_remaining_in_pass: 0,
             selected_mode: None,
             active_explicit_mode: false,
             active_is_partial: false,
@@ -240,6 +247,8 @@ where
             active_vsn1: self.active_vsn1,
             active_passes: self.active_passes,
             current_pass: self.current_pass,
+            pass_image_count: self.pass_image_count,
+            planes_remaining_in_pass: self.planes_remaining_in_pass,
             selected_mode: self.selected_mode,
             active_explicit_mode: self.active_explicit_mode,
             active_is_partial: self.active_is_partial,
@@ -676,7 +685,10 @@ where
             if vsn1 != 0 && LUT_VSN1_PATCH_OFFSET < raw_len {
                 self.stage[LUT_VSN1_PATCH_OFFSET] = vsn1;
             }
-            return self.spi_write_stage_range(start, end).await;
+            if start < end {
+                self.spi_write_stage_range(start, end).await?;
+            }
+            return Ok(());
         }
         let (off, slice_len) = match checked_slice {
             None => (0, lut_len),
@@ -713,7 +725,9 @@ where
             .ok_or(FlexEpdError::InvalidSequence)?;
         self.flush_stage().await?;
         self.send_command(spec.command).await?;
-        self.dc.set_high().map_err(EpdError::Pin)?;
+        if remaining == 0 {
+            return Ok(());
+        }
         let chunk = self.dma_stage_cap().min(512);
         if chunk == 0 {
             return Err(FlexEpdError::InvalidSequence);
@@ -845,6 +859,8 @@ where
         self.skip_old_plane = false;
         self.selected_mode = None;
         self.plane_remaining = 0;
+        self.pass_image_count = 0;
+        self.planes_remaining_in_pass = 0;
     }
 
     async fn run_sleep_sequence(&mut self) {
@@ -891,6 +907,7 @@ where
         self.scratch = [0u8; DRIVE_SEQ_SCRATCH_LEN];
         self.active_mode_in_stage = false;
         let selected_mode = self.selected_mode.take();
+        let skip_old_plane = core::mem::take(&mut self.skip_old_plane);
         if let Some(panel) = self.find_panel() {
             self.busy_usable = panel.busy_usable;
             self.busy_idle_high = panel.busy_idle_high;
@@ -903,15 +920,21 @@ where
             self.busy_fixed_delay_ms = 0;
         }
 
+        let (resolved_rect, is_sub_rect) =
+            validate_partial_rect(display, partial_rect).ok_or(FlexEpdError::InvalidSequence)?;
         let mode_span = self.resolve_mode_span(selected_mode, display, partial_rect)?;
-        let resolved_rect = partial_rect.unwrap_or(PartialRect {
-            x: 0,
-            y: 0,
-            w: display.width,
-            h: display.height,
-        });
         let prepared = self.prepare_and_validate_mode(mode_span, display, resolved_rect)?;
         let summary = prepared.summary;
+        if is_sub_rect && !summary.has_window {
+            return Err(FlexEpdError::InvalidSequence);
+        }
+        if skip_old_plane && (summary.image_count < 2 || mode_span.passes != 1) {
+            return Err(FlexEpdError::InvalidSequence);
+        }
+        let pass_image_count =
+            u16::try_from(summary.image_count).map_err(|_| FlexEpdError::InvalidSequence)?;
+        let plane_bytes = plane_bytes_for_mode(summary, display, partial_rect, mode_span)
+            .ok_or(FlexEpdError::InvalidSequence)?;
         if let Some((seq_start, seq_len)) = prepared.staged_seq {
             self.active_mode_in_stage = true;
             self.active_mode_stage_start = seq_start;
@@ -926,14 +949,16 @@ where
         self.active_vsn1 = mode_span.vsn1;
         self.active_passes = mode_span.passes;
         self.current_pass = 0;
+        self.pass_image_count = pass_image_count;
+        self.planes_remaining_in_pass =
+            pass_image_count.saturating_sub(if skip_old_plane { 2 } else { 1 });
         self.active_explicit_mode = selected_mode.is_some();
         self.active_is_partial = partial_rect.is_some();
         self.seq_cursor = 0;
         self.active_display = display;
         self.active_rect = resolved_rect;
-        self.plane_bytes = plane_bytes_for_mode(summary, display, partial_rect, mode_span)
-            .ok_or(FlexEpdError::InvalidSequence)?;
-        self.plane_remaining = self.plane_bytes;
+        self.plane_bytes = plane_bytes;
+        self.plane_remaining = plane_bytes;
 
         // Mark On before awaiting power_on() so cancellation during activation
         // is still cleaned up by abort() (`T13`).
@@ -954,7 +979,7 @@ where
             if !found_image {
                 return Err(FlexEpdError::InvalidSequence);
             }
-            if self.skip_old_plane {
+            if skip_old_plane {
                 let found_new = self.step_until_image_or_end().await?;
                 if !found_new {
                     return Err(FlexEpdError::InvalidSequence);
@@ -974,21 +999,30 @@ where
     async fn write_chunk(&mut self, _offset: usize, mut packed: &[u8]) -> Result<(), Self::Error> {
         while !packed.is_empty() {
             if self.plane_remaining == 0 {
+                if self.planes_remaining_in_pass == 0
+                    && self.current_pass.saturating_add(1) >= self.active_passes
+                {
+                    return Err(FlexEpdError::InvalidSequence);
+                }
                 self.flush_stage().await?;
-                let next_image = self.step_until_image_or_end().await?;
-                if !next_image {
-                    if self.current_pass + 1 < self.active_passes {
-                        self.current_pass += 1;
-                        self.seq_cursor = 0;
-                        // Per opendisplay_structs.h: every sequence starts with CS 0 and zeroed scratch.
-                        self.active_cs = 0;
-                        self.scratch = [0u8; DRIVE_SEQ_SCRATCH_LEN];
-                        if !self.step_until_image_or_end().await? {
-                            return Err(FlexEpdError::InvalidSequence);
-                        }
-                    } else {
+                if self.planes_remaining_in_pass > 0 {
+                    if !self.step_until_image_or_end().await? {
                         return Err(FlexEpdError::InvalidSequence);
                     }
+                    self.planes_remaining_in_pass -= 1;
+                } else {
+                    if self.step_until_image_or_end().await? {
+                        return Err(FlexEpdError::InvalidSequence);
+                    }
+                    self.current_pass += 1;
+                    self.seq_cursor = 0;
+                    // Per opendisplay_structs.h: every sequence starts with CS 0 and zeroed scratch.
+                    self.active_cs = 0;
+                    self.scratch = [0u8; DRIVE_SEQ_SCRATCH_LEN];
+                    if !self.step_until_image_or_end().await? {
+                        return Err(FlexEpdError::InvalidSequence);
+                    }
+                    self.planes_remaining_in_pass = self.pass_image_count.saturating_sub(1);
                 }
                 self.plane_remaining = self.plane_bytes;
             }
@@ -1010,6 +1044,7 @@ where
         let res = async {
             self.flush_stage().await?;
             if self.plane_remaining != 0
+                || self.planes_remaining_in_pass != 0
                 || self.current_pass.saturating_add(1) != self.active_passes
             {
                 return Err(FlexEpdError::InvalidSequence);
@@ -1105,16 +1140,19 @@ where
         display: DisplayConfiguration,
         partial_rect: Option<PartialRect>,
     ) -> Result<(), Self::Error> {
+        let (resolved_rect, is_sub_rect) =
+            validate_partial_rect(display, partial_rect).ok_or(FlexEpdError::InvalidSequence)?;
         let mode_span = self.resolve_mode_span(self.selected_mode, display, partial_rect)?;
-        let resolved_rect = partial_rect.unwrap_or(PartialRect {
-            x: 0,
-            y: 0,
-            w: display.width,
-            h: display.height,
-        });
         let summary = self
             .prepare_and_validate_mode(mode_span, display, resolved_rect)?
             .summary;
+        if is_sub_rect && !summary.has_window {
+            return Err(FlexEpdError::InvalidSequence);
+        }
+        if self.skip_old_plane && (summary.image_count < 2 || mode_span.passes != 1) {
+            return Err(FlexEpdError::InvalidSequence);
+        }
+        let _ = u16::try_from(summary.image_count).map_err(|_| FlexEpdError::InvalidSequence)?;
         plane_bytes_for_mode(summary, display, partial_rect, mode_span)
             .ok_or(FlexEpdError::InvalidSequence)?;
         Ok(())

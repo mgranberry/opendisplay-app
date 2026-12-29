@@ -1637,3 +1637,319 @@ fn cancelled_refresh_future_followed_by_abort_clears_telemetry_and_retires_lease
     block_on_ready(sink.abort());
     assert!(!telemetry.is_epd_refresh_active());
 }
+
+#[test]
+fn write_chunk_oversized_rejects_without_triggering_refresh_tail() {
+    let blob = build_ep426_flex_blob();
+    let mut stage = [0u8; crate::epd::WRITE_STAGE_LEN];
+    let mut sink = FlexDisplaySink::new(
+        MockSpi::default(),
+        MockPin,
+        MockPin,
+        MockPin,
+        &mut stage,
+        &blob,
+    );
+    let disp = DisplayConfiguration {
+        width: 800,
+        height: 480,
+        color_scheme: wire::ColorScheme::Mono as u8,
+        supports_partial: true,
+    };
+    let frame_len = disp.frame_len().unwrap(); // 48,000 B
+    block_on_ready(sink.begin_frame(disp, None)).unwrap();
+    block_on_ready(sink.write_chunk(0, &std::vec![0xAAu8; frame_len])).unwrap();
+    // Streaming even 1 extra byte past the final plane must fail immediately
+    // WITHOUT executing the post-Image refresh tail (0x22 / 0x20).
+    let extra = block_on_ready(sink.write_chunk(frame_len, &[0xBB]));
+    assert!(matches!(extra, Err(FlexEpdError::InvalidSequence)));
+    assert!(
+        !sink.spi.writes.iter().any(|w| w == &[0x22] || w == &[0x20]),
+        "oversized write_chunk must not fire refresh tail (0x22/0x20)"
+    );
+    block_on_ready(sink.abort());
+}
+
+#[test]
+fn partial_rect_bounds_and_non_windowed_subrect_rejected_before_reset() {
+    let blob = build_ep426_flex_blob();
+    let mut stage = [0u8; crate::epd::WRITE_STAGE_LEN];
+    let mut sink = FlexDisplaySink::new(
+        MockSpi::default(),
+        MockPin,
+        MockPin,
+        MockPin,
+        &mut stage,
+        &blob,
+    );
+    let disp = DisplayConfiguration {
+        width: 800,
+        height: 480,
+        color_scheme: wire::ColorScheme::Mono as u8,
+        supports_partial: true,
+    };
+
+    let bad_rects = [
+        PartialRect {
+            x: 0,
+            y: 0,
+            w: 0,
+            h: 8,
+        },
+        PartialRect {
+            x: 0,
+            y: 0,
+            w: 8,
+            h: 0,
+        },
+        PartialRect {
+            x: 792,
+            y: 0,
+            w: 16,
+            h: 8,
+        },
+        PartialRect {
+            x: 0,
+            y: 476,
+            w: 16,
+            h: 8,
+        },
+        PartialRect {
+            x: u16::MAX,
+            y: 0,
+            w: 2,
+            h: 8,
+        },
+        PartialRect {
+            x: 0,
+            y: u16::MAX,
+            w: 8,
+            h: 2,
+        },
+    ];
+    for rect in bad_rects {
+        assert!(matches!(
+            sink.validate_begin_frame(disp, Some(rect)),
+            Err(FlexEpdError::InvalidSequence)
+        ));
+        assert!(matches!(
+            block_on_ready(sink.begin_frame(disp, Some(rect))),
+            Err(FlexEpdError::InvalidSequence)
+        ));
+        assert!(
+            sink.spi.writes.is_empty(),
+            "out-of-bounds rect {rect:?} must fail before touching SPI"
+        );
+    }
+
+    // Sub-rect explicitly targeting mode 0 ("full", no Window escape) must be rejected pre-reset.
+    let sub_rect = PartialRect {
+        x: 0,
+        y: 0,
+        w: 16,
+        h: 8,
+    };
+    sink.select_drive_mode(Some(0));
+    assert!(matches!(
+        sink.validate_begin_frame(disp, Some(sub_rect)),
+        Err(FlexEpdError::InvalidSequence)
+    ));
+    assert!(matches!(
+        block_on_ready(sink.begin_frame(disp, Some(sub_rect))),
+        Err(FlexEpdError::InvalidSequence)
+    ));
+    assert!(sink.spi.writes.is_empty());
+
+    // Full-panel rect explicitly targeting mode 0 ("full", no Window escape) is still allowed.
+    let full_rect = PartialRect {
+        x: 0,
+        y: 0,
+        w: 800,
+        h: 480,
+    };
+    sink.select_drive_mode(Some(0));
+    assert!(sink.validate_begin_frame(disp, Some(full_rect)).is_ok());
+    block_on_ready(sink.begin_frame(disp, Some(full_rect))).unwrap();
+    block_on_ready(sink.abort());
+}
+
+#[test]
+fn skip_old_plane_consumed_on_early_error_and_validated_pre_reset() {
+    let blob = build_ep426_flex_blob();
+    let mut stage = [0u8; crate::epd::WRITE_STAGE_LEN];
+    let mut sink = FlexDisplaySink::new(
+        MockSpi::default(),
+        MockPin,
+        MockPin,
+        MockPin,
+        &mut stage,
+        &blob,
+    );
+    let disp = DisplayConfiguration {
+        width: 800,
+        height: 480,
+        color_scheme: wire::ColorScheme::Mono as u8,
+        supports_partial: true,
+    };
+
+    // 1. skip_old_plane on 1-image mode 0 ("full") must fail pre-reset without touching SPI.
+    sink.select_drive_mode(Some(0));
+    sink.set_skip_old_plane(true);
+    assert!(matches!(
+        sink.validate_begin_frame(disp, None),
+        Err(FlexEpdError::InvalidSequence)
+    ));
+    assert!(matches!(
+        block_on_ready(sink.begin_frame(disp, None)),
+        Err(FlexEpdError::InvalidSequence)
+    ));
+    assert!(sink.spi.writes.is_empty());
+
+    // 2. The failed begin_frame must have consumed skip_old_plane, so the next normal
+    //    begin_frame on mode 0 succeeds without needing an explicit set_skip_old_plane(false).
+    sink.select_drive_mode(Some(0));
+    block_on_ready(sink.begin_frame(disp, None)).unwrap();
+    block_on_ready(sink.abort());
+
+    // 3. skip_old_plane on 2-image differential mode 1 ("partial") streams only NEW plane into 0x24.
+    sink.spi.writes.clear();
+    let rect = PartialRect {
+        x: 0,
+        y: 0,
+        w: 16,
+        h: 8,
+    };
+    sink.select_drive_mode(Some(1));
+    sink.set_skip_old_plane(true);
+    assert!(sink.validate_begin_frame(disp, Some(rect)).is_ok());
+    block_on_ready(sink.begin_frame(disp, Some(rect))).unwrap();
+    block_on_ready(sink.write_chunk(0, &[0x3Cu8; 16])).unwrap();
+    block_on_ready(sink.refresh(RefreshMode::Partial)).unwrap();
+    let cmd24 = sink
+        .spi
+        .writes
+        .iter()
+        .rposition(|w| w == &[0x24])
+        .expect("0x24 new plane");
+    assert_eq!(sink.spi.writes[cmd24 + 1], std::vec![0x3Cu8; 16]);
+}
+
+#[test]
+fn compressed_zero_len_lut_slice_and_empty_stage_fill_preflight() {
+    let esc_lut_slice = wire::DriveSeqEscape::LutSlice as u8;
+    let esc_fill = wire::DriveSeqEscape::Fill as u8;
+    let esc_image = wire::DriveSeqEscape::Image as u8;
+    let esc_end = wire::DriveSeqEscape::End as u8;
+
+    let disp = DisplayConfiguration {
+        width: 8,
+        height: 8,
+        color_scheme: wire::ColorScheme::Mono as u8,
+        supports_partial: false,
+    };
+
+    // 1. Compressed LUT with LutSlice(offset=0, length=0) must not issue a 0-length SPI write.
+    let raw_lut: &[u8] = &[0x11, 0x22, 0x33, 0x44];
+    let mut comp_lut = Vec::new();
+    comp_lut.push(0x01); // final stored deflate block
+    comp_lut.extend_from_slice(&(raw_lut.len() as u16).to_le_bytes());
+    comp_lut.extend_from_slice(&(!(raw_lut.len() as u16)).to_le_bytes());
+    comp_lut.extend_from_slice(raw_lut);
+    let crc = od_proto::config::crc16_ccitt_false(&comp_lut).to_le_bytes();
+
+    let mut lut_body = Vec::new();
+    lut_body.push(0); // instance 0
+    lut_body.push(LUT_SLOT_FLAG_COMPRESSED); // slot 0, compressed
+    lut_body.extend_from_slice(&crc);
+    lut_body.extend_from_slice(&comp_lut);
+
+    let seq: &[u8] = &[
+        1,
+        0x32,
+        0x00,
+        esc_lut_slice,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        1,
+        0x24,
+        0x00,
+        esc_image,
+        1,
+        0x20,
+        0x00,
+        esc_end,
+    ];
+    let mut mode = std::vec![0u8; 37];
+    mode[2..6].copy_from_slice(b"full");
+    mode[15] = 1; // passes = 1
+    mode[19..27].fill(0xFF);
+    mode[19] = 0; // slot 0
+    mode[35..37].copy_from_slice(&(seq.len() as u16).to_le_bytes());
+    mode.extend_from_slice(seq);
+
+    let mut pkts = Vec::new();
+    pkts.extend_from_slice(&[0u8, DisplayLut::ID]);
+    pkts.extend_from_slice(&(lut_body.len() as u16).to_le_bytes());
+    pkts.extend_from_slice(&lut_body);
+    pkts.extend_from_slice(&[0u8, 0xAE]);
+    pkts.extend_from_slice(&(mode.len() as u16).to_le_bytes());
+    pkts.extend_from_slice(&mode);
+    let mut cfg = [0u8; 256];
+    let cfg_len = encode_config(&pkts, &mut cfg).unwrap();
+
+    let mut stage = [0u8; 64];
+    let mut inflater = BoundedZlibInflater::new();
+    let mut sink = FlexDisplaySink::new(
+        MockSpi::default(),
+        MockPin,
+        MockPin,
+        MockPin,
+        &mut stage,
+        &cfg[..cfg_len],
+    )
+    .with_inflater(&mut inflater);
+    block_on_ready(sink.begin_frame(disp, None)).unwrap();
+    block_on_ready(sink.write_chunk(0, &[0x55; 8])).unwrap();
+    block_on_ready(sink.refresh(RefreshMode::Full)).unwrap();
+    assert!(
+        sink.spi.writes.iter().all(|w| !w.is_empty()),
+        "zero-length LutSlice must never emit an empty SPI transfer"
+    );
+
+    // 2. Fill with empty stage buffer must fail upfront in validate_begin_frame / begin_frame.
+    let fill_seq: &[u8] = &[
+        0x00, esc_fill, 0x26, 0xFF, 0x00, 0x00, esc_image, 0x00, esc_end,
+    ];
+    let mut fmode = std::vec![0u8; 37];
+    fmode[2..6].copy_from_slice(b"full");
+    fmode[15] = 1;
+    fmode[19..27].fill(0xFF);
+    fmode[35..37].copy_from_slice(&(fill_seq.len() as u16).to_le_bytes());
+    fmode.extend_from_slice(fill_seq);
+    let mut fpkts = std::vec![0u8, 0xAE];
+    fpkts.extend_from_slice(&(fmode.len() as u16).to_le_bytes());
+    fpkts.extend_from_slice(&fmode);
+    let mut fcfg = [0u8; 256];
+    let fcfg_len = encode_config(&fpkts, &mut fcfg).unwrap();
+
+    let mut empty_stage = [];
+    let mut fsink = FlexDisplaySink::new(
+        MockSpi::default(),
+        MockPin,
+        MockPin,
+        MockPin,
+        &mut empty_stage,
+        &fcfg[..fcfg_len],
+    );
+    assert!(matches!(
+        fsink.validate_begin_frame(disp, None),
+        Err(FlexEpdError::InvalidSequence)
+    ));
+    assert!(matches!(
+        block_on_ready(fsink.begin_frame(disp, None)),
+        Err(FlexEpdError::InvalidSequence)
+    ));
+    assert!(fsink.spi.writes.is_empty());
+}

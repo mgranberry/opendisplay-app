@@ -322,3 +322,55 @@ fn prove_cs_select_validation_and_vsn1_clamping() {
     kani::cover!(sel == 1 && !has_secondary_spi);
     kani::cover!(sel > 1);
 }
+
+/// Prove `validate_partial_rect` rejects zero-area, out-of-bounds, and
+/// `u16`-overflowing rectangles, accepts all in-bounds non-empty rectangles,
+/// and sets `is_sub_rect` iff the rectangle differs from the full display.
+#[kani::proof]
+fn prove_validate_partial_rect_bounds_overflow_and_subrect() {
+    let display = DisplayConfiguration {
+        width: kani::any(),
+        height: kani::any(),
+        color_scheme: 0,
+        supports_partial: true,
+    };
+    let has_rect: bool = kani::any();
+    let rect = PartialRect {
+        x: kani::any(),
+        y: kani::any(),
+        w: kani::any(),
+        h: kani::any(),
+    };
+    let partial = if has_rect { Some(rect) } else { None };
+    let res = types::validate_partial_rect(display, partial);
+    if !has_rect {
+        let Some((resolved, is_sub)) = res else {
+            panic!("None partial_rect must resolve to full display");
+        };
+        assert!(resolved.x == 0 && resolved.y == 0);
+        assert!(resolved.w == display.width && resolved.h == display.height);
+        assert!(!is_sub);
+    } else {
+        let x_end = u32::from(rect.x) + u32::from(rect.w);
+        let y_end = u32::from(rect.y) + u32::from(rect.h);
+        let expect_valid = rect.w > 0
+            && rect.h > 0
+            && x_end <= u32::from(display.width)
+            && y_end <= u32::from(display.height);
+        if expect_valid {
+            let Some((resolved, is_sub)) = res else {
+                panic!("in-bounds non-empty rect must validate");
+            };
+            assert!(resolved == rect);
+            let expect_sub =
+                rect.x != 0 || rect.y != 0 || rect.w != display.width || rect.h != display.height;
+            assert!(is_sub == expect_sub);
+        } else {
+            assert!(res.is_none());
+        }
+    }
+    kani::cover!(!has_rect);
+    kani::cover!(has_rect && res.is_none());
+    kani::cover!(has_rect && matches!(res, Some((_, false))));
+    kani::cover!(has_rect && matches!(res, Some((_, true))));
+}
