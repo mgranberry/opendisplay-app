@@ -17,6 +17,7 @@ use od_proto::direct_receiver::{
 use od_proto::image_upload::{
     ImageUploadContext, ImageUploadRequest, SliceRandomAccess, SliceUploadSource,
 };
+use od_proto::pipe_receiver::{PipeReceiveEvent, PipeReceiver, PipeReceiverConfig};
 use od_proto::upload_policy::{CompressionPolicy, UpdateKind, UploadBaseline};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -293,4 +294,207 @@ fn direct_upload_succeeds_on_small_mtu_and_reconnect_after_disconnect() {
     let err = block_on(session_disc.upload_image(request, context, &mut source_disc, &mut tx_buf))
         .unwrap_err();
     assert!(matches!(err, CentralUploadError::Upload(_)));
+
+    // Reconnect on a fresh link reusing the same caller tx_buf completes cleanly
+    let link_reconn = DirectReceiverLink::new(23, image.len() as u32, None);
+    let mut session_reconn = CentralSession::new(link_reconn, fast_timeouts(), 4);
+    let mut source_reconn = SliceUploadSource::new(SliceRandomAccess {
+        raw: Some(&image),
+        compressed: None,
+    });
+    let reconn_done =
+        block_on(session_reconn.upload_image(request, context, &mut source_reconn, &mut tx_buf))
+            .expect("reconnect upload reusing tx_buf should succeed");
+    assert_eq!(reconn_done.confirmed_kind, UpdateKind::Full);
+    assert_eq!(session_reconn.link().received, image);
+}
+
+struct StalledWriteLink;
+
+impl CentralLink for StalledWriteLink {
+    type Error = MockLinkError;
+
+    fn att_mtu(&self) -> u16 {
+        247
+    }
+
+    async fn write(&mut self, _data: &[u8], _with_response: bool) -> Result<(), Self::Error> {
+        embassy_time::Timer::after(Duration::from_secs(5)).await;
+        Ok(())
+    }
+
+    async fn next_notification(&mut self, _out: &mut [u8]) -> Result<Option<usize>, Self::Error> {
+        Ok(None)
+    }
+}
+
+#[test]
+fn stalled_write_fails_with_write_timeout() {
+    let image = [0x55u8; 40];
+    let request = ImageUploadRequest {
+        kind: UpdateKind::Full,
+        width: 16,
+        height: 20,
+        partial_rect: None,
+        baseline: UploadBaseline::None,
+        proposed_etag: None,
+        compression: CompressionPolicy::Auto,
+        uncompressed_size: image.len() as u32,
+    };
+    let context = ImageUploadContext::new(
+        TransferCapabilities {
+            supports_pipe: false,
+            supports_compression: false,
+            supports_partial: false,
+            is_1bpp: true,
+        },
+        false,
+        244,
+        DirectSecurity::Plaintext,
+        2,
+    );
+    let mut session = CentralSession::new(StalledWriteLink, fast_timeouts(), 2);
+    let mut source = SliceUploadSource::new(SliceRandomAccess {
+        raw: Some(&image),
+        compressed: None,
+    });
+    let mut tx_buf = [0u8; 244];
+    let err =
+        block_on(session.upload_image(request, context, &mut source, &mut tx_buf)).unwrap_err();
+    assert!(matches!(err, CentralUploadError::WriteTimeout));
+}
+
+struct PipeReceiverLink {
+    att_mtu: u16,
+    rx: PipeReceiver,
+    scratch: [u8; 256],
+    received: Vec<u8>,
+    writes: usize,
+    drop_write_once: Option<usize>,
+    notifications: VecDeque<Option<Vec<u8>>>,
+}
+
+impl PipeReceiverLink {
+    fn new(att_mtu: u16, expected_frame_bytes: u32, drop_write_once: Option<usize>) -> Self {
+        Self {
+            att_mtu,
+            rx: PipeReceiver::new(PipeReceiverConfig {
+                panel_width: 24,
+                panel_height: 16,
+                expected_frame_bytes,
+                max_window: 8,
+                max_ack_every: 2,
+                max_frame: 20,
+                supports_compression: false,
+                supports_partial: false,
+                supports_selective_repeat: true,
+                is_1bpp: true,
+                initial_etag: None,
+            })
+            .expect("valid pipe receiver config"),
+            scratch: [0u8; 256],
+            received: Vec::new(),
+            writes: 0,
+            drop_write_once,
+            notifications: VecDeque::new(),
+        }
+    }
+}
+
+impl CentralLink for PipeReceiverLink {
+    type Error = MockLinkError;
+
+    fn att_mtu(&self) -> u16 {
+        self.att_mtu
+    }
+
+    async fn write(&mut self, data: &[u8], _with_response: bool) -> Result<(), Self::Error> {
+        self.writes += 1;
+        if self.drop_write_once == Some(self.writes) {
+            // Drop one DATA packet on the wire to exercise SACK / ACK-timeout retry
+            self.drop_write_once = None;
+            return Ok(());
+        }
+        let mut reply = [0u8; 64];
+        let mut inflater = NoInflater;
+        let received = &mut self.received;
+        if let Ok(outcome) = self.rx.handle_frame(
+            data,
+            &mut inflater,
+            &mut self.scratch,
+            &mut reply,
+            |_off, chunk| {
+                received.extend_from_slice(chunk);
+                Ok::<(), ()>(())
+            },
+        ) {
+            if outcome.reply_len > 0 {
+                self.notifications
+                    .push_back(Some(reply[..outcome.reply_len].to_vec()));
+            }
+            if matches!(outcome.event, PipeReceiveEvent::RefreshRequested { .. })
+                || self.received.len() == 48
+            {
+                self.notifications.push_back(Some(vec![0x00, 0x73]));
+            }
+        }
+        Ok(())
+    }
+
+    async fn next_notification(&mut self, out: &mut [u8]) -> Result<Option<usize>, Self::Error> {
+        match self.notifications.pop_front() {
+            Some(Some(frame)) => {
+                assert!(frame.len() <= out.len());
+                out[..frame.len()].copy_from_slice(&frame);
+                Ok(Some(frame.len()))
+            }
+            Some(None) => Ok(None),
+            None => {
+                // No immediate notification: yield until caller's ACK/phase timeout fires
+                embassy_time::Timer::after(Duration::from_secs(5)).await;
+                Ok(None)
+            }
+        }
+    }
+}
+
+#[test]
+fn pipe_upload_recovers_dropped_packet_via_sack_and_completes_refresh() {
+    let image: Vec<u8> = (0u8..48).collect();
+    let request = ImageUploadRequest {
+        kind: UpdateKind::Full,
+        width: 24,
+        height: 16,
+        partial_rect: None,
+        baseline: UploadBaseline::None,
+        proposed_etag: None,
+        compression: CompressionPolicy::Auto,
+        uncompressed_size: image.len() as u32,
+    };
+    let context = ImageUploadContext::new(
+        TransferCapabilities {
+            supports_pipe: true,
+            supports_compression: false,
+            supports_partial: false,
+            is_1bpp: true,
+        },
+        false,
+        20, // Small ATT_MTU = 23 -> forces multiple Pipe frames
+        DirectSecurity::Plaintext,
+        4,
+    );
+
+    // Drop the 2nd write (first DATA packet) to force SACK / ACK-timeout retransmit
+    let link = PipeReceiverLink::new(23, image.len() as u32, Some(2));
+    let mut session = CentralSession::new(link, fast_timeouts(), 4);
+    let mut source = SliceUploadSource::new(SliceRandomAccess {
+        raw: Some(&image),
+        compressed: None,
+    });
+    let mut tx_buf = [0u8; 244];
+
+    let completion = block_on(session.upload_image(request, context, &mut source, &mut tx_buf))
+        .expect("Pipe upload should recover dropped packet and complete");
+    assert_eq!(completion.confirmed_kind, UpdateKind::Full);
+    assert_eq!(session.link().received, image);
 }

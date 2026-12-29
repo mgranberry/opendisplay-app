@@ -8,13 +8,15 @@ use crate::central::link::{CentralLink, CentralTimeouts};
 use crate::CHARACTERISTIC_CAPACITY;
 use embassy_time::{with_timeout, Duration, Instant};
 use od_proto::config_read::{ConfigReaderStorage, ReadError, ReadProgress};
+use od_proto::generated::wire_constants::CMD_CONFIG_READ;
 use od_proto::image_upload::{
-    ImageUpload, ImageUploadContext, ImageUploadFailure, ImageUploadInitError, ImageUploadRequest,
-    PhaseTimerEffect, UploadCompletion, UploadPoll, UploadSource, UploadTimeoutKind, UploadTimers,
+    EarlyNotificationBuffer, ImageUpload, ImageUploadContext, ImageUploadFailure,
+    ImageUploadInitError, ImageUploadRequest, PhaseTimerEffect, UploadCompletion, UploadPoll,
+    UploadSource, UploadTimeoutKind, UploadTimers,
 };
 use od_proto::pipe_sender::AckTimerEffect;
 
-const CMD_READ_CONFIG_FRAME: [u8; 2] = [0x00, 0x40];
+const CMD_READ_CONFIG_FRAME: [u8; 2] = (CMD_CONFIG_READ as u16).to_be_bytes();
 
 /// Error returned by control/config operations on [`CentralSession`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -132,12 +134,18 @@ impl<L: CentralLink> CentralSession<L> {
     pub async fn upload_image<S: UploadSource, const TX_CAP: usize>(
         &mut self,
         request: ImageUploadRequest,
-        context: ImageUploadContext,
+        mut context: ImageUploadContext,
         source: &mut S,
         tx_buf: &mut [u8; TX_CAP],
     ) -> Result<UploadCompletion, CentralUploadError<L::Error, S::Error>> {
+        context.max_in_flight_writes = context
+            .max_in_flight_writes
+            .min(self.max_write_credits)
+            .max(1);
         let mut engine = ImageUpload::new(request, context).map_err(CentralUploadError::Init)?;
         let mut rx_buf = [0u8; CHARACTERISTIC_CAPACITY];
+        let mut early_buf: EarlyNotificationBuffer<4, CHARACTERISTIC_CAPACITY> =
+            EarlyNotificationBuffer::new();
         let mut deadlines = ActiveDeadlines::default();
         let max_payload = self.link.max_payload();
 
@@ -162,7 +170,9 @@ impl<L: CentralLink> CentralSession<L> {
                         .await
                     {
                         Ok(Ok(())) => {
-                            let outcome = engine.on_write_completed(token, source);
+                            let outcome = engine
+                                .on_write_completed_buffered(token, source, &mut early_buf)
+                                .map_err(CentralUploadError::Upload)?;
                             deadlines.apply(outcome.timers, Instant::now(), &self.timeouts);
                         }
                         Ok(Err(err)) => {
@@ -181,7 +191,7 @@ impl<L: CentralLink> CentralSession<L> {
                     match with_timeout(wait_dur, self.link.next_notification(&mut rx_buf)).await {
                         Ok(Ok(Some(len))) => {
                             let outcome = engine
-                                .on_notification(&rx_buf[..len], source)
+                                .on_notification_buffered(&rx_buf[..len], source, &mut early_buf)
                                 .map_err(CentralUploadError::Upload)?;
                             deadlines.apply(outcome.timers, Instant::now(), &self.timeouts);
                         }
