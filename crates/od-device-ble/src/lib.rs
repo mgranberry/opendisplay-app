@@ -5,6 +5,8 @@
 mod advertising;
 #[cfg(feature = "bonding")]
 pub mod bond;
+#[cfg(feature = "central")]
+pub mod central;
 mod gatt_reply;
 mod link_tuning;
 #[cfg(feature = "bonding")]

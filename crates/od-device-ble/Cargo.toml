@@ -11,6 +11,7 @@ ota-smp = ["od-ota/ota-smp", "od-device/ota-smp"]
 sleep-trace = ["bonding"]
 bonding = ["trouble-host/security"]
 sec2-ecdh = ["od-device/sec2-ecdh"]
+central = ["trouble-host/central", "trouble-host/scan"]
 
 [dependencies]
 bt-hci = "0.10.1"
