@@ -16,6 +16,7 @@ pub mod color;
 pub mod composite;
 pub mod coords;
 mod draw_media;
+mod draw_qr;
 mod draw_shapes;
 mod draw_text;
 pub mod font;
@@ -31,7 +32,7 @@ pub use render::{draw_scene_to_target, OdlPixelColor, OdlScanlineSource};
 pub use types::{
     OdlBuiltinIcon, OdlCircle, OdlElement, OdlError, OdlIcon, OdlIconSource, OdlImage,
     OdlImageFormat, OdlLine, OdlMultiline, OdlPlot, OdlPlotStyle, OdlProgressBar,
-    OdlProgressDirection, OdlRect, OdlRenderLimits, OdlText,
+    OdlProgressDirection, OdlQrCode, OdlQrEcc, OdlRect, OdlRenderLimits, OdlText,
 };
 
 use crate::framebuffer::Framebuffer;

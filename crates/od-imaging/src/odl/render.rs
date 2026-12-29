@@ -13,6 +13,7 @@ use crate::framebuffer::Framebuffer;
 use crate::odl::color::OdlColor;
 use crate::odl::coords::{clip_rect, rects_intersect};
 use crate::odl::draw_media::{draw_icon, draw_image};
+use crate::odl::draw_qr::draw_qrcode;
 use crate::odl::draw_shapes::{draw_circle, draw_line, draw_plot, draw_progress_bar, draw_rect};
 use crate::odl::draw_text::{draw_multiline, draw_text, measure_multiline, measure_text_line};
 use crate::odl::types::{OdlElement, OdlError, OdlIconSource, OdlRenderLimits};
@@ -316,6 +317,29 @@ pub(crate) fn resolve_element(
                 next_cursor_y: y1.max(y0).saturating_add(pl.y_padding),
             }
         }
+        OdlElement::QrCode(qr) => {
+            let side = i32::from(qr.box_size);
+            let x = qr.x.resolve(canvas_w, 0);
+            let y = qr.y.resolve(canvas_h, auto_y);
+            let (ox, oy) = qr.anchor.resolve_origin(x, y, side, side);
+            let bounds = if side > 0 {
+                clip_rect(
+                    ox,
+                    oy,
+                    ox.saturating_add(side),
+                    oy.saturating_add(side),
+                    canvas_w,
+                    canvas_h,
+                )
+            } else {
+                None
+            };
+            ResolvedElement {
+                bounds,
+                origin_y: oy,
+                next_cursor_y: oy.saturating_add(side).saturating_add(qr.y_padding),
+            }
+        }
     }
 }
 
@@ -340,6 +364,7 @@ pub(crate) fn draw_element<S: OdlPixelSink>(
         OdlElement::Icon(ic) => draw_icon(sink, ic, canvas_w, canvas_h, auto_y),
         OdlElement::Image(img) => draw_image(sink, img, canvas_w, canvas_h, auto_y),
         OdlElement::Plot(pl) => draw_plot(sink, pl, canvas_w, canvas_h, auto_y, limits),
+        OdlElement::QrCode(qr) => draw_qrcode(sink, qr, canvas_w, canvas_h, auto_y, limits),
     }
 }
 

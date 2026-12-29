@@ -256,6 +256,37 @@ pub struct OdlPlot<'a> {
     pub y_padding: i32,
 }
 
+/// Error-correction level for [`OdlQrCode`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum OdlQrEcc {
+    Low,
+    #[default]
+    Medium,
+    Quartile,
+    High,
+}
+
+/// ISO/IEC 18004 QR code element rendered via `qrcodegen-no-heap`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OdlQrCode<'a> {
+    pub x: OdlCoord,
+    pub y: OdlCoord,
+    /// UTF-8 payload to encode. Empty or oversized payloads fail closed (render nothing).
+    pub data: &'a str,
+    /// Target bounding square side length in pixels.
+    pub box_size: u16,
+    /// Quiet-zone border in QR modules on each side (ISO/IEC 18004 standard is `4`).
+    pub quiet_zone: u8,
+    /// Foreground (dark module) color.
+    pub color: OdlColor,
+    /// Background (light module & quiet zone) color.
+    pub background: OdlColor,
+    /// Error-correction level (defaults to [`OdlQrEcc::Medium`]).
+    pub ecc: OdlQrEcc,
+    pub anchor: OdlAnchor,
+    pub y_padding: i32,
+}
+
 /// Core ODL scene element.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OdlElement<'a> {
@@ -268,4 +299,5 @@ pub enum OdlElement<'a> {
     Icon(OdlIcon<'a>),
     Image(OdlImage<'a>),
     Plot(OdlPlot<'a>),
+    QrCode(OdlQrCode<'a>),
 }

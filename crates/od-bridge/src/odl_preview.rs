@@ -6,8 +6,8 @@
 
 use od_imaging::odl::{
     OdlAnchor, OdlBuiltinIcon, OdlCircle, OdlColor, OdlCoord, OdlElement, OdlIcon, OdlIconSource,
-    OdlLine, OdlMultiline, OdlPlot, OdlPlotStyle, OdlProgressBar, OdlProgressDirection, OdlRect,
-    OdlScene, OdlText,
+    OdlLine, OdlMultiline, OdlPlot, OdlPlotStyle, OdlProgressBar, OdlProgressDirection, OdlQrCode,
+    OdlQrEcc, OdlRect, OdlScene, OdlText,
 };
 use od_imaging::ColorScheme;
 
@@ -291,49 +291,18 @@ pub fn render_odl_preview_rgba(req: OdlPreviewRequest) -> Result<OdlPreviewRespo
                 }));
             }
             "qrcode" => {
-                let side = i32::from(el.size.unwrap_or(64).clamp(24, 240));
-                let fg = parse_color_or(el.color.as_deref(), OdlColor::Black);
-                let finder = (side / 4).max(6);
-                let pad = (side / 10).max(2);
-                elements.push(OdlElement::Rectangle(OdlRect {
-                    x_start: OdlCoord::Px(el.x),
-                    y_start: OdlCoord::Px(el.y),
-                    x_end: OdlCoord::Px(el.x.saturating_add(side)),
-                    y_end: OdlCoord::Px(el.y.saturating_add(side)),
-                    fill: parse_color_or(el.background.as_deref(), OdlColor::White),
-                    outline: fg,
-                    width: 2,
-                    radius: 0,
-                    y_padding: 0,
-                }));
-                // Top-left, top-right, and bottom-left finder squares for clear WYSIWYG layout.
-                let corners = [
-                    (el.x + pad, el.y + pad),
-                    (el.x + side - pad - finder, el.y + pad),
-                    (el.x + pad, el.y + side - pad - finder),
-                ];
-                for (cx, cy) in corners {
-                    elements.push(OdlElement::Rectangle(OdlRect {
-                        x_start: OdlCoord::Px(cx),
-                        y_start: OdlCoord::Px(cy),
-                        x_end: OdlCoord::Px(cx + finder),
-                        y_end: OdlCoord::Px(cy + finder),
-                        fill: fg,
-                        outline: fg,
-                        width: 1,
-                        radius: 0,
-                        y_padding: 0,
-                    }));
-                }
-                elements.push(OdlElement::Text(OdlText {
-                    x: OdlCoord::Px(el.x + side / 2),
-                    y: OdlCoord::Px(el.y + side / 2),
-                    text: "QR",
-                    scale: 1,
-                    color: fg,
-                    anchor: OdlAnchor::Mm,
-                    max_width: None,
-                    ellipsis: false,
+                let box_size = el.size.unwrap_or(64).clamp(24, 512);
+                let data = el.text.as_deref().unwrap_or("");
+                elements.push(OdlElement::QrCode(OdlQrCode {
+                    x: OdlCoord::Px(el.x),
+                    y: OdlCoord::Px(el.y),
+                    data,
+                    box_size,
+                    quiet_zone: 4,
+                    color: parse_color_or(el.color.as_deref(), OdlColor::Black),
+                    background: parse_color_or(el.background.as_deref(), OdlColor::White),
+                    ecc: OdlQrEcc::Medium,
+                    anchor: parse_anchor(el.anchor.as_deref()),
                     y_padding: 0,
                 }));
             }
@@ -474,5 +443,113 @@ mod tests {
         })
         .expect_err("unknown kind must fail");
         assert!(err.contains("unsupported ODL preview element kind"));
+    }
+
+    #[test]
+    fn qrcode_preview_renders_real_finders_quiet_zone_and_distinct_payloads() {
+        const FINDER_7X7: [[bool; 7]; 7] = [
+            [true, true, true, true, true, true, true],
+            [true, false, false, false, false, false, true],
+            [true, false, true, true, true, false, true],
+            [true, false, true, true, true, false, true],
+            [true, false, true, true, true, false, true],
+            [true, false, false, false, false, false, true],
+            [true, true, true, true, true, true, true],
+        ];
+
+        let make_qr = |payload: Option<&str>, color: Option<&str>| {
+            let mut qr = empty_element("qrcode");
+            qr.x = 4;
+            qr.y = 4;
+            qr.size = Some(66); // Version 2 (25×25) + 4-module quiet zone -> 33*2 = 66 px
+            qr.text = payload.map(str::to_owned);
+            qr.color = color.map(str::to_owned);
+            qr.background = Some("white".to_owned());
+            qr
+        };
+
+        let resp_url = render_odl_preview_rgba(OdlPreviewRequest {
+            width: 76,
+            height: 76,
+            color_scheme_wire: 0,
+            background: "white".to_owned(),
+            elements: vec![make_qr(Some("https://opendisplay.org"), Some("black"))],
+        })
+        .expect("QR preview must render");
+
+        let resp_hello = render_odl_preview_rgba(OdlPreviewRequest {
+            width: 76,
+            height: 76,
+            color_scheme_wire: 0,
+            background: "white".to_owned(),
+            elements: vec![make_qr(Some("HELLO WORLD"), Some("black"))],
+        })
+        .expect("second QR preview must render");
+
+        assert_ne!(
+            resp_url.rgba, resp_hello.rgba,
+            "different QR payloads must produce distinct preview pixels (not a static QR box)"
+        );
+
+        // Verify 7×7 finder patterns at top-left, top-right, bottom-left for Version 2 (25×25).
+        let matrix_ox = 4usize + 4 * 2;
+        let matrix_oy = 4usize + 4 * 2;
+        for (fx, fy) in [(0usize, 0usize), (18, 0), (0, 18)] {
+            for (dy, row) in FINDER_7X7.iter().enumerate() {
+                for (dx, &expected_dark) in row.iter().enumerate() {
+                    let px = matrix_ox + (fx + dx) * 2;
+                    let py = matrix_oy + (fy + dy) * 2;
+                    let idx = (py * 76 + px) * 4;
+                    let expected_rgba = if expected_dark {
+                        [0x17, 0x16, 0x15, 0xFF]
+                    } else {
+                        [0xF8, 0xF6, 0xF1, 0xFF]
+                    };
+                    assert_eq!(
+                        &resp_url.rgba[idx..idx + 4],
+                        &expected_rgba,
+                        "finder mismatch at ({fx}+{dx}, {fy}+{dy})"
+                    );
+                }
+            }
+        }
+
+        // Verify custom foreground color on BWR (accent red).
+        let resp_red = render_odl_preview_rgba(OdlPreviewRequest {
+            width: 76,
+            height: 76,
+            color_scheme_wire: 1, // BWR
+            background: "white".to_owned(),
+            elements: vec![make_qr(Some("HELLO WORLD"), Some("red"))],
+        })
+        .expect("colored QR preview must render");
+        assert!(
+            resp_red
+                .rgba
+                .as_chunks::<4>()
+                .0
+                .contains(&[0xC8, 0x28, 0x29, 0xFF]),
+            "expected BWR red QR modules"
+        );
+
+        // Empty and oversized payloads must fail closed with zero dark pixels and zero panics.
+        for bad in [None, Some(""), Some(&"Z".repeat(400)[..])] {
+            let resp = render_odl_preview_rgba(OdlPreviewRequest {
+                width: 76,
+                height: 76,
+                color_scheme_wire: 0,
+                background: "white".to_owned(),
+                elements: vec![make_qr(bad, Some("black"))],
+            })
+            .expect("empty/oversized QR must fail closed cleanly");
+            assert!(
+                !resp
+                    .rgba
+                    .as_chunks::<4>()
+                    .0
+                    .contains(&[0x17, 0x16, 0x15, 0xFF]),
+                "empty/oversized QR must not render dark modules"
+            );
+        }
     }
 }
