@@ -443,12 +443,22 @@ class IndexedDbPlaylistStateStore implements PlaylistStateStore {
     this.storeName = StudioWebObjectStores.playlistSnapshots,
     this.snapshotKey = 'playlist_schedule_v1',
     this.onWriteError,
+    this.onMergedSnapshot,
   }) : _kv = kvStore ?? getPlatformWebBlobKvStore();
+
+  static const int _maxTombstones = 256;
 
   final WebBlobKvStore _kv;
   final String storeName;
   final String snapshotKey;
   final void Function(WebKvStorageException error)? onWriteError;
+
+  /// Invoked after an atomic save merges concurrent changes from another tab,
+  /// allowing the live [PlaylistRuntime] scheduler to reload the merged state
+  /// immediately so subsequent local edits never overwrite remote additions or
+  /// resurrect remote deletions (`FE-1/2`).
+  final void Function(PlaylistSchedulerSnapshot merged)? onMergedSnapshot;
+
   String? _cachedJson;
   PlaylistSchedulerSnapshot? _lastCommittedSnapshot;
   PlaylistSchedulerSnapshot? _pendingPreHydrateSnapshot;
@@ -456,6 +466,8 @@ class IndexedDbPlaylistStateStore implements PlaylistStateStore {
   Future<PlaylistSchedulerSnapshot?>? _hydrationFuture;
   bool _hydrated = false;
   int _revision = 0;
+  int _schedulerRevision = 0;
+  Map<String, int> _deletedPlaylistRevisions = const {};
   WebKvStorageException? _lastStorageError;
 
   bool get isHydrated => _hydrated;
@@ -464,32 +476,67 @@ class IndexedDbPlaylistStateStore implements PlaylistStateStore {
 
   Future<void> flush() => _pendingWrite;
 
-  static ({int revision, PlaylistSchedulerSnapshot? snapshot})
+  static ({
+    int revision,
+    PlaylistSchedulerSnapshot? snapshot,
+    Map<String, int> deletedPlaylistRevisions,
+  })
   _decodeSnapshotWithRevision(String? raw) {
     if (raw == null || raw.trim().isEmpty) {
-      return (revision: 0, snapshot: null);
+      return (revision: 0, snapshot: null, deletedPlaylistRevisions: const {});
     }
     try {
       final decoded = jsonDecode(raw);
       if (decoded is! Map<String, Object?>) {
-        return (revision: 0, snapshot: null);
+        return (
+          revision: 0,
+          snapshot: null,
+          deletedPlaylistRevisions: const {},
+        );
       }
       final rev = (decoded['revision'] as num?)?.toInt() ?? 0;
+      final tombstones = <String, int>{};
+      final rawTombstones = decoded['deletedPlaylistRevisions'];
+      if (rawTombstones is Map) {
+        for (final entry in rawTombstones.entries) {
+          final id = entry.key.toString();
+          final delRev = (entry.value as num?)?.toInt();
+          if (id.isNotEmpty && delRev != null && delRev > 0) {
+            tombstones[id] = delRev;
+          }
+        }
+      }
       return (
         revision: rev,
         snapshot: PlaylistSchedulerSnapshot.fromJson(decoded),
+        deletedPlaylistRevisions: tombstones,
       );
     } catch (_) {
-      return (revision: 0, snapshot: null);
+      return (revision: 0, snapshot: null, deletedPlaylistRevisions: const {});
     }
+  }
+
+  static Map<String, int> _pruneTombstones(Map<String, int> tombstones) {
+    if (tombstones.length <= _maxTombstones) {
+      return Map<String, int>.unmodifiable(tombstones);
+    }
+    final sorted = tombstones.entries.toList()
+      ..sort((a, b) => b.value.compareTo(a.value));
+    return Map<String, int>.unmodifiable({
+      for (final entry in sorted.take(_maxTombstones)) entry.key: entry.value,
+    });
   }
 
   static String _encodeSnapshotWithRevision(
     PlaylistSchedulerSnapshot snapshot, {
     required int revision,
+    required Map<String, int> deletedPlaylistRevisions,
   }) {
     final map = snapshot.toJson();
     map['revision'] = revision;
+    if (deletedPlaylistRevisions.isNotEmpty) {
+      map['deletedPlaylistRevisions'] = deletedPlaylistRevisions;
+    }
     return jsonEncode(map);
   }
 
@@ -499,83 +546,119 @@ class IndexedDbPlaylistStateStore implements PlaylistStateStore {
     return jsonEncode(a.toJson()) == jsonEncode(b.toJson());
   }
 
-  static PlaylistSchedulerSnapshot _mergeSnapshots({
+  static ({
+    PlaylistSchedulerSnapshot snapshot,
+    Map<String, int> deletedPlaylistRevisions,
+  })
+  _mergeSnapshots({
     required PlaylistSchedulerSnapshot committed,
+    required Map<String, int> committedTombstones,
     required PlaylistSchedulerSnapshot local,
     required PlaylistSchedulerSnapshot? base,
+    required int baseRevision,
+    required int nextRevision,
   }) {
     final mergedPlaylists = Map<String, PlaylistDefinition>.of(
       committed.playlists,
     );
+    final mergedTombstones = Map<String, int>.of(committedTombstones);
 
-    // 1) Remove playlists explicitly deleted by this tab relative to base.
+    // 1) Remove playlists explicitly deleted by this tab relative to base and
+    //    record tombstones so other stale tabs never resurrect them.
     if (base != null) {
       for (final id in base.playlists.keys) {
         if (!local.playlists.containsKey(id)) {
           mergedPlaylists.remove(id);
+          mergedTombstones[id] = nextRevision;
         }
       }
     }
 
-    // 2) Apply playlists added or modified by this tab. If another tab also
-    //    modified the same playlist ID, union newly added asset IDs so neither
-    //    tab's committed assets are silently dropped.
+    // 2) Apply playlists added or modified by this tab.
+    //    - If a playlist existed in `base` and is absent from `committed` (or
+    //      has a tombstone newer than `baseRevision`), another tab deleted it:
+    //      deletion wins and we MUST NOT resurrect it.
+    //    - If another tab also modified the same playlist ID, union newly added
+    //      asset IDs so neither tab's committed assets are silently dropped.
     for (final entry in local.playlists.entries) {
       final id = entry.key;
       final localPl = entry.value;
       final basePl = base?.playlists[id];
       final committedPl = committed.playlists[id];
+      final remoteDeletedAfterBase = (mergedTombstones[id] ?? 0) > baseRevision;
 
-      final localChanged = !_playlistEquals(localPl, basePl);
-      if (!localChanged && committedPl != null) {
-        // Keep the remote tab's newer version of an untouched playlist.
-        mergedPlaylists[id] = committedPl;
-        continue;
-      }
-
-      if (committedPl != null && !_playlistEquals(committedPl, basePl)) {
-        // Concurrent edits to the same playlist: preserve assets added by the
-        // remote tab relative to base.
-        final baseAssets = basePl?.assetIds.toSet() ?? const <String>{};
-        final remoteAddedAssets = [
-          for (final assetId in committedPl.assetIds)
-            if (!baseAssets.contains(assetId) &&
-                !localPl.assetIds.contains(assetId))
-              assetId,
-        ];
-        mergedPlaylists[id] = remoteAddedAssets.isEmpty
-            ? localPl
-            : localPl.copyWith(
-                assetIds: [...localPl.assetIds, ...remoteAddedAssets],
-              );
+      if (basePl != null) {
+        // Existed before this tab's edit.
+        if (committedPl == null || remoteDeletedAfterBase) {
+          // Remotely deleted by another tab: do NOT resurrect.
+          mergedPlaylists.remove(id);
+          continue;
+        }
+        final localChanged = !_playlistEquals(localPl, basePl);
+        if (!localChanged) {
+          mergedPlaylists[id] = committedPl;
+          continue;
+        }
+        if (!_playlistEquals(committedPl, basePl)) {
+          final baseAssets = basePl.assetIds.toSet();
+          final remoteAddedAssets = [
+            for (final assetId in committedPl.assetIds)
+              if (!baseAssets.contains(assetId) &&
+                  !localPl.assetIds.contains(assetId))
+                assetId,
+          ];
+          mergedPlaylists[id] = remoteAddedAssets.isEmpty
+              ? localPl
+              : localPl.copyWith(
+                  assetIds: [...localPl.assetIds, ...remoteAddedAssets],
+                );
+        } else {
+          mergedPlaylists[id] = localPl;
+        }
       } else {
+        // Newly created by this tab relative to base.
+        if (remoteDeletedAfterBase) {
+          continue;
+        }
+        mergedTombstones.remove(id);
         mergedPlaylists[id] = localPl;
       }
     }
 
+    // Remove lanes belonging to playlists that were deleted in the merged view.
     final mergedLanes = Map<String, ScheduleLaneState>.of(committed.lanes);
     for (final entry in local.lanes.entries) {
-      mergedLanes[entry.key] = entry.value;
+      if (mergedPlaylists.containsKey(entry.value.playlistId)) {
+        mergedLanes[entry.key] = entry.value;
+      }
     }
+    mergedLanes.removeWhere(
+      (_, lane) => !mergedPlaylists.containsKey(lane.playlistId),
+    );
 
-    return PlaylistSchedulerSnapshot(
-      schemaVersion: local.schemaVersion,
-      nextSlotId: committed.nextSlotId > local.nextSlotId
-          ? committed.nextSlotId
-          : local.nextSlotId,
-      nextAttemptId: committed.nextAttemptId > local.nextAttemptId
-          ? committed.nextAttemptId
-          : local.nextAttemptId,
-      lanes: Map.unmodifiable(mergedLanes),
-      playlists: Map.unmodifiable(mergedPlaylists),
+    return (
+      snapshot: PlaylistSchedulerSnapshot(
+        schemaVersion: local.schemaVersion,
+        nextSlotId: committed.nextSlotId > local.nextSlotId
+            ? committed.nextSlotId
+            : local.nextSlotId,
+        nextAttemptId: committed.nextAttemptId > local.nextAttemptId
+            ? committed.nextAttemptId
+            : local.nextAttemptId,
+        lanes: Map.unmodifiable(mergedLanes),
+        playlists: Map.unmodifiable(mergedPlaylists),
+      ),
+      deletedPlaylistRevisions: _pruneTombstones(mergedTombstones),
     );
   }
 
   void _enqueueAtomicSave(
     PlaylistSchedulerSnapshot snapshot,
     PlaylistSchedulerSnapshot? baseSnapshot,
+    int baseRevision,
   ) {
     _pendingWrite = _pendingWrite.then((_) async {
+      PlaylistSchedulerSnapshot? mergedToNotify;
       try {
         await _kv.updateStringAtomic(
           storeName,
@@ -583,24 +666,60 @@ class IndexedDbPlaylistStateStore implements PlaylistStateStore {
           transform: (currentRaw) {
             final latest = _decodeSnapshotWithRevision(currentRaw);
             final committed = latest.snapshot;
+            final nextRev = latest.revision + 1;
             final PlaylistSchedulerSnapshot toWrite;
-            if (committed != null && latest.revision > _revision) {
-              toWrite = _mergeSnapshots(
+            final Map<String, int> nextTombstones;
+            final bool didMerge;
+
+            if (committed != null && latest.revision > baseRevision) {
+              final merged = _mergeSnapshots(
                 committed: committed,
+                committedTombstones: latest.deletedPlaylistRevisions,
                 local: snapshot,
                 base: baseSnapshot ?? _lastCommittedSnapshot,
+                baseRevision: baseRevision,
+                nextRevision: nextRev,
               );
+              toWrite = merged.snapshot;
+              nextTombstones = merged.deletedPlaylistRevisions;
+              didMerge = true;
             } else {
+              final tombstones = Map<String, int>.of(
+                latest.deletedPlaylistRevisions,
+              );
+              final effectiveBase = baseSnapshot ?? _lastCommittedSnapshot;
+              if (effectiveBase != null) {
+                for (final id in effectiveBase.playlists.keys) {
+                  if (!snapshot.playlists.containsKey(id)) {
+                    tombstones[id] = nextRev;
+                  }
+                }
+              }
+              for (final id in snapshot.playlists.keys) {
+                if (effectiveBase == null ||
+                    !effectiveBase.playlists.containsKey(id)) {
+                  tombstones.remove(id);
+                }
+              }
               toWrite = snapshot;
+              nextTombstones = _pruneTombstones(tombstones);
+              didMerge = false;
             }
-            final nextRev = latest.revision + 1;
+
             final encoded = _encodeSnapshotWithRevision(
               toWrite,
               revision: nextRev,
+              deletedPlaylistRevisions: nextTombstones,
             );
             _revision = nextRev;
             _lastCommittedSnapshot = toWrite;
+            _deletedPlaylistRevisions = nextTombstones;
             _cachedJson = encoded;
+            if (!didMerge) {
+              _schedulerRevision = nextRev;
+            } else {
+              mergedToNotify = toWrite;
+            }
             return WebKvAtomicMutation(putStringValue: encoded);
           },
         );
@@ -608,6 +727,11 @@ class IndexedDbPlaylistStateStore implements PlaylistStateStore {
         _lastStorageError = err;
         onWriteError?.call(err);
       } catch (_) {}
+
+      final merged = mergedToNotify;
+      if (merged != null) {
+        onMergedSnapshot?.call(merged);
+      }
     });
   }
 
@@ -638,7 +762,9 @@ class IndexedDbPlaylistStateStore implements PlaylistStateStore {
       // pre-hydration user edits after reloadFromStore().
       _cachedJson = raw;
       _revision = decoded.revision;
+      _schedulerRevision = decoded.revision;
       _lastCommittedSnapshot = decoded.snapshot;
+      _deletedPlaylistRevisions = decoded.deletedPlaylistRevisions;
       _pendingPreHydrateSnapshot = null;
       _hydrated = true;
       _lastStorageError = null;
@@ -649,7 +775,7 @@ class IndexedDbPlaylistStateStore implements PlaylistStateStore {
     final pending = _pendingPreHydrateSnapshot;
     _pendingPreHydrateSnapshot = null;
     if (pending != null) {
-      _enqueueAtomicSave(pending, null);
+      _enqueueAtomicSave(pending, null, 0);
     }
     return null;
   }
@@ -657,7 +783,12 @@ class IndexedDbPlaylistStateStore implements PlaylistStateStore {
   @override
   void save(PlaylistSchedulerSnapshot snapshot) {
     final base = _lastCommittedSnapshot;
-    _cachedJson = snapshot.encodeJson();
+    final baseRevision = _schedulerRevision;
+    _cachedJson = _encodeSnapshotWithRevision(
+      snapshot,
+      revision: _revision,
+      deletedPlaylistRevisions: _deletedPlaylistRevisions,
+    );
     if (!_hydrated) {
       // Buffer pre-hydration saves so an early ensureRuntime() default
       // playlist cannot clobber a persisted IndexedDB snapshot before
@@ -665,7 +796,7 @@ class IndexedDbPlaylistStateStore implements PlaylistStateStore {
       _pendingPreHydrateSnapshot = snapshot;
       return;
     }
-    _enqueueAtomicSave(snapshot, base);
+    _enqueueAtomicSave(snapshot, base, baseRevision);
   }
 
   @override
@@ -673,7 +804,9 @@ class IndexedDbPlaylistStateStore implements PlaylistStateStore {
     final raw = _cachedJson;
     if (raw == null || raw.trim().isEmpty) return null;
     try {
-      return PlaylistSchedulerSnapshot.decodeJson(raw);
+      final decoded = PlaylistSchedulerSnapshot.decodeJson(raw);
+      _schedulerRevision = _revision;
+      return decoded;
     } catch (_) {
       return null;
     }

@@ -17,7 +17,10 @@ import java.io.IOException
 import java.io.InputStream
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.Semaphore
+import java.util.concurrent.SynchronousQueue
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -44,22 +47,77 @@ import java.util.concurrent.atomic.AtomicReference
  */
 class IntentPushReceiver : BroadcastReceiver() {
     companion object {
-        private val workerSeq = AtomicInteger(1)
-        private val intakeSlots = Semaphore(IntentPushContract.MAX_CONCURRENT_INTAKE_READS)
+        private const val MAX_OVERFLOW_INTAKE_THREADS = 16
 
-        private val ioExecutor = Executors.newFixedThreadPool(
+        private val workerSeq = AtomicInteger(1)
+        private val intakeGate = IntakeAdmissionGate(
+            maxConcurrent = IntentPushContract.MAX_CONCURRENT_INTAKE_READS,
+        )
+
+        /**
+         * Bounded overflow thread pool so a wedged Binder IPC call in
+         * `ContentResolver.getType()` or `openAssetFileDescriptor()` cannot
+         * permanently starve all [IntentPushContract.MAX_CONCURRENT_INTAKE_READS]
+         * active intake slots after the 5 s watchdog fires (`P1-4`), while
+         * still capping total zombie threads at [MAX_OVERFLOW_INTAKE_THREADS].
+         */
+        private val ioExecutor = ThreadPoolExecutor(
             IntentPushContract.MAX_CONCURRENT_INTAKE_READS,
+            MAX_OVERFLOW_INTAKE_THREADS,
+            30L,
+            TimeUnit.SECONDS,
+            SynchronousQueue(),
         ) { runnable ->
             Thread(runnable, "od-intent-push-io-${workerSeq.getAndIncrement()}").apply {
                 isDaemon = true
             }
+        }.apply {
+            allowCoreThreadTimeOut(true)
         }
 
         private val deadlineScheduler = Executors.newSingleThreadScheduledExecutor { runnable ->
             Thread(runnable, "od-intent-push-watchdog").apply { isDaemon = true }
         }
 
-        private class SingleShotResponder(private val receiver: ResultReceiver?) {
+        /**
+         * Typed admission gate whose permit can be released **at most once**
+         * either when the worker finishes OR when the 5 s watchdog fires
+         * (`P1-4`), preventing blocked content providers from permanently
+         * exhausting intake capacity.
+         */
+        internal class IntakeAdmissionGate(maxConcurrent: Int) {
+            private val semaphore = Semaphore(maxConcurrent)
+
+            fun tryAcquirePermit(): Permit? {
+                return if (semaphore.tryAcquire()) Permit(semaphore) else null
+            }
+
+            fun availablePermits(): Int = semaphore.availablePermits()
+
+            class Permit(private val semaphore: Semaphore) {
+                private val released = AtomicBoolean(false)
+
+                fun releaseOnce() {
+                    if (released.compareAndSet(false, true)) {
+                        semaphore.release()
+                    }
+                }
+
+                fun isReleased(): Boolean = released.get()
+            }
+        }
+
+        /**
+         * Exhaustive result of [SingleShotResponder.claimForQueue] (`P1-5`):
+         * distinguishes a successful claim with a `null` [ResultReceiver] from
+         * a failed claim after a timeout or prior completion.
+         */
+        internal sealed class ClaimResult {
+            data class Claimed(val receiver: ResultReceiver?) : ClaimResult()
+            data object AlreadyCompleted : ClaimResult()
+        }
+
+        internal class SingleShotResponder(private val receiver: ResultReceiver?) {
             private val completed = AtomicBoolean(false)
 
             fun send(ok: Boolean, status: String, error: String? = null) {
@@ -71,11 +129,75 @@ class IntentPushReceiver : BroadcastReceiver() {
             fun isCompleted(): Boolean = completed.get()
 
             /**
-             * Returns a [ResultReceiver] wrapper only if not already completed,
-             * preserving single-completion semantics for queued requests.
+             * Atomically claims single-completion ownership for queueing ONLY
+             * if [timedOut] is false and no response has been sent yet (`P1-5`).
              */
-            fun claimForQueue(): ResultReceiver? {
-                return if (completed.compareAndSet(false, true)) receiver else null
+            fun claimForQueue(timedOut: AtomicBoolean): ClaimResult {
+                if (timedOut.get()) return ClaimResult.AlreadyCompleted
+                return if (completed.compareAndSet(false, true)) {
+                    ClaimResult.Claimed(receiver)
+                } else {
+                    ClaimResult.AlreadyCompleted
+                }
+            }
+        }
+
+        /**
+         * Safe cast helper for untrusted `< API 33` Parcelable extras (`P1-2`).
+         */
+        internal fun safeCastResultReceiver(raw: Any?): ResultReceiver? {
+            return raw as? ResultReceiver
+        }
+
+        /**
+         * Bounded intake entry point for direct [MainActivity] intent pushes
+         * (`P1-4`), routing through the same [intakeGate], bounded overflow
+         * executor, and 5 s watchdog as [IntentPushReceiver.onReceive] instead
+         * of bypassing admission onto `MainActivity.ioExecutor`.
+         */
+        internal fun submitDirectIntent(context: Context, intent: Intent) {
+            val action = intent.action ?: return
+            if (action != IntentPushContract.ACTION_PUSH_IMAGE &&
+                action != IntentPushContract.ACTION_PUSH_ODL &&
+                action != IntentPushContract.ACTION_LOCALE_FIRE_SETTING
+            ) {
+                return
+            }
+            val permit = intakeGate.tryAcquirePermit()
+            if (permit == null) {
+                IntentPushContract.sendResult(
+                    receiver = getResultReceiverCompat(intent),
+                    ok = false,
+                    status = "busy",
+                    error = "Too many concurrent intent push reads in progress",
+                )
+                return
+            }
+            val appContext = context.applicationContext
+            try {
+                ioExecutor.execute {
+                    try {
+                        handleIncomingIntent(
+                            context = appContext,
+                            intent = intent,
+                            onComplete = { permit.releaseOnce() },
+                        )
+                    } catch (_: Throwable) {
+                        // Never allow an uncaught worker exception to terminate the process.
+                    } finally {
+                        permit.releaseOnce()
+                    }
+                }
+            } catch (_: RejectedExecutionException) {
+                permit.releaseOnce()
+                IntentPushContract.sendResult(
+                    receiver = getResultReceiverCompat(intent),
+                    ok = false,
+                    status = "busy",
+                    error = "Intent push intake worker pool is saturated",
+                )
+            } catch (_: Throwable) {
+                permit.releaseOnce()
             }
         }
 
@@ -89,7 +211,7 @@ class IntentPushReceiver : BroadcastReceiver() {
                 onComplete?.invoke()
                 return
             }
-            val responder = SingleShotResponder(getResultReceiverCompat(intent))
+            var responder: SingleShotResponder? = null
             val activeCloseable = AtomicReference<Closeable?>(null)
             val workerThread = Thread.currentThread()
             val timedOut = AtomicBoolean(false)
@@ -102,7 +224,7 @@ class IntentPushReceiver : BroadcastReceiver() {
                     } catch (_: Throwable) {
                     }
                     workerThread.interrupt()
-                    responder.send(
+                    responder?.send(
                         ok = false,
                         status = "read_timeout",
                         error = "Content provider read exceeded ${IntentPushContract.CONTENT_READ_TIMEOUT_MS / 1000}s deadline",
@@ -116,86 +238,128 @@ class IntentPushReceiver : BroadcastReceiver() {
             try {
                 when (action) {
                     IntentPushContract.ACTION_PUSH_IMAGE -> {
-                        val suppliedToken = intent.getStringExtra(IntentPushContract.EXTRA_PUSH_TOKEN)
-                        if (!verifyCallerAuth(context, suppliedToken, responder)) return
+                        val suppliedToken = getStringExtraSafe(intent, IntentPushContract.EXTRA_PUSH_TOKEN)
+                        val rawDeviceId = getStringExtraSafe(intent, IntentPushContract.EXTRA_DEVICE_ID)
+                        val authOutcome = IntentPushAuthStore.verifyToken(
+                            context = context,
+                            suppliedToken = suppliedToken,
+                            requestActionType = IntentPushContract.ACTION_TYPE_IMAGE,
+                            requestDeviceId = rawDeviceId,
+                        )
+                        val activeResponder = SingleShotResponder(getResultReceiverCompat(intent))
+                        responder = activeResponder
+                        if (authOutcome is IntentPushAuthStore.AuthOutcome.Rejected) {
+                            activeResponder.send(
+                                ok = false,
+                                status = "unauthorized",
+                                error = authOutcome.error,
+                            )
+                            return
+                        }
 
                         val uri = getUriExtraCompat(intent, Intent.EXTRA_STREAM) ?: intent.data
                         processImagePush(
                             context = context,
                             intent = intent,
                             uri = uri,
-                            rawDeviceId = intent.getStringExtra(IntentPushContract.EXTRA_DEVICE_ID),
-                            rawDitherPreset = intent.getStringExtra(IntentPushContract.EXTRA_DITHER_PRESET)
-                                ?: intent.getStringExtra(IntentPushContract.EXTRA_DITHER_MODE),
-                            rawRefreshMode = intent.getStringExtra(IntentPushContract.EXTRA_REFRESH_MODE),
+                            rawDeviceId = rawDeviceId,
+                            rawDitherPreset = getStringExtraSafe(intent, IntentPushContract.EXTRA_DITHER_PRESET)
+                                ?: getStringExtraSafe(intent, IntentPushContract.EXTRA_DITHER_MODE),
+                            rawRefreshMode = getStringExtraSafe(intent, IntentPushContract.EXTRA_REFRESH_MODE),
                             source = "intent",
-                            responder = responder,
+                            responder = activeResponder,
                             activeCloseable = activeCloseable,
                             timedOut = timedOut,
                         )
                     }
 
                     IntentPushContract.ACTION_PUSH_ODL -> {
-                        val suppliedToken = intent.getStringExtra(IntentPushContract.EXTRA_PUSH_TOKEN)
-                        if (!verifyCallerAuth(context, suppliedToken, responder)) return
+                        val suppliedToken = getStringExtraSafe(intent, IntentPushContract.EXTRA_PUSH_TOKEN)
+                        val rawDeviceId = getStringExtraSafe(intent, IntentPushContract.EXTRA_DEVICE_ID)
+                        val authOutcome = IntentPushAuthStore.verifyToken(
+                            context = context,
+                            suppliedToken = suppliedToken,
+                            requestActionType = IntentPushContract.ACTION_TYPE_ODL,
+                            requestDeviceId = rawDeviceId,
+                        )
+                        val activeResponder = SingleShotResponder(getResultReceiverCompat(intent))
+                        responder = activeResponder
+                        if (authOutcome is IntentPushAuthStore.AuthOutcome.Rejected) {
+                            activeResponder.send(
+                                ok = false,
+                                status = "unauthorized",
+                                error = authOutcome.error,
+                            )
+                            return
+                        }
 
                         processOdlPush(
                             context = context,
-                            rawOdlJson = intent.getStringExtra(IntentPushContract.EXTRA_ODL_JSON),
-                            rawDeviceId = intent.getStringExtra(IntentPushContract.EXTRA_DEVICE_ID),
-                            rawRefreshMode = intent.getStringExtra(IntentPushContract.EXTRA_REFRESH_MODE),
+                            rawOdlJson = getStringExtraSafe(intent, IntentPushContract.EXTRA_ODL_JSON),
+                            rawDeviceId = rawDeviceId,
+                            rawRefreshMode = getStringExtraSafe(intent, IntentPushContract.EXTRA_REFRESH_MODE),
                             source = "intent",
-                            responder = responder,
+                            responder = activeResponder,
+                            timedOut = timedOut,
                         )
                     }
 
                     IntentPushContract.ACTION_LOCALE_FIRE_SETTING -> {
-                        val bundle = intent.getBundleExtra(IntentPushContract.EXTRA_LOCALE_BUNDLE)
+                        val bundle = getBundleExtraSafe(intent, IntentPushContract.EXTRA_LOCALE_BUNDLE)
                         if (bundle == null) {
-                            responder.send(
+                            val activeResponder = SingleShotResponder(getResultReceiverCompat(intent))
+                            responder = activeResponder
+                            activeResponder.send(
                                 ok = false,
                                 status = "invalid_bundle",
                                 error = "Missing Tasker/Locale EXTRA_BUNDLE",
                             )
                             return
                         }
-                        val suppliedToken = bundle.getString(IntentPushContract.EXTRA_PUSH_TOKEN)
-                            ?: intent.getStringExtra(IntentPushContract.EXTRA_PUSH_TOKEN)
-                        if (!verifyCallerAuth(context, suppliedToken, responder)) return
+                        val suppliedToken = getBundleStringSafe(bundle, IntentPushContract.EXTRA_PUSH_TOKEN)
+                            ?: getStringExtraSafe(intent, IntentPushContract.EXTRA_PUSH_TOKEN)
+                        val actionType = getBundleStringSafe(bundle, IntentPushContract.KEY_ACTION_TYPE)
+                            ?.trim()
+                            ?.lowercase()
+                        val rawDeviceId = getBundleStringSafe(bundle, IntentPushContract.EXTRA_DEVICE_ID)
+                        val authOutcome = IntentPushAuthStore.verifyToken(
+                            context = context,
+                            suppliedToken = suppliedToken,
+                            requestActionType = actionType,
+                            requestDeviceId = rawDeviceId,
+                        )
+                        val activeResponder = SingleShotResponder(getResultReceiverCompat(intent))
+                        responder = activeResponder
+                        if (authOutcome is IntentPushAuthStore.AuthOutcome.Rejected) {
+                            activeResponder.send(
+                                ok = false,
+                                status = "unauthorized",
+                                error = authOutcome.error,
+                            )
+                            return
+                        }
 
                         processLocaleFireSetting(
                             context = context,
                             intent = intent,
                             bundle = bundle,
-                            responder = responder,
+                            responder = activeResponder,
                             activeCloseable = activeCloseable,
                             timedOut = timedOut,
                         )
                     }
                 }
+            } catch (_: Throwable) {
+                responder?.send(
+                    ok = false,
+                    status = "malformed_intent",
+                    error = "Malformed or unreadable intent extras",
+                )
             } finally {
                 watchdog.cancel(false)
                 // Clear interrupt flag on pooled worker thread before reuse.
                 Thread.interrupted()
                 onComplete?.invoke()
-            }
-        }
-
-        private fun verifyCallerAuth(
-            context: Context,
-            suppliedToken: String?,
-            responder: SingleShotResponder,
-        ): Boolean {
-            return when (val outcome = IntentPushAuthStore.verifyToken(context, suppliedToken)) {
-                is IntentPushAuthStore.AuthOutcome.Authorized -> true
-                is IntentPushAuthStore.AuthOutcome.Rejected -> {
-                    responder.send(
-                        ok = false,
-                        status = "unauthorized",
-                        error = outcome.error,
-                    )
-                    false
-                }
             }
         }
 
@@ -235,11 +399,12 @@ class IntentPushReceiver : BroadcastReceiver() {
                 IntentPushContract.ACTION_TYPE_ODL -> {
                     processOdlPush(
                         context = context,
-                        rawOdlJson = bundle.getString(IntentPushContract.EXTRA_ODL_JSON),
+                        rawOdlJson = getBundleStringSafe(bundle, IntentPushContract.EXTRA_ODL_JSON),
                         rawDeviceId = rawDeviceId,
                         rawRefreshMode = rawRefreshMode,
                         source = "tasker",
                         responder = responder,
+                        timedOut = timedOut,
                     )
                 }
 
@@ -406,7 +571,8 @@ class IntentPushReceiver : BroadcastReceiver() {
                     return
                 }
 
-                val claimedReceiver = responder.claimForQueue()
+                val claimed = responder.claimForQueue(timedOut)
+                if (claimed !is ClaimResult.Claimed) return
                 val args = linkedMapOf<String, Any?>(
                     "image_bytes" to bytes,
                     "device_id" to deviceId,
@@ -422,7 +588,7 @@ class IntentPushReceiver : BroadcastReceiver() {
                         method = "pushImage",
                         arguments = args,
                         payloadBytes = bytes.size,
-                        resultReceiver = claimedReceiver,
+                        resultReceiver = claimed.receiver,
                     ),
                     reservationToken = reservationToken,
                 )
@@ -440,7 +606,9 @@ class IntentPushReceiver : BroadcastReceiver() {
             rawRefreshMode: String?,
             source: String,
             responder: SingleShotResponder,
+            timedOut: AtomicBoolean,
         ) {
+            if (timedOut.get() || responder.isCompleted()) return
             val (deviceId, deviceErr) = IntentPushContract.normalizeDeviceId(rawDeviceId, required = true)
             if (deviceErr != null || deviceId == null) {
                 val status = if (rawDeviceId.isNullOrBlank()) "missing_device_id" else "invalid_device_id"
@@ -474,7 +642,8 @@ class IntentPushReceiver : BroadcastReceiver() {
             }
 
             val payloadSize = validatedJson.toByteArray(StandardCharsets.UTF_8).size
-            val claimedReceiver = responder.claimForQueue()
+            val claimed = responder.claimForQueue(timedOut)
+            if (claimed !is ClaimResult.Claimed) return
             val args = linkedMapOf<String, Any?>(
                 "odl_json" to validatedJson,
                 "device_id" to deviceId,
@@ -487,7 +656,7 @@ class IntentPushReceiver : BroadcastReceiver() {
                     method = "pushOdl",
                     arguments = args,
                     payloadBytes = payloadSize,
-                    resultReceiver = claimedReceiver,
+                    resultReceiver = claimed.receiver,
                 ),
             )
         }
@@ -635,24 +804,58 @@ class IntentPushReceiver : BroadcastReceiver() {
             return BoundedReadResult(bytes = out.toByteArray())
         }
 
+        private fun getStringExtraSafe(intent: Intent, key: String): String? {
+            return try {
+                intent.getStringExtra(key)
+            } catch (_: Throwable) {
+                null
+            }
+        }
+
+        private fun getBundleExtraSafe(intent: Intent, key: String): Bundle? {
+            return try {
+                intent.getBundleExtra(key)
+            } catch (_: Throwable) {
+                null
+            }
+        }
+
+        private fun getBundleStringSafe(bundle: Bundle, key: String): String? {
+            return try {
+                bundle.getString(key)
+            } catch (_: Throwable) {
+                null
+            }
+        }
+
         @Suppress("DEPRECATION")
         private fun getUriExtraCompat(intent: Intent, key: String): Uri? {
-            return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                intent.getParcelableExtra(key, Uri::class.java)
-            } else {
-                intent.getParcelableExtra(key)
+            return try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(key, Uri::class.java)
+                } else {
+                    intent.extras?.get(key) as? Uri
+                }
+            } catch (_: Throwable) {
+                null
             }
         }
 
         @Suppress("DEPRECATION")
         private fun getResultReceiverCompat(intent: Intent): ResultReceiver? {
-            return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                intent.getParcelableExtra(
-                    IntentPushContract.EXTRA_RESULT_RECEIVER,
-                    ResultReceiver::class.java,
-                )
-            } else {
-                intent.getParcelableExtra(IntentPushContract.EXTRA_RESULT_RECEIVER)
+            return try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(
+                        IntentPushContract.EXTRA_RESULT_RECEIVER,
+                        ResultReceiver::class.java,
+                    )
+                } else {
+                    safeCastResultReceiver(
+                        intent.extras?.get(IntentPushContract.EXTRA_RESULT_RECEIVER),
+                    )
+                }
+            } catch (_: Throwable) {
+                null
             }
         }
     }
@@ -667,7 +870,8 @@ class IntentPushReceiver : BroadcastReceiver() {
             return
         }
 
-        if (!intakeSlots.tryAcquire()) {
+        val permit = intakeGate.tryAcquirePermit()
+        if (permit == null) {
             IntentPushContract.sendResult(
                 receiver = getResultReceiverCompat(intent),
                 ok = false,
@@ -679,27 +883,40 @@ class IntentPushReceiver : BroadcastReceiver() {
 
         val pendingResult = goAsync()
         val finished = AtomicBoolean(false)
-        val finishOnce = {
+        val finishAndReleaseOnce = {
             if (finished.compareAndSet(false, true)) {
                 try {
                     pendingResult.finish()
                 } catch (_: Throwable) {
                 }
             }
+            permit.releaseOnce()
         }
         val appContext = context.applicationContext
         try {
             ioExecutor.execute {
                 try {
-                    handleIncomingIntent(appContext, intent, onComplete = finishOnce)
+                    handleIncomingIntent(
+                        context = appContext,
+                        intent = intent,
+                        onComplete = finishAndReleaseOnce,
+                    )
+                } catch (_: Throwable) {
+                    // Never allow an uncaught worker exception to terminate the process.
                 } finally {
-                    finishOnce()
-                    intakeSlots.release()
+                    finishAndReleaseOnce()
                 }
             }
+        } catch (_: RejectedExecutionException) {
+            finishAndReleaseOnce()
+            IntentPushContract.sendResult(
+                receiver = getResultReceiverCompat(intent),
+                ok = false,
+                status = "busy",
+                error = "Intent push intake worker pool is saturated",
+            )
         } catch (_: Throwable) {
-            finishOnce()
-            intakeSlots.release()
+            finishAndReleaseOnce()
         }
     }
 }

@@ -42,6 +42,9 @@ class TaskerPluginEditActivity : Activity() {
     private lateinit var authorizePushCheckbox: CheckBox
     private lateinit var errorText: TextView
 
+    private var existingRuleToken: String? = null
+    private var resolvedCallerPackage: String? = null
+
     private val actionTypes = listOf(
         IntentPushContract.ACTION_TYPE_IMAGE,
         IntentPushContract.ACTION_TYPE_ODL,
@@ -52,6 +55,9 @@ class TaskerPluginEditActivity : Activity() {
         title = "OpenDisplay Studio Push"
 
         val existing = intent?.getBundleExtra(IntentPushContract.EXTRA_LOCALE_BUNDLE)
+        existingRuleToken = existing?.getString(IntentPushContract.EXTRA_PUSH_TOKEN)
+        resolvedCallerPackage = callingPackage ?: callingActivity?.packageName
+        val callerDisplay = formatCallerIdentity(resolvedCallerPackage)
         val initialActionType = existing?.getString(IntentPushContract.KEY_ACTION_TYPE)
             ?.trim()
             ?.lowercase()
@@ -79,6 +85,15 @@ class TaskerPluginEditActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             setPadding(pad, pad, pad, pad)
         }
+
+        val callerBanner = TextView(this).apply {
+            text = "Requesting app: $callerDisplay\n" +
+                "Saving mints a dedicated token scoped ONLY to this action & display " +
+                "(never shares Studio's global token)."
+            textSize = 13f
+            setTextColor(0xFF333333.toInt())
+        }
+        root.addView(callerBanner, fullWidthParams(gap))
 
         root.addView(sectionLabel("Action Type"))
         actionTypeSpinner = Spinner(this).apply {
@@ -152,8 +167,9 @@ class TaskerPluginEditActivity : Activity() {
         root.addView(refreshSpinner, fullWidthParams(gap))
 
         authorizePushCheckbox = CheckBox(this).apply {
-            text = "Authorize this Tasker action with Studio's external push token"
-            isChecked = IntentPushAuthStore.isEnabled(this@TaskerPluginEditActivity)
+            text = "Authorize $callerDisplay to trigger ONLY this action on this display"
+            // Never pre-check authorization on an exported configuration Activity.
+            isChecked = false
         }
         root.addView(authorizePushCheckbox, fullWidthParams(gap))
 
@@ -244,12 +260,18 @@ class TaskerPluginEditActivity : Activity() {
             showValidationError(deviceErr ?: "Target Display ID is required")
             return
         }
-        if (!authorizePushCheckbox.isChecked) {
-            showValidationError("Enable external push authorization to allow Tasker to trigger uploads")
+        if (!IntentPushAuthStore.isEnabled(this)) {
+            showValidationError(
+                "External automation is disabled in OpenDisplay Studio. Enable it in Studio first.",
+            )
             return
         }
-        val pushToken = IntentPushAuthStore.setEnabled(this, true)
-            ?: IntentPushAuthStore.regenerateToken(this)
+        if (!authorizePushCheckbox.isChecked) {
+            showValidationError(
+                "Check the authorization box to mint a rule-scoped token for this action",
+            )
+            return
+        }
 
         val refreshMode = IntentPushContract.SUPPORTED_REFRESH_MODES[refreshSpinner.selectedItemPosition]
         val ditherPreset = IntentPushContract.SUPPORTED_DITHER_PRESETS[ditherSpinner.selectedItemPosition]
@@ -257,7 +279,6 @@ class TaskerPluginEditActivity : Activity() {
         val pluginBundle = Bundle().apply {
             putString(IntentPushContract.KEY_ACTION_TYPE, actionType)
             putString(IntentPushContract.EXTRA_DEVICE_ID, deviceId)
-            putString(IntentPushContract.EXTRA_PUSH_TOKEN, pushToken)
             putString(IntentPushContract.EXTRA_REFRESH_MODE, refreshMode)
         }
 
@@ -294,6 +315,17 @@ class TaskerPluginEditActivity : Activity() {
             pluginBundle.putString(IntentPushContract.EXTRA_ODL_JSON, validated)
         }
 
+        // Mint a dedicated per-rule token bound strictly to (actionType, deviceId)
+        // only after all fields validate; never expose Studio's global token.
+        val scopedToken = IntentPushAuthStore.mintScopedToken(
+            context = this,
+            actionType = actionType,
+            deviceId = deviceId,
+            callerPackage = resolvedCallerPackage,
+            replaceToken = existingRuleToken,
+        )
+        pluginBundle.putString(IntentPushContract.EXTRA_PUSH_TOKEN, scopedToken)
+
         val blurb = IntentPushContract.buildTaskerBlurb(
             actionType = actionType,
             deviceId = deviceId,
@@ -306,5 +338,21 @@ class TaskerPluginEditActivity : Activity() {
         }
         setResult(RESULT_OK, resultIntent)
         finish()
+    }
+
+    private fun formatCallerIdentity(pkg: String?): String {
+        val clean = pkg?.trim()
+        if (clean.isNullOrEmpty()) return "Unknown app (unverified caller)"
+        return try {
+            val appInfo = packageManager.getApplicationInfo(clean, 0)
+            val label = packageManager.getApplicationLabel(appInfo)?.toString()?.trim()
+            if (!label.isNullOrEmpty() && label != clean) {
+                "$label ($clean)"
+            } else {
+                clean
+            }
+        } catch (_: Throwable) {
+            clean
+        }
     }
 }

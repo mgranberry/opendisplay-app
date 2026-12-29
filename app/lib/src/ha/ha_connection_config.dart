@@ -213,11 +213,32 @@ class HaConnectionConfig {
   int get hashCode => Object.hash(baseUrl, token, defaultHaDeviceId);
 }
 
+/// Outcome of a conditional non-credential metadata update on
+/// [HaConnectionStore] (`FE-3`).
+enum HaMetadataUpdateOutcome {
+  /// The persisted credential still matched the caller's credential, so the
+  /// metadata update was committed.
+  updated,
+
+  /// The persisted record was deleted (e.g. "Forget Token" in another tab) or
+  /// rotated to a different credential; the stale local credential was NOT
+  /// written back to storage.
+  credentialRevokedOrChanged,
+}
+
 /// Local-only persistence interface for [HaConnectionConfig].
 abstract class HaConnectionStore {
   Future<HaConnectionConfig?> load();
   Future<void> save(HaConnectionConfig config);
   Future<void> clear();
+
+  /// Atomically updates `defaultHaDeviceId` ONLY if the currently persisted
+  /// record still exists and matches [expectedCredential]'s `baseUrl` and
+  /// `token`. Never resurrects a deleted credential (`FE-3`).
+  Future<HaMetadataUpdateOutcome> updateDefaultDeviceIdIfCredentialMatches({
+    required HaConnectionConfig expectedCredential,
+    required String? nextDefaultDeviceId,
+  });
 }
 
 /// Cross-platform local persistence for [HaConnectionConfig]:
@@ -246,13 +267,9 @@ class StudioHaConnectionStore implements HaConnectionStore {
       nativeFilePath ??
       '${resolveDefaultStudioDataDirSync()}/ha_connection_v1.json';
 
-  @override
-  Future<HaConnectionConfig?> load() async {
+  static HaConnectionConfig? _decodeConfig(String? raw) {
+    if (raw == null || raw.trim().isEmpty) return null;
     try {
-      final raw = _useKvStore
-          ? await _resolvedKv.getString(storeName, recordKey)
-          : readLocalFileStringSync(_resolvedNativePath);
-      if (raw == null || raw.trim().isEmpty) return null;
       final decoded = jsonDecode(raw);
       if (decoded is! Map<String, dynamic>) return null;
       final baseUrl = (decoded['baseUrl'] as String? ?? '').trim();
@@ -271,19 +288,85 @@ class StudioHaConnectionStore implements HaConnectionStore {
     }
   }
 
-  @override
-  Future<void> save(HaConnectionConfig config) async {
-    final encoded = jsonEncode({
+  static String _encodeConfig(HaConnectionConfig config) {
+    return jsonEncode({
       'schemaVersion': 1,
       'baseUrl': config.baseUrl.trim(),
       'token': config.token.toLocalStorageSecret(),
       'defaultHaDeviceId': config.defaultHaDeviceId,
     });
+  }
+
+  static bool _sameCredential(HaConnectionConfig a, HaConnectionConfig b) {
+    return a.baseUrl.trim() == b.baseUrl.trim() && a.token == b.token;
+  }
+
+  @override
+  Future<HaConnectionConfig?> load() async {
+    try {
+      final raw = _useKvStore
+          ? await _resolvedKv.getString(storeName, recordKey)
+          : readLocalFileStringSync(_resolvedNativePath);
+      return _decodeConfig(raw);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  @override
+  Future<void> save(HaConnectionConfig config) async {
+    final encoded = _encodeConfig(config);
     if (_useKvStore) {
       await _resolvedKv.putString(storeName, recordKey, encoded);
     } else {
       writeLocalFileStringAtomicSync(_resolvedNativePath, encoded);
     }
+  }
+
+  @override
+  Future<HaMetadataUpdateOutcome> updateDefaultDeviceIdIfCredentialMatches({
+    required HaConnectionConfig expectedCredential,
+    required String? nextDefaultDeviceId,
+  }) async {
+    final normalizedDeviceId = nextDefaultDeviceId?.trim();
+    final nextDevice =
+        (normalizedDeviceId == null || normalizedDeviceId.isEmpty)
+        ? null
+        : normalizedDeviceId;
+
+    if (_useKvStore) {
+      var outcome = HaMetadataUpdateOutcome.credentialRevokedOrChanged;
+      await _resolvedKv.updateStringAtomic(
+        storeName,
+        key: recordKey,
+        transform: (currentRaw) {
+          final current = _decodeConfig(currentRaw);
+          if (current == null ||
+              !_sameCredential(current, expectedCredential)) {
+            outcome = HaMetadataUpdateOutcome.credentialRevokedOrChanged;
+            return const WebKvAtomicMutation(abort: true);
+          }
+          outcome = HaMetadataUpdateOutcome.updated;
+          final updated = current.copyWith(
+            defaultHaDeviceId: nextDevice,
+            clearDefaultDeviceId: nextDevice == null,
+          );
+          return WebKvAtomicMutation(putStringValue: _encodeConfig(updated));
+        },
+      );
+      return outcome;
+    }
+
+    final current = await load();
+    if (current == null || !_sameCredential(current, expectedCredential)) {
+      return HaMetadataUpdateOutcome.credentialRevokedOrChanged;
+    }
+    final updated = current.copyWith(
+      defaultHaDeviceId: nextDevice,
+      clearDefaultDeviceId: nextDevice == null,
+    );
+    writeLocalFileStringAtomicSync(_resolvedNativePath, _encodeConfig(updated));
+    return HaMetadataUpdateOutcome.updated;
   }
 
   @override

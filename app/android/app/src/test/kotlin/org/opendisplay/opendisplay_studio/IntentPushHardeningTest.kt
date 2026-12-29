@@ -304,4 +304,140 @@ class IntentPushHardeningTest {
             IntentPushQueue.enqueue(fifth),
         )
     }
+
+    @Test
+    fun r2_p1_1_scopedRuleTokensCannotAuthorizeOtherTargetsOrActions() {
+        val globalToken = "global0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+        val scopedToken = "scoped0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+        val scoped = listOf(
+            IntentPushAuthStore.ScopedPushToken(
+                token = scopedToken,
+                actionType = IntentPushContract.ACTION_TYPE_IMAGE,
+                deviceId = "Kitchen-Tag",
+                callerPackage = "net.dinglisch.android.taskerm",
+            ),
+        )
+
+        // Exact matching actionType + deviceId is authorized.
+        assertTrue(
+            IntentPushAuthStore.verifyTokenRaw(
+                enabled = true,
+                expectedToken = globalToken,
+                suppliedToken = scopedToken,
+                scopedTokens = scoped,
+                requestActionType = IntentPushContract.ACTION_TYPE_IMAGE,
+                requestDeviceId = "Kitchen-Tag",
+            ) is IntentPushAuthStore.AuthOutcome.Authorized,
+        )
+
+        // Different target display MUST be rejected!
+        assertTrue(
+            IntentPushAuthStore.verifyTokenRaw(
+                enabled = true,
+                expectedToken = globalToken,
+                suppliedToken = scopedToken,
+                scopedTokens = scoped,
+                requestActionType = IntentPushContract.ACTION_TYPE_IMAGE,
+                requestDeviceId = "Bedroom-Tag",
+            ) is IntentPushAuthStore.AuthOutcome.Rejected,
+        )
+
+        // Different action type MUST be rejected!
+        assertTrue(
+            IntentPushAuthStore.verifyTokenRaw(
+                enabled = true,
+                expectedToken = globalToken,
+                suppliedToken = scopedToken,
+                scopedTokens = scoped,
+                requestActionType = IntentPushContract.ACTION_TYPE_ODL,
+                requestDeviceId = "Kitchen-Tag",
+            ) is IntentPushAuthStore.AuthOutcome.Rejected,
+        )
+
+        // Disabled external push rejects scoped tokens too.
+        assertTrue(
+            IntentPushAuthStore.verifyTokenRaw(
+                enabled = false,
+                expectedToken = globalToken,
+                suppliedToken = scopedToken,
+                scopedTokens = scoped,
+                requestActionType = IntentPushContract.ACTION_TYPE_IMAGE,
+                requestDeviceId = "Kitchen-Tag",
+            ) is IntentPushAuthStore.AuthOutcome.Rejected,
+        )
+
+        // JSON round-trip preserves scoped tokens cleanly.
+        val encoded = IntentPushAuthStore.encodeScopedTokens(scoped)
+        val decoded = IntentPushAuthStore.decodeScopedTokens(encoded)
+        assertEquals(scoped, decoded)
+    }
+
+    @Test
+    fun r2_p1_2_safeCastResultReceiverRejectsMalformedParcelableWithoutClassCastException() {
+        assertNull(IntentPushReceiver.safeCastResultReceiver(null))
+        assertNull(IntentPushReceiver.safeCastResultReceiver("not-a-result-receiver"))
+        assertNull(IntentPushReceiver.safeCastResultReceiver(42))
+        assertNull(IntentPushReceiver.safeCastResultReceiver(Any()))
+    }
+
+    @Test
+    fun r2_p1_4_intakeAdmissionGateReleasesOnceOnTimeoutAndDoesNotStarveSubsequentRequests() {
+        val gate = IntentPushReceiver.Companion.IntakeAdmissionGate(maxConcurrent = 4)
+        val permits = (1..4).map { gate.tryAcquirePermit() }
+        assertTrue(permits.all { it != null })
+        assertNull(gate.tryAcquirePermit())
+        assertEquals(0, gate.availablePermits())
+
+        // Simulate 4 blocked content providers hitting the 5s watchdog timeout.
+        for (permit in permits) {
+            permit!!.releaseOnce()
+        }
+        assertEquals(4, gate.availablePermits())
+
+        // A 5th legitimate request succeeds immediately instead of receiving `busy`.
+        val legitimate = gate.tryAcquirePermit()
+        assertNotNull(legitimate)
+        assertEquals(3, gate.availablePermits())
+
+        // Even if the wedged workers eventually return and call releaseOnce()
+        // again in their `finally` blocks, permits are never double-released.
+        for (permit in permits) {
+            permit!!.releaseOnce()
+        }
+        assertEquals(3, gate.availablePermits())
+        legitimate!!.releaseOnce()
+        assertEquals(4, gate.availablePermits())
+    }
+
+    @Test
+    fun r2_p1_5_claimForQueueDistinguishesNullReceiverFromTimedOutOrCompletedRequest() {
+        // 1) Not timed out, receiver == null -> Claimed(null)
+        val timedOut1 = java.util.concurrent.atomic.AtomicBoolean(false)
+        val responder1 = IntentPushReceiver.Companion.SingleShotResponder(null)
+        val claim1 = responder1.claimForQueue(timedOut1)
+        assertTrue(claim1 is IntentPushReceiver.Companion.ClaimResult.Claimed)
+        assertNull((claim1 as IntentPushReceiver.Companion.ClaimResult.Claimed).receiver)
+        // Second claim on same responder fails.
+        assertTrue(
+            responder1.claimForQueue(timedOut1)
+                is IntentPushReceiver.Companion.ClaimResult.AlreadyCompleted,
+        )
+
+        // 2) Timed out before claim, receiver == null -> AlreadyCompleted (MUST NOT enqueue!)
+        val timedOut2 = java.util.concurrent.atomic.AtomicBoolean(true)
+        val responder2 = IntentPushReceiver.Companion.SingleShotResponder(null)
+        assertTrue(
+            responder2.claimForQueue(timedOut2)
+                is IntentPushReceiver.Companion.ClaimResult.AlreadyCompleted,
+        )
+
+        // 3) Watchdog already sent `read_timeout`, receiver == null -> AlreadyCompleted
+        val timedOut3 = java.util.concurrent.atomic.AtomicBoolean(false)
+        val responder3 = IntentPushReceiver.Companion.SingleShotResponder(null)
+        responder3.send(ok = false, status = "read_timeout", error = "timed out")
+        assertTrue(
+            responder3.claimForQueue(timedOut3)
+                is IntentPushReceiver.Companion.ClaimResult.AlreadyCompleted,
+        )
+    }
 }

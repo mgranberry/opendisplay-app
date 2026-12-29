@@ -521,6 +521,7 @@ class AndroidIntentPushBridge {
 
   bool _started = false;
   bool _disposed = false;
+  bool _cancelling = false;
   Future<void> _serial = Future<void>.value();
 
   bool get isDisposed => _disposed;
@@ -554,6 +555,16 @@ class AndroidIntentPushBridge {
       _onShutdownRequested?.call();
       return Future<bool>.value(true);
     }
+    if (call.method == 'cancelAndShutdown') {
+      return _cancelInFlightAndShutdown();
+    }
+    if (_cancelling) {
+      return Future<Map<String, Object?>>.value({
+        'ok': false,
+        'status': 'cancelled',
+        'error': 'Intent push bridge is shutting down',
+      });
+    }
     final methodHint = switch (call.method) {
       'pushImage' => 'image',
       'pushOdl' => 'odl',
@@ -578,6 +589,17 @@ class AndroidIntentPushBridge {
     }
     final request = (parsed as AndroidPushParseOk).request;
     return _enqueueSerialized(() => dispatchRequest(request));
+  }
+
+  Future<bool> _cancelInFlightAndShutdown() async {
+    _cancelling = true;
+    try {
+      await _ble.cancelUpload();
+    } catch (_) {
+      // Best-effort cancellation before headless ble.close() runs.
+    }
+    _onShutdownRequested?.call();
+    return true;
   }
 
   Future<Map<String, Object?>> _enqueueSerialized(

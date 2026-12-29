@@ -41,7 +41,8 @@ class IntentPushBackgroundService : Service() {
         private const val CHANNEL_ID = "od_intent_push"
         private const val NOTIFICATION_ID = 0x4F4459
         private const val SAFETY_TIMEOUT_MS = 90_000L
-        private const val WAKELOCK_TIMEOUT_MS = 95_000L
+        private const val SHUTDOWN_DRAIN_GRACE_MS = 10_000L
+        private const val WAKELOCK_TIMEOUT_MS = 105_000L
 
         /**
          * Attempts to start this service for headless push execution.
@@ -78,10 +79,23 @@ class IntentPushBackgroundService : Service() {
     private var destroyed = false
     private var ownsHeadlessQueue = false
     private var teardownCompleted = false
+    private var shutdownInProgress = false
+    private var pendingFailStatus: String? = null
+    private var pendingFailError: String? = null
+
+    private val forceTeardownRunnable = Runnable {
+        if (!destroyed && !teardownCompleted) {
+            teardownAndStop(
+                failStatus = pendingFailStatus ?: "timeout",
+                failError = pendingFailError
+                    ?: "Headless intent push did not acknowledge cancellation within ${SHUTDOWN_DRAIN_GRACE_MS / 1000}s",
+            )
+        }
+    }
 
     private val timeoutRunnable = Runnable {
         if (!destroyed && running) {
-            teardownAndStop(
+            requestCancelAndShutdown(
                 failStatus = "timeout",
                 failError = "Headless intent push timed out after ${SAFETY_TIMEOUT_MS / 1000}s",
             )
@@ -163,7 +177,10 @@ class IntentPushBackgroundService : Service() {
                         "finishHeadlessRun" -> {
                             result.success(true)
                             mainHandler.post {
-                                teardownAndStop(failStatus = null, failError = null)
+                                teardownAndStop(
+                                    failStatus = pendingFailStatus,
+                                    failError = pendingFailError,
+                                )
                             }
                         }
                         else -> result.notImplemented()
@@ -186,7 +203,7 @@ class IntentPushBackgroundService : Service() {
     }
 
     private fun requestDartShutdown(channel: MethodChannel) {
-        if (destroyed || !running || intentPushChannel !== channel) return
+        if (destroyed || !running || shutdownInProgress || intentPushChannel !== channel) return
         try {
             channel.invokeMethod("shutdown", null)
         } catch (_: Exception) {
@@ -194,11 +211,62 @@ class IntentPushBackgroundService : Service() {
         }
     }
 
+    /**
+     * Two-phase timeout shutdown (`P1-3`): notifies Dart to cancel any active
+     * physical BLE transfer and await `ble.close()` BEFORE tearing down the
+     * engine or detaching from [IntentPushQueue] (so a waiting foreground
+     * engine is never promoted while headless BLE I/O is still active).
+     */
+    private fun requestCancelAndShutdown(failStatus: String, failError: String) {
+        if (destroyed || teardownCompleted || shutdownInProgress) return
+        shutdownInProgress = true
+        pendingFailStatus = failStatus
+        pendingFailError = failError
+        mainHandler.removeCallbacks(timeoutRunnable)
+
+        val ch = intentPushChannel
+        if (ch == null) {
+            teardownAndStop(failStatus = failStatus, failError = failError)
+            return
+        }
+
+        mainHandler.removeCallbacks(forceTeardownRunnable)
+        mainHandler.postDelayed(forceTeardownRunnable, SHUTDOWN_DRAIN_GRACE_MS)
+        try {
+            ch.invokeMethod(
+                "cancelAndShutdown",
+                mapOf("reason" to failStatus),
+                object : MethodChannel.Result {
+                    override fun success(result: Any?) {
+                        // Dart acknowledged cancellation and will invoke
+                        // `finishHeadlessRun` once `ble.close()` completes.
+                    }
+
+                    override fun error(
+                        errorCode: String,
+                        errorMessage: String?,
+                        errorDetails: Any?,
+                    ) {
+                        teardownAndStop(failStatus = failStatus, failError = failError)
+                    }
+
+                    override fun notImplemented() {
+                        teardownAndStop(failStatus = failStatus, failError = failError)
+                    }
+                },
+            )
+        } catch (_: Throwable) {
+            teardownAndStop(failStatus = failStatus, failError = failError)
+        }
+    }
+
     private fun teardownAndStop(failStatus: String?, failError: String?) {
         mainHandler.removeCallbacks(timeoutRunnable)
+        mainHandler.removeCallbacks(forceTeardownRunnable)
         val wasOwned = ownsHeadlessQueue
         ownsHeadlessQueue = false
         running = false
+        shutdownInProgress = false
 
         val ch = intentPushChannel
         intentPushChannel = null
@@ -206,44 +274,64 @@ class IntentPushBackgroundService : Service() {
             ch?.setMethodCallHandler(null)
         } catch (_: Throwable) {
         }
-        if (ch != null) {
-            IntentPushQueue.detachChannel(ch)
+
+        if (!teardownCompleted) {
+            teardownCompleted = true
+
+            // Destroy FlutterEngine and platform channels BEFORE detaching from
+            // IntentPushQueue so even on a wedged-isolate force-teardown, no
+            // waiting foreground engine can be promoted while the headless
+            // isolate is still alive.
+            val reg = channelRegistration
+            channelRegistration = null
+            try {
+                reg?.close()
+            } catch (_: Throwable) {
+            }
+            widgetMirrorHost = null
+
+            val engine = flutterEngine
+            flutterEngine = null
+            try {
+                engine?.destroy()
+            } catch (_: Throwable) {
+            }
+
+            if (ch != null) {
+                IntentPushQueue.detachChannel(
+                    channel = ch,
+                    strandedStatus = failStatus ?: "engine_detached",
+                    strandedError = failError ?: "Flutter engine detached while push was in flight",
+                )
+            }
+
+            // Only fail pending items if this headless session actually owned
+            // the queue AND no live foreground engine is currently attached.
+            if (wasOwned && failStatus != null && failError != null) {
+                IntentPushQueue.failAllPendingIfNoForegroundEngine(failStatus, failError)
+            }
+
+            releaseWakeLock()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } else {
+                @Suppress("DEPRECATION")
+                stopForeground(true)
+            }
+            stopSelf()
+            return
         }
 
-        // Only fail pending items if this headless session actually owned the
-        // queue AND no live foreground engine is currently attached.
+        if (ch != null) {
+            IntentPushQueue.detachChannel(
+                channel = ch,
+                strandedStatus = failStatus ?: "engine_detached",
+                strandedError = failError ?: "Flutter engine detached while push was in flight",
+            )
+        }
         if (wasOwned && failStatus != null && failError != null) {
             IntentPushQueue.failAllPendingIfNoForegroundEngine(failStatus, failError)
         }
-
-        if (teardownCompleted) {
-            return
-        }
-        teardownCompleted = true
-
-        val reg = channelRegistration
-        channelRegistration = null
-        try {
-            reg?.close()
-        } catch (_: Throwable) {
-        }
-        widgetMirrorHost = null
-
-        val engine = flutterEngine
-        flutterEngine = null
-        try {
-            engine?.destroy()
-        } catch (_: Throwable) {
-        }
-
-        releaseWakeLock()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            stopForeground(STOP_FOREGROUND_REMOVE)
-        } else {
-            @Suppress("DEPRECATION")
-            stopForeground(true)
-        }
-        stopSelf()
     }
 
     private fun acquireWakeLock() {

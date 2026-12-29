@@ -111,9 +111,7 @@ class MainActivity : FlutterActivity() {
             if (isDirectIntentPushAction(intent?.action)) {
                 val pushIntent = Intent(intent)
                 intent?.action = Intent.ACTION_MAIN
-                ioExecutor.execute {
-                    IntentPushReceiver.handleIncomingIntent(applicationContext, pushIntent)
-                }
+                IntentPushReceiver.submitDirectIntent(applicationContext, pushIntent)
             }
             extractSharedUris(intent)?.let { (source, uris) ->
                 pendingInitialBatch = mapOf(
@@ -141,9 +139,7 @@ class MainActivity : FlutterActivity() {
         if (isDirectIntentPushAction(intent.action)) {
             val pushIntent = Intent(intent)
             intent.action = Intent.ACTION_MAIN
-            ioExecutor.execute {
-                IntentPushReceiver.handleIncomingIntent(applicationContext, pushIntent)
-            }
+            IntentPushReceiver.submitDirectIntent(applicationContext, pushIntent)
         }
         extractSharedUris(intent)?.let { (source, uris) ->
             intent.action = Intent.ACTION_MAIN

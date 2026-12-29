@@ -173,15 +173,28 @@ class StudioPlaylistHost {
     return _hydrationFuture ??= _runWebHydration();
   }
 
+  IndexedDbPlaylistStateStore _ensureWebStateStore() {
+    return _webStateStore ??= IndexedDbPlaylistStateStore(
+      kvStore: webKvStore,
+      onWriteError: _recordStorageError,
+      onMergedSnapshot: (_) {
+        final liveRuntime = _runtime;
+        if (_disposed || liveRuntime == null || liveRuntime.isDisposed) return;
+        liveRuntime.reloadFromStore();
+      },
+    );
+  }
+
+  IndexedDbGalleryAssetStore _ensureWebAssetStore() {
+    return _webAssetStore ??= IndexedDbGalleryAssetStore(
+      kvStore: webKvStore,
+      onWriteError: _recordStorageError,
+    );
+  }
+
   Future<void> _runWebHydration() async {
-    final assetStore = _webAssetStore ??= IndexedDbGalleryAssetStore(
-      kvStore: webKvStore,
-      onWriteError: _recordStorageError,
-    );
-    final stateStore = _webStateStore ??= IndexedDbPlaylistStateStore(
-      kvStore: webKvStore,
-      onWriteError: _recordStorageError,
-    );
+    final assetStore = _ensureWebAssetStore();
+    final stateStore = _ensureWebStateStore();
 
     final PlaylistSchedulerSnapshot? restoredSnapshot;
     try {
@@ -391,14 +404,8 @@ class StudioPlaylistHost {
       store = InMemoryPlaylistStateStore();
       assetStore = InMemoryGalleryAssetStore();
     } else if (_useWebIndexedDb) {
-      final webState = _webStateStore ??= IndexedDbPlaylistStateStore(
-        kvStore: webKvStore,
-        onWriteError: _recordStorageError,
-      );
-      final webAssets = _webAssetStore ??= IndexedDbGalleryAssetStore(
-        kvStore: webKvStore,
-        onWriteError: _recordStorageError,
-      );
+      final webState = _ensureWebStateStore();
+      final webAssets = _ensureWebAssetStore();
       store = webState;
       assetStore = webAssets;
       if (!webState.isHydrated || !webAssets.isHydrated) {

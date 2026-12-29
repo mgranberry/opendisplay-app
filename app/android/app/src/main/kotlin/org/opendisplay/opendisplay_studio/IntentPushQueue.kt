@@ -195,7 +195,11 @@ object IntentPushQueue {
      * channel. Requires a non-null [MethodChannel] so headless teardown can never
      * detach an unrelated foreground engine.
      */
-    fun detachChannel(channel: MethodChannel) {
+    fun detachChannel(
+        channel: MethodChannel,
+        strandedStatus: String = "engine_detached",
+        strandedError: String = "Flutter engine detached while push was in flight",
+    ) {
         var stranded: QueuedIntentPushRequest? = null
         var shouldDrainPromoted = false
         var promotedIdleCallback: (() -> Unit)? = null
@@ -247,8 +251,8 @@ object IntentPushQueue {
             IntentPushContract.sendResult(
                 receiver = stranded!!.resultReceiver,
                 ok = false,
-                status = "engine_detached",
-                error = "Flutter engine detached while push was in flight",
+                status = strandedStatus,
+                error = strandedError,
             )
         }
         if (shouldDrainPromoted) {

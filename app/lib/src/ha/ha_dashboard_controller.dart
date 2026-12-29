@@ -343,7 +343,23 @@ class HaDashboardController extends ChangeNotifier {
       unawaited(
         _runSerializedStoreOp(() async {
           if (_disposed || epoch != _connectionEpoch) return;
-          await _store.save(updated);
+          final outcome = await _store.updateDefaultDeviceIdIfCredentialMatches(
+            expectedCredential: cfg,
+            nextDefaultDeviceId: trimmed.isEmpty ? null : trimmed,
+          );
+          if (_disposed || epoch != _connectionEpoch) return;
+          if (outcome == HaMetadataUpdateOutcome.credentialRevokedOrChanged) {
+            // Another tab forgot or rotated the stored credential; drop the
+            // stale local credential instead of resurrecting it (`FE-3`).
+            _connectionEpoch += 1;
+            _config = null;
+            _entities = const [];
+            _entityById = const {};
+            _discoveredDevices = const [];
+            _connectionStatus = const HaDisconnected();
+            _sendStatus = const HaSendIdle();
+            _safeNotify();
+          }
         }),
       );
     }
