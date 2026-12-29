@@ -50,11 +50,13 @@ impl<const N: usize> ZeroizeBytes<N> {
         Self([0u8; N])
     }
 
+    #[cfg(feature = "sec2-ecdh")]
     #[inline]
     pub(crate) const fn new(bytes: [u8; N]) -> Self {
         Self(bytes)
     }
 
+    #[cfg(feature = "sec2-ecdh")]
     #[inline]
     pub(crate) fn as_array(&self) -> &[u8; N] {
         &self.0
