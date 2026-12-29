@@ -1,12 +1,12 @@
 {
-    "name": "opendisplay_studio",
-    "short_name": "opendisplay_studio",
+    "name": "OpenDisplay Studio",
+    "short_name": "OpenDisplay",
     "start_url": ".",
     "display": "standalone",
-    "background_color": "#0175C2",
-    "theme_color": "#0175C2",
-    "description": "A new Flutter project.",
-    "orientation": "portrait-primary",
+    "background_color": "#F5F0E6",
+    "theme_color": "#F5F0E6",
+    "description": "Warm paper e-paper Studio and fleet manager for OpenDisplay tags.",
+    "orientation": "any",
     "prefer_related_applications": false,
     "icons": [
         {

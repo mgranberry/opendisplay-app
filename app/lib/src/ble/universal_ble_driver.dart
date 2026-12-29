@@ -95,8 +95,35 @@ abstract class BlePlatformDriver {
 ///   into `frb.bleOnNotification` and copied once into Rust's `BleAdapterSession`
 ///   FIFO receive queue.
 class UniversalBlePlatformDriver implements BlePlatformDriver {
+  /// Full 128-bit OpenDisplay GATT service UUID (`0x2446`) required by
+  /// Chromium Web Bluetooth's `requestDevice` filter (`OD-202`).
+  static const String openDisplayServiceUuid =
+      '00002446-0000-1000-8000-00805f9b34fb';
+
+  /// MCUmgr / SMP GATT service UUID (`optionalServices` for Web BLE OTA).
+  static const String smpOtaServiceUuid =
+      '8d53dc1d-1db7-4cd3-868b-8a527460aa84';
+
+  /// OpenDisplay Bluetooth SIG / custom manufacturer ID (`0x2446`).
+  static const int openDisplayManufacturerId = 0x2446;
+
   static final String _odServiceUuid = uble.BleUuidParser.string('2446');
   static final String _odCharUuid = uble.BleUuidParser.string('2446');
+
+  /// Builds the Chromium Web Bluetooth `ScanFilter` so `navigator.bluetooth.requestDevice`
+  /// lists OpenDisplay tags and grants GATT access to service `0x2446`.
+  static uble.ScanFilter buildWebScanFilter() => uble.ScanFilter(
+    withServices: const [openDisplayServiceUuid],
+  );
+
+  /// Builds the Chromium Web Bluetooth `PlatformConfig` declaring optional
+  /// GATT services (OpenDisplay `0x2446` + SMP OTA) and manufacturer data IDs.
+  static uble.PlatformConfig buildWebPlatformConfig() => uble.PlatformConfig(
+    web: uble.WebOptions(
+      optionalServices: const [openDisplayServiceUuid, smpOtaServiceUuid],
+      optionalManufacturerData: const [openDisplayManufacturerId],
+    ),
+  );
 
   @override
   Stream<BleAdapterStatus> get availabilityStream =>
@@ -130,6 +157,12 @@ class UniversalBlePlatformDriver implements BlePlatformDriver {
     if (mapped != BleAdapterStatus.ready) {
       return mapped;
     }
+    if (kIsWeb) {
+      // On Web, browser Bluetooth permissions are granted per-device inside
+      // the user-gesture `requestDevice` chooser rather than via OS runtime
+      // permission prompts.
+      return BleAdapterStatus.ready;
+    }
     var granted = await uble.UniversalBle.hasPermissions();
     if (!granted && requestPermissions) {
       try {
@@ -143,7 +176,15 @@ class UniversalBlePlatformDriver implements BlePlatformDriver {
   }
 
   @override
-  Future<void> startScan() => uble.UniversalBle.startScan();
+  Future<void> startScan() {
+    if (kIsWeb) {
+      return uble.UniversalBle.startScan(
+        scanFilter: buildWebScanFilter(),
+        platformConfig: buildWebPlatformConfig(),
+      );
+    }
+    return uble.UniversalBle.startScan();
+  }
 
   @override
   Future<void> stopScan() => uble.UniversalBle.stopScan();

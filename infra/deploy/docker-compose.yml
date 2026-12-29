@@ -1,0 +1,37 @@
+services:
+  opendisplay-web:
+    image: ${OPENDISPLAY_WEB_IMAGE:-ghcr.io/mgranberry/opendisplay-studio:main}
+    build:
+      context: ../..
+      dockerfile: infra/deploy/Dockerfile
+    container_name: opendisplay-web
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${OPENDISPLAY_WEB_PORT:-8080}:8080"
+    read_only: true
+    tmpfs:
+      - /tmp:noexec,nosuid,size=16m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    init: true
+
+  cloudflared:
+    image: cloudflare/cloudflared:2026.11.2
+    container_name: opendisplay-cloudflared
+    profiles:
+      - tunnel
+    restart: unless-stopped
+    command: tunnel --no-autoupdate --protocol quic --edge-ip-version auto run
+    env_file:
+      - cloudflared.env
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      opendisplay-web:
+        condition: service_healthy
+    init: true

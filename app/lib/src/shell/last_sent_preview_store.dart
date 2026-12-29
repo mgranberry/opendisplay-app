@@ -4,6 +4,8 @@ import 'dart:ui' as ui;
 import 'package:flutter/foundation.dart';
 
 import '../bridge/studio_bridge.dart';
+import '../bridge/web_storage_adapters.dart';
+import '../platform/web_indexed_db.dart';
 import '../rust/api.dart' as frb;
 import '../rust/preview_store.dart' as frb_preview;
 import '../screens/display_screen_widgets.dart' show LastSentPreview;
@@ -19,18 +21,52 @@ typedef SaveLastSentPreviewFn =
     );
 
 /// Single authoritative owner for hot persistent last-sent device previews
-/// backed by Rust SQLite (`listLastSentPreviews` / `loadLastSentPreview` /
-/// `saveLastSentPreview`).
+/// backed by Rust SQLite on native targets and IndexedDB on Web (`OD-202`).
 class LastSentPreviewStore extends ChangeNotifier {
   LastSentPreviewStore({
     ListLastSentPreviewsFn? listPreviews,
     LoadLastSentPreviewFn? loadPreview,
     SaveLastSentPreviewFn? savePreview,
     RgbaPreviewDecoder? imageDecoder,
-  }) : _listPreviews = listPreviews ?? _defaultListPreviews,
-       _loadPreview = loadPreview ?? _defaultLoadPreview,
-       _savePreview = savePreview ?? _defaultSavePreview,
+  }) : _listPreviews =
+           listPreviews ??
+           (kIsWeb ? _webDefaultListPreviews : _defaultListPreviews),
+       _loadPreview =
+           loadPreview ??
+           (kIsWeb ? _webDefaultLoadPreview : _defaultLoadPreview),
+       _savePreview =
+           savePreview ??
+           (kIsWeb ? _webDefaultSavePreview : _defaultSavePreview),
        _decoder = imageDecoder ?? _defaultDecoder;
+
+  /// Creates a [LastSentPreviewStore] explicitly backed by [WebBlobKvStore]
+  /// (IndexedDB on Web or [InMemoryWebBlobKvStore] in deterministic tests).
+  factory LastSentPreviewStore.forWeb({
+    WebBlobKvStore? kvStore,
+    RgbaPreviewDecoder? imageDecoder,
+  }) {
+    final persistence = WebLastSentPreviewPersistence(kvStore: kvStore);
+    return LastSentPreviewStore(
+      listPreviews: persistence.listPreviews,
+      loadPreview: persistence.loadPreview,
+      savePreview: persistence.savePreview,
+      imageDecoder: imageDecoder,
+    );
+  }
+
+  static final WebLastSentPreviewPersistence _webPersistence =
+      WebLastSentPreviewPersistence();
+
+  static Future<List<frb_preview.LastSentPreviewMeta>>
+  _webDefaultListPreviews() => _webPersistence.listPreviews();
+
+  static Future<frb_preview.LastSentPreviewRecord?> _webDefaultLoadPreview(
+    String deviceKey,
+  ) => _webPersistence.loadPreview(deviceKey);
+
+  static Future<frb_preview.LastSentPreviewMeta> _webDefaultSavePreview(
+    frb_preview.SaveLastSentPreviewRequest req,
+  ) => _webPersistence.savePreview(req);
 
   static Future<List<frb_preview.LastSentPreviewMeta>>
   _defaultListPreviews() async {

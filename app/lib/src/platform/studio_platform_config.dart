@@ -6,7 +6,9 @@ import '../android/notification_mirror_bridge.dart';
 import '../android/quick_send_bridge.dart';
 import '../android/widget_mirror_bridge.dart';
 import '../intake/image_intake.dart';
+import '../intake/web_image_intake_driver.dart';
 import '../shell/studio_capabilities.dart';
+import 'web_capabilities.dart';
 
 ImageIntakeDriver _createNoopIntakeDriver() => const NoopImageIntakeDriver();
 
@@ -111,25 +113,37 @@ class StudioPlatformConfig {
     StudioRuntimePlatform platform, {
     bool? androidMirrorAvailable,
     bool isSimulator = false,
-    bool webBluetoothAvailable = false,
+    bool? webBluetoothAvailable,
     bool? autoDiscoverOnBoot,
     bool? enableForegroundMirrorScheduler,
     DateTime Function() clock = DateTime.now,
     String? playlistStatePath,
   }) {
     final isAndroid = platform == StudioRuntimePlatform.android;
+    final isWeb = platform == StudioRuntimePlatform.web;
     final hasMirror = androidMirrorAvailable ?? isAndroid;
+    final resolvedWebBt =
+        webBluetoothAvailable ?? (isWeb && detectWebBluetoothAvailable());
+    final resolvedAutoDiscover = autoDiscoverOnBoot ?? (isWeb ? false : null);
+    final ImageIntakeDriver Function()? intakeFactory;
+    if (isAndroid) {
+      intakeFactory = null;
+    } else if (isWeb) {
+      intakeFactory = createWebImageIntakeDriver;
+    } else {
+      intakeFactory = _createNoopIntakeDriver;
+    }
     return StudioPlatformConfig(
       platform: platform,
       isSimulator: isSimulator,
-      webBluetoothAvailable: webBluetoothAvailable,
+      webBluetoothAvailable: resolvedWebBt,
       capabilities: hasMirror
           ? const StudioCapabilities.android()
           : const StudioCapabilities.portable(),
-      autoDiscoverOnBoot: autoDiscoverOnBoot,
+      autoDiscoverOnBoot: resolvedAutoDiscover,
       enableForegroundMirrorScheduler: enableForegroundMirrorScheduler,
       clock: clock,
-      createImageIntakeDriver: isAndroid ? null : _createNoopIntakeDriver,
+      createImageIntakeDriver: intakeFactory,
       playlistStatePath: playlistStatePath,
     );
   }
@@ -137,7 +151,7 @@ class StudioPlatformConfig {
   /// Production configuration resolved for the current target platform.
   factory StudioPlatformConfig.forCurrentPlatform({
     bool isSimulator = false,
-    bool webBluetoothAvailable = false,
+    bool? webBluetoothAvailable,
     bool? autoDiscoverOnBoot,
     bool? enableForegroundMirrorScheduler,
     DateTime Function() clock = DateTime.now,
@@ -224,8 +238,9 @@ class StudioPlatformConfig {
             ? TransportSupportState.foregroundOnly
             : TransportSupportState.unsupported,
         limitationReason: webBluetoothAvailable
-            ? 'Requires an active foreground tab and browser Bluetooth permission.'
-            : 'Web Bluetooth adapter (OD-45) is not yet enabled in this build; browser GATT sends are blocked until Web Bluetooth lands.',
+            ? 'Requires an active foreground tab and a user gesture to open '
+                  'the browser Bluetooth chooser.'
+            : probeWebRuntimeCapabilities().bluetoothLimitationReason,
       ),
       const PlatformTransportCapability(
         kind: PlaylistTransportKind.ble,

@@ -14,8 +14,10 @@ import '../gallery/playlist_models.dart';
 import '../gallery/playlist_runtime.dart';
 import '../gallery/playlist_scheduler.dart';
 import '../gallery/playlist_transport.dart';
+import '../gallery/web_indexed_db_stores.dart';
 import '../intake/image_intake.dart';
 import '../platform/local_fs.dart';
+import '../platform/web_indexed_db.dart';
 
 /// Owns the durable file-backed [PlaylistRuntime] and [FileGalleryAssetStore]
 /// lifecycle for `StudioShellPage`, keeping `app/lib/main.dart` thin.
@@ -25,6 +27,7 @@ class StudioPlaylistHost {
     required this.ble,
     required this.intake,
     this.useInMemoryStoresOverride,
+    this.webKvStore,
   });
 
   static const String defaultPlaylistId = 'studio-default';
@@ -33,8 +36,14 @@ class StudioPlaylistHost {
   final BleBridgeController ble;
   final ImageIntakeController intake;
   final bool? useInMemoryStoresOverride;
+  final WebBlobKvStore? webKvStore;
 
-  bool get _useInMemoryStores => useInMemoryStoresOverride ?? kIsWeb;
+  bool get _useInMemoryStores => useInMemoryStoresOverride ?? false;
+  bool get _useWebIndexedDb =>
+      !_useInMemoryStores &&
+      (kIsWeb ||
+          platformConfig.platform == StudioRuntimePlatform.web ||
+          webKvStore != null);
 
   static const MethodChannel _deviceStoreChannel = MethodChannel(
     'org.opendisplay.studio/device_store',
@@ -49,18 +58,22 @@ class StudioPlaylistHost {
 
   FilePlaylistStateStore? _fileStateStore;
   FileGalleryAssetStore? _fileAssetStore;
+  IndexedDbPlaylistStateStore? _webStateStore;
+  IndexedDbGalleryAssetStore? _webAssetStore;
   String? _warmedDataDir;
   String? _activeDataDir;
   bool _hasAutoAssignedTargets = false;
 
-  /// Resolves the durable internal app `filesDir` on Android off the startup
-  /// critical path so opening Automate persists playlist state and gallery
-  /// assets in durable storage rather than volatile `systemTemp`.
-  ///
-  /// If [ensureRuntime] already initialized against the fallback temp dir
-  /// before this completed, cleanly rebinds the stores to the durable dir and
-  /// reloads any persisted playlists/assets.
+  /// Resolves durable storage off the startup critical path:
+  /// - On Web (`OD-202`): hydrates IndexedDB-backed playlist snapshot & gallery
+  ///   asset manifest so retained photos and schedules survive browser reloads.
+  /// - On Android: resolves internal app `filesDir` so opening Automate
+  ///   persists playlist state and gallery assets durably.
   Future<void> warmDurableDataDir() async {
+    if (_useWebIndexedDb) {
+      await _hydrateWebIndexedDbStores();
+      return;
+    }
     if (kIsWeb ||
         defaultTargetPlatform != TargetPlatform.android ||
         (platformConfig.playlistStatePath?.isNotEmpty ?? false)) {
@@ -82,6 +95,53 @@ class StudioPlaylistHost {
     } catch (_) {
       // Non-Android host or test environment without platform channel.
     }
+  }
+
+  Future<void> _hydrateWebIndexedDbStores() async {
+    final assetStore = _webAssetStore ??= IndexedDbGalleryAssetStore(
+      kvStore: webKvStore,
+    );
+    final stateStore = _webStateStore ??= IndexedDbPlaylistStateStore(
+      kvStore: webKvStore,
+    );
+
+    final runtime = _runtime;
+    final preHydrateDefault =
+        (runtime != null && !runtime.isDisposed)
+            ? runtime.scheduler.playlistOf(defaultPlaylistId)
+            : null;
+
+    await assetStore.hydrate();
+    final restoredSnapshot = await stateStore.hydrate();
+
+    final liveRuntime = _runtime;
+    if (liveRuntime == null || liveRuntime.isDisposed) return;
+
+    if (restoredSnapshot != null) {
+      liveRuntime.reloadFromStore();
+      final restored = liveRuntime.scheduler.playlistOf(defaultPlaylistId);
+      if (preHydrateDefault != null &&
+          preHydrateDefault.assetIds.isNotEmpty &&
+          restored != null) {
+        final mergedAssets = <String>[
+          ...restored.assetIds,
+          for (final id in preHydrateDefault.assetIds)
+            if (!restored.assetIds.contains(id)) id,
+        ];
+        if (mergedAssets.length != restored.assetIds.length) {
+          liveRuntime.updatePlaylist(restored.copyWith(assetIds: mergedAssets));
+        }
+      }
+    }
+    _ensureDefaultPlaylist(liveRuntime);
+    _syncTargetProfiles();
+  }
+
+  /// Waits for any queued Web IndexedDB writes to settle (useful in tests).
+  @visibleForTesting
+  Future<void> flushWebStoresForTest() async {
+    await _webAssetStore?.flush();
+    await _webStateStore?.flush();
   }
 
   /// Exposes durable-dir rebinding for deterministic migration tests.
@@ -184,7 +244,10 @@ class StudioPlaylistHost {
       PlaylistDefinition(
         id: defaultPlaylistId,
         name: 'Automagic Frame',
-        assetIds: _fileAssetStore?.retainedAssetIds ?? const [],
+        assetIds:
+            _webAssetStore?.retainedAssetIds ??
+            _fileAssetStore?.retainedAssetIds ??
+            const [],
         targetIds: initialTargets,
         interval: const Duration(minutes: 15),
         playbackMode: PlaylistPlaybackMode.ordered,
@@ -215,16 +278,28 @@ class StudioPlaylistHost {
         platformConfig.playlistStatePath ?? '$dataDir/playlist_schedule_v1.json';
     const clock = SystemPlaylistClock();
     final PlaylistStateStore store;
+    final GalleryAssetStore assetStore;
     if (_useInMemoryStores) {
       store = InMemoryPlaylistStateStore();
+      assetStore = InMemoryGalleryAssetStore();
+    } else if (_useWebIndexedDb) {
+      final webState = _webStateStore ??= IndexedDbPlaylistStateStore(
+        kvStore: webKvStore,
+      );
+      final webAssets = _webAssetStore ??= IndexedDbGalleryAssetStore(
+        kvStore: webKvStore,
+      );
+      store = webState;
+      assetStore = webAssets;
+      if (!webState.isHydrated || !webAssets.isHydrated) {
+        unawaited(_hydrateWebIndexedDbStores());
+      }
     } else {
       store = (_fileStateStore ??= FilePlaylistStateStore(filePath: statePath));
+      assetStore = (_fileAssetStore ??= FileGalleryAssetStore(
+        directoryPath: '$dataDir/gallery_assets',
+      ));
     }
-    final GalleryAssetStore assetStore = _useInMemoryStores
-        ? InMemoryGalleryAssetStore()
-        : (_fileAssetStore ??= FileGalleryAssetStore(
-            directoryPath: '$dataDir/gallery_assets',
-          ));
 
     final gate = BleControllerAdmissionGate();
     final transport = PlatformAdapterPlaylistTransport(
