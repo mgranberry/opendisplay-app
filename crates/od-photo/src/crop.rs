@@ -270,13 +270,53 @@ pub fn analyze_saliency_ratio_rgb(
     }
 
     let (norm_crop_w, norm_crop_h) = cover_crop_fraction(src_width, src_height, target_ratio);
-
-    // Downsample to a compact analysis grid (<= 64x64) for fast O(1) memory and
-    // sub-millisecond scoring even on 12MP+ photos.
     let scale = (SALIENCY_GRID_MAX as f64 / src_width.max(src_height) as f64).min(1.0);
     let gw = ((src_width as f64 * scale).round() as u32).clamp(1, SALIENCY_GRID_MAX) as usize;
     let gh = ((src_height as f64 * scale).round() as u32).clamp(1, SALIENCY_GRID_MAX) as usize;
 
+    let (luma, chroma, mean_luma) = downsample_luma_chroma(src_width, src_height, rgb, gw, gh);
+    let (energy, center_x, center_y) = compute_saliency_energy(&luma, &chroma, mean_luma, gw, gh);
+    let sat_tbl = build_integral_image(&energy, gw, gh);
+
+    let win_w = ((norm_crop_w * gw as f64).round() as usize).clamp(1, gw);
+    let win_h = ((norm_crop_h * gh as f64).round() as usize).clamp(1, gh);
+    let (best_x, best_y, best_score) =
+        search_optimal_saliency_window(&sat_tbl, gw, gh, win_w, win_h);
+
+    let crop_x = if gw == win_w {
+        0.0
+    } else {
+        (best_x as f64 / (gw - win_w) as f64) * (1.0 - norm_crop_w)
+    };
+    let crop_y = if gh == win_h {
+        0.0
+    } else {
+        (best_y as f64 / (gh - win_h) as f64) * (1.0 - norm_crop_h)
+    };
+    let suggested_crop = CropRect {
+        x: crop_x.clamp(0.0, (1.0 - norm_crop_w).max(0.0)),
+        y: crop_y.clamp(0.0, (1.0 - norm_crop_h).max(0.0)),
+        width: norm_crop_w,
+        height: norm_crop_h,
+    };
+
+    Ok(SaliencyFocus {
+        center_x,
+        center_y,
+        suggested_crop,
+        score: best_score.max(0.0),
+    })
+}
+
+/// Downsample RGB24 into a compact `(gw, gh)` luminance/chroma grid and return
+/// `(luma, chroma, mean_luma)` for fast O(1)-memory saliency scoring.
+fn downsample_luma_chroma(
+    src_width: u32,
+    src_height: u32,
+    rgb: &[u8],
+    gw: usize,
+    gh: usize,
+) -> (Vec<f64>, Vec<f64>, f64) {
     let mut luma = vec![0.0_f64; gw * gh];
     let mut chroma = vec![0.0_f64; gw * gh];
     let mut mean_luma = 0.0_f64;
@@ -294,18 +334,25 @@ pub fn analyze_saliency_ratio_rgb(
             let g = f64::from(rgb[idx + 1]) / 255.0;
             let b = f64::from(rgb[idx + 2]) / 255.0;
             let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-            let max_c = r.max(g).max(b);
-            let min_c = r.min(g).min(b);
-            let sat = max_c - min_c;
+            let sat = r.max(g).max(b) - r.min(g).min(b);
             luma[gy * gw + gx] = y;
             chroma[gy * gw + gx] = sat;
             mean_luma += y;
         }
     }
     mean_luma /= (gw * gh) as f64;
+    (luma, chroma, mean_luma)
+}
 
-    // Combine Sobel edge magnitude, luminance contrast from scene mean, chroma
-    // vividness, and a subtle center prior so flat images stay centered.
+/// Combine Sobel edge magnitude, luminance contrast from scene mean, chroma
+/// vividness, and a subtle center prior. Returns `(energy, center_x, center_y)`.
+fn compute_saliency_energy(
+    luma: &[f64],
+    chroma: &[f64],
+    mean_luma: f64,
+    gw: usize,
+    gh: usize,
+) -> (Vec<f64>, f64, f64) {
     let mut energy = vec![0.0_f64; gw * gh];
     let sample_luma = |x: isize, y: isize| -> f64 {
         let cx = x.clamp(0, gw as isize - 1) as usize;
@@ -350,10 +397,19 @@ pub fn analyze_saliency_ratio_rgb(
         }
     }
 
-    // Build summed-area table (integral image) over the saliency grid to find
-    // the exact globally optimal window of size (win_w, win_h).
-    let win_w = ((norm_crop_w * gw as f64).round() as usize).clamp(1, gw);
-    let win_h = ((norm_crop_h * gh as f64).round() as usize).clamp(1, gh);
+    let (center_x, center_y) = if total_energy > 1e-12 {
+        (
+            (weighted_x / total_energy).clamp(0.0, 1.0),
+            (weighted_y / total_energy).clamp(0.0, 1.0),
+        )
+    } else {
+        (0.5, 0.5)
+    };
+    (energy, center_x, center_y)
+}
+
+/// Build summed-area table (integral image) of stride `gw + 1` over `energy`.
+fn build_integral_image(energy: &[f64], gw: usize, gh: usize) -> Vec<f64> {
     let stride = gw + 1;
     let mut sat_tbl = vec![0.0_f64; (gh + 1) * stride];
     for y in 0..gh {
@@ -363,7 +419,19 @@ pub fn analyze_saliency_ratio_rgb(
             sat_tbl[(y + 1) * stride + (x + 1)] = sat_tbl[y * stride + (x + 1)] + row_sum;
         }
     }
+    sat_tbl
+}
 
+/// Find the globally optimal `(best_x, best_y, best_score)` window of size
+/// `(win_w, win_h)` over the summed-area table `sat_tbl`.
+fn search_optimal_saliency_window(
+    sat_tbl: &[f64],
+    gw: usize,
+    gh: usize,
+    win_w: usize,
+    win_h: usize,
+) -> (usize, usize, f64) {
+    let stride = gw + 1;
     let mut best_x = (gw - win_w) / 2;
     let mut best_y = (gh - win_h) / 2;
     let mut best_score = -1.0_f64;
@@ -382,40 +450,7 @@ pub fn analyze_saliency_ratio_rgb(
             }
         }
     }
-
-    let crop_x = if gw == win_w {
-        0.0
-    } else {
-        (best_x as f64 / (gw - win_w) as f64) * (1.0 - norm_crop_w)
-    };
-    let crop_y = if gh == win_h {
-        0.0
-    } else {
-        (best_y as f64 / (gh - win_h) as f64) * (1.0 - norm_crop_h)
-    };
-
-    let suggested_crop = CropRect {
-        x: crop_x.clamp(0.0, (1.0 - norm_crop_w).max(0.0)),
-        y: crop_y.clamp(0.0, (1.0 - norm_crop_h).max(0.0)),
-        width: norm_crop_w,
-        height: norm_crop_h,
-    };
-
-    let (center_x, center_y) = if total_energy > 1e-12 {
-        (
-            (weighted_x / total_energy).clamp(0.0, 1.0),
-            (weighted_y / total_energy).clamp(0.0, 1.0),
-        )
-    } else {
-        (0.5, 0.5)
-    };
-
-    Ok(SaliencyFocus {
-        center_x,
-        center_y,
-        suggested_crop,
-        score: best_score.max(0.0),
-    })
+    (best_x, best_y, best_score)
 }
 
 /// Apply device rotation, flip H/V, arbitrary radial rotation (`-180..+180`),
@@ -476,61 +511,7 @@ pub fn smart_crop_rgb(
     }
 
     // 4. Determine crop window and fit to exact panel dimensions.
-    let dst_w = u32::from(target_width);
-    let dst_h = u32::from(target_height);
-
-    let fitted = if let Some(manual) = transform.manual_crop {
-        let (cx, cy, cw, ch) = manual.to_pixel_bounds(cur_w, cur_h);
-        let cropped = extract_subrect_rgb(cur_w, &buf, cx, cy, cw, ch);
-        fit_rgb_to_exact_panel(
-            cw,
-            ch,
-            &cropped,
-            dst_w,
-            dst_h,
-            match transform.fit {
-                FitMode::Contain => FitMode::Contain,
-                FitMode::Cover | FitMode::Stretch => FitMode::Stretch,
-            },
-            transform.background_rgb,
-        )
-    } else {
-        match transform.fit {
-            FitMode::Cover => {
-                let target_ratio = transform
-                    .aspect
-                    .target_ratio(target_width, target_height)
-                    .unwrap_or_else(|| f64::from(target_width) / f64::from(target_height));
-                let crop_rect = if transform.saliency_framing {
-                    // Use saliency analysis with effective aspect ratio.
-                    let (eff_w, eff_h) =
-                        ratio_to_u16_pair(target_ratio, target_width, target_height);
-                    analyze_saliency_rgb(cur_w, cur_h, &buf, eff_w, eff_h)?.suggested_crop
-                } else {
-                    let (fw, fh) = cover_crop_fraction(cur_w, cur_h, target_ratio);
-                    CropRect {
-                        x: (1.0 - fw) * 0.5,
-                        y: (1.0 - fh) * 0.5,
-                        width: fw,
-                        height: fh,
-                    }
-                };
-                let (cx, cy, cw, ch) = crop_rect.to_pixel_bounds(cur_w, cur_h);
-                let cropped = extract_subrect_rgb(cur_w, &buf, cx, cy, cw, ch);
-                resize_rgb_bilinear(cw, ch, &cropped, dst_w, dst_h)
-            }
-            FitMode::Contain => fit_rgb_to_exact_panel(
-                cur_w,
-                cur_h,
-                &buf,
-                dst_w,
-                dst_h,
-                FitMode::Contain,
-                transform.background_rgb,
-            ),
-            FitMode::Stretch => resize_rgb_bilinear(cur_w, cur_h, &buf, dst_w, dst_h),
-        }
-    };
+    let fitted = fit_transformed_rgb(cur_w, cur_h, &buf, target_width, target_height, transform)?;
 
     let sha256 = Sha256::digest(&fitted).into();
     Ok(NormalizedImage {
@@ -539,6 +520,85 @@ pub fn smart_crop_rgb(
         rgb: fitted,
         sha256,
     })
+}
+
+fn fit_transformed_rgb(
+    cur_w: u32,
+    cur_h: u32,
+    buf: &[u8],
+    target_width: u16,
+    target_height: u16,
+    transform: &SmartCropTransform,
+) -> Result<Vec<u8>, PhotoError> {
+    let dst_w = u32::from(target_width);
+    let dst_h = u32::from(target_height);
+
+    if let Some(manual) = transform.manual_crop {
+        let (cx, cy, cw, ch) = manual.to_pixel_bounds(cur_w, cur_h);
+        let cropped = extract_subrect_rgb(cur_w, buf, cx, cy, cw, ch);
+        let fit = match transform.fit {
+            FitMode::Contain => FitMode::Contain,
+            FitMode::Cover | FitMode::Stretch => FitMode::Stretch,
+        };
+        return Ok(fit_rgb_to_exact_panel(
+            cw,
+            ch,
+            &cropped,
+            dst_w,
+            dst_h,
+            fit,
+            transform.background_rgb,
+        ));
+    }
+
+    match transform.fit {
+        FitMode::Cover => fit_cover_rgb(cur_w, cur_h, buf, target_width, target_height, transform),
+        FitMode::Contain => Ok(fit_rgb_to_exact_panel(
+            cur_w,
+            cur_h,
+            buf,
+            dst_w,
+            dst_h,
+            FitMode::Contain,
+            transform.background_rgb,
+        )),
+        FitMode::Stretch => Ok(resize_rgb_bilinear(cur_w, cur_h, buf, dst_w, dst_h)),
+    }
+}
+
+fn fit_cover_rgb(
+    cur_w: u32,
+    cur_h: u32,
+    buf: &[u8],
+    target_width: u16,
+    target_height: u16,
+    transform: &SmartCropTransform,
+) -> Result<Vec<u8>, PhotoError> {
+    let target_ratio = transform
+        .aspect
+        .target_ratio(target_width, target_height)
+        .unwrap_or_else(|| f64::from(target_width) / f64::from(target_height));
+    let crop_rect = if transform.saliency_framing {
+        let (eff_w, eff_h) = ratio_to_u16_pair(target_ratio, target_width, target_height);
+        analyze_saliency_rgb(cur_w, cur_h, buf, eff_w, eff_h)?.suggested_crop
+    } else {
+        let (fw, fh) = cover_crop_fraction(cur_w, cur_h, target_ratio);
+        CropRect {
+            x: (1.0 - fw) * 0.5,
+            y: (1.0 - fh) * 0.5,
+            width: fw,
+            height: fh,
+        }
+    };
+    let (cx, cy, cw, ch) = crop_rect.to_pixel_bounds(cur_w, cur_h);
+    let cropped = extract_subrect_rgb(cur_w, buf, cx, cy, cw, ch);
+    Ok(resize_rgb_bilinear(
+        cw,
+        ch,
+        &cropped,
+        u32::from(target_width),
+        u32::from(target_height),
+    ))
 }
 
 /// Apply [`smart_crop_rgb`] and immediately dither the exact cropped pixels
@@ -1047,292 +1107,5 @@ fn sample_bilinear(w: u32, h: u32, rgb: &[u8], sx: f64, sy: f64) -> [u8; 3] {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use od_imaging::{ColorScheme, FrameLayout};
-
-    /// Build a synthetic RGB24 fixture with a flat neutral background and a
-    /// high-contrast red/black checkerboard subject placed at `(bx, by, bw, bh)`.
-    fn make_subject_fixture(w: u32, h: u32, bx: u32, by: u32, bw: u32, bh: u32) -> Vec<u8> {
-        let mut rgb = vec![240u8; (w as usize) * (h as usize) * 3];
-        for y in by..(by + bh).min(h) {
-            for x in bx..(bx + bw).min(w) {
-                let idx = ((y * w + x) * 3) as usize;
-                let px = if ((x + y) & 1) == 0 {
-                    [200, 20, 20]
-                } else {
-                    [10, 10, 10]
-                };
-                rgb[idx..idx + 3].copy_from_slice(&px);
-            }
-        }
-        rgb
-    }
-
-    #[test]
-    fn smart_crop_portrait_wide_rotated_and_low_res_return_exact_panel_dimensions() {
-        let target_w: u16 = 400;
-        let target_h: u16 = 300;
-        let palette = DisplayPalette::builtin(ColorScheme::BwrDualPlane).unwrap();
-        let settings = RenderSettings {
-            algorithm: crate::DitherAlgorithm::FloydSteinberg,
-            ..Default::default()
-        };
-
-        // 1. Portrait input (180x360) with subject near top -> exact 400x300
-        let portrait = make_subject_fixture(180, 360, 20, 20, 140, 110);
-        let (p_norm, p_dither) = smart_crop_and_dither_rgb(
-            180,
-            360,
-            &portrait,
-            target_w,
-            target_h,
-            &SmartCropTransform::default(),
-            &palette,
-            &settings,
-        )
-        .unwrap();
-        assert_eq!((p_norm.width, p_norm.height), (target_w, target_h));
-        assert_eq!(
-            p_norm.rgb.len(),
-            usize::from(target_w) * usize::from(target_h) * 3
-        );
-        assert_eq!(
-            p_dither.canonical_pixels.len(),
-            usize::from(target_w) * usize::from(target_h)
-        );
-        assert_eq!(
-            p_dither.preview_rgb.len(),
-            usize::from(target_w) * usize::from(target_h) * 3
-        );
-        // Saliency should select a top-biased crop window (y < 0.25) rather than center.
-        let p_focus = analyze_saliency_rgb(180, 360, &portrait, target_w, target_h).unwrap();
-        assert!(
-            p_focus.suggested_crop.y < 0.20,
-            "portrait saliency should frame top subject, got y={}",
-            p_focus.suggested_crop.y
-        );
-
-        // 2. Wide panorama input (480x120) with subject on far right -> exact 400x300
-        let wide = make_subject_fixture(480, 120, 340, 15, 110, 90);
-        let w_focus = analyze_saliency_rgb(480, 120, &wide, target_w, target_h).unwrap();
-        assert!(
-            w_focus.suggested_crop.x > 0.50,
-            "wide saliency should frame right subject, got x={}",
-            w_focus.suggested_crop.x
-        );
-        let (w_norm, w_dither) = smart_crop_and_dither_rgb(
-            480,
-            120,
-            &wide,
-            target_w,
-            target_h,
-            &SmartCropTransform::default(),
-            &palette,
-            &settings,
-        )
-        .unwrap();
-        assert_eq!((w_norm.width, w_norm.height), (target_w, target_h));
-        assert_eq!(w_dither.canonical_pixels.len(), 400 * 300);
-
-        // 3. Rotated input (radial -37.5 deg + device 90 deg + flip H) -> exact 400x300
-        let rotated_transform = SmartCropTransform {
-            device_rotation: Rotation::Deg90,
-            user_rotation_deg: -37.5,
-            flip_horizontal: true,
-            flip_vertical: false,
-            fit: FitMode::Cover,
-            aspect: AspectPreset::Panel,
-            manual_crop: None,
-            saliency_framing: true,
-            background_rgb: [255, 255, 255],
-        };
-        let (r_norm, r_dither) = smart_crop_and_dither_rgb(
-            180,
-            360,
-            &portrait,
-            target_w,
-            target_h,
-            &rotated_transform,
-            &palette,
-            &settings,
-        )
-        .unwrap();
-        assert_eq!((r_norm.width, r_norm.height), (target_w, target_h));
-        assert_eq!(r_norm.rgb.len(), 400 * 300 * 3);
-        assert_eq!(r_dither.canonical_pixels.len(), 400 * 300);
-
-        // 4. Low-resolution input (16x12) upscaled cleanly -> exact 400x300
-        let low_res = make_subject_fixture(16, 12, 4, 3, 8, 6);
-        let (l_norm, l_dither) = smart_crop_and_dither_rgb(
-            16,
-            12,
-            &low_res,
-            target_w,
-            target_h,
-            &SmartCropTransform::default(),
-            &palette,
-            &settings,
-        )
-        .unwrap();
-        assert_eq!((l_norm.width, l_norm.height), (target_w, target_h));
-        assert_eq!(l_norm.rgb.len(), 400 * 300 * 3);
-        assert_eq!(l_dither.canonical_pixels.len(), 400 * 300);
-        // Same cropped+dithered pixels pack cleanly into a valid wire framebuffer.
-        let packed = l_dither.pack_with_layout(FrameLayout::default()).unwrap();
-        assert_eq!(
-            packed.len(),
-            ColorScheme::BwrDualPlane
-                .required_len(target_w, target_h)
-                .unwrap()
-        );
-    }
-
-    #[test]
-    fn flip_and_manual_crop_produce_exact_expected_pixels() {
-        // 4x2 image: left half black, right half white.
-        let mut rgb = Vec::with_capacity(4 * 2 * 3);
-        for _y in 0..2 {
-            for x in 0..4 {
-                rgb.extend_from_slice(if x < 2 { &[0, 0, 0] } else { &[255, 255, 255] });
-            }
-        }
-        // Flip horizontal: left half becomes white, right half becomes black.
-        let flipped = smart_crop_rgb(
-            4,
-            2,
-            &rgb,
-            4,
-            2,
-            &SmartCropTransform {
-                flip_horizontal: true,
-                fit: FitMode::Stretch,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(&flipped.rgb[0..3], &[255, 255, 255]);
-        assert_eq!(&flipped.rgb[9..12], &[0, 0, 0]);
-
-        // Manual crop right half of unflipped image -> solid white 6x4 panel.
-        let cropped = smart_crop_rgb(
-            4,
-            2,
-            &rgb,
-            6,
-            4,
-            &SmartCropTransform {
-                manual_crop: Some(CropRect {
-                    x: 0.5,
-                    y: 0.0,
-                    width: 0.5,
-                    height: 1.0,
-                }),
-                fit: FitMode::Cover,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert_eq!((cropped.width, cropped.height), (6, 4));
-        assert!(cropped.rgb.iter().all(|&b| b == 255));
-    }
-
-    #[test]
-    fn rejects_invalid_rotation_and_crop_bounds() {
-        let rgb = vec![128u8; 4 * 4 * 3];
-        assert!(matches!(
-            smart_crop_rgb(
-                4,
-                4,
-                &rgb,
-                4,
-                4,
-                &SmartCropTransform {
-                    user_rotation_deg: 181.0,
-                    ..Default::default()
-                }
-            ),
-            Err(PhotoError::InvalidSetting {
-                name: "user_rotation_deg",
-                ..
-            })
-        ));
-        assert!(matches!(
-            smart_crop_rgb(
-                4,
-                4,
-                &rgb,
-                4,
-                4,
-                &SmartCropTransform {
-                    manual_crop: Some(CropRect {
-                        x: 0.8,
-                        y: 0.0,
-                        width: 0.5,
-                        height: 1.0,
-                    }),
-                    ..Default::default()
-                }
-            ),
-            Err(PhotoError::InvalidSetting {
-                name: "crop_rect",
-                ..
-            })
-        ));
-    }
-
-    #[cfg(feature = "decode")]
-    #[test]
-    fn decode_and_smart_crop_bytes_applies_exif_and_radial_rotation_before_dither() {
-        // 8x4 JPEG where top half is dark and bottom half is bright; EXIF Orientation=6
-        // rotates 90 deg CW -> 4x8 with dark on right, bright on left.
-        let mut src = image::RgbImage::new(8, 4);
-        for y in 0..4 {
-            for x in 0..8 {
-                let px = if y < 2 { [10, 10, 10] } else { [245, 245, 245] };
-                src.put_pixel(x, y, image::Rgb(px));
-            }
-        }
-        let mut raw_jpg = Vec::new();
-        src.write_to(
-            &mut std::io::Cursor::new(&mut raw_jpg),
-            image::ImageFormat::Jpeg,
-        )
-        .expect("encode jpeg");
-        let tiff_exif: [u8; 26] = [
-            b'M', b'M', 0x00, 0x2A, 0x00, 0x00, 0x00, 0x08, 0x00, 0x01, 0x01, 0x12, 0x00, 0x03,
-            0x00, 0x00, 0x00, 0x01, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        ];
-        let seg_len = (2 + 6 + tiff_exif.len()) as u16;
-        let mut exif_jpg = Vec::with_capacity(raw_jpg.len() + usize::from(seg_len) + 2);
-        exif_jpg.extend_from_slice(&raw_jpg[..2]);
-        exif_jpg.extend_from_slice(&[0xFF, 0xE1]);
-        exif_jpg.extend_from_slice(&seg_len.to_be_bytes());
-        exif_jpg.extend_from_slice(b"Exif\0\0");
-        exif_jpg.extend_from_slice(&tiff_exif);
-        exif_jpg.extend_from_slice(&raw_jpg[2..]);
-
-        let palette = DisplayPalette::builtin(ColorScheme::Mono1Bpp).unwrap();
-        let (norm, rendered) = dither_smart_crop_bytes(
-            &exif_jpg,
-            16,
-            32,
-            &SmartCropTransform {
-                fit: FitMode::Stretch,
-                ..Default::default()
-            },
-            crate::DecodeLimits::default(),
-            &palette,
-            &RenderSettings {
-                algorithm: crate::DitherAlgorithm::None,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert_eq!((norm.width, norm.height), (16, 32));
-        assert_eq!(rendered.canonical_pixels.len(), 16 * 32);
-        // Left side (x=0, y=0) is bright (canonical white = 1), right side (x=15, y=0) is dark (black = 0).
-        assert_eq!(rendered.canonical_pixels[0], 1);
-        assert_eq!(rendered.canonical_pixels[15], 0);
-    }
-}
+#[path = "crop_tests.rs"]
+mod tests;

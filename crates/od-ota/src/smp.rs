@@ -547,21 +547,7 @@ fn decode_empty_or_map_payload(payload: &[u8]) -> Result<(), SmpWireError> {
     if payload.is_empty() {
         return Ok(());
     }
-    let mut r = CborReader::new(payload);
-    let count = r.read_map_header()?;
-    let mut seen = 0usize;
-    while !r.map_done(count, seen)? {
-        if seen >= MAX_SMP_MAP_ENTRIES {
-            return Err(SmpWireError::MalformedCbor);
-        }
-        let _ = r.read_tstr_bytes()?;
-        r.skip_value()?;
-        seen += 1;
-    }
-    if !r.is_eof() {
-        return Err(SmpWireError::MalformedCbor);
-    }
-    Ok(())
+    CborReader::new(payload).for_each_map_entry(|_key, r| r.skip_value())
 }
 
 fn decode_reset_payload(payload: &[u8]) -> Result<SmpResetRequest, SmpWireError> {
@@ -569,24 +555,14 @@ fn decode_reset_payload(payload: &[u8]) -> Result<SmpResetRequest, SmpWireError>
     if payload.is_empty() {
         return Ok(SmpResetRequest { force });
     }
-    let mut r = CborReader::new(payload);
-    let count = r.read_map_header()?;
-    let mut seen = 0usize;
-    while !r.map_done(count, seen)? {
-        if seen >= MAX_SMP_MAP_ENTRIES {
-            return Err(SmpWireError::MalformedCbor);
-        }
-        let key = r.read_tstr_bytes()?;
+    CborReader::new(payload).for_each_map_entry(|key, r| {
         if key == b"force" {
             force = r.read_bool()?;
+            Ok(())
         } else {
-            r.skip_value()?;
+            r.skip_value()
         }
-        seen += 1;
-    }
-    if !r.is_eof() {
-        return Err(SmpWireError::MalformedCbor);
-    }
+    })?;
     Ok(SmpResetRequest { force })
 }
 
@@ -595,24 +571,14 @@ fn decode_erase_payload(payload: &[u8]) -> Result<SmpEraseRequest, SmpWireError>
     if payload.is_empty() {
         return Ok(SmpEraseRequest { slot });
     }
-    let mut r = CborReader::new(payload);
-    let count = r.read_map_header()?;
-    let mut seen = 0usize;
-    while !r.map_done(count, seen)? {
-        if seen >= MAX_SMP_MAP_ENTRIES {
-            return Err(SmpWireError::MalformedCbor);
-        }
-        let key = r.read_tstr_bytes()?;
+    CborReader::new(payload).for_each_map_entry(|key, r| {
         if key == b"slot" {
             slot = r.read_u32()?;
+            Ok(())
         } else {
-            r.skip_value()?;
+            r.skip_value()
         }
-        seen += 1;
-    }
-    if !r.is_eof() {
-        return Err(SmpWireError::MalformedCbor);
-    }
+    })?;
     Ok(SmpEraseRequest { slot })
 }
 
@@ -622,36 +588,25 @@ fn decode_state_write_payload(payload: &[u8]) -> Result<SmpStateWriteRequest<'_>
     if payload.is_empty() {
         return Ok(SmpStateWriteRequest { confirm, hash });
     }
-    let mut r = CborReader::new(payload);
-    let count = r.read_map_header()?;
-    let mut seen = 0usize;
-    while !r.map_done(count, seen)? {
-        if seen >= MAX_SMP_MAP_ENTRIES {
-            return Err(SmpWireError::MalformedCbor);
-        }
-        let key = r.read_tstr_bytes()?;
+    CborReader::new(payload).for_each_map_entry(|key, r| {
         if key == b"confirm" {
             confirm = r.read_bool()?;
+            Ok(())
         } else if key == b"hash" {
             let b = r.read_bstr()?;
             if b.len() > SHA256_LEN {
                 return Err(SmpWireError::InvalidField);
             }
             hash = Some(b);
+            Ok(())
         } else {
-            r.skip_value()?;
+            r.skip_value()
         }
-        seen += 1;
-    }
-    if !r.is_eof() {
-        return Err(SmpWireError::MalformedCbor);
-    }
+    })?;
     Ok(SmpStateWriteRequest { confirm, hash })
 }
 
 fn decode_upload_payload(payload: &[u8]) -> Result<SmpUploadRequest<'_>, SmpWireError> {
-    let mut r = CborReader::new(payload);
-    let count = r.read_map_header()?;
     let mut image = 0u32;
     let mut off: Option<u32> = None;
     let mut data: Option<&[u8]> = None;
@@ -660,12 +615,7 @@ fn decode_upload_payload(payload: &[u8]) -> Result<SmpUploadRequest<'_>, SmpWire
     let mut upgrade = false;
     let mut match_requested = false;
 
-    let mut seen = 0usize;
-    while !r.map_done(count, seen)? {
-        if seen >= MAX_SMP_MAP_ENTRIES {
-            return Err(SmpWireError::MalformedCbor);
-        }
-        let key = r.read_tstr_bytes()?;
+    CborReader::new(payload).for_each_map_entry(|key, r| {
         match key {
             b"image" => image = r.read_u32()?,
             b"off" => off = Some(r.read_u32()?),
@@ -682,11 +632,8 @@ fn decode_upload_payload(payload: &[u8]) -> Result<SmpUploadRequest<'_>, SmpWire
             b"match" => match_requested = r.read_bool()?,
             _ => r.skip_value()?,
         }
-        seen += 1;
-    }
-    if !r.is_eof() {
-        return Err(SmpWireError::MalformedCbor);
-    }
+        Ok(())
+    })?;
     let Some(off) = off else {
         return Err(SmpWireError::MissingField);
     };
@@ -851,6 +798,28 @@ impl<'a> CborReader<'a> {
         self.read_slice(len)
     }
 
+    /// Decode a bounded CBOR map with an explicit `while` loop (zero iterators,
+    /// preserving fast CBMC unwinding) and reject trailing bytes.
+    fn for_each_map_entry<F>(&mut self, mut on_entry: F) -> Result<(), SmpWireError>
+    where
+        F: FnMut(&'a [u8], &mut Self) -> Result<(), SmpWireError>,
+    {
+        let count = self.read_map_header()?;
+        let mut seen = 0usize;
+        while !self.map_done(count, seen)? {
+            if seen >= MAX_SMP_MAP_ENTRIES {
+                return Err(SmpWireError::MalformedCbor);
+            }
+            let key = self.read_tstr_bytes()?;
+            on_entry(key, self)?;
+            seen += 1;
+        }
+        if !self.is_eof() {
+            return Err(SmpWireError::MalformedCbor);
+        }
+        Ok(())
+    }
+
     /// Iteratively skip one definite-length CBOR value using O(1) state
     /// (`remaining` item counter, bounded by `MAX_CBOR_SKIP_ITEMS`).
     fn skip_value(&mut self) -> Result<(), SmpWireError> {
@@ -862,43 +831,48 @@ impl<'a> CborReader<'a> {
             }
             steps += 1;
             remaining -= 1;
-
-            let head = self.read_byte()?;
-            let major = head >> 5;
-            let ai = head & 0x1F;
-            match major {
-                CBOR_MAJOR_UINT | CBOR_MAJOR_NINT => {
-                    let _ = self.read_arg(ai)?;
-                }
-                CBOR_MAJOR_BSTR | CBOR_MAJOR_TSTR => {
-                    let n = self.read_arg(ai)?;
-                    let len = usize::try_from(n).map_err(|_| SmpWireError::MalformedCbor)?;
-                    let _ = self.read_slice(len)?;
-                }
-                CBOR_MAJOR_ARRAY => {
-                    let n = self.read_arg(ai)?;
-                    let count = usize::try_from(n).map_err(|_| SmpWireError::MalformedCbor)?;
-                    remaining = remaining
-                        .checked_add(count)
-                        .ok_or(SmpWireError::MalformedCbor)?;
-                }
-                CBOR_MAJOR_MAP => {
-                    let n = self.read_arg(ai)?;
-                    let pairs = usize::try_from(n).map_err(|_| SmpWireError::MalformedCbor)?;
-                    let items = pairs.checked_mul(2).ok_or(SmpWireError::MalformedCbor)?;
-                    remaining = remaining
-                        .checked_add(items)
-                        .ok_or(SmpWireError::MalformedCbor)?;
-                }
-                CBOR_MAJOR_SIMPLE => match ai {
-                    CBOR_SIMPLE_FALSE | CBOR_SIMPLE_TRUE | CBOR_SIMPLE_NULL | CBOR_SIMPLE_UNDEF => {
-                    }
-                    _ => return Err(SmpWireError::MalformedCbor),
-                },
-                _ => return Err(SmpWireError::MalformedCbor),
-            }
+            let added = self.skip_one_item()?;
+            remaining = remaining
+                .checked_add(added)
+                .ok_or(SmpWireError::MalformedCbor)?;
         }
         Ok(())
+    }
+
+    /// Consume one CBOR item header (and scalar/string payload) and return the
+    /// number of child items that must still be skipped.
+    fn skip_one_item(&mut self) -> Result<usize, SmpWireError> {
+        let head = self.read_byte()?;
+        let major = head >> 5;
+        let ai = head & 0x1F;
+        match major {
+            CBOR_MAJOR_UINT | CBOR_MAJOR_NINT => {
+                let _ = self.read_arg(ai)?;
+                Ok(0)
+            }
+            CBOR_MAJOR_BSTR | CBOR_MAJOR_TSTR => {
+                let n = self.read_arg(ai)?;
+                let len = usize::try_from(n).map_err(|_| SmpWireError::MalformedCbor)?;
+                let _ = self.read_slice(len)?;
+                Ok(0)
+            }
+            CBOR_MAJOR_ARRAY => {
+                let n = self.read_arg(ai)?;
+                usize::try_from(n).map_err(|_| SmpWireError::MalformedCbor)
+            }
+            CBOR_MAJOR_MAP => {
+                let n = self.read_arg(ai)?;
+                let pairs = usize::try_from(n).map_err(|_| SmpWireError::MalformedCbor)?;
+                pairs.checked_mul(2).ok_or(SmpWireError::MalformedCbor)
+            }
+            CBOR_MAJOR_SIMPLE => match ai {
+                CBOR_SIMPLE_FALSE | CBOR_SIMPLE_TRUE | CBOR_SIMPLE_NULL | CBOR_SIMPLE_UNDEF => {
+                    Ok(0)
+                }
+                _ => Err(SmpWireError::MalformedCbor),
+            },
+            _ => Err(SmpWireError::MalformedCbor),
+        }
     }
 }
 
@@ -1173,486 +1147,9 @@ pub fn encode_erase_request(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn smp_header_roundtrip_and_invalid_rejections() {
-        for ver in [SMP_VERSION_1, SMP_VERSION_2] {
-            for op in [SmpOp::Read, SmpOp::ReadRsp, SmpOp::Write, SmpOp::WriteRsp] {
-                let hdr = SmpHeader {
-                    ver,
-                    op,
-                    flags: 0,
-                    len: 0x0123,
-                    group: MGMT_GROUP_ID_IMAGE,
-                    seq: 0x42,
-                    id: IMG_MGMT_ID_UPLOAD,
-                };
-                let mut buf = [0u8; 8];
-                assert_eq!(hdr.encode(&mut buf), Ok(8));
-                assert_eq!(SmpHeader::decode(&buf), Ok(hdr));
-            }
-        }
-        // Reserved bits non-zero
-        assert_eq!(
-            SmpHeader::decode(&[0x20, 0, 0, 0, 0, 1, 0, 0]),
-            Err(SmpWireError::InvalidHeader)
-        );
-        // Invalid version (2)
-        assert_eq!(
-            SmpHeader::decode(&[0x10, 0, 0, 0, 0, 1, 0, 0]),
-            Err(SmpWireError::InvalidHeader)
-        );
-        // Invalid op (4)
-        assert_eq!(
-            SmpHeader::decode(&[0x04, 0, 0, 0, 0, 1, 0, 0]),
-            Err(SmpWireError::InvalidHeader)
-        );
-        // Too short
-        assert_eq!(SmpHeader::decode(&[0u8; 7]), Err(SmpWireError::TooShort));
-    }
-
-    #[test]
-    fn upload_request_and_response_roundtrip() {
-        let sha = [0xABu8; 32];
-        let data = b"hello firmware";
-        let req = SmpUploadRequest {
-            image: 0,
-            off: 0,
-            data,
-            len: Some(4096),
-            sha: Some(&sha),
-            upgrade: true,
-            match_requested: true,
-        };
-        let mut buf = [0u8; 128];
-        let n = encode_upload_request(SMP_VERSION_2, 7, &req, &mut buf).unwrap();
-        let (hdr, cmd) = decode_smp_request(&buf[..n]).unwrap();
-        assert_eq!(hdr.ver, SMP_VERSION_2);
-        assert_eq!(hdr.seq, 7);
-        assert_eq!(cmd, SmpCommand::ImageUpload(req));
-
-        let mut rsp = [0u8; 64];
-        let rn = encode_upload_response(&hdr, 14, Some(true), &mut rsp).unwrap();
-        // Exact capacity succeeds; one byte short fails.
-        let mut exact = [0u8; 64];
-        assert_eq!(
-            encode_upload_response(&hdr, 14, Some(true), &mut exact[..rn]),
-            Ok(rn)
-        );
-        assert_eq!(
-            encode_upload_response(&hdr, 14, Some(true), &mut exact[..rn - 1]),
-            Err(SmpWireError::BufferTooSmall)
-        );
-        let rsp_hdr = SmpHeader::decode(&rsp[..8]).unwrap();
-        assert_eq!(rsp_hdr.ver, SMP_VERSION_2);
-        assert_eq!(rsp_hdr.op, SmpOp::WriteRsp);
-        assert_eq!(rsp_hdr.seq, 7);
-        assert_eq!(usize::from(rsp_hdr.len) + 8, rn);
-    }
-
-    #[test]
-    fn indefinite_map_and_unknown_keys_decoded() {
-        // Indefinite-length CBOR map: { "extra": [1, 2], "confirm": true, "hash": h'0102' }
-        let mut frame = [0u8; 64];
-        let cbor: &[u8] = &[
-            0xBF, // map(*)
-            0x65, b'e', b'x', b't', b'r', b'a', // "extra"
-            0x82, 0x01, 0x02, // [1, 2]
-            0x67, b'c', b'o', b'n', b'f', b'i', b'r', b'm', // "confirm"
-            0xF5, // true
-            0x64, b'h', b'a', b's', b'h', // "hash"
-            0x42, 0x01, 0x02, // h'0102'
-            0xFF, // break
-        ];
-        let hdr = SmpHeader {
-            ver: SMP_VERSION_1,
-            op: SmpOp::Write,
-            flags: 0,
-            len: cbor.len() as u16,
-            group: MGMT_GROUP_ID_IMAGE,
-            seq: 3,
-            id: IMG_MGMT_ID_STATE,
-        };
-        hdr.encode(&mut frame).unwrap();
-        frame[8..8 + cbor.len()].copy_from_slice(cbor);
-        let (decoded_hdr, cmd) = decode_smp_request(&frame[..8 + cbor.len()]).unwrap();
-        assert_eq!(decoded_hdr, hdr);
-        assert_eq!(
-            cmd,
-            SmpCommand::ImageStateWrite(SmpStateWriteRequest {
-                confirm: true,
-                hash: Some(&[0x01, 0x02]),
-            })
-        );
-    }
-
-    #[test]
-    fn state_response_encodes_two_slots_and_checks_capacity() {
-        let req = SmpHeader {
-            ver: SMP_VERSION_1,
-            op: SmpOp::Read,
-            flags: 0,
-            len: 1,
-            group: MGMT_GROUP_ID_IMAGE,
-            seq: 1,
-            id: IMG_MGMT_ID_STATE,
-        };
-        let slots = [
-            SmpImageSlotInfo {
-                slot: 0,
-                version: "0.1.0",
-                hash: [0x11u8; 32],
-                bootable: true,
-                pending: false,
-                confirmed: true,
-                active: true,
-                permanent: true,
-            },
-            SmpImageSlotInfo {
-                slot: 1,
-                version: "staged",
-                hash: [0x22u8; 32],
-                bootable: true,
-                pending: true,
-                confirmed: false,
-                active: false,
-                permanent: false,
-            },
-        ];
-        let mut out = [0u8; 300];
-        let n = encode_state_response(&req, &slots, &mut out).unwrap();
-        assert!(n <= 260);
-        assert_eq!(
-            encode_state_response(&req, &slots, &mut out[..n - 1]),
-            Err(SmpWireError::BufferTooSmall)
-        );
-    }
-
-    #[test]
-    fn reassembler_handles_splits_and_rejects_overflow() {
-        let mut frame = [0u8; 64];
-        let n = encode_state_write_request(SMP_VERSION_2, 9, false, Some(&[0xAA; 16]), &mut frame)
-            .unwrap();
-        let mut rx = SmpReassembler::<64>::new();
-        assert_eq!(rx.push_chunk(&frame[..4]), SmpReassemblyStatus::Incomplete);
-        assert_eq!(
-            rx.push_chunk(&frame[4..12]),
-            SmpReassemblyStatus::Incomplete
-        );
-        assert_eq!(
-            rx.push_chunk(&frame[12..n]),
-            SmpReassemblyStatus::Complete(n)
-        );
-        assert_eq!(rx.as_slice(), &frame[..n]);
-        rx.reset();
-        assert!(!rx.is_active());
-
-        // Oversized payload length in header rejected and reset
-        let mut bad = [0u8; 8];
-        let bad_hdr = SmpHeader {
-            ver: SMP_VERSION_1,
-            op: SmpOp::Write,
-            flags: 0,
-            len: 100,
-            group: MGMT_GROUP_ID_IMAGE,
-            seq: 1,
-            id: IMG_MGMT_ID_UPLOAD,
-        };
-        bad_hdr.encode(&mut bad).unwrap();
-        assert_eq!(rx.push_chunk(&bad), SmpReassemblyStatus::Invalid);
-        assert!(!rx.is_active());
-    }
-}
+#[path = "smp_tests.rs"]
+mod tests;
 
 #[cfg(kani)]
-mod kani_proofs {
-    use super::*;
-
-    /// Proves 8-byte SMP header decode/encode round-trip against independent wire
-    /// bitmasks/offsets and proves rejection of reserved bits, invalid versions,
-    /// invalid opcodes, and short buffers.
-    #[kani::proof]
-    fn proof_smp_header_roundtrip_and_rejections() {
-        let raw: [u8; 8] = kani::any();
-        let res_bits = raw[0] & 0xE0;
-        let ver_bits = (raw[0] >> 3) & 0x03;
-        let op_bits = raw[0] & 0x07;
-        let valid_wire = res_bits == 0 && ver_bits <= 1 && op_bits <= 3;
-
-        match SmpHeader::decode(&raw) {
-            Ok(hdr) => {
-                assert!(valid_wire);
-                assert!(hdr.ver == ver_bits);
-                assert!((hdr.op as u8) == op_bits);
-                assert!(hdr.flags == raw[1]);
-                assert!(hdr.len == u16::from_be_bytes([raw[2], raw[3]]));
-                assert!(hdr.group == u16::from_be_bytes([raw[4], raw[5]]));
-                assert!(hdr.seq == raw[6]);
-                assert!(hdr.id == raw[7]);
-
-                let mut reencoded = [0u8; 8];
-                let Ok(n) = hdr.encode(&mut reencoded) else {
-                    panic!("valid header must encode into 8 bytes");
-                };
-                assert!(n == 8);
-                assert!(reencoded == raw);
-
-                let mut short = [0u8; 7];
-                assert!(matches!(
-                    hdr.encode(&mut short),
-                    Err(SmpWireError::BufferTooSmall)
-                ));
-
-                kani::cover!(ver_bits == 0 && op_bits == 0);
-                kani::cover!(ver_bits == 1 && op_bits == 2);
-                kani::cover!(op_bits == 1 || op_bits == 3);
-            }
-            Err(SmpWireError::InvalidHeader) => {
-                assert!(!valid_wire);
-                kani::cover!(res_bits != 0);
-                kani::cover!(res_bits == 0 && ver_bits > 1);
-                kani::cover!(res_bits == 0 && ver_bits <= 1 && op_bits > 3);
-            }
-            Err(_) => panic!("unexpected error variant for 8-byte header"),
-        }
-
-        let short_in: [u8; 7] = kani::any();
-        assert!(matches!(
-            SmpHeader::decode(&short_in),
-            Err(SmpWireError::TooShort)
-        ));
-    }
-
-    /// Proves bounded CBOR `uint` reader/writer round-trip across all 4 CBOR width
-    /// encodings (inline `0..=23`, `u8`, `u16`, `u32`).
-    #[kani::proof]
-    fn proof_smp_cbor_uint_roundtrip() {
-        let v_inline: u8 = kani::any();
-        kani::assume(v_inline <= 23);
-        let mut b1 = [0u8; 1];
-        let mut w1 = CborWriter::new(&mut b1);
-        assert!(w1.write_uint(u64::from(v_inline)).is_ok());
-        assert!(w1.written() == 1);
-        let mut r1 = CborReader::new(&b1);
-        assert!(r1.read_u32() == Ok(u32::from(v_inline)));
-        assert!(r1.is_eof());
-
-        let v_u8: u8 = kani::any();
-        kani::assume(v_u8 > 23);
-        let mut b2 = [0u8; 2];
-        let mut w2 = CborWriter::new(&mut b2);
-        assert!(w2.write_uint(u64::from(v_u8)).is_ok());
-        assert!(w2.written() == 2);
-        let mut r2 = CborReader::new(&b2);
-        assert!(r2.read_u32() == Ok(u32::from(v_u8)));
-        assert!(r2.is_eof());
-
-        let v_u16: u16 = kani::any();
-        kani::assume(v_u16 > u16::from(u8::MAX));
-        let mut b3 = [0u8; 3];
-        let mut w3 = CborWriter::new(&mut b3);
-        assert!(w3.write_uint(u64::from(v_u16)).is_ok());
-        assert!(w3.written() == 3);
-        let mut r3 = CborReader::new(&b3);
-        assert!(r3.read_u32() == Ok(u32::from(v_u16)));
-        assert!(r3.is_eof());
-
-        let v_u32: u32 = kani::any();
-        kani::assume(v_u32 > u32::from(u16::MAX));
-        let mut b5 = [0u8; 5];
-        let mut w5 = CborWriter::new(&mut b5);
-        assert!(w5.write_uint(u64::from(v_u32)).is_ok());
-        assert!(w5.written() == 5);
-        let mut r5 = CborReader::new(&b5);
-        assert!(r5.read_u32() == Ok(v_u32));
-        assert!(r5.is_eof());
-
-        kani::cover!(v_inline == 0);
-        kani::cover!(v_inline == 23);
-        kani::cover!(v_u8 == u8::MAX);
-        kani::cover!(v_u16 == u16::MAX);
-        kani::cover!(v_u32 == u32::MAX);
-    }
-
-    /// Proves `IMG_MGMT_ID_UPLOAD` rejects maps missing required `"data"` or `"off"`.
-    #[kani::proof]
-    #[kani::unwind(2)]
-    fn proof_smp_upload_missing_field_rejected() {
-        let ver: u8 = if kani::any() { 0 } else { 1 };
-        let seq: u8 = kani::any();
-        let drop_data: bool = kani::any();
-
-        if drop_data {
-            // CBOR: { "off": 0 } = A1 63 'o' 'f' 'f' 00
-            let missing_data: [u8; 14] = [
-                (ver << 3) | 2,
-                0,
-                0,
-                6,
-                0,
-                1,
-                seq,
-                1,
-                0xA1,
-                0x63,
-                b'o',
-                b'f',
-                b'f',
-                0x00,
-            ];
-            assert!(matches!(
-                decode_smp_request(&missing_data),
-                Err(SmpWireError::MissingField)
-            ));
-            kani::cover!(true);
-        } else {
-            // CBOR: { "data": h'AA' } = A1 64 'd' 'a' 't' 'a' 41 AA
-            let missing_off: [u8; 16] = [
-                (ver << 3) | 2,
-                0,
-                0,
-                8,
-                0,
-                1,
-                seq,
-                1,
-                0xA1,
-                0x64,
-                b'd',
-                b'a',
-                b't',
-                b'a',
-                0x41,
-                0xAA,
-            ];
-            assert!(matches!(
-                decode_smp_request(&missing_off),
-                Err(SmpWireError::MissingField)
-            ));
-            kani::cover!(true);
-        }
-    }
-
-    /// Proves `encode_upload_response` and `encode_error_response` wire framing,
-    /// exact capacity, and one-byte-short rejection across inline and u32 offsets.
-    #[kani::proof]
-    fn proof_smp_response_encoding_and_capacity() {
-        let ver: u8 = if kani::any() { 0 } else { 1 };
-        let seq: u8 = kani::any();
-        let req = SmpHeader {
-            ver,
-            op: SmpOp::Write,
-            flags: 0,
-            len: 0,
-            group: 1,
-            seq,
-            id: 1,
-        };
-
-        // Small inline offset (0..=23): 8 B header + 10 B CBOR = 18 B exact.
-        let small_off: u8 = kani::any();
-        kani::assume(small_off <= 23);
-        let mut small_rsp = [0u8; 18];
-        let Ok(sn) = encode_upload_response(&req, u32::from(small_off), None, &mut small_rsp)
-        else {
-            panic!("small upload response must fit in 18 bytes");
-        };
-        assert!(sn == 18);
-        assert!(small_rsp[0] == ((ver << 3) | 3));
-        assert!(u16::from_be_bytes([small_rsp[2], small_rsp[3]]) == 10);
-        assert!(small_rsp[6] == seq);
-        assert!(small_rsp[17] == small_off);
-        let mut short_small = [0u8; 17];
-        assert!(matches!(
-            encode_upload_response(&req, u32::from(small_off), None, &mut short_small),
-            Err(SmpWireError::BufferTooSmall)
-        ));
-
-        // Large u32 offset (> 65535): 8 B header + 14 B CBOR = 22 B exact.
-        let big_off: u32 = kani::any();
-        kani::assume(big_off > u32::from(u16::MAX));
-        let mut big_rsp = [0u8; 22];
-        let Ok(bn) = encode_upload_response(&req, big_off, None, &mut big_rsp) else {
-            panic!("large upload response must fit in 22 bytes");
-        };
-        assert!(bn == 22);
-        assert!(u16::from_be_bytes([big_rsp[2], big_rsp[3]]) == 14);
-        assert!(big_rsp[17] == 0x1A); // CBOR uint32 prefix
-        assert!(
-            u32::from_be_bytes([big_rsp[18], big_rsp[19], big_rsp[20], big_rsp[21]]) == big_off
-        );
-        let mut short_big = [0u8; 21];
-        assert!(matches!(
-            encode_upload_response(&req, big_off, None, &mut short_big),
-            Err(SmpWireError::BufferTooSmall)
-        ));
-
-        // Error response for all valid SmpErrorCode wire values: 8 B header + 5 B CBOR = 13 B.
-        let rc_wire: u8 = kani::any();
-        if let Some(rc) = SmpErrorCode::from_wire(rc_wire) {
-            let mut err_rsp = [0u8; 13];
-            let Ok(en) = encode_error_response(&req, rc, &mut err_rsp) else {
-                panic!("error response must fit in 13 bytes");
-            };
-            assert!(en == 13);
-            assert!(err_rsp[12] == rc_wire);
-            let mut short_err = [0u8; 12];
-            assert!(matches!(
-                encode_error_response(&req, rc, &mut short_err),
-                Err(SmpWireError::BufferTooSmall)
-            ));
-            kani::cover!(rc_wire == 10); // MGMT_ERR_EBUSY
-            kani::cover!(rc_wire == 9); // MGMT_ERR_ECORRUPT
-        } else {
-            kani::cover!(rc_wire > 11);
-        }
-
-        kani::cover!(small_off == 0);
-        kani::cover!(big_off == u32::MAX);
-    }
-
-    /// Proves `SmpReassembler` reconstructs arbitrary 2-way splits of a valid SMP
-    /// packet and rejects oversized headers and trailing overflow chunks cleanly.
-    #[kani::proof]
-    fn proof_smp_reassembler_splits_and_rejections() {
-        const CAP: usize = 24;
-        // Fixed 12-byte valid SMP packet: 8-byte header (len = 4) + 4 payload bytes.
-        let payload: [u8; 4] = kani::any();
-        let mut pkt = [0u8; 12];
-        pkt[0] = 0x0A; // ver = 1, op = Write (2)
-        pkt[3] = 4; // len = 4
-        pkt[5] = 1; // group = 1
-        pkt[7] = 0; // id = 0
-        pkt[8..12].copy_from_slice(&payload);
-
-        let split: usize = kani::any();
-        kani::assume(split <= 12);
-
-        let mut rx = SmpReassembler::<CAP>::new();
-        if split == 0 || split == 12 {
-            assert!(rx.push_chunk(&pkt) == SmpReassemblyStatus::Complete(12));
-            assert!(rx.as_slice() == &pkt);
-            kani::cover!(split == 0);
-        } else {
-            assert!(rx.push_chunk(&pkt[..split]) == SmpReassemblyStatus::Incomplete);
-            assert!(rx.push_chunk(&pkt[split..]) == SmpReassemblyStatus::Complete(12));
-            assert!(rx.as_slice() == &pkt);
-            kani::cover!(split < 8);
-            kani::cover!(split >= 8);
-        }
-
-        // Oversized header (len = 20 => total 28 > CAP 24) must reject & reset.
-        rx.reset();
-        let oversized: [u8; 8] = [0x02, 0, 0, 20, 0, 1, 0, 1];
-        assert!(rx.push_chunk(&oversized) == SmpReassemblyStatus::Invalid);
-        assert!(!rx.is_active());
-
-        // Overflow chunk (expected 12, push 8 then 5) must reject & reset.
-        assert!(rx.push_chunk(&pkt[..8]) == SmpReassemblyStatus::Incomplete);
-        let extra = [0u8; 5];
-        assert!(rx.push_chunk(&extra) == SmpReassemblyStatus::Invalid);
-        assert!(!rx.is_active());
-    }
-}
+#[path = "smp_kani_proofs.rs"]
+mod kani_proofs;
