@@ -44,10 +44,7 @@ class _ControllableDeviceStore implements DeviceRegistryStore {
     if (_json == null || _json!.isEmpty) {
       return const DeviceStoreLoadResult(status: DeviceStoreStatus.absent);
     }
-    return DeviceStoreLoadResult(
-      status: DeviceStoreStatus.ok,
-      rawJson: _json,
-    );
+    return DeviceStoreLoadResult(status: DeviceStoreStatus.ok, rawJson: _json);
   }
 
   @override
@@ -141,175 +138,172 @@ frb_ble.ProbedDisplayConfig _sampleConfig(
 
 void main() {
   group('OD-148 Codec characterization and migration', () {
-    test(
-      'losslessly imports legacy v1 payload with all config fields, drive modes, LAN endpoint, custom extras, and null vs zero',
-      () {
-        final legacyJson = jsonEncode({
-          'claimed': ['AA:BB:CC:DD:EE:01', 'lan:192.168.1.50:2446'],
-          'ignored': ['AA:BB:CC:DD:EE:02'],
-          'customRootTag': 'keep-me',
+    test('losslessly imports legacy v1 payload with all config fields, drive modes, LAN endpoint, custom extras, and null vs zero', () {
+      final legacyJson = jsonEncode({
+        'claimed': ['AA:BB:CC:DD:EE:01', 'lan:192.168.1.50:2446'],
+        'ignored': ['AA:BB:CC:DD:EE:02'],
+        'customRootTag': 'keep-me',
+        'devices': [
+          {
+            'deviceKey': 'AA:BB:CC:DD:EE:01',
+            'localName': 'Desk-Tag',
+            'hasMsd': true,
+            'batteryMv': 0, // explicit zero must stay 0, not null
+            'temperatureC': null, // unknown must stay null, not 0
+            'customDeviceField': 42,
+            'config': {
+              'configReadOk': true,
+              'panelWidth': 800,
+              'panelHeight': 480,
+              'colorSchemeWire': 4,
+              'hasCalibration': true,
+              'friendlyName': 'Spectra 7.3',
+              'modelName': 'OD-X4',
+              'manufacturerName': 'OpenDisplay',
+              'deviceLocation': 'Office',
+              'activeWidthMm': 160,
+              'activeHeightMm': 96,
+              'screenDiagonalTenthsInch': 73,
+              'displayCount': 2,
+              'customConfigNote': 'preserve',
+              'driveModes': [
+                {
+                  'modeIndex': 0,
+                  'colorSchemeWire': 4,
+                  'passes': 2,
+                  'supported': true,
+                  'name': 'FullColor',
+                },
+                {
+                  'modeIndex': 2,
+                  'colorSchemeWire': 0,
+                  'passes': 1,
+                  'supported': false,
+                  'name': 'MonoDraft',
+                },
+              ],
+            },
+          },
+          {
+            'deviceKey': 'lan:192.168.1.50:2446',
+            'localName': 'Wall-LAN',
+            'hasMsd': false,
+            'lanHost': '192.168.1.50',
+            'lanPort': 2446,
+          },
+          {
+            'deviceKey': 'AA:BB:CC:DD:EE:02',
+            'localName': 'Neighbor-Tag',
+            'hasMsd': false,
+          },
+        ],
+      });
+
+      final decoded = DeviceRegistryCodec.decode(legacyJson);
+      expect(decoded.status, DeviceStoreStatus.ok);
+      expect(decoded.wasLegacySchema, isTrue);
+      final snap = decoded.snapshot!;
+      expect(snap.extraRootFields['customRootTag'], 'keep-me');
+      expect(snap.targets.length, 3);
+
+      final d1 = snap.targets.firstWhere(
+        (t) => t.legacyDeviceKey == 'AA:BB:CC:DD:EE:01',
+      );
+      expect(d1.claimed, isTrue);
+      expect(d1.ignored, isFalse);
+      expect(d1.batteryMv, 0);
+      expect(d1.temperatureC, isNull);
+      expect(d1.extraFields['customDeviceField'], 42);
+      expect(d1.configExtraFields['customConfigNote'], 'preserve');
+      expect(d1.cachedConfig?.panelWidth, 800);
+      expect(d1.cachedConfig?.panelHeight, 480);
+      expect(d1.cachedConfig?.colorSchemeWire, 4);
+      expect(d1.cachedConfig?.hasCalibration, isTrue);
+      expect(d1.cachedConfig?.friendlyName, 'Spectra 7.3');
+      expect(d1.cachedConfig?.modelName, 'OD-X4');
+      expect(d1.cachedConfig?.manufacturerName, 'OpenDisplay');
+      expect(d1.cachedConfig?.deviceLocation, 'Office');
+      expect(d1.cachedConfig?.activeWidthMm, 160);
+      expect(d1.cachedConfig?.activeHeightMm, 96);
+      expect(d1.cachedConfig?.screenDiagonalTenthsInch, 73);
+      expect(d1.cachedConfig?.displayCount, 2);
+      expect(d1.cachedConfig?.driveModes.length, 2);
+      expect(d1.cachedConfig?.driveModes[1].supported, isFalse);
+
+      final lan = snap.targets.firstWhere(
+        (t) => t.legacyDeviceKey == 'lan:192.168.1.50:2446',
+      );
+      expect(lan.manualLanEndpoint?.host, '192.168.1.50');
+      expect(lan.manualLanEndpoint?.port, 2446);
+
+      // Round-trip through v2 JSON preserves every field.
+      final encodedV2 = DeviceRegistryCodec.encode(
+        DeviceRegistrySnapshot(
+          revision: 1,
+          nextMembershipGeneration: snap.nextMembershipGeneration,
+          targets: snap.targets,
+          extraRootFields: snap.extraRootFields,
+        ),
+      );
+      final roundTripped = DeviceRegistryCodec.decode(encodedV2);
+      expect(roundTripped.status, DeviceStoreStatus.ok);
+      expect(roundTripped.wasLegacySchema, isFalse);
+      expect(roundTripped.snapshot!.revision, 1);
+      expect(
+        roundTripped.snapshot!.extraRootFields['customRootTag'],
+        'keep-me',
+      );
+      final d1rt = roundTripped.snapshot!.targets.firstWhere(
+        (t) => t.legacyDeviceKey == 'AA:BB:CC:DD:EE:01',
+      );
+      expect(d1rt.batteryMv, 0);
+      expect(d1rt.temperatureC, isNull);
+      expect(d1rt.extraFields['customDeviceField'], 42);
+      expect(d1rt.configExtraFields['customConfigNote'], 'preserve');
+      expect(d1rt.cachedConfig?.driveModes.length, 2);
+    });
+
+    test('forgetting last tag commits empty v2 state and does not re-import legacy data; legacy save rejected after cutover', () async {
+      final legacyStore = MemoryRememberedDeviceStore(
+        jsonEncode({
+          'claimed': ['AA:BB:CC:DD:EE:10'],
+          'ignored': <String>[],
           'devices': [
-            {
-              'deviceKey': 'AA:BB:CC:DD:EE:01',
-              'localName': 'Desk-Tag',
-              'hasMsd': true,
-              'batteryMv': 0, // explicit zero must stay 0, not null
-              'temperatureC': null, // unknown must stay null, not 0
-              'customDeviceField': 42,
-              'config': {
-                'configReadOk': true,
-                'panelWidth': 800,
-                'panelHeight': 480,
-                'colorSchemeWire': 4,
-                'hasCalibration': true,
-                'friendlyName': 'Spectra 7.3',
-                'modelName': 'OD-X4',
-                'manufacturerName': 'OpenDisplay',
-                'deviceLocation': 'Office',
-                'activeWidthMm': 160,
-                'activeHeightMm': 96,
-                'screenDiagonalTenthsInch': 73,
-                'displayCount': 2,
-                'customConfigNote': 'preserve',
-                'driveModes': [
-                  {
-                    'modeIndex': 0,
-                    'colorSchemeWire': 4,
-                    'passes': 2,
-                    'supported': true,
-                    'name': 'FullColor',
-                  },
-                  {
-                    'modeIndex': 2,
-                    'colorSchemeWire': 0,
-                    'passes': 1,
-                    'supported': false,
-                    'name': 'MonoDraft',
-                  },
-                ],
-              },
-            },
-            {
-              'deviceKey': 'lan:192.168.1.50:2446',
-              'localName': 'Wall-LAN',
-              'hasMsd': false,
-              'lanHost': '192.168.1.50',
-              'lanPort': 2446,
-            },
-            {
-              'deviceKey': 'AA:BB:CC:DD:EE:02',
-              'localName': 'Neighbor-Tag',
-              'hasMsd': false,
-            },
+            {'deviceKey': 'AA:BB:CC:DD:EE:10', 'localName': 'Only-Tag'},
           ],
-        });
+        }),
+      );
+      final reg1 = DeviceRegistry(store: legacyStore);
+      await reg1.load();
+      expect(reg1.isRemembered('AA:BB:CC:DD:EE:10'), isTrue);
 
-        final decoded = DeviceRegistryCodec.decode(legacyJson);
-        expect(decoded.status, DeviceStoreStatus.ok);
-        expect(decoded.wasLegacySchema, isTrue);
-        final snap = decoded.snapshot!;
-        expect(snap.extraRootFields['customRootTag'], 'keep-me');
-        expect(snap.targets.length, 3);
+      final forgot = await reg1.execute(
+        const ForgetTargetCommand(deviceKey: 'AA:BB:CC:DD:EE:10'),
+      );
+      expect(forgot.committed, isTrue);
+      expect(forgot.revision, 1);
 
-        final d1 = snap.targets.firstWhere(
-          (t) => t.legacyDeviceKey == 'AA:BB:CC:DD:EE:01',
-        );
-        expect(d1.claimed, isTrue);
-        expect(d1.ignored, isFalse);
-        expect(d1.batteryMv, 0);
-        expect(d1.temperatureC, isNull);
-        expect(d1.extraFields['customDeviceField'], 42);
-        expect(d1.configExtraFields['customConfigNote'], 'preserve');
-        expect(d1.cachedConfig?.panelWidth, 800);
-        expect(d1.cachedConfig?.panelHeight, 480);
-        expect(d1.cachedConfig?.colorSchemeWire, 4);
-        expect(d1.cachedConfig?.hasCalibration, isTrue);
-        expect(d1.cachedConfig?.friendlyName, 'Spectra 7.3');
-        expect(d1.cachedConfig?.modelName, 'OD-X4');
-        expect(d1.cachedConfig?.manufacturerName, 'OpenDisplay');
-        expect(d1.cachedConfig?.deviceLocation, 'Office');
-        expect(d1.cachedConfig?.activeWidthMm, 160);
-        expect(d1.cachedConfig?.activeHeightMm, 96);
-        expect(d1.cachedConfig?.screenDiagonalTenthsInch, 73);
-        expect(d1.cachedConfig?.displayCount, 2);
-        expect(d1.cachedConfig?.driveModes.length, 2);
-        expect(d1.cachedConfig?.driveModes[1].supported, isFalse);
-
-        final lan = snap.targets.firstWhere(
-          (t) => t.legacyDeviceKey == 'lan:192.168.1.50:2446',
-        );
-        expect(lan.manualLanEndpoint?.host, '192.168.1.50');
-        expect(lan.manualLanEndpoint?.port, 2446);
-
-        // Round-trip through v2 JSON preserves every field.
-        final encodedV2 = DeviceRegistryCodec.encode(
-          DeviceRegistrySnapshot(
-            revision: 1,
-            nextMembershipGeneration: snap.nextMembershipGeneration,
-            targets: snap.targets,
-            extraRootFields: snap.extraRootFields,
-          ),
-        );
-        final roundTripped = DeviceRegistryCodec.decode(encodedV2);
-        expect(roundTripped.status, DeviceStoreStatus.ok);
-        expect(roundTripped.wasLegacySchema, isFalse);
-        expect(roundTripped.snapshot!.revision, 1);
-        expect(roundTripped.snapshot!.extraRootFields['customRootTag'], 'keep-me');
-        final d1rt = roundTripped.snapshot!.targets.firstWhere(
-          (t) => t.legacyDeviceKey == 'AA:BB:CC:DD:EE:01',
-        );
-        expect(d1rt.batteryMv, 0);
-        expect(d1rt.temperatureC, isNull);
-        expect(d1rt.extraFields['customDeviceField'], 42);
-        expect(d1rt.configExtraFields['customConfigNote'], 'preserve');
-        expect(d1rt.cachedConfig?.driveModes.length, 2);
-      },
-    );
-
-    test(
-      'forgetting last tag commits empty v2 state and does not re-import legacy data; legacy save rejected after cutover',
-      () async {
-        final legacyStore = MemoryRememberedDeviceStore(
+      // Legacy v1 whole-list save must be rejected after v2 cutover.
+      await expectLater(
+        () => legacyStore.saveJson(
           jsonEncode({
             'claimed': ['AA:BB:CC:DD:EE:10'],
             'ignored': <String>[],
             'devices': [
-              {'deviceKey': 'AA:BB:CC:DD:EE:10', 'localName': 'Only-Tag'},
+              {'deviceKey': 'AA:BB:CC:DD:EE:10', 'localName': 'Stale'},
             ],
           }),
-        );
-        final reg1 = DeviceRegistry(store: legacyStore);
-        await reg1.load();
-        expect(reg1.isRemembered('AA:BB:CC:DD:EE:10'), isTrue);
+        ),
+        throwsStateError,
+      );
 
-        final forgot = await reg1.execute(
-          const ForgetTargetCommand(deviceKey: 'AA:BB:CC:DD:EE:10'),
-        );
-        expect(forgot.committed, isTrue);
-        expect(forgot.revision, 1);
-
-        // Legacy v1 whole-list save must be rejected after v2 cutover.
-        await expectLater(
-          () => legacyStore.saveJson(
-            jsonEncode({
-              'claimed': ['AA:BB:CC:DD:EE:10'],
-              'ignored': <String>[],
-              'devices': [
-                {'deviceKey': 'AA:BB:CC:DD:EE:10', 'localName': 'Stale'},
-              ],
-            }),
-          ),
-          throwsStateError,
-        );
-
-        // Restarting loads the committed empty v2 state.
-        final reg2 = DeviceRegistry(store: legacyStore);
-        await reg2.load();
-        expect(reg2.revision, 1);
-        expect(reg2.projectedTags, isEmpty);
-        expect(reg2.isRemembered('AA:BB:CC:DD:EE:10'), isFalse);
-      },
-    );
+      // Restarting loads the committed empty v2 state.
+      final reg2 = DeviceRegistry(store: legacyStore);
+      await reg2.load();
+      expect(reg2.revision, 1);
+      expect(reg2.projectedTags, isEmpty);
+      expect(reg2.isRemembered('AA:BB:CC:DD:EE:10'), isFalse);
+    });
   });
 
   group('OD-148 Two-client races at revision 8 (ignore, rename, forget, re-add, unrelated B)', () {
@@ -408,7 +402,10 @@ void main() {
         ApplyProbeMetadataCommand(
           deviceKey: 'AA:BB:CC:DD:EE:A1',
           expectedMembershipGeneration: genA,
-          config: _sampleConfig('AA:BB:CC:DD:EE:A1', friendlyName: 'Factory-Name'),
+          config: _sampleConfig(
+            'AA:BB:CC:DD:EE:A1',
+            friendlyName: 'Factory-Name',
+          ),
         ),
       );
       expect(probeRes.committed, isTrue);
@@ -492,37 +489,40 @@ void main() {
       expect(a.membershipGeneration, reAdd.membershipGeneration);
     });
 
-    test('unrelated update to B while A probe completes -> both B and A survive', () async {
-      final store = _ControllableDeviceStore(seedRev8Json());
-      final studio = DeviceRegistry(store: store);
-      final headless = DeviceRegistry(store: store, readOnlyMembership: true);
-      await Future.wait([studio.load(), headless.load()]);
+    test(
+      'unrelated update to B while A probe completes -> both B and A survive',
+      () async {
+        final store = _ControllableDeviceStore(seedRev8Json());
+        final studio = DeviceRegistry(store: store);
+        final headless = DeviceRegistry(store: store, readOnlyMembership: true);
+        await Future.wait([studio.load(), headless.load()]);
 
-      // Update B in Studio.
-      final resB = await studio.execute(
-        ApplyProbeMetadataCommand(
-          deviceKey: 'AA:BB:CC:DD:EE:B2',
-          expectedMembershipGeneration: 2,
-          config: _sampleConfig('AA:BB:CC:DD:EE:B2', width: 296, height: 128),
-        ),
-      );
-      expect(resB.committed, isTrue);
+        // Update B in Studio.
+        final resB = await studio.execute(
+          ApplyProbeMetadataCommand(
+            deviceKey: 'AA:BB:CC:DD:EE:B2',
+            expectedMembershipGeneration: 2,
+            config: _sampleConfig('AA:BB:CC:DD:EE:B2', width: 296, height: 128),
+          ),
+        );
+        expect(resB.committed, isTrue);
 
-      // Complete A probe from headless (started at rev 8).
-      final resA = await headless.execute(
-        ApplyProbeMetadataCommand(
-          deviceKey: 'AA:BB:CC:DD:EE:A1',
-          expectedMembershipGeneration: 1,
-          config: _sampleConfig('AA:BB:CC:DD:EE:A1', width: 800, height: 480),
-        ),
-      );
-      expect(resA.committed, isTrue);
+        // Complete A probe from headless (started at rev 8).
+        final resA = await headless.execute(
+          ApplyProbeMetadataCommand(
+            deviceKey: 'AA:BB:CC:DD:EE:A1',
+            expectedMembershipGeneration: 1,
+            config: _sampleConfig('AA:BB:CC:DD:EE:A1', width: 800, height: 480),
+          ),
+        );
+        expect(resA.committed, isTrue);
 
-      final restarted = DeviceRegistry(store: store);
-      await restarted.load();
-      expect(restarted.cachedConfigFor('AA:BB:CC:DD:EE:A1')?.panelWidth, 800);
-      expect(restarted.cachedConfigFor('AA:BB:CC:DD:EE:B2')?.panelWidth, 296);
-    });
+        final restarted = DeviceRegistry(store: store);
+        await restarted.load();
+        expect(restarted.cachedConfigFor('AA:BB:CC:DD:EE:A1')?.panelWidth, 800);
+        expect(restarted.cachedConfigFor('AA:BB:CC:DD:EE:B2')?.panelWidth, 296);
+      },
+    );
 
     test('headless readOnlyMembership rejects membership mutations', () async {
       final store = _ControllableDeviceStore(seedRev8Json());
@@ -716,7 +716,10 @@ void main() {
       now = now.add(const Duration(minutes: 3));
       expect(reg.findProjectedTag('ble:B'), isNull);
       expect(reg.findProjectedTag('ble:A'), isNotNull);
-      expect(reg.resolveTarget('ble:A').status, TargetResolutionStatus.resolved);
+      expect(
+        reg.resolveTarget('ble:A').status,
+        TargetResolutionStatus.resolved,
+      );
       expect(reg.resolveTarget('ble:A').routes, isEmpty);
     });
   });
@@ -881,7 +884,9 @@ void main() {
       await writer.load();
       await writer.execute(const ClaimTargetCommand(deviceKey: 'ble:CONFLICT'));
       final seed = seedStore.rawJson!;
-      await writer.execute(const ForgetTargetCommand(deviceKey: 'ble:CONFLICT'));
+      await writer.execute(
+        const ForgetTargetCommand(deviceKey: 'ble:CONFLICT'),
+      );
       final rev2Json = seedStore.rawJson!;
 
       final conflictStore = _DelayedReloadDeviceStore(initialJson: seed);

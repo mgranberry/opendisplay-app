@@ -226,9 +226,7 @@ class _PlaylistPhotoTileState extends State<_PlaylistPhotoTile> {
   Widget build(BuildContext context) {
     final borderColor = widget.isSelected
         ? StudioColors.terracotta
-        : (widget.isActive
-              ? StudioColors.sageSuccess
-              : StudioColors.hairline);
+        : (widget.isActive ? StudioColors.sageSuccess : StudioColors.hairline);
 
     return Material(
       color: widget.isSelected
@@ -274,9 +272,7 @@ class _PlaylistPhotoTileState extends State<_PlaylistPhotoTile> {
                           borderRadius: BorderRadius.circular(6),
                         ),
                         child: Text(
-                          widget.isActive
-                              ? 'On frame'
-                              : '#${widget.index + 1}',
+                          widget.isActive ? 'On frame' : '#${widget.index + 1}',
                           style: TextStyle(
                             fontSize: 10,
                             fontWeight: FontWeight.w600,
@@ -371,13 +367,9 @@ class _PlaylistPhotoTileState extends State<_PlaylistPhotoTile> {
         mainAxisAlignment: MainAxisAlignment.center,
         children: [
           Icon(
-            missing
-                ? Icons.broken_image_outlined
-                : Icons.image_outlined,
+            missing ? Icons.broken_image_outlined : Icons.image_outlined,
             size: 22,
-            color: missing
-                ? StudioColors.crimsonAccent
-                : StudioColors.mutedInk,
+            color: missing ? StudioColors.crimsonAccent : StudioColors.mutedInk,
           ),
           const SizedBox(height: 2),
           Text(
@@ -533,10 +525,7 @@ class PlaylistDeliveryHistoryCard extends StatelessWidget {
               if (rows.isEmpty)
                 const Text(
                   'No targets assigned.',
-                  style: TextStyle(
-                    fontSize: 13,
-                    color: StudioColors.mutedInk,
-                  ),
+                  style: TextStyle(fontSize: 13, color: StudioColors.mutedInk),
                 )
               else
                 for (final row in rows)
@@ -673,11 +662,7 @@ class _PhasePill extends StatelessWidget {
       ),
       child: Text(
         label,
-        style: TextStyle(
-          fontSize: 11,
-          fontWeight: FontWeight.w600,
-          color: fg,
-        ),
+        style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: fg),
       ),
     );
   }

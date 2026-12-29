@@ -38,7 +38,10 @@ class PhotoEditorDrawer extends StatelessWidget {
               labelColor: StudioColors.terracotta,
               unselectedLabelColor: StudioColors.mutedInk,
               indicatorColor: StudioColors.terracotta,
-              labelStyle: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
+              labelStyle: TextStyle(
+                fontSize: 12.5,
+                fontWeight: FontWeight.w600,
+              ),
               tabs: [
                 Tab(key: ValueKey('editor_tab_presets'), text: 'Presets'),
                 Tab(key: ValueKey('editor_tab_tone'), text: 'Tone'),
@@ -282,7 +285,10 @@ class _CompactSlider extends StatelessWidget {
           child: Text(
             valueLabel,
             textAlign: TextAlign.end,
-            style: const TextStyle(fontSize: 11.5, color: StudioColors.mutedInk),
+            style: const TextStyle(
+              fontSize: 11.5,
+              color: StudioColors.mutedInk,
+            ),
           ),
         ),
       ],

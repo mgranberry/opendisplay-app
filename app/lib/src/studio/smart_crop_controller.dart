@@ -487,9 +487,8 @@ class SmartCropController extends ChangeNotifier {
   /// Route an upward flick-to-send gesture through [onSend], exporting once
   /// from the retained full-resolution source when proxy-downscaled so tight
   /// crops upload crisp native pixels.
-  Future<SmartCropUploadOutcome?> flickSend({
-    String refreshIntent = 'full',
-  }) => _executeFlickSend(refreshIntent: refreshIntent);
+  Future<SmartCropUploadOutcome?> flickSend({String refreshIntent = 'full'}) =>
+      _executeFlickSend(refreshIntent: refreshIntent);
 
   void _safeNotify() {
     if (!_disposed) {

@@ -52,9 +52,10 @@ class IndexedDbGalleryAssetStore implements GalleryAssetStore {
               if (_entries.containsKey(id)) continue;
               final meta = entry.value;
               if (meta is! Map<String, dynamic>) continue;
-              final owners = (meta['ownerPlaylistIds'] as List<dynamic>? ?? const [])
-                  .whereType<String>()
-                  .toSet();
+              final owners =
+                  (meta['ownerPlaylistIds'] as List<dynamic>? ?? const [])
+                      .whereType<String>()
+                      .toSet();
               final availName = meta['availability'] as String? ?? 'available';
               final availability = AssetAvailability.values.firstWhere(
                 (a) => a.name == availName,

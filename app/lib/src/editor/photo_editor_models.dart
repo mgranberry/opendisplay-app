@@ -5,10 +5,7 @@ import '../rust/ble.dart' as frb_ble;
 import '../widgets/display_badges.dart';
 
 /// Active step in the `< 768 px` mobile 2-step Photo Studio flow (`OD-130`).
-enum PhotoEditorMobileStep {
-  selectAndRotate,
-  epaperFilter,
-}
+enum PhotoEditorMobileStep { selectAndRotate, epaperFilter }
 
 /// User-facing 3-way color palette selector in the mobile E-Paper Filter step (`OD-130`).
 enum EditorColorPaletteOption {
@@ -208,29 +205,30 @@ String friendlyDitherMethodLabel(String id) {
 }
 
 typedef ListTonePresetsFn = Future<List<frb.StudioTonePresetInfo>> Function();
-typedef RenderEncodedFn =
-    Future<frb.PreviewResponse> Function(frb.EncodedPreviewRequest req);
-typedef RenderRgbaFn =
-    Future<frb.PreviewResponse> Function(frb.PreviewRequest req);
-typedef RenderSmartCropEncodedFn =
-    Future<frb.PreviewResponse> Function(frb.SmartCropEncodedPreviewRequest req);
+typedef RenderEncodedFn = Future<frb.PreviewResponse> Function(
+  frb.EncodedPreviewRequest req,
+);
+typedef RenderRgbaFn = Future<frb.PreviewResponse> Function(
+  frb.PreviewRequest req,
+);
+typedef RenderSmartCropEncodedFn = Future<frb.PreviewResponse> Function(
+  frb.SmartCropEncodedPreviewRequest req,
+);
 
-typedef SaveEditorPresetFn =
-    Future<void> Function({
-      required String ditherMethodId,
-      required int dbsPasses,
-      required String tonePresetId,
-      required String fitMode,
-    });
+typedef SaveEditorPresetFn = Future<void> Function({
+  required String ditherMethodId,
+  required int dbsPasses,
+  required String tonePresetId,
+  required String fitMode,
+});
 
-typedef OnEditorSendCompleted =
-    Future<void> Function({
-      required String deviceKey,
-      required int width,
-      required int height,
-      required int colorSchemeWire,
-      required String algorithm,
-      required String paletteId,
-      required String fingerprintHex,
-      required Uint8List? previewRgba,
-    });
+typedef OnEditorSendCompleted = Future<void> Function({
+  required String deviceKey,
+  required int width,
+  required int height,
+  required int colorSchemeWire,
+  required String algorithm,
+  required String paletteId,
+  required String fingerprintHex,
+  required Uint8List? previewRgba,
+});

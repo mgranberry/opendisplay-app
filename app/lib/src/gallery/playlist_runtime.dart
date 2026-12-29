@@ -36,16 +36,14 @@ class _DartPlaylistTimer implements PlaylistTimerHandle {
   void cancel() => _timer.cancel();
 }
 
-typedef PlaylistTimerFactory =
-    PlaylistTimerHandle Function(Duration delay, void Function() callback);
+typedef PlaylistTimerFactory = PlaylistTimerHandle Function(
+  Duration delay,
+  void Function() callback,
+);
 
 /// Verification provenance so physical, simulator, and scripted send results
 /// are never conflated (`OD-151`).
-enum VerificationEvidenceKind {
-  physical,
-  simulator,
-  scripted,
-}
+enum VerificationEvidenceKind { physical, simulator, scripted }
 
 /// Immutable verification record produced when a send runs through a
 /// [PlatformAdapterPlaylistTransport] (`OD-151`).
@@ -96,7 +94,8 @@ class PlatformAdapterPlaylistTransport implements PlaylistTransport {
     resolveTransportKind,
   }) : _delegate = delegate, // ignore: prefer_initializing_formals
        _clock = clock, // ignore: prefer_initializing_formals
-       _resolveTransportKind = resolveTransportKind; // ignore: prefer_initializing_formals
+       // ignore: prefer_initializing_formals
+       _resolveTransportKind = resolveTransportKind;
 
   final StudioPlatformConfig capabilities;
   final PlaylistTransportKind transportKind;

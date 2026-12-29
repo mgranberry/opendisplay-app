@@ -18,7 +18,9 @@ abstract class StudioBridge {
   Stream<frb.UploadProgressEvent> runScriptedUpload(
     frb.ScriptedUploadRequest req,
   );
-  Future<frb.UploadSummary> runScriptedUploadOnce(frb.ScriptedUploadRequest req);
+  Future<frb.UploadSummary> runScriptedUploadOnce(
+    frb.ScriptedUploadRequest req,
+  );
 }
 
 Future<void>? _sharedRustInitFuture;
@@ -47,8 +49,7 @@ class RustStudioBridge implements StudioBridge {
       ensureRustLibInitialized(externalLibrary: externalLibrary);
 
   @override
-  List<frb.BridgeDeviceInfo> listScriptedDevices() =>
-      frb.listScriptedDevices();
+  List<frb.BridgeDeviceInfo> listScriptedDevices() => frb.listScriptedDevices();
 
   @override
   BigInt allocateJobId() => frb.allocateJobId();
@@ -261,7 +262,9 @@ class StudioUploadController extends ChangeNotifier {
     _safeNotify();
 
     await _cancelActiveStreamOnly();
-    if (_disposed || _activeJobId != jobId || _jobState != UploadJobState.running) {
+    if (_disposed ||
+        _activeJobId != jobId ||
+        _jobState != UploadJobState.running) {
       return;
     }
 
@@ -335,7 +338,9 @@ class StudioUploadController extends ChangeNotifier {
     _safeNotify();
 
     await _cancelActiveStreamOnly();
-    if (_disposed || _activeJobId != jobId || _jobState != UploadJobState.running) {
+    if (_disposed ||
+        _activeJobId != jobId ||
+        _jobState != UploadJobState.running) {
       return null;
     }
 
@@ -387,7 +392,9 @@ class StudioUploadController extends ChangeNotifier {
       _bridge.cancelUpload(jobId);
     }
     await _cancelActiveStreamOnly();
-    if (_disposed || _activeJobId != jobId || _jobState != UploadJobState.running) {
+    if (_disposed ||
+        _activeJobId != jobId ||
+        _jobState != UploadJobState.running) {
       return;
     }
     _jobState = UploadJobState.cancelled;

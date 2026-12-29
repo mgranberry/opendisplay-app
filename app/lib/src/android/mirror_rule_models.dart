@@ -142,9 +142,7 @@ class MirrorRule {
       maxIntervalSeconds: clearMaxInterval
           ? null
           : (maxIntervalSeconds ?? this.maxIntervalSeconds),
-      watchRegion: clearWatchRegion
-          ? null
-          : (watchRegion ?? this.watchRegion),
+      watchRegion: clearWatchRegion ? null : (watchRegion ?? this.watchRegion),
       privacyFilter: privacyFilter ?? this.privacyFilter,
       autoContrast: autoContrast ?? this.autoContrast,
       algorithm: algorithm ?? this.algorithm,

@@ -55,8 +55,9 @@ class _FakeBlePlatformDriver implements BlePlatformDriver {
   Stream<BlePlatformAdv> get scanStream => _scanCtrl.stream;
 
   @override
-  Stream<bool> connectionStream(String deviceKey) =>
-      _connCtrls.putIfAbsent(deviceKey, StreamController<bool>.broadcast).stream;
+  Stream<bool> connectionStream(String deviceKey) => _connCtrls
+      .putIfAbsent(deviceKey, StreamController<bool>.broadcast)
+      .stream;
 
   @override
   Stream<Uint8List> notificationStream(String deviceKey, String charUuid) {
@@ -67,8 +68,9 @@ class _FakeBlePlatformDriver implements BlePlatformDriver {
   }
 
   @override
-  Future<BleAdapterStatus> ensureReady({bool requestPermissions = true}) async =>
-      nextStatus;
+  Future<BleAdapterStatus> ensureReady({
+    bool requestPermissions = true,
+  }) async => nextStatus;
 
   @override
   Future<void> startScan() async {}
@@ -351,9 +353,7 @@ void main() {
 
     await tester.pumpWidget(
       MaterialApp(
-        home: Scaffold(
-          body: TransferStatusPanel.cardStage(snapshot: snapshot),
-        ),
+        home: Scaffold(body: TransferStatusPanel.cardStage(snapshot: snapshot)),
       ),
     );
     await tester.pumpAndSettle();
@@ -588,8 +588,14 @@ void main() {
       await studio.stopScan();
 
       // Claim both via publish-after-commit async API.
-      expect((await studio.claimTagAsync('AA:BB:CC:DD:EE:41')).committed, isTrue);
-      expect((await studio.claimTagAsync('AA:BB:CC:DD:EE:42')).committed, isTrue);
+      expect(
+        (await studio.claimTagAsync('AA:BB:CC:DD:EE:41')).committed,
+        isTrue,
+      );
+      expect(
+        (await studio.claimTagAsync('AA:BB:CC:DD:EE:42')).committed,
+        isTrue,
+      );
       expect(
         (await studio.renameTag('AA:BB:CC:DD:EE:42', 'Bookshelf')).committed,
         isTrue,
@@ -597,7 +603,9 @@ void main() {
 
       // Headless loads at the same committed revision.
       await headless.loadRememberedDevices();
-      final gen41 = headless.registry.membershipGenerationFor('AA:BB:CC:DD:EE:41');
+      final gen41 = headless.registry.membershipGenerationFor(
+        'AA:BB:CC:DD:EE:41',
+      );
       expect(gen41, greaterThan(0));
 
       // Studio forgets Tag 41 while headless holds the old generation.
@@ -646,7 +654,10 @@ void main() {
         restarted.resolveTarget('AA:BB:CC:DD:EE:41').status,
         TargetResolutionStatus.missing,
       );
-      expect(restarted.selectTargetById('AA:BB:CC:DD:EE:42', autoProbe: false), isTrue);
+      expect(
+        restarted.selectTargetById('AA:BB:CC:DD:EE:42', autoProbe: false),
+        isTrue,
+      );
       expect(restarted.selectedTag?.localName, 'Bookshelf');
       expect(restarted.isHeard('AA:BB:CC:DD:EE:42'), isFalse);
       expect(
@@ -700,7 +711,9 @@ void main() {
       await Future<void>.delayed(const Duration(milliseconds: 20));
       expect(sharedDriver.connectCount, 1);
 
-      final r2 = await c2.sendTestPattern(deviceKeyOverride: 'AA:BB:CC:DD:EE:99');
+      final r2 = await c2.sendTestPattern(
+        deviceKeyOverride: 'AA:BB:CC:DD:EE:99',
+      );
       expect(r2?.outcome, 'busy');
       // Competing controller must NEVER issue a second GATT connect.
       expect(sharedDriver.connectCount, 1);
@@ -967,7 +980,10 @@ void main() {
         final diskFile = File(storePath);
         expect(await diskFile.exists(), isTrue);
         final diskText = await diskFile.readAsString();
-        expect(diskText.indexOf('"wakePlan"'), lessThan(diskText.indexOf('"state"')));
+        expect(
+          diskText.indexOf('"wakePlan"'),
+          lessThan(diskText.indexOf('"state"')),
+        );
 
         // Reversed/stale publication cannot resurrect older policy!
         final olderGen = s1.stateGeneration - 1;
@@ -1069,13 +1085,14 @@ void main() {
             .setMockMethodCallHandler(ch, (call) async {
               if (call.method == 'loadMirrorBootstrap') {
                 if (!bootstrapInstalled) {
-                  throw MissingPluginException('loadMirrorBootstrap not registered');
+                  throw MissingPluginException(
+                    'loadMirrorBootstrap not registered',
+                  );
                 }
                 return <String, Object?>{
                   'storePath': storePath,
                   'legacyRulesJson': null,
-                  'legacyPolicyJson':
-                      '{"notificationsEnabled":true,"widgetsEnabled":false,"privacyFilter":"icon"}',
+                  'legacyPolicyJson': '{"notificationsEnabled":true,"widgetsEnabled":false,"privacyFilter":"icon"}',
                   'legacyLayoutsJson': null,
                 };
               }
@@ -1093,7 +1110,10 @@ void main() {
           );
           await androidStore.load();
           expect(androidStore.isFailedClosed, isTrue);
-          expect((await androidStore.loadPolicy()).privacyFilter, MirrorPrivacyFilter.icon);
+          expect(
+            (await androidStore.loadPolicy()).privacyFilter,
+            MirrorPrivacyFilter.icon,
+          );
           expect(legacyCalls, 0);
 
           // Install bootstrap handler and retry on the SAME store instance -> recovers!
@@ -1101,7 +1121,10 @@ void main() {
           await androidStore.load();
           expect(androidStore.isFailedClosed, isFalse);
           expect(androidStore.usesRustEngine, isTrue);
-          expect(androidStore.currentPolicy.privacyFilter, MirrorPrivacyFilter.icon);
+          expect(
+            androidStore.currentPolicy.privacyFilter,
+            MirrorPrivacyFilter.icon,
+          );
           expect(androidStore.currentPolicy.widgetsEnabled, isFalse);
           expect(legacyCalls, 0);
           androidStore.dispose();
@@ -1136,7 +1159,9 @@ void main() {
         final x = WidgetLayoutStore(mirrorRuleStore: a);
         final y = WidgetLayoutStore(mirrorRuleStore: b);
 
-        await x.saveBoard(WidgetLayoutBoard(id: 'default', name: 'old', items: const []));
+        await x.saveBoard(
+          WidgetLayoutBoard(id: 'default', name: 'old', items: const []),
+        );
         await y.load();
         final oldBoard = y.defaultBoard;
         final oldPolicy = b.currentPolicy;
@@ -1167,7 +1192,10 @@ void main() {
         final committed1 = await x.saveBoard(draft.copyWith(name: 'one'));
         expect(committed1.generation, greaterThan(draft.generation));
         // Stale draft from before first save still conflicts:
-        await expectLater(x.saveBoard(draft.copyWith(name: 'stale')), throwsA(anything));
+        await expectLater(
+          x.saveBoard(draft.copyWith(name: 'stale')),
+          throwsA(anything),
+        );
         // Adopting committed1's generation succeeds:
         final committed2 = await x.saveBoard(committed1.copyWith(name: 'two'));
         expect(committed2.name, 'two');
@@ -1244,12 +1272,14 @@ void main() {
         // Fire two quick policy changes back-to-back without awaiting!
         mocks.setWidgetMirrorEnabled(false);
         mocks.setPrivacyFilter(MirrorPrivacyFilter.icon);
-        for (var i = 0;
-            i < 50 &&
-                (feature.ruleStore.currentPolicy.privacyFilter !=
-                        MirrorPrivacyFilter.icon ||
-                    feature.ruleStore.currentPolicy.widgetsEnabled);
-            i++) {
+        for (
+          var i = 0;
+          i < 50 &&
+              (feature.ruleStore.currentPolicy.privacyFilter !=
+                      MirrorPrivacyFilter.icon ||
+                  feature.ruleStore.currentPolicy.widgetsEnabled);
+          i++
+        ) {
           await Future<void>.delayed(const Duration(milliseconds: 10));
         }
         expect(feature.ruleStore.currentPolicy.widgetsEnabled, isFalse);
@@ -1293,10 +1323,8 @@ class _FaultyBootstrapPersistence extends MirrorRulePersistence {
     }
     return MirrorBootstrapResult.ready(
       storePath: storePath,
-      legacyRulesJson:
-          '[{"id":"notif:com.dexcom.g7","kind":"notification","sourceId":"com.dexcom.g7","label":"Dex","targetDeviceKeys":["A"],"enabled":true,"minIntervalSeconds":60}]',
-      legacyPolicyJson:
-          '{"notificationsEnabled":true,"widgetsEnabled":false,"privacyFilter":"sender"}',
+      legacyRulesJson: '[{"id":"notif:com.dexcom.g7","kind":"notification","sourceId":"com.dexcom.g7","label":"Dex","targetDeviceKeys":["A"],"enabled":true,"minIntervalSeconds":60}]',
+      legacyPolicyJson: '{"notificationsEnabled":true,"widgetsEnabled":false,"privacyFilter":"sender"}',
     );
   }
 

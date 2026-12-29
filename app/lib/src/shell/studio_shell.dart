@@ -295,7 +295,9 @@ class _StudioShellState extends State<StudioShell> {
                       switchInCurve: Curves.easeOut,
                       switchOutCurve: Curves.easeIn,
                       child: KeyedSubtree(
-                        key: ValueKey<StudioDestination>(nav.effectiveDestination),
+                        key: ValueKey<StudioDestination>(
+                          nav.effectiveDestination,
+                        ),
                         child: resolvedBody,
                       ),
                     ),

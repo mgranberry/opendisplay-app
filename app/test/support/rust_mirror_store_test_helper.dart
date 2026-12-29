@@ -16,7 +16,9 @@ ExternalLibrary locateTestBridgeLib() {
       return ExternalLibrary.open(File(path).absolute.path);
     }
   }
-  throw StateError('libod_bridge.so not found in target/debug or target/release');
+  throw StateError(
+    'libod_bridge.so not found in target/debug or target/release',
+  );
 }
 
 Future<void> ensureTestRustLib() async {
@@ -27,9 +29,13 @@ Future<void> ensureTestRustLib() async {
 /// the exact production `mirror_store_v1.json` FFI path rather than a legacy
 /// in-memory JSON fallback.
 class RustTestMirrorRulePersistence extends MirrorRulePersistence {
-  RustTestMirrorRulePersistence({Directory? dir, this.legacyRulesJson, this.legacyPolicyJson})
-      : _ownsDir = dir == null,
-        _dir = dir ?? Directory.systemTemp.createTempSync('od_mirror_store_test_');
+  RustTestMirrorRulePersistence({
+    Directory? dir,
+    this.legacyRulesJson,
+    this.legacyPolicyJson,
+  }) : _ownsDir = dir == null,
+       _dir =
+           dir ?? Directory.systemTemp.createTempSync('od_mirror_store_test_');
 
   final bool _ownsDir;
   final Directory _dir;

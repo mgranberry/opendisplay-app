@@ -54,14 +54,8 @@ class AutomateScreen extends StatelessWidget {
           text: 'Notifications',
         ),
       if (hasBoth || mirror.capabilities.widgetMirror)
-        const Tab(
-          key: ValueKey('automate_tab_widgets'),
-          text: 'Widgets',
-        ),
-      const Tab(
-        key: ValueKey('automate_tab_playlists'),
-        text: 'Playlists',
-      ),
+        const Tab(key: ValueKey('automate_tab_widgets'), text: 'Widgets'),
+      const Tab(key: ValueKey('automate_tab_playlists'), text: 'Playlists'),
     ];
     final views = <Widget>[
       if (hasBoth || mirror.capabilities.notificationMirror)

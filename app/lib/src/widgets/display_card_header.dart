@@ -103,7 +103,8 @@ extension _DisplayCardHeader on _DisplayStudioCardState {
     final routeAvailability =
         widget.routeAvailability ??
         TransportRouteAvailability(
-          bleConfigured: !widget.tag.deviceKey.startsWith('lan:') || !widget.isLan,
+          bleConfigured:
+              !widget.tag.deviceKey.startsWith('lan:') || !widget.isLan,
           bleAvailable: widget.isHeard && !widget.isLan,
           bleRssi: widget.isHeard ? tag.rssi : null,
           lanEndpoint: widget.lanEndpoint,
@@ -268,5 +269,4 @@ extension _DisplayCardHeader on _DisplayStudioCardState {
       ],
     );
   }
-
 }

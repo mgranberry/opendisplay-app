@@ -132,12 +132,7 @@ void main() {
           home: Scaffold(
             body: ListView(
               padding: const EdgeInsets.all(16),
-              children: [
-                EmptyDisplaysCard(
-                  isScanning: false,
-                  onScan: () {},
-                ),
-              ],
+              children: [EmptyDisplaysCard(isScanning: false, onScan: () {})],
             ),
           ),
         ),
@@ -204,7 +199,9 @@ void main() {
       );
 
       // Corner resize handle has >= 44x44 dp touch target.
-      final handleSize = tester.getSize(find.byKey(const ValueKey('resize-w1')));
+      final handleSize = tester.getSize(
+        find.byKey(const ValueKey('resize-w1')),
+      );
       expect(handleSize.width, greaterThanOrEqualTo(44));
       expect(handleSize.height, greaterThanOrEqualTo(44));
 
@@ -253,42 +250,39 @@ void main() {
       // Advanced refresh style is tucked away until expanded.
       expect(find.text('E-Paper Refresh Style'), findsNothing);
 
-      await tester.tap(find.byKey(const ValueKey('mirror_rule_advanced_options')));
+      await tester.tap(
+        find.byKey(const ValueKey('mirror_rule_advanced_options')),
+      );
       await tester.pumpAndSettle();
       expect(find.text('E-Paper Refresh Style'), findsOneWidget);
     },
   );
 
-  test(
-    'PhotoEditorController disengages autoContrast when manual tone sliders are adjusted',
-    () async {
-      final ble = BleBridgeController(driver: UniversalBlePlatformDriver());
-      final intake = ImageIntakeController(
-        driver: const NoopImageIntakeDriver(),
-      );
-      final controller = PhotoEditorController(
-        ble: ble,
-        intake: intake,
-        debounce: Duration.zero,
-      );
-      addTearDown(() {
-        controller.dispose();
-        ble.dispose();
-        intake.dispose();
-      });
+  test('PhotoEditorController disengages autoContrast when manual tone sliders are adjusted', () async {
+    final ble = BleBridgeController(driver: UniversalBlePlatformDriver());
+    final intake = ImageIntakeController(driver: const NoopImageIntakeDriver());
+    final controller = PhotoEditorController(
+      ble: ble,
+      intake: intake,
+      debounce: Duration.zero,
+    );
+    addTearDown(() {
+      controller.dispose();
+      ble.dispose();
+      intake.dispose();
+    });
 
-      expect(controller.autoContrast, isTrue);
-      await controller.setTone(exposure: 1.25, immediate: true);
-      expect(controller.autoContrast, isFalse);
+    expect(controller.autoContrast, isTrue);
+    await controller.setTone(exposure: 1.25, immediate: true);
+    expect(controller.autoContrast, isFalse);
 
-      // Explicit opt-in still works when user toggles Auto Contrast back on.
-      await controller.setTone(autoContrast: true, immediate: true);
-      expect(controller.autoContrast, isTrue);
+    // Explicit opt-in still works when user toggles Auto Contrast back on.
+    await controller.setTone(autoContrast: true, immediate: true);
+    expect(controller.autoContrast, isTrue);
 
-      await controller.setTone(contrast: 1.35, immediate: true);
-      expect(controller.autoContrast, isFalse);
-    },
-  );
+    await controller.setTone(contrast: 1.35, immediate: true);
+    expect(controller.autoContrast, isFalse);
+  });
 
   testWidgets(
     'Empty WidgetLayoutEditorCard shows bindable Weather + Calendar starter slots',

@@ -162,10 +162,12 @@ class DitherLoupeParams {
   );
 }
 
-typedef RgbaPreviewRenderer =
-    Future<frb.PreviewResponse> Function(frb.PreviewRequest req);
-typedef EncodedPreviewRenderer =
-    Future<frb.PreviewResponse> Function(frb.EncodedPreviewRequest req);
+typedef RgbaPreviewRenderer = Future<frb.PreviewResponse> Function(
+  frb.PreviewRequest req,
+);
+typedef EncodedPreviewRenderer = Future<frb.PreviewResponse> Function(
+  frb.EncodedPreviewRequest req,
+);
 
 /// Single authoritative owner for the split-curtain dither loupe (`OD-48`):
 /// - Owns the 5 Rust-bound dither parameters (`exposure`, `contrast`,
@@ -202,9 +204,7 @@ class DitherLoupeController extends ChangeNotifier {
        _refineDelay = refineDelay,
        _renderRgba =
            renderRgba ??
-           (bridge != null
-               ? bridge.renderPreviewRgba
-               : _defaultRustRenderRgba),
+           (bridge != null ? bridge.renderPreviewRgba : _defaultRustRenderRgba),
        _renderEncoded = renderEncoded ?? _defaultRustRenderEncoded {
     final decoder = imageDecoder ?? _defaultRgbaDecode;
     _sourceSlot = PreviewImageSlot(onUpdated: _safeNotify, decoder: decoder);
@@ -298,8 +298,10 @@ class DitherLoupeController extends ChangeNotifier {
   double get zoomScale =>
       viewportTransform.value.getMaxScaleOnAxis().clamp(minZoom, maxZoom);
 
-  Offset get panOffset =>
-      Offset(viewportTransform.value.storage[12], viewportTransform.value.storage[13]);
+  Offset get panOffset => Offset(
+    viewportTransform.value.storage[12],
+    viewportTransform.value.storage[13],
+  );
 
   bool get isFitZoom =>
       (zoomScale - 1.0).abs() < 0.01 && panOffset.distance < 1.0;
@@ -595,9 +597,7 @@ class DitherLoupeController extends ChangeNotifier {
   void _scheduleRefinePass(BigInt settledFromGen) {
     _refineTimer?.cancel();
     _refineTimer = null;
-    if (_disposed ||
-        !supportsDbsRefinement ||
-        settledFromGen != _generation) {
+    if (_disposed || !supportsDbsRefinement || settledFromGen != _generation) {
       return;
     }
     _refineTimer = Timer(_refineDelay, () {
@@ -618,11 +618,10 @@ class DitherLoupeController extends ChangeNotifier {
     if (_disposed || requestGen != _generation) return;
     _dispatchedRequests += 1;
 
-    final bool? refineFlag = supportsDbsRefinement
-        ? isRefinePass
+    final bool? refineFlag = supportsDbsRefinement ? isRefinePass : null;
+    final int? dbsMaxPasses = (supportsDbsRefinement && isRefinePass)
+        ? interactiveDbsMaxPasses
         : null;
-    final int? dbsMaxPasses =
-        (supportsDbsRefinement && isRefinePass) ? interactiveDbsMaxPasses : null;
     final stopwatch = Stopwatch()..start();
 
     try {

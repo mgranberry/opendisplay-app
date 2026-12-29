@@ -134,8 +134,7 @@ class _MirrorRuleConfigSheetState extends State<MirrorRuleConfigSheet> {
                       const SizedBox(height: 16),
                       MirrorRuleIntervalChoiceSection(
                         title: 'Update Cadence',
-                        subtitle:
-                            'How often to refresh your display when something changes.',
+                        subtitle: 'How often to refresh your display when something changes.',
                         options: _minOptions,
                         selected: _controller.minIntervalSeconds,
                         onSelect: _controller.setMinIntervalSeconds,
@@ -149,9 +148,8 @@ class _MirrorRuleConfigSheetState extends State<MirrorRuleConfigSheet> {
                         ),
                         clipBehavior: Clip.antiAlias,
                         child: Theme(
-                          data: Theme.of(context).copyWith(
-                            dividerColor: Colors.transparent,
-                          ),
+                          data: Theme.of(context)
+                              .copyWith(dividerColor: Colors.transparent),
                           child: ExpansionTile(
                             key: const ValueKey('mirror_rule_advanced_options'),
                             initiallyExpanded: _controller.watchRegion != null,

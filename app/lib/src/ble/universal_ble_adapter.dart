@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
 import '../android/companion_device_bridge.dart';
+
 import 'package:universal_ble/universal_ble.dart' as uble;
 
 import '../rust/api.dart' as frb;
@@ -340,6 +341,7 @@ class BleBridgeController extends ChangeNotifier {
     }
     return deviceKey;
   }
+
   frb_ble.TransferSessionReport? get lastReport => _runner.lastReport;
   frb_ble.TransferProgressEvent? get latestProgress => _runner.latestProgress;
   String? get lastError => _runner.lastError ?? _lastError;

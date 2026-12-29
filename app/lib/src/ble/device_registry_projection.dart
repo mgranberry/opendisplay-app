@@ -286,7 +286,9 @@ extension _DeviceRegistryProjection on DeviceRegistry {
           ? prev.colorSchemeWire
           : next.colorSchemeWire,
       hasCalibration: next.hasCalibration || prev.hasCalibration,
-      driveModes: next.driveModes.isNotEmpty ? next.driveModes : prev.driveModes,
+      driveModes: next.driveModes.isNotEmpty
+          ? next.driveModes
+          : prev.driveModes,
       friendlyName: (next.friendlyName?.isNotEmpty ?? false)
           ? next.friendlyName
           : prev.friendlyName,

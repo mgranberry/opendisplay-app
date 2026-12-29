@@ -266,8 +266,7 @@ class _ImportKeyTabBody extends StatelessWidget {
           decoration: const InputDecoration(
             labelText: 'Device Key (Hex, Base64, or QR URL)',
             hintText: '32-char hex, base64, or https://opendisplay.org/l/?...',
-            helperText:
-                'Accepts 32-char hex (with optional 0x/colons/spaces), 16-byte base64, or opendisplay.org/l/?... URL.',
+            helperText: 'Accepts 32-char hex (with optional 0x/colons/spaces), 16-byte base64, or opendisplay.org/l/?... URL.',
             isDense: true,
           ),
         ),

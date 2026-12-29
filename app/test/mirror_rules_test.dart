@@ -24,37 +24,45 @@ class _InMemoryRulePersistence extends RustTestMirrorRulePersistence {
 
 void main() {
   setUpAll(ensureTestRustLib);
-  test('MirrorRule tracks per-target debounce independently across multiple tags', () {
-    const tagA = 'E1:96:E3:FA:E5:EC';
-    const tagB = 'AA:BB:CC:DD:EE:FF';
-    final rule = MirrorRule(
-      id: MirrorRule.notificationId('com.dexcom.g7'),
-      kind: MirrorRuleKind.notification,
-      sourceId: 'com.dexcom.g7',
-      label: 'Dexcom G7',
-      targetDeviceKeys: const [tagA, tagB],
-      enabled: true,
-      minIntervalSeconds: 300,
-      privacyFilter: MirrorPrivacyFilter.full,
-      autoContrast: false,
-    );
+  test(
+    'MirrorRule tracks per-target debounce independently across multiple tags',
+    () {
+      const tagA = 'E1:96:E3:FA:E5:EC';
+      const tagB = 'AA:BB:CC:DD:EE:FF';
+      final rule = MirrorRule(
+        id: MirrorRule.notificationId('com.dexcom.g7'),
+        kind: MirrorRuleKind.notification,
+        sourceId: 'com.dexcom.g7',
+        label: 'Dexcom G7',
+        targetDeviceKeys: const [tagA, tagB],
+        enabled: true,
+        minIntervalSeconds: 300,
+        privacyFilter: MirrorPrivacyFilter.full,
+        autoContrast: false,
+      );
 
-    // Never sent -> both due.
-    expect(rule.dueTargets(1_000_000), [tagA, tagB]);
-    expect(rule.isDue(1_000_000), isTrue);
+      // Never sent -> both due.
+      expect(rule.dueTargets(1_000_000), [tagA, tagB]);
+      expect(rule.isDue(1_000_000), isTrue);
 
-    // Disabled or empty targets -> none due.
-    expect(rule.copyWith(enabled: false).dueTargets(1_000_000), isEmpty);
-    expect(rule.copyWith(targetDeviceKeys: const []).dueTargets(1_000_000), isEmpty);
+      // Disabled or empty targets -> none due.
+      expect(rule.copyWith(enabled: false).dueTargets(1_000_000), isEmpty);
+      expect(
+        rule.copyWith(targetDeviceKeys: const []).dueTargets(1_000_000),
+        isEmpty,
+      );
 
-    // Tag A sent at 1_000_000 -> Tag A debounced, Tag B still due!
-    final partial = rule.copyWith(lastSentByTargetMs: const {tagA: 1_000_000});
-    expect(partial.isTargetDue(tagA, 1_299_999), isFalse);
-    expect(partial.isTargetDue(tagB, 1_299_999), isTrue);
-    expect(partial.dueTargets(1_299_999), [tagB]);
-    expect(partial.isTargetDue(tagA, 1_300_000), isTrue);
-    expect(partial.dueTargets(1_300_000), [tagA, tagB]);
-  });
+      // Tag A sent at 1_000_000 -> Tag A debounced, Tag B still due!
+      final partial = rule.copyWith(
+        lastSentByTargetMs: const {tagA: 1_000_000},
+      );
+      expect(partial.isTargetDue(tagA, 1_299_999), isFalse);
+      expect(partial.isTargetDue(tagB, 1_299_999), isTrue);
+      expect(partial.dueTargets(1_299_999), [tagB]);
+      expect(partial.isTargetDue(tagA, 1_300_000), isTrue);
+      expect(partial.dueTargets(1_300_000), [tagA, tagB]);
+    },
+  );
 
   test('MirrorRule.fromJson migrates legacy single-target format cleanly', () {
     final migrated = MirrorRule.fromJson(const {
@@ -125,21 +133,25 @@ void main() {
     reloaded.dispose();
   });
 
-  test('MirrorRuleStore tolerates corrupt JSON and dispose during load()', () async {
-    final corrupt = _InMemoryRulePersistence()..legacyRulesJson = '{not valid json';
-    final s1 = MirrorRuleStore(persistence: corrupt);
-    await s1.load();
-    expect(s1.isLoaded, isTrue);
-    expect(s1.rules, isEmpty);
-    s1.dispose();
+  test(
+    'MirrorRuleStore tolerates corrupt JSON and dispose during load()',
+    () async {
+      final corrupt = _InMemoryRulePersistence()
+        ..legacyRulesJson = '{not valid json';
+      final s1 = MirrorRuleStore(persistence: corrupt);
+      await s1.load();
+      expect(s1.isLoaded, isTrue);
+      expect(s1.rules, isEmpty);
+      s1.dispose();
 
-    final slow = _InMemoryRulePersistence()..loadGate = Completer<String?>();
-    final s2 = MirrorRuleStore(persistence: slow);
-    final f = s2.load();
-    s2.dispose();
-    slow.loadGate!.complete('[]');
-    await f;
-  });
+      final slow = _InMemoryRulePersistence()..loadGate = Completer<String?>();
+      final s2 = MirrorRuleStore(persistence: slow);
+      final f = s2.load();
+      s2.dispose();
+      slow.loadGate!.complete('[]');
+      await f;
+    },
+  );
 
   test('selectBestForPackage prefers rich RemoteView over newer keepalive', () {
     const keepalive = CapturedNotification(
@@ -163,10 +175,10 @@ void main() {
       isOngoing: true,
       hasRemoteView: true,
     );
-    final picked = CapturedNotification.selectBestForPackage(
-      const [keepalive, readingCard],
-      'com.dexcom.g7',
-    );
+    final picked = CapturedNotification.selectBestForPackage(const [
+      keepalive,
+      readingCard,
+    ], 'com.dexcom.g7');
     expect(picked?.key, readingCard.key);
   });
 
@@ -230,105 +242,111 @@ void main() {
     expect(mirrorSignaturesDiffer(a, b), isTrue);
   });
 
-  test('stale MirrorRuleStore recordSent never re-enables a disabled rule', () async {
-    final persistence = _InMemoryRulePersistence();
-    var nowMs = 1000;
-    final uiStore = MirrorRuleStore(
-      persistence: persistence,
-      clockMs: () => nowMs,
-    );
-    final bgStore = MirrorRuleStore(
-      persistence: persistence,
-      clockMs: () => nowMs,
-    );
-    await uiStore.load();
-
-    final rule = MirrorRule(
-      id: MirrorRule.notificationId('com.dexcom.g7'),
-      kind: MirrorRuleKind.notification,
-      sourceId: 'com.dexcom.g7',
-      label: 'Dexcom G7',
-      targetDeviceKeys: const ['TAG-A', 'TAG-B'],
-      enabled: true,
-    );
-    await uiStore.upsert(rule);
-    await bgStore.load();
-
-    // UI disables rule while background still holds stale enabled copy.
-    await uiStore.setEnabled(rule.id, false);
-    await bgStore.recordSent(rule.id, 'TAG-A', 1000, contentKey: 'v1');
-
-    final reloaded = MirrorRuleStore(persistence: persistence);
-    await reloaded.load();
-    final finalRule = reloaded.ruleForId(rule.id)!;
-    expect(finalRule.enabled, isFalse);
-    expect(finalRule.lastSentByTargetMs['TAG-A'], 1000);
-
-    uiStore.dispose();
-    bgStore.dispose();
-    reloaded.dispose();
-  });
-
-  test('WatchRegion ignores bottom-half drift while catching top-half edits', () async {
-    Future<Uint8List> drawCard({
-      required Color topDot,
-      required Color bottomDot,
-    }) async {
-      final recorder = ui.PictureRecorder();
-      final canvas = Canvas(recorder, const Rect.fromLTWH(0, 0, 80, 60));
-      canvas.drawRect(
-        const Rect.fromLTWH(0, 0, 80, 60),
-        Paint()..color = const Color(0xFFFFFFFF),
+  test(
+    'stale MirrorRuleStore recordSent never re-enables a disabled rule',
+    () async {
+      final persistence = _InMemoryRulePersistence();
+      var nowMs = 1000;
+      final uiStore = MirrorRuleStore(
+        persistence: persistence,
+        clockMs: () => nowMs,
       );
-      canvas.drawRect(
-        const Rect.fromLTWH(10, 8, 12, 12),
-        Paint()..color = topDot,
+      final bgStore = MirrorRuleStore(
+        persistence: persistence,
+        clockMs: () => nowMs,
       );
-      canvas.drawRect(
-        const Rect.fromLTWH(20, 42, 12, 12),
-        Paint()..color = bottomDot,
+      await uiStore.load();
+
+      final rule = MirrorRule(
+        id: MirrorRule.notificationId('com.dexcom.g7'),
+        kind: MirrorRuleKind.notification,
+        sourceId: 'com.dexcom.g7',
+        label: 'Dexcom G7',
+        targetDeviceKeys: const ['TAG-A', 'TAG-B'],
+        enabled: true,
       );
-      final pic = recorder.endRecording();
-      final img = await pic.toImage(80, 60);
-      final data = await img.toByteData(format: ui.ImageByteFormat.png);
-      img.dispose();
-      pic.dispose();
-      return data!.buffer.asUint8List();
-    }
+      await uiStore.upsert(rule);
+      await bgStore.load();
 
-    final frameA = await drawCard(
-      topDot: const Color(0xFF000000),
-      bottomDot: const Color(0xFF000000),
-    );
-    final frameBottomDrift = await drawCard(
-      topDot: const Color(0xFF000000),
-      bottomDot: const Color(0xFFCC0000),
-    );
-    final frameTopChanged = await drawCard(
-      topDot: const Color(0xFF00AA00),
-      bottomDot: const Color(0xFF000000),
-    );
+      // UI disables rule while background still holds stale enabled copy.
+      await uiStore.setEnabled(rule.id, false);
+      await bgStore.recordSent(rule.id, 'TAG-A', 1000, contentKey: 'v1');
 
-    // Full-frame signatures see bottom drift; WatchRegion.topHalf ignores it.
-    final fullA = await mirrorVisualSignature(frameA);
-    final fullDrift = await mirrorVisualSignature(frameBottomDrift);
-    expect(fullA, isNot(fullDrift));
+      final reloaded = MirrorRuleStore(persistence: persistence);
+      await reloaded.load();
+      final finalRule = reloaded.ruleForId(rule.id)!;
+      expect(finalRule.enabled, isFalse);
+      expect(finalRule.lastSentByTargetMs['TAG-A'], 1000);
 
-    final wrA = await mirrorVisualSignature(
-      frameA,
-      watchRegion: WatchRegion.topHalf,
-    );
-    final wrDrift = await mirrorVisualSignature(
-      frameBottomDrift,
-      watchRegion: WatchRegion.topHalf,
-    );
-    final wrTopChanged = await mirrorVisualSignature(
-      frameTopChanged,
-      watchRegion: WatchRegion.topHalf,
-    );
-    expect(wrA, wrDrift);
-    expect(wrA, isNot(wrTopChanged));
-  });
+      uiStore.dispose();
+      bgStore.dispose();
+      reloaded.dispose();
+    },
+  );
+
+  test(
+    'WatchRegion ignores bottom-half drift while catching top-half edits',
+    () async {
+      Future<Uint8List> drawCard({
+        required Color topDot,
+        required Color bottomDot,
+      }) async {
+        final recorder = ui.PictureRecorder();
+        final canvas = Canvas(recorder, const Rect.fromLTWH(0, 0, 80, 60));
+        canvas.drawRect(
+          const Rect.fromLTWH(0, 0, 80, 60),
+          Paint()..color = const Color(0xFFFFFFFF),
+        );
+        canvas.drawRect(
+          const Rect.fromLTWH(10, 8, 12, 12),
+          Paint()..color = topDot,
+        );
+        canvas.drawRect(
+          const Rect.fromLTWH(20, 42, 12, 12),
+          Paint()..color = bottomDot,
+        );
+        final pic = recorder.endRecording();
+        final img = await pic.toImage(80, 60);
+        final data = await img.toByteData(format: ui.ImageByteFormat.png);
+        img.dispose();
+        pic.dispose();
+        return data!.buffer.asUint8List();
+      }
+
+      final frameA = await drawCard(
+        topDot: const Color(0xFF000000),
+        bottomDot: const Color(0xFF000000),
+      );
+      final frameBottomDrift = await drawCard(
+        topDot: const Color(0xFF000000),
+        bottomDot: const Color(0xFFCC0000),
+      );
+      final frameTopChanged = await drawCard(
+        topDot: const Color(0xFF00AA00),
+        bottomDot: const Color(0xFF000000),
+      );
+
+      // Full-frame signatures see bottom drift; WatchRegion.topHalf ignores it.
+      final fullA = await mirrorVisualSignature(frameA);
+      final fullDrift = await mirrorVisualSignature(frameBottomDrift);
+      expect(fullA, isNot(fullDrift));
+
+      final wrA = await mirrorVisualSignature(
+        frameA,
+        watchRegion: WatchRegion.topHalf,
+      );
+      final wrDrift = await mirrorVisualSignature(
+        frameBottomDrift,
+        watchRegion: WatchRegion.topHalf,
+      );
+      final wrTopChanged = await mirrorVisualSignature(
+        frameTopChanged,
+        watchRegion: WatchRegion.topHalf,
+      );
+      expect(wrA, wrDrift);
+      expect(wrA, isNot(wrTopChanged));
+    },
+  );
 
   test('MirrorRule supports maxIntervalSeconds heartbeat and fullRefreshEvery promotion', () async {
     final persistence = _InMemoryRulePersistence();
@@ -356,17 +374,50 @@ void main() {
     // First send promotes to 'full' to establish a clean baseline, then two
     // partial sends promote the third to 'full' and reset the counter.
     expect(store.ruleForId(rule.id)!.effectiveRefreshModeFor('TAG-A'), 'full');
-    await store.recordSent(rule.id, 'TAG-A', 500, contentKey: 'k0', usedFullRefresh: true);
-    expect(store.ruleForId(rule.id)!.effectiveRefreshModeFor('TAG-A'), 'partial');
+    await store.recordSent(
+      rule.id,
+      'TAG-A',
+      500,
+      contentKey: 'k0',
+      usedFullRefresh: true,
+    );
+    expect(
+      store.ruleForId(rule.id)!.effectiveRefreshModeFor('TAG-A'),
+      'partial',
+    );
     nowMs = 1000;
-    await store.recordSent(rule.id, 'TAG-A', 1000, contentKey: 'k1', usedFullRefresh: false);
-    expect(store.ruleForId(rule.id)!.effectiveRefreshModeFor('TAG-A'), 'partial');
+    await store.recordSent(
+      rule.id,
+      'TAG-A',
+      1000,
+      contentKey: 'k1',
+      usedFullRefresh: false,
+    );
+    expect(
+      store.ruleForId(rule.id)!.effectiveRefreshModeFor('TAG-A'),
+      'partial',
+    );
     nowMs = 35000;
-    await store.recordSent(rule.id, 'TAG-A', 35000, contentKey: 'k2', usedFullRefresh: false);
+    await store.recordSent(
+      rule.id,
+      'TAG-A',
+      35000,
+      contentKey: 'k2',
+      usedFullRefresh: false,
+    );
     expect(store.ruleForId(rule.id)!.effectiveRefreshModeFor('TAG-A'), 'full');
     nowMs = 70000;
-    await store.recordSent(rule.id, 'TAG-A', 70000, contentKey: 'k3', usedFullRefresh: true);
-    expect(store.ruleForId(rule.id)!.effectiveRefreshModeFor('TAG-A'), 'partial');
+    await store.recordSent(
+      rule.id,
+      'TAG-A',
+      70000,
+      contentKey: 'k3',
+      usedFullRefresh: true,
+    );
+    expect(
+      store.ruleForId(rule.id)!.effectiveRefreshModeFor('TAG-A'),
+      'partial',
+    );
 
     final live = store.ruleForId(rule.id)!;
     expect(live.isHeartbeatDue('TAG-A', 70000 + 299000), isFalse);
@@ -385,53 +436,68 @@ void main() {
     reloaded.dispose();
   });
 
-  test('CapturedNotification preserves expectsRemoteView from platform map', () {
-    final n = CapturedNotification.fromMap(const {
-      'key': 'k1',
-      'packageName': 'com.dexcom.g7',
-      'appLabel': 'Dexcom G7',
-      'title': '',
-      'text': '',
-      'subText': '',
-      'postTimeMs': 1234,
-      'hasPicture': true,
-      'hasRemoteView': false,
-      'expectsRemoteView': true,
-    });
-    expect(n.expectsRemoteView, isTrue);
-    expect(n.hasRemoteView, isFalse);
-  });
+  test(
+    'CapturedNotification preserves expectsRemoteView from platform map',
+    () {
+      final n = CapturedNotification.fromMap(const {
+        'key': 'k1',
+        'packageName': 'com.dexcom.g7',
+        'appLabel': 'Dexcom G7',
+        'title': '',
+        'text': '',
+        'subText': '',
+        'postTimeMs': 1234,
+        'hasPicture': true,
+        'hasRemoteView': false,
+        'expectsRemoteView': true,
+      });
+      expect(n.expectsRemoteView, isTrue);
+      expect(n.hasRemoteView, isFalse);
+    },
+  );
 
-  testWidgets('MirrorRuleConfigSheet exposes horizontal and vertical watch-region sliders', (tester) async {
-    final rule = MirrorRule(
-      id: MirrorRule.notificationId('com.dexcom.g7'),
-      kind: MirrorRuleKind.notification,
-      sourceId: 'com.dexcom.g7',
-      label: 'Dexcom G7',
-      targetDeviceKeys: const ['TAG-A'],
-      minIntervalSeconds: 30,
-      maxIntervalSeconds: 300,
-      watchRegion: WatchRegion.topHalf,
-    );
+  testWidgets(
+    'MirrorRuleConfigSheet exposes horizontal and vertical watch-region sliders',
+    (tester) async {
+      final rule = MirrorRule(
+        id: MirrorRule.notificationId('com.dexcom.g7'),
+        kind: MirrorRuleKind.notification,
+        sourceId: 'com.dexcom.g7',
+        label: 'Dexcom G7',
+        targetDeviceKeys: const ['TAG-A'],
+        minIntervalSeconds: 30,
+        maxIntervalSeconds: 300,
+        watchRegion: WatchRegion.topHalf,
+      );
 
-    await tester.pumpWidget(
-      MaterialApp(
-        home: Scaffold(
-          body: MirrorRuleConfigSheet(
-            rule: rule,
-            targets: const [
-              MirrorRuleTargetOption(deviceKey: 'TAG-A', friendlyName: 'OD-X4'),
-            ],
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: MirrorRuleConfigSheet(
+              rule: rule,
+              targets: const [
+                MirrorRuleTargetOption(
+                  deviceKey: 'TAG-A',
+                  friendlyName: 'OD-X4',
+                ),
+              ],
+            ),
           ),
         ),
-      ),
-    );
+      );
 
-    expect(find.byKey(const ValueKey('watch_region_x_slider')), findsOneWidget);
-    expect(find.byKey(const ValueKey('watch_region_y_slider')), findsOneWidget);
-    expect(find.text('0% – 100%'), findsOneWidget);
-    expect(find.text('0% – 48%'), findsOneWidget);
-  });
+      expect(
+        find.byKey(const ValueKey('watch_region_x_slider')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('watch_region_y_slider')),
+        findsOneWidget,
+      );
+      expect(find.text('0% – 100%'), findsOneWidget);
+      expect(find.text('0% – 48%'), findsOneWidget);
+    },
+  );
 
   test('MirrorRule applies per-target failure backoff (2m -> 5m -> 15m) and clears on success', () async {
     final persistence = _InMemoryRulePersistence();
@@ -484,88 +550,86 @@ void main() {
     reloaded.dispose();
   });
 
-  test(
-    'MirrorRuleConfigController fences async preview on dispose, handles error/retry, and clamps intervals',
-    () async {
-      final baseRule = MirrorRule(
-        id: MirrorRule.notificationId('com.dexcom.g7'),
-        kind: MirrorRuleKind.notification,
-        sourceId: 'com.dexcom.g7',
-        label: 'Dexcom G7',
-        targetDeviceKeys: const ['TAG-A'],
-        minIntervalSeconds: 600,
-      );
+  test('MirrorRuleConfigController fences async preview on dispose, handles error/retry, and clamps intervals', () async {
+    final baseRule = MirrorRule(
+      id: MirrorRule.notificationId('com.dexcom.g7'),
+      kind: MirrorRuleKind.notification,
+      sourceId: 'com.dexcom.g7',
+      label: 'Dexcom G7',
+      targetDeviceKeys: const ['TAG-A'],
+      minIntervalSeconds: 600,
+    );
 
-      // 1) In-flight preview completion after dispose is ignored without throwing.
-      final gate1 = Completer<Uint8List?>();
-      var notifications1 = 0;
-      final disposedCtrl = MirrorRuleConfigController(
-        initialRule: baseRule,
-        loadPreview: () => gate1.future,
-      )..addListener(() => notifications1++);
-      expect(disposedCtrl.previewState, isA<MirrorRulePreviewLoading>());
-      disposedCtrl.dispose();
-      gate1.complete(Uint8List.fromList([0x89, 0x50, 0x4E, 0x47]));
-      await Future<void>.delayed(Duration.zero);
-      expect(notifications1, 0);
+    // 1) In-flight preview completion after dispose is ignored without throwing.
+    final gate1 = Completer<Uint8List?>();
+    var notifications1 = 0;
+    final disposedCtrl = MirrorRuleConfigController(
+      initialRule: baseRule,
+      loadPreview: () => gate1.future,
+    )..addListener(() => notifications1++);
+    expect(disposedCtrl.previewState, isA<MirrorRulePreviewLoading>());
+    disposedCtrl.dispose();
+    gate1.complete(Uint8List.fromList([0x89, 0x50, 0x4E, 0x47]));
+    await Future<void>.delayed(Duration.zero);
+    expect(notifications1, 0);
 
-      // 2) Error transitions to Failed, retry succeeds into Ready, and interval
-      //    clamping enforces maxInterval >= minInterval.
-      var attempt = 0;
-      final ctrl = MirrorRuleConfigController(
-        initialRule: baseRule,
-        loadPreview: () async {
-          attempt++;
-          if (attempt == 1) throw StateError('transient decode error');
-          return Uint8List.fromList([1, 2, 3, 4]);
-        },
-      );
-      addTearDown(ctrl.dispose);
-      await Future<void>.delayed(Duration.zero);
-      expect(ctrl.previewState, isA<MirrorRulePreviewFailed>());
+    // 2) Error transitions to Failed, retry succeeds into Ready, and interval
+    //    clamping enforces maxInterval >= minInterval.
+    var attempt = 0;
+    final ctrl = MirrorRuleConfigController(
+      initialRule: baseRule,
+      loadPreview: () async {
+        attempt++;
+        if (attempt == 1) throw StateError('transient decode error');
+        return Uint8List.fromList([1, 2, 3, 4]);
+      },
+    );
+    addTearDown(ctrl.dispose);
+    await Future<void>.delayed(Duration.zero);
+    expect(ctrl.previewState, isA<MirrorRulePreviewFailed>());
 
-      await ctrl.fetchPreview();
-      expect(ctrl.previewState, isA<MirrorRulePreviewReady>());
-      expect(
-        (ctrl.previewState as MirrorRulePreviewReady).pngBytes,
-        Uint8List.fromList([1, 2, 3, 4]),
-      );
+    await ctrl.fetchPreview();
+    expect(ctrl.previewState, isA<MirrorRulePreviewReady>());
+    expect(
+      (ctrl.previewState as MirrorRulePreviewReady).pngBytes,
+      Uint8List.fromList([1, 2, 3, 4]),
+    );
 
-      // Enabling watch region defaults to topHalf + 300s heartbeat, which is
-      // clamped up to minIntervalSeconds (600s) on buildUpdatedRule().
-      ctrl.enableWatchRegion();
-      expect(ctrl.watchRegion, WatchRegion.topHalf);
-      expect(ctrl.maxIntervalSeconds, 300);
-      final updated = ctrl.buildUpdatedRule();
-      expect(updated.watchRegion, WatchRegion.topHalf);
-      expect(updated.maxIntervalSeconds, 600);
+    // Enabling watch region defaults to topHalf + 300s heartbeat, which is
+    // clamped up to minIntervalSeconds (600s) on buildUpdatedRule().
+    ctrl.enableWatchRegion();
+    expect(ctrl.watchRegion, WatchRegion.topHalf);
+    expect(ctrl.maxIntervalSeconds, 300);
+    final updated = ctrl.buildUpdatedRule();
+    expect(updated.watchRegion, WatchRegion.topHalf);
+    expect(updated.maxIntervalSeconds, 600);
 
-      // 3) Overlapping fetchPreview(force: true) supersedes in-flight load and
-      //    drops stale completion; syncWidget preserves refreshed base rule.
-      final firstGate = Completer<Uint8List?>();
-      final secondGate = Completer<Uint8List?>();
-      var callCount = 0;
-      final raceCtrl = MirrorRuleConfigController(
-        initialRule: baseRule,
-        loadPreview: () => ++callCount == 1 ? firstGate.future : secondGate.future,
-      );
-      addTearDown(raceCtrl.dispose);
-      expect(raceCtrl.previewState, isA<MirrorRulePreviewLoading>());
-      final secondFuture = raceCtrl.fetchPreview(force: true);
-      secondGate.complete(Uint8List.fromList([9, 8, 7]));
-      await secondFuture;
-      firstGate.complete(Uint8List.fromList([1, 1, 1]));
-      await Future<void>.delayed(Duration.zero);
-      expect(raceCtrl.previewState, isA<MirrorRulePreviewReady>());
-      expect(
-        (raceCtrl.previewState as MirrorRulePreviewReady).pngBytes,
-        Uint8List.fromList([9, 8, 7]),
-      );
+    // 3) Overlapping fetchPreview(force: true) supersedes in-flight load and
+    //    drops stale completion; syncWidget preserves refreshed base rule.
+    final firstGate = Completer<Uint8List?>();
+    final secondGate = Completer<Uint8List?>();
+    var callCount = 0;
+    final raceCtrl = MirrorRuleConfigController(
+      initialRule: baseRule,
+      loadPreview: () =>
+          ++callCount == 1 ? firstGate.future : secondGate.future,
+    );
+    addTearDown(raceCtrl.dispose);
+    expect(raceCtrl.previewState, isA<MirrorRulePreviewLoading>());
+    final secondFuture = raceCtrl.fetchPreview(force: true);
+    secondGate.complete(Uint8List.fromList([9, 8, 7]));
+    await secondFuture;
+    firstGate.complete(Uint8List.fromList([1, 1, 1]));
+    await Future<void>.delayed(Duration.zero);
+    expect(raceCtrl.previewState, isA<MirrorRulePreviewReady>());
+    expect(
+      (raceCtrl.previewState as MirrorRulePreviewReady).pngBytes,
+      Uint8List.fromList([9, 8, 7]),
+    );
 
-      raceCtrl.syncWidget(
-        rule: baseRule.copyWith(lastSentByTargetMs: const {'TAG-A': 999_000}),
-      );
-      expect(raceCtrl.buildUpdatedRule().lastSentAtMs, 999_000);
-    },
-  );
+    raceCtrl.syncWidget(
+      rule: baseRule.copyWith(lastSentByTargetMs: const {'TAG-A': 999_000}),
+    );
+    expect(raceCtrl.buildUpdatedRule().lastSentAtMs, 999_000);
+  });
 }

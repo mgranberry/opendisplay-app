@@ -141,7 +141,8 @@ class PlaylistScheduler {
     // Remove obsolete lanes for this playlist if targets or scope changed.
     final toRemove = _lanes.values
         .where(
-          (l) => l.playlistId == playlist.id && !desiredLaneIds.contains(l.laneId),
+          (l) =>
+              l.playlistId == playlist.id && !desiredLaneIds.contains(l.laneId),
         )
         .map((l) => l.laneId)
         .toList(growable: false);
@@ -218,11 +219,7 @@ class PlaylistScheduler {
   }
 
   /// Manually selects an asset without sending immediately.
-  void selectAsset(
-    String playlistId,
-    String assetId, {
-    String? targetId,
-  }) {
+  void selectAsset(String playlistId, String assetId, {String? targetId}) {
     final playlist = _requirePlaylist(playlistId);
     if (!playlist.assetIds.contains(assetId)) {
       throw ArgumentError.value(
@@ -633,5 +630,4 @@ class PlaylistScheduler {
       shuffleBag: List.unmodifiable(filteredBag),
     );
   }
-
 }

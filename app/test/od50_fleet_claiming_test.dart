@@ -39,8 +39,7 @@ class _FakeFleetVaultBridge implements FleetVaultBridge {
       frb.canonicalizePhysicalTargetId(raw: raw);
 
   @override
-  String? validateKeyInput(String raw) =>
-      frb.fleetValidateKeyInput(raw: raw);
+  String? validateKeyInput(String raw) => frb.fleetValidateKeyInput(raw: raw);
 
   @override
   Future<FleetClaimOutcome> forgetLocalKey({
@@ -67,8 +66,8 @@ class _FakeFleetVaultBridge implements FleetVaultBridge {
   void seedDevice(FleetVaultDevice device, {String? slot0HexKey}) {
     _devices[device.hardwareKey] = device;
     if (slot0HexKey != null) {
-      _secretKeys.putIfAbsent(device.hardwareKey, () => {})[0] =
-          slot0HexKey.toLowerCase();
+      _secretKeys.putIfAbsent(device.hardwareKey, () => {})[0] = slot0HexKey
+          .toLowerCase();
     }
   }
 
@@ -140,7 +139,8 @@ class _FakeFleetVaultBridge implements FleetVaultBridge {
       hasCachedConfig: existing?.hasCachedConfig ?? false,
       configRevision: existing?.configRevision,
       needsRebootAfterWrite: existing?.needsRebootAfterWrite ?? false,
-      compatibility: existing?.compatibility ??
+      compatibility:
+          existing?.compatibility ??
           FleetCompatibility(
             firmwareVersion: firmwareVersion,
             fw3Sec2Capable: (firmwareVersion ?? '').startsWith('3.'),
@@ -170,13 +170,16 @@ class _FakeFleetVaultBridge implements FleetVaultBridge {
         hardwareKey: hw,
         outcome: 'rejected',
         claimState: FleetClaimState.locked,
-        message: 'Claim rejected: device is locked out; factory reset required.',
+        message:
+            'Claim rejected: device is locked out; factory reset required.',
         device: baseDevice,
       );
     }
 
     final nextGen =
-        (baseDevice.keySlots.isEmpty ? 0 : baseDevice.keySlots.first.generation) +
+        (baseDevice.keySlots.isEmpty
+            ? 0
+            : baseDevice.keySlots.first.generation) +
         1;
     final claimedDevice = FleetVaultDevice(
       hardwareKey: hw,
@@ -338,7 +341,8 @@ class _FakeFleetVaultBridge implements FleetVaultBridge {
         ),
       ],
       keySlots: existing?.keySlots ?? const [],
-      compatibility: existing?.compatibility ??
+      compatibility:
+          existing?.compatibility ??
           FleetCompatibility(
             firmwareVersion: firmwareVersion,
             fw3Sec2Capable: true,
@@ -569,10 +573,7 @@ void main() {
       () async {
         var now = DateTime.utc(2026, 12, 22, 12, 0, 0);
         final bridge = _FakeFleetVaultBridge();
-        final controller = FleetController(
-          bridge: bridge,
-          clock: () => now,
-        );
+        final controller = FleetController(bridge: bridge, clock: () => now);
         addTearDown(controller.dispose);
 
         final claimed = await controller.claimDeviceSec2(
@@ -616,40 +617,34 @@ void main() {
       },
     );
 
-    test(
-      'rejected claim on locked device preserves canonical identity across reconnect',
-      () async {
-        final now = DateTime.utc(2026, 12, 22, 12, 0, 0);
-        final bridge = _FakeFleetVaultBridge();
-        final controller = FleetController(
-          bridge: bridge,
-          clock: () => now,
-        );
-        addTearDown(controller.dispose);
+    test('rejected claim on locked device preserves canonical identity across reconnect', () async {
+      final now = DateTime.utc(2026, 12, 22, 12, 0, 0);
+      final bridge = _FakeFleetVaultBridge();
+      final controller = FleetController(bridge: bridge, clock: () => now);
+      addTearDown(controller.dispose);
 
-        await controller.markDeviceLocked(
-          deviceKey: 'lan:AA:BB:CC:DD:EE:77',
-          displayName: 'Entryway Key Tag',
-          firmwareVersion: '3.0.1',
-          routeKind: 'lan',
-        );
+      await controller.markDeviceLocked(
+        deviceKey: 'lan:AA:BB:CC:DD:EE:77',
+        displayName: 'Entryway Key Tag',
+        firmwareVersion: '3.0.1',
+        routeKind: 'lan',
+      );
 
-        // Reconnect over BLE alias -> claim is rejected, identity preserved.
-        final rejected = await controller.claimDeviceSec2(
-          deviceKey: 'ble:aa:bb:cc:dd:ee:77',
-          routeKind: 'ble',
-        );
-        expect(rejected.outcome, 'rejected');
-        expect(rejected.claimState, FleetClaimState.locked);
-        expect(rejected.hardwareKey, 'aa:bb:cc:dd:ee:77');
-        expect(controller.claimFlow.phase, FleetClaimPhase.rejected);
-        expect(controller.claimFlow.canonicalHardwareKey, 'aa:bb:cc:dd:ee:77');
+      // Reconnect over BLE alias -> claim is rejected, identity preserved.
+      final rejected = await controller.claimDeviceSec2(
+        deviceKey: 'ble:aa:bb:cc:dd:ee:77',
+        routeKind: 'ble',
+      );
+      expect(rejected.outcome, 'rejected');
+      expect(rejected.claimState, FleetClaimState.locked);
+      expect(rejected.hardwareKey, 'aa:bb:cc:dd:ee:77');
+      expect(controller.claimFlow.phase, FleetClaimPhase.rejected);
+      expect(controller.claimFlow.canonicalHardwareKey, 'aa:bb:cc:dd:ee:77');
 
-        final preserved = controller.vaultDeviceFor('ble:AA:BB:CC:DD:EE:77')!;
-        expect(preserved.displayName, 'Entryway Key Tag');
-        expect(preserved.aliases.length, 2);
-      },
-    );
+      final preserved = controller.vaultDeviceFor('ble:AA:BB:CC:DD:EE:77')!;
+      expect(preserved.displayName, 'Entryway Key Tag');
+      expect(preserved.aliases.length, 2);
+    });
   });
 
   group('OD-50 FleetScreen Widget Tests', () {
@@ -755,7 +750,9 @@ void main() {
 
         expect(find.byType(DeviceTelemetryChartsPanel), findsOneWidget);
         expect(
-          find.byKey(const ValueKey('stale_telemetry_banner_aa:bb:cc:dd:ee:01')),
+          find.byKey(
+            const ValueKey('stale_telemetry_banner_aa:bb:cc:dd:ee:01'),
+          ),
           findsOneWidget,
         );
         expect(find.text('Protected Key Vault (Redacted)'), findsOneWidget);
@@ -849,7 +846,10 @@ void main() {
           find.byKey(const ValueKey('claim_action_aa:bb:cc:dd:ee:22')),
         );
         await tester.pump();
-        expect(find.byKey(const ValueKey('cancel_claim_button')), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('cancel_claim_button')),
+          findsOneWidget,
+        );
 
         await tester.tap(find.byKey(const ValueKey('cancel_claim_button')));
         await tester.pumpAndSettle();
@@ -1140,7 +1140,10 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(copiedClipboardText, seededHex);
-        expect(find.text('Device key copied for Home Assistant'), findsOneWidget);
+        expect(
+          find.text('Device key copied for Home Assistant'),
+          findsOneWidget,
+        );
         // Close detail sheet (scroll back to top if needed so Close icon is in viewport).
         await tester.ensureVisible(find.byTooltip('Close'));
         await tester.tap(find.byTooltip('Close'));
@@ -1213,30 +1216,24 @@ void main() {
       },
     );
 
-    test(
-      'Rust fleetValidateKeyInput accepts opendisplay.org/l/?... URL & base64 and rejects f=1 setup URL',
-      () {
-        expect(
-          frb.fleetValidateKeyInput(
-            raw: 'https://opendisplay.org/l/?AAD2j6UQI0VniavN7_7cuph2VDIQAAA',
-          ),
-          isNull,
-        );
-        expect(
-          frb.fleetValidateKeyInput(raw: 'ASNFZ4mrze8AESIzRFVmdw=='),
-          isNull,
-        );
-        expect(
-          frb.fleetValidateKeyInput(raw: 'ECNFZ4mrze_-3LqYdlQyEA'),
-          isNull,
-        );
-        expect(
-          frb.fleetValidateKeyInput(
-            raw: 'https://opendisplay.org/l/?f=1&k=1&i=1A2B3C&t=3&v=3.0.0',
-          ),
-          contains('Setup URL'),
-        );
-      },
-    );
+    test('Rust fleetValidateKeyInput accepts opendisplay.org/l/?... URL & base64 and rejects f=1 setup URL', () {
+      expect(
+        frb.fleetValidateKeyInput(
+          raw: 'https://opendisplay.org/l/?AAD2j6UQI0VniavN7_7cuph2VDIQAAA',
+        ),
+        isNull,
+      );
+      expect(
+        frb.fleetValidateKeyInput(raw: 'ASNFZ4mrze8AESIzRFVmdw=='),
+        isNull,
+      );
+      expect(frb.fleetValidateKeyInput(raw: 'ECNFZ4mrze_-3LqYdlQyEA'), isNull);
+      expect(
+        frb.fleetValidateKeyInput(
+          raw: 'https://opendisplay.org/l/?f=1&k=1&i=1A2B3C&t=3&v=3.0.0',
+        ),
+        contains('Setup URL'),
+      );
+    });
   });
 }

@@ -86,8 +86,10 @@ class WidgetLayoutItemTile extends StatelessWidget {
               behavior: HitTestBehavior.opaque,
               onTap: onTap,
               onPanStart: (_) => onDragStart(),
-              onPanUpdate: (d) =>
-                  onDragUpdate(d.delta.dx / canvasWidth, d.delta.dy / canvasHeight),
+              onPanUpdate: (d) => onDragUpdate(
+                d.delta.dx / canvasWidth,
+                d.delta.dy / canvasHeight,
+              ),
               onPanEnd: (_) => onDragEnd(),
               onPanCancel: onDragCancel,
               child: _LayoutItemSurface(

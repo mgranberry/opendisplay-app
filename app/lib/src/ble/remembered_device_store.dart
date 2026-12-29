@@ -121,9 +121,8 @@ class SessionOnlyDeviceStore implements DeviceRegistryStore {
 /// and surfaces storage failures instead of silently swallowing them.
 class MethodChannelRememberedDeviceStore
     implements RememberedDeviceStore, DeviceRegistryStore {
-  MethodChannelRememberedDeviceStore({
-    MethodChannel? channel,
-  }) : _channel = channel ?? const MethodChannel(_channelName);
+  MethodChannelRememberedDeviceStore({MethodChannel? channel})
+    : _channel = channel ?? const MethodChannel(_channelName);
 
   static const String _channelName = 'org.opendisplay.studio/device_store';
   final MethodChannel _channel;
@@ -151,15 +150,13 @@ class MethodChannelRememberedDeviceStore
       if (raw == null || raw.isEmpty) {
         return const DeviceStoreLoadResult(status: DeviceStoreStatus.absent);
       }
-      return DeviceStoreLoadResult(
-        status: DeviceStoreStatus.ok,
-        rawJson: raw,
-      );
+      return DeviceStoreLoadResult(status: DeviceStoreStatus.ok, rawJson: raw);
     } on MissingPluginException {
       _missingPluginDetected = true;
       return const DeviceStoreLoadResult(
         status: DeviceStoreStatus.sessionOnly,
-        errorMessage: 'Platform device store channel unavailable (session-only)',
+        errorMessage:
+            'Platform device store channel unavailable (session-only)',
       );
     } on PlatformException catch (err) {
       final denied =
@@ -220,7 +217,8 @@ class MethodChannelRememberedDeviceStore
       return const DeviceStoreCommitResult(
         committed: true,
         status: DeviceStoreStatus.sessionOnly,
-        errorMessage: 'Platform device store channel unavailable (session-only)',
+        errorMessage:
+            'Platform device store channel unavailable (session-only)',
       );
     } on PlatformException catch (err) {
       final denied =
@@ -285,7 +283,8 @@ class MemoryRememberedDeviceStore
   @override
   Future<void> saveJson(String json) async {
     // Reject legacy v1 whole-list saves after v2 cutover.
-    if (_currentStoredSchemaVersion() >= DeviceRegistryCodec.currentSchemaVersion) {
+    if (_currentStoredSchemaVersion() >=
+        DeviceRegistryCodec.currentSchemaVersion) {
       final decoded = jsonDecode(json);
       if (decoded is! Map<String, dynamic> ||
           (decoded['schemaVersion'] as int? ?? 1) <
@@ -301,10 +300,7 @@ class MemoryRememberedDeviceStore
     if (_json == null || _json!.isEmpty) {
       return const DeviceStoreLoadResult(status: DeviceStoreStatus.absent);
     }
-    return DeviceStoreLoadResult(
-      status: DeviceStoreStatus.ok,
-      rawJson: _json,
-    );
+    return DeviceStoreLoadResult(status: DeviceStoreStatus.ok, rawJson: _json);
   }
 
   @override
@@ -348,10 +344,7 @@ class LegacyRememberedDeviceStoreAdapter implements DeviceRegistryStore {
       if (raw == null || raw.isEmpty) {
         return const DeviceStoreLoadResult(status: DeviceStoreStatus.absent);
       }
-      return DeviceStoreLoadResult(
-        status: DeviceStoreStatus.ok,
-        rawJson: raw,
-      );
+      return DeviceStoreLoadResult(status: DeviceStoreStatus.ok, rawJson: raw);
     } catch (err) {
       return DeviceStoreLoadResult(
         status: DeviceStoreStatus.ioError,

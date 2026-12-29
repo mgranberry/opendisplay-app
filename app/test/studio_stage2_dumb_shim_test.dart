@@ -87,165 +87,180 @@ void main() {
     expect(reloaded.prefs.temperatureUnit, 'f');
   });
 
-  testWidgets('DeviceTelemetryChartsPanel reacts immediately to StudioPrefsController temperature unit', (tester) async {
-    final telemetry = FleetTelemetryState(
-      hardwareKey: 'hw:chart-1',
-      latestTimestampMs: 1000,
-      latestBatteryMv: 4050,
-      latestBatteryPercent: 85,
-      latestTemperatureC: 25,
-      latestRssi: -55,
-      samples: const [
-        FleetTelemetryPoint(
-          timestampMs: 1000,
-          batteryMv: 4050,
-          batteryPercent: 85,
-          temperatureC: 25,
-          rssi: -55,
-          routeKind: 'ble',
-        ),
-      ],
-      freshness: TelemetryFreshness.fresh,
-      age: const Duration(seconds: 5),
-    );
-
-    setStudioTemperatureUnit('c');
-    await tester.pumpWidget(
-      MaterialApp(
-        home: Scaffold(
-          body: DeviceTelemetryChartsPanel(telemetry: telemetry),
-        ),
-      ),
-    );
-    expect(find.text('25°C'), findsOneWidget);
-
-    setStudioTemperatureUnit('f');
-    await tester.pump();
-    expect(find.text('77°F'), findsOneWidget);
-  });
-
-  test('LastSentPreviewStore saves to and reloads hot previews from Rust SQLite', () async {
-    final rgba = Uint8List.fromList(List<int>.filled(4 * 4 * 4, 200));
-    final decodedRecorder = <String>[];
-    void fakeDecode(
-      Uint8List pixels,
-      int width,
-      int height,
-      void Function(ui.Image image) onDecoded,
-    ) {
-      decodedRecorder.add('${width}x$height:${pixels.length}');
-      ui.decodeImageFromPixels(
-        pixels,
-        width,
-        height,
-        ui.PixelFormat.rgba8888,
-        onDecoded,
+  testWidgets(
+    'DeviceTelemetryChartsPanel reacts immediately to StudioPrefsController temperature unit',
+    (tester) async {
+      final telemetry = FleetTelemetryState(
+        hardwareKey: 'hw:chart-1',
+        latestTimestampMs: 1000,
+        latestBatteryMv: 4050,
+        latestBatteryPercent: 85,
+        latestTemperatureC: 25,
+        latestRssi: -55,
+        samples: const [
+          FleetTelemetryPoint(
+            timestampMs: 1000,
+            batteryMv: 4050,
+            batteryPercent: 85,
+            temperatureC: 25,
+            rssi: -55,
+            routeKind: 'ble',
+          ),
+        ],
+        freshness: TelemetryFreshness.fresh,
+        age: const Duration(seconds: 5),
       );
-    }
 
-    final store1 = LastSentPreviewStore(imageDecoder: fakeDecode);
-    addTearDown(store1.dispose);
-    await store1.recordSent(
-      deviceKey: 'ble:AA:BB:CC:DD:EE:99',
-      width: 4,
-      height: 4,
-      colorSchemeWire: 4,
-      algorithm: 'atkinson',
-      paletteId: 'spectra6_measured',
-      fingerprintHex: 'deadbeef',
-      previewRgba: rgba,
-    );
-    expect(store1.previewFor('ble:AA:BB:CC:DD:EE:99'), isNotNull);
-
-    final store2 = LastSentPreviewStore(imageDecoder: fakeDecode);
-    addTearDown(store2.dispose);
-    await store2.loadAll();
-    final restored = store2.previewFor('ble:AA:BB:CC:DD:EE:99');
-    expect(restored, isNotNull);
-    expect(restored!.width, 4);
-    expect(restored.height, 4);
-    expect(restored.paletteId, 'spectra6_measured');
-  });
-
-  testWidgets('StudioScreen removes the 3 bolted-on top buttons and mobile shell has 3 tabs + Settings gear', (tester) async {
-    tester.view.physicalSize = const Size(390, 844);
-    tester.view.devicePixelRatio = 1.0;
-    addTearDown(() {
-      tester.view.resetPhysicalSize();
-      tester.view.resetDevicePixelRatio();
-    });
-
-    await tester.pumpWidget(
-      const OpenDisplayStudioApp(
-        autoDiscoverOnBoot: false,
-      ),
-    );
-    await tester.pumpAndSettle();
-
-    expect(find.text('Photo Workbench'), findsNothing);
-    expect(find.text('Playlists & Schedules'), findsNothing);
-    expect(find.text('Dither Lab'), findsNothing);
-    expect(find.text('Studio'), findsOneWidget);
-    expect(find.text('Displays'), findsOneWidget);
-    expect(find.text('Automate'), findsOneWidget);
-    expect(
-      find.byKey(const ValueKey('studio_settings_gear_button')),
-      findsOneWidget,
-    );
-  });
-
-  testWidgets('PhotoEditorScreen hides Vibrance on Mono panel and exposes single AppBar + Crop tab', (tester) async {
-    await tester.binding.setSurfaceSize(const Size(430, 960));
-    addTearDown(() => tester.binding.setSurfaceSize(null));
-
-    final ble = BleBridgeController(driver: UniversalBlePlatformDriver());
-    final intake = ImageIntakeController(driver: const NoopImageIntakeDriver());
-    addTearDown(ble.dispose);
-    addTearDown(intake.dispose);
-
-    // Override panel list via controller targeting a Mono panel (wire 0).
-    final controller = PhotoEditorController(
-      ble: ble,
-      intake: intake,
-      initialPrefs: const frb_prefs.StudioAppPrefs(
-        temperatureUnit: 'system',
-        clockFormat: 'system',
-        defaultDitherMethod: 'atkinson',
-        defaultDbsPasses: 2,
-        defaultTonePreset: 'crisp_bw',
-        defaultFitMode: 'cover',
-        showTelemetryCharts: true,
-      ),
-      debounce: Duration.zero,
-    );
-    addTearDown(controller.dispose);
-
-    await tester.pumpWidget(
-      MaterialApp(
-        home: PhotoEditorScreen(
-          ble: ble,
-          intake: intake,
-          controller: controller,
+      setStudioTemperatureUnit('c');
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: DeviceTelemetryChartsPanel(telemetry: telemetry),
+          ),
         ),
-      ),
-    );
-    await tester.runAsync(() => controller.initialize());
-    await tester.pump(const Duration(milliseconds: 50));
+      );
+      expect(find.text('25°C'), findsOneWidget);
 
-    // Single AppBar (no double back button!) and Tune panel starts collapsed.
-    expect(find.byType(AppBar), findsOneWidget);
-    expect(find.byKey(const ValueKey('mobile_tune_panel')), findsNothing);
+      setStudioTemperatureUnit('f');
+      await tester.pump();
+      expect(find.text('77°F'), findsOneWidget);
+    },
+  );
 
-    // Open Tune -> Crop tab exposes Fit/Fill, Rotate 90/180, Straighten, Smart Frame.
-    await tester.tap(find.byKey(const ValueKey('editor_tune_toggle')));
-    await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const ValueKey('editor_tab_crop')));
-    await tester.pumpAndSettle();
-    expect(find.byKey(const ValueKey('crop_fit_cover')), findsOneWidget);
-    expect(find.byKey(const ValueKey('crop_fit_contain')), findsOneWidget);
-    expect(find.byKey(const ValueKey('crop_rotate_90')), findsOneWidget);
-    expect(find.byKey(const ValueKey('crop_rotate_180')), findsOneWidget);
-    expect(find.byKey(const ValueKey('crop_straighten_slider')), findsOneWidget);
-    expect(find.byKey(const ValueKey('crop_smart_frame')), findsOneWidget);
-  });
+  test(
+    'LastSentPreviewStore saves to and reloads hot previews from Rust SQLite',
+    () async {
+      final rgba = Uint8List.fromList(List<int>.filled(4 * 4 * 4, 200));
+      final decodedRecorder = <String>[];
+      void fakeDecode(
+        Uint8List pixels,
+        int width,
+        int height,
+        void Function(ui.Image image) onDecoded,
+      ) {
+        decodedRecorder.add('${width}x$height:${pixels.length}');
+        ui.decodeImageFromPixels(
+          pixels,
+          width,
+          height,
+          ui.PixelFormat.rgba8888,
+          onDecoded,
+        );
+      }
+
+      final store1 = LastSentPreviewStore(imageDecoder: fakeDecode);
+      addTearDown(store1.dispose);
+      await store1.recordSent(
+        deviceKey: 'ble:AA:BB:CC:DD:EE:99',
+        width: 4,
+        height: 4,
+        colorSchemeWire: 4,
+        algorithm: 'atkinson',
+        paletteId: 'spectra6_measured',
+        fingerprintHex: 'deadbeef',
+        previewRgba: rgba,
+      );
+      expect(store1.previewFor('ble:AA:BB:CC:DD:EE:99'), isNotNull);
+
+      final store2 = LastSentPreviewStore(imageDecoder: fakeDecode);
+      addTearDown(store2.dispose);
+      await store2.loadAll();
+      final restored = store2.previewFor('ble:AA:BB:CC:DD:EE:99');
+      expect(restored, isNotNull);
+      expect(restored!.width, 4);
+      expect(restored.height, 4);
+      expect(restored.paletteId, 'spectra6_measured');
+    },
+  );
+
+  testWidgets(
+    'StudioScreen removes the 3 bolted-on top buttons and mobile shell has 3 tabs + Settings gear',
+    (tester) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      await tester.pumpWidget(
+        const OpenDisplayStudioApp(autoDiscoverOnBoot: false),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('Photo Workbench'), findsNothing);
+      expect(find.text('Playlists & Schedules'), findsNothing);
+      expect(find.text('Dither Lab'), findsNothing);
+      expect(find.text('Studio'), findsOneWidget);
+      expect(find.text('Displays'), findsOneWidget);
+      expect(find.text('Automate'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('studio_settings_gear_button')),
+        findsOneWidget,
+      );
+    },
+  );
+
+  testWidgets(
+    'PhotoEditorScreen hides Vibrance on Mono panel and exposes single AppBar + Crop tab',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(430, 960));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final ble = BleBridgeController(driver: UniversalBlePlatformDriver());
+      final intake = ImageIntakeController(
+        driver: const NoopImageIntakeDriver(),
+      );
+      addTearDown(ble.dispose);
+      addTearDown(intake.dispose);
+
+      // Override panel list via controller targeting a Mono panel (wire 0).
+      final controller = PhotoEditorController(
+        ble: ble,
+        intake: intake,
+        initialPrefs: const frb_prefs.StudioAppPrefs(
+          temperatureUnit: 'system',
+          clockFormat: 'system',
+          defaultDitherMethod: 'atkinson',
+          defaultDbsPasses: 2,
+          defaultTonePreset: 'crisp_bw',
+          defaultFitMode: 'cover',
+          showTelemetryCharts: true,
+        ),
+        debounce: Duration.zero,
+      );
+      addTearDown(controller.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: PhotoEditorScreen(
+            ble: ble,
+            intake: intake,
+            controller: controller,
+          ),
+        ),
+      );
+      await tester.runAsync(() => controller.initialize());
+      await tester.pump(const Duration(milliseconds: 50));
+
+      // Single AppBar (no double back button!) and Tune panel starts collapsed.
+      expect(find.byType(AppBar), findsOneWidget);
+      expect(find.byKey(const ValueKey('mobile_tune_panel')), findsNothing);
+
+      // Open Tune -> Crop tab exposes Fit/Fill, Rotate 90/180, Straighten, Smart Frame.
+      await tester.tap(find.byKey(const ValueKey('editor_tune_toggle')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('editor_tab_crop')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('crop_fit_cover')), findsOneWidget);
+      expect(find.byKey(const ValueKey('crop_fit_contain')), findsOneWidget);
+      expect(find.byKey(const ValueKey('crop_rotate_90')), findsOneWidget);
+      expect(find.byKey(const ValueKey('crop_rotate_180')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('crop_straighten_slider')),
+        findsOneWidget,
+      );
+      expect(find.byKey(const ValueKey('crop_smart_frame')), findsOneWidget);
+    },
+  );
 }

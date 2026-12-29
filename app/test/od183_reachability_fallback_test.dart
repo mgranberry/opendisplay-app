@@ -53,8 +53,9 @@ class _FakeBleDriver implements BlePlatformDriver {
   Stream<BlePlatformAdv> get scanStream => _scanCtrl.stream;
 
   @override
-  Stream<bool> connectionStream(String deviceKey) =>
-      _connCtrls.putIfAbsent(deviceKey, StreamController<bool>.broadcast).stream;
+  Stream<bool> connectionStream(String deviceKey) => _connCtrls
+      .putIfAbsent(deviceKey, StreamController<bool>.broadcast)
+      .stream;
 
   @override
   Stream<Uint8List> notificationStream(String deviceKey, String charUuid) =>
@@ -63,8 +64,9 @@ class _FakeBleDriver implements BlePlatformDriver {
           .stream;
 
   @override
-  Future<BleAdapterStatus> ensureReady({bool requestPermissions = true}) async =>
-      nextStatus;
+  Future<BleAdapterStatus> ensureReady({
+    bool requestPermissions = true,
+  }) async => nextStatus;
 
   @override
   Future<void> startScan() async {}
@@ -331,82 +333,79 @@ void main() {
   });
 
   group('OD-183: HardwareId route merging & reachability', () {
-    test(
-      'remembered lan:<MAC> resolves live BLE observation by hardwareId and tracks isLanReachable',
-      () async {
-        var now = DateTime(2026, 12, 22, 12, 0);
-        final reg = DeviceRegistry(
-          store: SessionOnlyDeviceStore(),
-          clock: () => now,
-        );
-        const mac = 'AA:BB:CC:11:22:33';
-        const lanKey = 'lan:$mac';
-        final wifiEp = LanEndpoint.tryParse(
-          '192.168.1.50',
-          2446,
-          linkClass: LanLinkClass.wifi,
-        )!;
+    test('remembered lan:<MAC> resolves live BLE observation by hardwareId and tracks isLanReachable', () async {
+      var now = DateTime(2026, 12, 22, 12, 0);
+      final reg = DeviceRegistry(
+        store: SessionOnlyDeviceStore(),
+        clock: () => now,
+      );
+      const mac = 'AA:BB:CC:11:22:33';
+      const lanKey = 'lan:$mac';
+      final wifiEp = LanEndpoint.tryParse(
+        '192.168.1.50',
+        2446,
+        linkClass: LanLinkClass.wifi,
+      )!;
 
-        await reg.execute(
-          ClaimTargetCommand(
-            deviceKey: lanKey,
-            hardwareId: mac,
-            manualLanEndpoint: wifiEp,
-          ),
-        );
-        await reg.execute(
-          RecordVerifiedAliasCommand(
-            deviceKey: lanKey,
-            hardwareId: mac,
-            route: VerifiedRouteBinding(
-              kind: RegistryRouteKind.lan,
-              address: lanKey,
-              lanEndpoint: wifiEp,
-            ),
-          ),
-        );
-
-        // Persisted LAN route is known (`isLanDevice`), but NOT reachable while unheard.
-        expect(reg.isLanDevice(lanKey), isTrue);
-        expect(reg.isLanReachable(lanKey), isFalse);
-        expect(reg.isHeard(lanKey), isFalse);
-
-        // BLE scan hears the same physical display by hardwareId (Wi-Fi off).
-        reg.beginBleScan(BigInt.from(1));
-        reg.recordBleObservation(
-          scanGeneration: BigInt.from(1),
-          deviceKey: mac,
-          localName: 'OD-112233',
-          rssi: -62,
-          hardwareId: mac,
-        );
-
-        expect(reg.isHeard(lanKey), isTrue);
-        expect(reg.isLanReachable(lanKey), isFalse);
-
-        final res = reg.resolveTarget(lanKey);
-        final bleRoute = res.routes
-            .where((r) => r.kind == RegistryRouteKind.ble)
-            .single;
-        final lanRoute = res.routes
-            .where((r) => r.kind == RegistryRouteKind.lan)
-            .single;
-        expect(bleRoute.address, mac);
-        expect(bleRoute.reachable, isTrue);
-        expect(bleRoute.rssi, -62);
-        expect(lanRoute.reachable, isFalse);
-
-        // mDNS hears the LAN route -> isLanReachable becomes true.
-        final lanGen = reg.beginLanDiscovery();
-        reg.recordLanObservation(
-          lanGeneration: lanGen,
+      await reg.execute(
+        ClaimTargetCommand(
           deviceKey: lanKey,
-          endpoint: wifiEp,
           hardwareId: mac,
-        );
-        expect(reg.isLanReachable(lanKey), isTrue);
-      },
-    );
+          manualLanEndpoint: wifiEp,
+        ),
+      );
+      await reg.execute(
+        RecordVerifiedAliasCommand(
+          deviceKey: lanKey,
+          hardwareId: mac,
+          route: VerifiedRouteBinding(
+            kind: RegistryRouteKind.lan,
+            address: lanKey,
+            lanEndpoint: wifiEp,
+          ),
+        ),
+      );
+
+      // Persisted LAN route is known (`isLanDevice`), but NOT reachable while unheard.
+      expect(reg.isLanDevice(lanKey), isTrue);
+      expect(reg.isLanReachable(lanKey), isFalse);
+      expect(reg.isHeard(lanKey), isFalse);
+
+      // BLE scan hears the same physical display by hardwareId (Wi-Fi off).
+      reg.beginBleScan(BigInt.from(1));
+      reg.recordBleObservation(
+        scanGeneration: BigInt.from(1),
+        deviceKey: mac,
+        localName: 'OD-112233',
+        rssi: -62,
+        hardwareId: mac,
+      );
+
+      expect(reg.isHeard(lanKey), isTrue);
+      expect(reg.isLanReachable(lanKey), isFalse);
+
+      final res = reg.resolveTarget(lanKey);
+      final bleRoute = res.routes
+          .where((r) => r.kind == RegistryRouteKind.ble)
+          .single;
+      final lanRoute = res.routes
+          .where((r) => r.kind == RegistryRouteKind.lan)
+          .single;
+      expect(bleRoute.address, mac);
+      expect(bleRoute.reachable, isTrue);
+      expect(bleRoute.rssi, -62);
+      expect(lanRoute.reachable, isFalse);
+
+      // mDNS hears the LAN route -> isLanReachable becomes true.
+      final lanGen = reg.beginLanDiscovery();
+      reg.recordLanObservation(
+        lanGeneration: lanGen,
+        deviceKey: lanKey,
+        endpoint: wifiEp,
+        hardwareId: mac,
+      );
+      expect(reg.isLanReachable(lanKey), isTrue);
+    });
 
     test(
       'LanEndpoint.isThreadLink prioritizes net= TXT over IPv6 ULA heuristic',
@@ -438,349 +437,337 @@ void main() {
   });
 
   group('OD-183: Auto route priority & LAN->BLE fallback', () {
-    test(
-      'auto route priority: Wi-Fi LAN > BLE (>= -75 dBm) > Thread LAN > BLE (< -75 dBm)',
-      () async {
-        expect(extLib, isNotNull, reason: 'build od-bridge before running');
-        var now = DateTime(2026, 12, 22, 12, 0);
-        final driver = _FakeBleDriver();
-        final lan = _FakeLanAdapter();
-        final ctrl = BleBridgeController(
-          driver: driver,
-          simulated: true,
-          externalLibrary: extLib,
-          registryStore: SessionOnlyDeviceStore(),
-          clock: () => now,
-          lanAdapter: lan,
-          ownerFencingChannel: const UnsupportedPlatformTransportOwnerFencing(),
-        );
-        addTearDown(() async {
-          ctrl.dispose();
-          await driver.dispose();
-        });
+    test('auto route priority: Wi-Fi LAN > BLE (>= -75 dBm) > Thread LAN > BLE (< -75 dBm)', () async {
+      expect(extLib, isNotNull, reason: 'build od-bridge before running');
+      var now = DateTime(2026, 12, 22, 12, 0);
+      final driver = _FakeBleDriver();
+      final lan = _FakeLanAdapter();
+      final ctrl = BleBridgeController(
+        driver: driver,
+        simulated: true,
+        externalLibrary: extLib,
+        registryStore: SessionOnlyDeviceStore(),
+        clock: () => now,
+        lanAdapter: lan,
+        ownerFencingChannel: const UnsupportedPlatformTransportOwnerFencing(),
+      );
+      addTearDown(() async {
+        ctrl.dispose();
+        await driver.dispose();
+      });
 
-        const mac = 'AA:BB:CC:44:55:66';
-        const lanKey = 'lan:$mac';
-        await ctrl.registry.execute(
-          const ClaimTargetCommand(deviceKey: mac, hardwareId: mac),
-        );
+      const mac = 'AA:BB:CC:44:55:66';
+      const lanKey = 'lan:$mac';
+      await ctrl.registry.execute(
+        const ClaimTargetCommand(deviceKey: mac, hardwareId: mac),
+      );
 
-        // Also seed a cached panel config so simulated BLE upload skips unknown-dim probe.
-        await ctrl.registry.execute(
-          ApplyProbeMetadataCommand(
-            deviceKey: mac,
-            expectedMembershipGeneration: ctrl.registry.membershipGenerationFor(
-              mac,
-            ),
-            config: const frb_ble.ProbedDisplayConfig(
-              deviceKey: mac,
-              configReadOk: true,
-              panelWidth: 24,
-              panelHeight: 8,
-              colorSchemeWire: 0,
-              hasCalibration: false,
-              driveModes: [],
-              activeWidthMm: 0,
-              activeHeightMm: 0,
-              screenDiagonalTenthsInch: 0,
-              displayCount: 1,
-            ),
-          ),
-        );
-
-        Future<String> sendAuto() async {
-          final report = await ctrl.sendUploadWithRoute(
-            deviceKeyOverride: mac,
-            routePreference: TransportRoutePreference.auto,
-          );
-          expect(report?.outcome, 'completed');
-          return ctrl.transportRunner.lastUploadTransport;
-        }
-
-        // Case 1: Wi-Fi LAN reachable + strong BLE (-55 dBm) -> Wi-Fi LAN wins.
-        final wifiEp = LanEndpoint.tryParse(
-          '192.168.1.60',
-          2446,
-          linkClass: LanLinkClass.wifi,
-        )!;
-        ctrl.registry.beginBleScan(BigInt.from(1));
-        ctrl.registry.recordBleObservation(
-          scanGeneration: BigInt.from(1),
+      // Also seed a cached panel config so simulated BLE upload skips unknown-dim probe.
+      await ctrl.registry.execute(
+        ApplyProbeMetadataCommand(
           deviceKey: mac,
-          rssi: -55,
-          hardwareId: mac,
-        );
-        var lanGen = ctrl.registry.beginLanDiscovery();
-        ctrl.registry.recordLanObservation(
-          lanGeneration: lanGen,
-          deviceKey: lanKey,
-          endpoint: wifiEp,
-          hardwareId: mac,
-        );
-        expect(await sendAuto(), 'lan');
-        expect(lan.uploadCalls, 1);
-
-        // Case 2: Thread LAN (net=thread) + strong BLE (-75 dBm boundary) -> BLE wins.
-        final threadEp = LanEndpoint.tryParse(
-          'fd12:3456::66',
-          2446,
-          linkClass: LanLinkClass.thread,
-        )!;
-        ctrl.registry.recordBleObservation(
-          scanGeneration: BigInt.from(1),
-          deviceKey: mac,
-          rssi: -75,
-          hardwareId: mac,
-        );
-        lanGen = ctrl.registry.beginLanDiscovery();
-        ctrl.registry.recordLanObservation(
-          lanGeneration: lanGen,
-          deviceKey: lanKey,
-          endpoint: threadEp,
-          hardwareId: mac,
-        );
-        expect(await sendAuto(), 'ble');
-        expect(lan.uploadCalls, 1);
-
-        // Case 3: Thread LAN + weak BLE (-76 dBm) -> Thread LAN wins.
-        ctrl.registry.beginBleScan(BigInt.from(2));
-        expect(
-          ctrl.registry.recordBleObservation(
-            scanGeneration: BigInt.from(2),
-            deviceKey: mac,
-            rssi: -76,
-            hardwareId: mac,
+          expectedMembershipGeneration: ctrl.registry.membershipGenerationFor(
+            mac,
           ),
-          isTrue,
-        );
-        expect(await sendAuto(), 'lan');
-        expect(lan.uploadCalls, 2);
+          config: const frb_ble.ProbedDisplayConfig(
+            deviceKey: mac,
+            configReadOk: true,
+            panelWidth: 24,
+            panelHeight: 8,
+            colorSchemeWire: 0,
+            hasCalibration: false,
+            driveModes: [],
+            activeWidthMm: 0,
+            activeHeightMm: 0,
+            screenDiagonalTenthsInch: 0,
+            displayCount: 1,
+          ),
+        ),
+      );
 
-        // Case 4: Explicit BLE override still picks BLE even when Wi-Fi LAN is live.
-        lanGen = ctrl.registry.beginLanDiscovery();
-        ctrl.registry.recordLanObservation(
-          lanGeneration: lanGen,
-          deviceKey: lanKey,
-          endpoint: wifiEp,
-          hardwareId: mac,
-        );
-        final forcedBle = await ctrl.sendUploadWithRoute(
+      Future<String> sendAuto() async {
+        final report = await ctrl.sendUploadWithRoute(
           deviceKeyOverride: mac,
-          routePreference: TransportRoutePreference.ble,
-        );
-        expect(forcedBle?.outcome, 'completed');
-        expect(ctrl.transportRunner.lastUploadTransport, 'ble');
-        expect(lan.uploadCalls, 2);
-
-        // Case 5: Wi-Fi off (LAN expires after TTL) + weak BLE (-88 dBm) -> BLE wins immediately.
-        now = now.add(const Duration(minutes: 6));
-        ctrl.registry.beginBleScan(BigInt.from(3));
-        expect(
-          ctrl.registry.recordBleObservation(
-            scanGeneration: BigInt.from(3),
-            deviceKey: mac,
-            rssi: -88,
-            hardwareId: mac,
-          ),
-          isTrue,
-        );
-        expect(ctrl.isLanReachable(mac), isFalse);
-        expect(await sendAuto(), 'ble');
-        expect(
-          lan.uploadCalls,
-          2,
-          reason: 'must not attempt unreachable LAN when BLE is heard',
-        );
-      },
-    );
-
-    test(
-      'auto falls back cleanly from failed LAN connect to BLE and cools down LAN; strict lan never falls back',
-      () async {
-        expect(extLib, isNotNull, reason: 'build od-bridge before running');
-        var now = DateTime(2026, 12, 22, 12, 0);
-        final driver = _FakeBleDriver();
-        final lan = _FakeLanAdapter()
-          ..uploadError = StateError('LAN connect failed: network unreachable')
-          ..probeError = StateError('LAN connect failed: network unreachable');
-        final ctrl = BleBridgeController(
-          driver: driver,
-          simulated: true,
-          externalLibrary: extLib,
-          registryStore: SessionOnlyDeviceStore(),
-          clock: () => now,
-          lanAdapter: lan,
-          ownerFencingChannel: const UnsupportedPlatformTransportOwnerFencing(),
-        );
-        addTearDown(() async {
-          ctrl.dispose();
-          await driver.dispose();
-        });
-
-        const mac = 'AA:BB:CC:77:88:99';
-        const lanKey = 'lan:$mac';
-        final wifiEp = LanEndpoint.tryParse(
-          '192.168.1.77',
-          2446,
-          linkClass: LanLinkClass.wifi,
-        )!;
-        await ctrl.registry.execute(
-          ClaimTargetCommand(
-            deviceKey: lanKey,
-            hardwareId: mac,
-            manualLanEndpoint: wifiEp,
-          ),
-        );
-        await ctrl.registry.execute(
-          ApplyProbeMetadataCommand(
-            deviceKey: lanKey,
-            expectedMembershipGeneration: ctrl.registry.membershipGenerationFor(
-              lanKey,
-            ),
-            config: const frb_ble.ProbedDisplayConfig(
-              deviceKey: lanKey,
-              configReadOk: true,
-              panelWidth: 24,
-              panelHeight: 8,
-              colorSchemeWire: 0,
-              hasCalibration: false,
-              driveModes: [],
-              activeWidthMm: 0,
-              activeHeightMm: 0,
-              screenDiagonalTenthsInch: 0,
-              displayCount: 1,
-            ),
-          ),
-        );
-
-        // Neither route heard yet: auto tries LAN, connect fails, falls back to BLE!
-        final first = await ctrl.sendUploadWithRoute(
-          deviceKeyOverride: lanKey,
           routePreference: TransportRoutePreference.auto,
         );
-        expect(first?.outcome, 'completed');
-        expect(ctrl.transportRunner.lastUploadTransport, 'ble');
-        expect(lan.uploadCalls, 1);
-        expect(ctrl.transportRunner.isLanEndpointInCooldown(wifiEp), isTrue);
-
-        // Second auto upload within 60 s cooldown skips LAN immediately -> 0 extra LAN calls.
-        final second = await ctrl.sendUploadWithRoute(
-          deviceKeyOverride: lanKey,
-          routePreference: TransportRoutePreference.auto,
-        );
-        expect(second?.outcome, 'completed');
-        expect(ctrl.transportRunner.lastUploadTransport, 'ble');
-        expect(lan.uploadCalls, 1);
-
-        // Strict LAN mode never falls back to BLE even when BLE address exists.
-        final strictLan = await ctrl.sendUploadWithRoute(
-          deviceKeyOverride: lanKey,
-          routePreference: TransportRoutePreference.lan,
-        );
-        expect(strictLan?.outcome, 'error');
-        expect(lan.uploadCalls, 2);
-
-        // Clearing cooldown (as on next mDNS discovery) re-enables LAN.
-        ctrl.transportRunner.clearLanCooldown(wifiEp);
-        expect(ctrl.transportRunner.isLanEndpointInCooldown(wifiEp), isFalse);
-      },
-    );
-
-    test(
-      'LAN upload emits connecting (not uploading) while TCP connect is pending',
-      () async {
-        expect(extLib, isNotNull, reason: 'build od-bridge before running');
-        final driver = _FakeBleDriver();
-        final gate = Completer<void>();
-        final lan = _FakeLanAdapter()..uploadGate = gate;
-        final ctrl = BleBridgeController(
-          driver: driver,
-          simulated: true,
-          externalLibrary: extLib,
-          registryStore: SessionOnlyDeviceStore(),
-          lanAdapter: lan,
-          ownerFencingChannel: const UnsupportedPlatformTransportOwnerFencing(),
-        );
-        addTearDown(() async {
-          if (!gate.isCompleted) gate.complete();
-          ctrl.dispose();
-          await driver.dispose();
-        });
-
-        const mac = 'AA:BB:CC:99:AA:BB';
-        final ep = LanEndpoint.tryParse(
-          '192.168.1.88',
-          2446,
-          linkClass: LanLinkClass.wifi,
-        )!;
-        await ctrl.registry.execute(
-          ClaimTargetCommand(
-            deviceKey: mac,
-            hardwareId: mac,
-            manualLanEndpoint: ep,
-          ),
-        );
-
-        final stages = <String>[];
-        ctrl.addListener(() {
-          final st = ctrl.progressForDevice(mac)?.stage;
-          if (st != null && (stages.isEmpty || stages.last != st)) {
-            stages.add(st);
-          }
-        });
-
-        final future = ctrl.sendUploadWithRoute(
-          deviceKeyOverride: mac,
-          routePreference: TransportRoutePreference.lan,
-        );
-        await Future<void>.delayed(const Duration(milliseconds: 20));
-        expect(stages, ['connecting']);
-
-        gate.complete();
-        final report = await future;
         expect(report?.outcome, 'completed');
-      },
-    );
+        return ctrl.transportRunner.lastUploadTransport;
+      }
+
+      // Case 1: Wi-Fi LAN reachable + strong BLE (-55 dBm) -> Wi-Fi LAN wins.
+      final wifiEp = LanEndpoint.tryParse(
+        '192.168.1.60',
+        2446,
+        linkClass: LanLinkClass.wifi,
+      )!;
+      ctrl.registry.beginBleScan(BigInt.from(1));
+      ctrl.registry.recordBleObservation(
+        scanGeneration: BigInt.from(1),
+        deviceKey: mac,
+        rssi: -55,
+        hardwareId: mac,
+      );
+      var lanGen = ctrl.registry.beginLanDiscovery();
+      ctrl.registry.recordLanObservation(
+        lanGeneration: lanGen,
+        deviceKey: lanKey,
+        endpoint: wifiEp,
+        hardwareId: mac,
+      );
+      expect(await sendAuto(), 'lan');
+      expect(lan.uploadCalls, 1);
+
+      // Case 2: Thread LAN (net=thread) + strong BLE (-75 dBm boundary) -> BLE wins.
+      final threadEp = LanEndpoint.tryParse(
+        'fd12:3456::66',
+        2446,
+        linkClass: LanLinkClass.thread,
+      )!;
+      ctrl.registry.recordBleObservation(
+        scanGeneration: BigInt.from(1),
+        deviceKey: mac,
+        rssi: -75,
+        hardwareId: mac,
+      );
+      lanGen = ctrl.registry.beginLanDiscovery();
+      ctrl.registry.recordLanObservation(
+        lanGeneration: lanGen,
+        deviceKey: lanKey,
+        endpoint: threadEp,
+        hardwareId: mac,
+      );
+      expect(await sendAuto(), 'ble');
+      expect(lan.uploadCalls, 1);
+
+      // Case 3: Thread LAN + weak BLE (-76 dBm) -> Thread LAN wins.
+      ctrl.registry.beginBleScan(BigInt.from(2));
+      expect(
+        ctrl.registry.recordBleObservation(
+          scanGeneration: BigInt.from(2),
+          deviceKey: mac,
+          rssi: -76,
+          hardwareId: mac,
+        ),
+        isTrue,
+      );
+      expect(await sendAuto(), 'lan');
+      expect(lan.uploadCalls, 2);
+
+      // Case 4: Explicit BLE override still picks BLE even when Wi-Fi LAN is live.
+      lanGen = ctrl.registry.beginLanDiscovery();
+      ctrl.registry.recordLanObservation(
+        lanGeneration: lanGen,
+        deviceKey: lanKey,
+        endpoint: wifiEp,
+        hardwareId: mac,
+      );
+      final forcedBle = await ctrl.sendUploadWithRoute(
+        deviceKeyOverride: mac,
+        routePreference: TransportRoutePreference.ble,
+      );
+      expect(forcedBle?.outcome, 'completed');
+      expect(ctrl.transportRunner.lastUploadTransport, 'ble');
+      expect(lan.uploadCalls, 2);
+
+      // Case 5: Wi-Fi off (LAN expires after TTL) + weak BLE (-88 dBm) -> BLE wins immediately.
+      now = now.add(const Duration(minutes: 6));
+      ctrl.registry.beginBleScan(BigInt.from(3));
+      expect(
+        ctrl.registry.recordBleObservation(
+          scanGeneration: BigInt.from(3),
+          deviceKey: mac,
+          rssi: -88,
+          hardwareId: mac,
+        ),
+        isTrue,
+      );
+      expect(ctrl.isLanReachable(mac), isFalse);
+      expect(await sendAuto(), 'ble');
+      expect(
+        lan.uploadCalls,
+        2,
+        reason: 'must not attempt unreachable LAN when BLE is heard',
+      );
+    });
+
+    test('auto falls back cleanly from failed LAN connect to BLE and cools down LAN; strict lan never falls back', () async {
+      expect(extLib, isNotNull, reason: 'build od-bridge before running');
+      var now = DateTime(2026, 12, 22, 12, 0);
+      final driver = _FakeBleDriver();
+      final lan = _FakeLanAdapter()
+        ..uploadError = StateError('LAN connect failed: network unreachable')
+        ..probeError = StateError('LAN connect failed: network unreachable');
+      final ctrl = BleBridgeController(
+        driver: driver,
+        simulated: true,
+        externalLibrary: extLib,
+        registryStore: SessionOnlyDeviceStore(),
+        clock: () => now,
+        lanAdapter: lan,
+        ownerFencingChannel: const UnsupportedPlatformTransportOwnerFencing(),
+      );
+      addTearDown(() async {
+        ctrl.dispose();
+        await driver.dispose();
+      });
+
+      const mac = 'AA:BB:CC:77:88:99';
+      const lanKey = 'lan:$mac';
+      final wifiEp = LanEndpoint.tryParse(
+        '192.168.1.77',
+        2446,
+        linkClass: LanLinkClass.wifi,
+      )!;
+      await ctrl.registry.execute(
+        ClaimTargetCommand(
+          deviceKey: lanKey,
+          hardwareId: mac,
+          manualLanEndpoint: wifiEp,
+        ),
+      );
+      await ctrl.registry.execute(
+        ApplyProbeMetadataCommand(
+          deviceKey: lanKey,
+          expectedMembershipGeneration: ctrl.registry.membershipGenerationFor(
+            lanKey,
+          ),
+          config: const frb_ble.ProbedDisplayConfig(
+            deviceKey: lanKey,
+            configReadOk: true,
+            panelWidth: 24,
+            panelHeight: 8,
+            colorSchemeWire: 0,
+            hasCalibration: false,
+            driveModes: [],
+            activeWidthMm: 0,
+            activeHeightMm: 0,
+            screenDiagonalTenthsInch: 0,
+            displayCount: 1,
+          ),
+        ),
+      );
+
+      // Neither route heard yet: auto tries LAN, connect fails, falls back to BLE!
+      final first = await ctrl.sendUploadWithRoute(
+        deviceKeyOverride: lanKey,
+        routePreference: TransportRoutePreference.auto,
+      );
+      expect(first?.outcome, 'completed');
+      expect(ctrl.transportRunner.lastUploadTransport, 'ble');
+      expect(lan.uploadCalls, 1);
+      expect(ctrl.transportRunner.isLanEndpointInCooldown(wifiEp), isTrue);
+
+      // Second auto upload within 60 s cooldown skips LAN immediately -> 0 extra LAN calls.
+      final second = await ctrl.sendUploadWithRoute(
+        deviceKeyOverride: lanKey,
+        routePreference: TransportRoutePreference.auto,
+      );
+      expect(second?.outcome, 'completed');
+      expect(ctrl.transportRunner.lastUploadTransport, 'ble');
+      expect(lan.uploadCalls, 1);
+
+      // Strict LAN mode never falls back to BLE even when BLE address exists.
+      final strictLan = await ctrl.sendUploadWithRoute(
+        deviceKeyOverride: lanKey,
+        routePreference: TransportRoutePreference.lan,
+      );
+      expect(strictLan?.outcome, 'error');
+      expect(lan.uploadCalls, 2);
+
+      // Clearing cooldown (as on next mDNS discovery) re-enables LAN.
+      ctrl.transportRunner.clearLanCooldown(wifiEp);
+      expect(ctrl.transportRunner.isLanEndpointInCooldown(wifiEp), isFalse);
+    });
+
+    test('LAN upload emits connecting (not uploading) while TCP connect is pending', () async {
+      expect(extLib, isNotNull, reason: 'build od-bridge before running');
+      final driver = _FakeBleDriver();
+      final gate = Completer<void>();
+      final lan = _FakeLanAdapter()..uploadGate = gate;
+      final ctrl = BleBridgeController(
+        driver: driver,
+        simulated: true,
+        externalLibrary: extLib,
+        registryStore: SessionOnlyDeviceStore(),
+        lanAdapter: lan,
+        ownerFencingChannel: const UnsupportedPlatformTransportOwnerFencing(),
+      );
+      addTearDown(() async {
+        if (!gate.isCompleted) gate.complete();
+        ctrl.dispose();
+        await driver.dispose();
+      });
+
+      const mac = 'AA:BB:CC:99:AA:BB';
+      final ep = LanEndpoint.tryParse(
+        '192.168.1.88',
+        2446,
+        linkClass: LanLinkClass.wifi,
+      )!;
+      await ctrl.registry.execute(
+        ClaimTargetCommand(
+          deviceKey: mac,
+          hardwareId: mac,
+          manualLanEndpoint: ep,
+        ),
+      );
+
+      final stages = <String>[];
+      ctrl.addListener(() {
+        final st = ctrl.progressForDevice(mac)?.stage;
+        if (st != null && (stages.isEmpty || stages.last != st)) {
+          stages.add(st);
+        }
+      });
+
+      final future = ctrl.sendUploadWithRoute(
+        deviceKeyOverride: mac,
+        routePreference: TransportRoutePreference.lan,
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(stages, ['connecting']);
+
+      gate.complete();
+      final report = await future;
+      expect(report?.outcome, 'completed');
+    });
   });
 
   group('OD-183: Always-visible BLE/CDM chip & reachability-aware QuickSend', () {
-    test(
-      'CompanionAssociationController stays active on dual-route LAN MAC targets and disables IP-only LAN',
-      () async {
-        final revision = ValueNotifier<int>(0);
-        addTearDown(revision.dispose);
+    test('CompanionAssociationController stays active on dual-route LAN MAC targets and disables IP-only LAN', () async {
+      final revision = ValueNotifier<int>(0);
+      addTearDown(revision.dispose);
 
-        final dualCtrl = CompanionAssociationController(
-          deviceKey: 'lan:AA:BB:CC:DD:EE:10',
-          isLan: true,
-          revisionListenable: revision,
-          isSupported: () async => true,
-          getAssociations: () async => const {'AA:BB:CC:DD:EE:10'},
-          getPresentDevices: () async => const {'AA:BB:CC:DD:EE:10'},
-          associate: (_) async {},
-          disassociate: (_) async {},
-        );
-        addTearDown(dualCtrl.dispose);
-        await Future<void>.delayed(Duration.zero);
-        expect(dualCtrl.state.supported, isTrue);
-        expect(dualCtrl.state.associated, isTrue);
-        expect(dualCtrl.state.present, isTrue);
+      final dualCtrl = CompanionAssociationController(
+        deviceKey: 'lan:AA:BB:CC:DD:EE:10',
+        isLan: true,
+        revisionListenable: revision,
+        isSupported: () async => true,
+        getAssociations: () async => const {'AA:BB:CC:DD:EE:10'},
+        getPresentDevices: () async => const {'AA:BB:CC:DD:EE:10'},
+        associate: (_) async {},
+        disassociate: (_) async {},
+      );
+      addTearDown(dualCtrl.dispose);
+      await Future<void>.delayed(Duration.zero);
+      expect(dualCtrl.state.supported, isTrue);
+      expect(dualCtrl.state.associated, isTrue);
+      expect(dualCtrl.state.present, isTrue);
 
-        final ipOnlyCtrl = CompanionAssociationController(
-          deviceKey: 'lan:192.168.1.50:2446',
-          isLan: true,
-          revisionListenable: revision,
-          isSupported: () async => true,
-          getAssociations: () async => const {},
-          getPresentDevices: () async => const {},
-          associate: (_) async {},
-          disassociate: (_) async {},
-        );
-        addTearDown(ipOnlyCtrl.dispose);
-        await Future<void>.delayed(Duration.zero);
-        expect(ipOnlyCtrl.state.supported, isFalse);
-      },
-    );
+      final ipOnlyCtrl = CompanionAssociationController(
+        deviceKey: 'lan:192.168.1.50:2446',
+        isLan: true,
+        revisionListenable: revision,
+        isSupported: () async => true,
+        getAssociations: () async => const {},
+        getPresentDevices: () async => const {},
+        associate: (_) async {},
+        disassociate: (_) async {},
+      );
+      addTearDown(ipOnlyCtrl.dispose);
+      await Future<void>.delayed(Duration.zero);
+      expect(ipOnlyCtrl.state.supported, isFalse);
+    });
 
     testWidgets(
       'DisplayStudioCard renders BLE/CDM chip alongside LAN chip for dual-route devices',
@@ -964,75 +951,72 @@ void main() {
       },
     );
 
-    test(
-      'QuickSendCoordinator requires BLE permissions when persisted LAN is unreachable (Wi-Fi off)',
-      () async {
-        expect(extLib, isNotNull, reason: 'build od-bridge before running');
-        final driver = _FakeBleDriver()
-          ..nextStatus = BleAdapterStatus.permissionDenied;
-        final qsDriver = _FakeQuickSendDriver();
-        final ble = BleBridgeController(
-          driver: driver,
-          simulated: true,
-          externalLibrary: extLib,
-          registryStore: SessionOnlyDeviceStore(),
-          ownerFencingChannel: const UnsupportedPlatformTransportOwnerFencing(),
-        );
-        final intake = ImageIntakeController(driver: _FakeIntakeDriver());
-        final snacks = <String>[];
-        final qs = QuickSendCoordinator(
-          driver: qsDriver,
-          ble: ble,
-          intake: intake,
-          onShowSnack: snacks.add,
-          onNavigateToStudio: () {},
-          onSendToSelectedTag: ({String trigger = 'foreground'}) async => true,
-        );
-        addTearDown(() async {
-          qs.dispose();
-          intake.dispose();
-          ble.dispose();
-          await qsDriver.dispose();
-          await driver.dispose();
-        });
+    test('QuickSendCoordinator requires BLE permissions when persisted LAN is unreachable (Wi-Fi off)', () async {
+      expect(extLib, isNotNull, reason: 'build od-bridge before running');
+      final driver = _FakeBleDriver()
+        ..nextStatus = BleAdapterStatus.permissionDenied;
+      final qsDriver = _FakeQuickSendDriver();
+      final ble = BleBridgeController(
+        driver: driver,
+        simulated: true,
+        externalLibrary: extLib,
+        registryStore: SessionOnlyDeviceStore(),
+        ownerFencingChannel: const UnsupportedPlatformTransportOwnerFencing(),
+      );
+      final intake = ImageIntakeController(driver: _FakeIntakeDriver());
+      final snacks = <String>[];
+      final qs = QuickSendCoordinator(
+        driver: qsDriver,
+        ble: ble,
+        intake: intake,
+        onShowSnack: snacks.add,
+        onNavigateToStudio: () {},
+        onSendToSelectedTag: ({String trigger = 'foreground'}) async => true,
+      );
+      addTearDown(() async {
+        qs.dispose();
+        intake.dispose();
+        ble.dispose();
+        await qsDriver.dispose();
+        await driver.dispose();
+      });
 
-        const mac = 'AA:BB:CC:DD:EE:30';
-        const lanKey = 'lan:$mac';
-        final ep = LanEndpoint.tryParse(
-          '192.168.1.30',
-          2446,
-          linkClass: LanLinkClass.wifi,
-        )!;
-        await ble.registry.execute(
-          ClaimTargetCommand(
-            deviceKey: lanKey,
-            hardwareId: mac,
-            manualLanEndpoint: ep,
-          ),
-        );
-        ble.selectTag(ble.visibleTags.single);
-        await ble.startScan();
-        expect(ble.status, BleAdapterStatus.permissionDenied);
-        expect(ble.isLanDevice(lanKey), isTrue);
-        expect(ble.isLanReachable(lanKey), isFalse);
-
-        // Persisted LAN is unreachable -> QuickSend must report permission_denied!
-        qs.syncTile();
-        expect(qsDriver.tileUpdates.last.state, 'permission_denied');
-
-        // Once LAN becomes reachable via mDNS, QuickSend transitions back to idle!
-        final lanGen = ble.registry.beginLanDiscovery();
-        ble.registry.recordLanObservation(
-          lanGeneration: lanGen,
+      const mac = 'AA:BB:CC:DD:EE:30';
+      const lanKey = 'lan:$mac';
+      final ep = LanEndpoint.tryParse(
+        '192.168.1.30',
+        2446,
+        linkClass: LanLinkClass.wifi,
+      )!;
+      await ble.registry.execute(
+        ClaimTargetCommand(
           deviceKey: lanKey,
-          endpoint: ep,
           hardwareId: mac,
-        );
-        expect(ble.isLanReachable(lanKey), isTrue);
-        qs.syncTile();
-        expect(qsDriver.tileUpdates.last.state, 'idle');
-      },
-    );
+          manualLanEndpoint: ep,
+        ),
+      );
+      ble.selectTag(ble.visibleTags.single);
+      await ble.startScan();
+      expect(ble.status, BleAdapterStatus.permissionDenied);
+      expect(ble.isLanDevice(lanKey), isTrue);
+      expect(ble.isLanReachable(lanKey), isFalse);
+
+      // Persisted LAN is unreachable -> QuickSend must report permission_denied!
+      qs.syncTile();
+      expect(qsDriver.tileUpdates.last.state, 'permission_denied');
+
+      // Once LAN becomes reachable via mDNS, QuickSend transitions back to idle!
+      final lanGen = ble.registry.beginLanDiscovery();
+      ble.registry.recordLanObservation(
+        lanGeneration: lanGen,
+        deviceKey: lanKey,
+        endpoint: ep,
+        hardwareId: mac,
+      );
+      expect(ble.isLanReachable(lanKey), isTrue);
+      qs.syncTile();
+      expect(qsDriver.tileUpdates.last.state, 'idle');
+    });
 
     testWidgets(
       'DisplayStudioCard surfaces live available vs unavailable Thread and BLE pills from Rust policy',
@@ -1099,10 +1083,7 @@ void main() {
 
         expect(find.text('Thread'), findsOneWidget);
         expect(find.text('BLE'), findsOneWidget);
-        expect(
-          find.byTooltip('Thread · Unavailable'),
-          findsOneWidget,
-        );
+        expect(find.byTooltip('Thread · Unavailable'), findsOneWidget);
         expect(
           find.byTooltip('BLE · Available (-64 dBm, strong) · active route'),
           findsOneWidget,
@@ -1157,198 +1138,186 @@ void main() {
       },
     );
 
-    test(
-      'CDM presence marks BLE available without active scan and outranks Thread via Rust policy',
-      () async {
-        final driver = _FakeBleDriver();
-        final ble = BleBridgeController(
-          driver: driver,
-          simulated: true,
-          registryStore: SessionOnlyDeviceStore(),
-          externalLibrary: extLib,
-          ownerFencingChannel: const UnsupportedPlatformTransportOwnerFencing(),
-        );
-        addTearDown(() => ble.close());
+    test('CDM presence marks BLE available without active scan and outranks Thread via Rust policy', () async {
+      final driver = _FakeBleDriver();
+      final ble = BleBridgeController(
+        driver: driver,
+        simulated: true,
+        registryStore: SessionOnlyDeviceStore(),
+        externalLibrary: extLib,
+        ownerFencingChannel: const UnsupportedPlatformTransportOwnerFencing(),
+      );
+      addTearDown(() => ble.close());
 
-        const mac = 'DF:B0:9C:DF:9D:48';
-        const lanKey = 'lan:$mac';
-        final threadEp = LanEndpoint.tryParse(
-          'fd05:e38:f42b:1::40f2',
-          2446,
-          linkClass: LanLinkClass.thread,
-        )!;
-        await ble.registry.execute(
-          ClaimTargetCommand(
-            deviceKey: lanKey,
-            hardwareId: mac,
-            manualLanEndpoint: threadEp,
-          ),
-        );
-        final lanGen = ble.registry.beginLanDiscovery();
-        ble.registry.recordLanObservation(
-          lanGeneration: lanGen,
+      const mac = 'DF:B0:9C:DF:9D:48';
+      const lanKey = 'lan:$mac';
+      final threadEp = LanEndpoint.tryParse(
+        'fd05:e38:f42b:1::40f2',
+        2446,
+        linkClass: LanLinkClass.thread,
+      )!;
+      await ble.registry.execute(
+        ClaimTargetCommand(
           deviceKey: lanKey,
-          endpoint: threadEp,
           hardwareId: mac,
-        );
+          manualLanEndpoint: threadEp,
+        ),
+      );
+      final lanGen = ble.registry.beginLanDiscovery();
+      ble.registry.recordLanObservation(
+        lanGeneration: lanGen,
+        deviceKey: lanKey,
+        endpoint: threadEp,
+        hardwareId: mac,
+      );
 
-        // Before CDM presence or BLE scan: Thread is available, BLE is unavailable.
-        final before = ble.routeAvailabilityFor(lanKey);
-        expect(before.lanAvailable, isTrue);
-        expect(before.bleAvailable, isFalse);
-        expect(before.preferredAutoRoute, 'lan');
+      // Before CDM presence or BLE scan: Thread is available, BLE is unavailable.
+      final before = ble.routeAvailabilityFor(lanKey);
+      expect(before.lanAvailable, isTrue);
+      expect(before.bleAvailable, isFalse);
+      expect(before.preferredAutoRoute, 'lan');
 
-        // Android CDM reports `onDeviceAppeared` -> BLE becomes available (rssi=null)
-        // and outranks Thread under Rust `evaluate_transport_route`.
-        expect(ble.registry.updateCompanionPresentMacs({mac}), isTrue);
-        final withCdm = ble.routeAvailabilityFor(lanKey);
-        expect(withCdm.lanAvailable, isTrue);
-        expect(withCdm.bleAvailable, isTrue);
-        expect(withCdm.bleRssi, isNull);
-        expect(withCdm.preferredAutoRoute, 'ble');
+      // Android CDM reports `onDeviceAppeared` -> BLE becomes available (rssi=null)
+      // and outranks Thread under Rust `evaluate_transport_route`.
+      expect(ble.registry.updateCompanionPresentMacs({mac}), isTrue);
+      final withCdm = ble.routeAvailabilityFor(lanKey);
+      expect(withCdm.lanAvailable, isTrue);
+      expect(withCdm.bleAvailable, isTrue);
+      expect(withCdm.bleRssi, isNull);
+      expect(withCdm.preferredAutoRoute, 'ble');
 
-        // CDM disappears -> falls back cleanly to Thread.
-        expect(ble.registry.updateCompanionPresentMacs(const <String>{}), isTrue);
-        final afterGone = ble.routeAvailabilityFor(lanKey);
-        expect(afterGone.bleAvailable, isFalse);
-        expect(afterGone.preferredAutoRoute, 'lan');
-      },
-    );
+      // CDM disappears -> falls back cleanly to Thread.
+      expect(ble.registry.updateCompanionPresentMacs(const <String>{}), isTrue);
+      final afterGone = ble.routeAvailabilityFor(lanKey);
+      expect(afterGone.bleAvailable, isFalse);
+      expect(afterGone.preferredAutoRoute, 'lan');
+    });
 
-    test(
-      'temporary route preference lives in Rust, expires after 15m, and updates on fallback',
-      () async {
-        var now = DateTime(2026, 12, 23, 9, 0);
-        final driver = _FakeBleDriver();
-        final ble = BleBridgeController(
-          driver: driver,
-          simulated: true,
-          registryStore: SessionOnlyDeviceStore(),
-          externalLibrary: extLib,
-          ownerFencingChannel: const UnsupportedPlatformTransportOwnerFencing(),
-          clock: () => now,
-        );
-        addTearDown(() => ble.close());
+    test('temporary route preference lives in Rust, expires after 15m, and updates on fallback', () async {
+      var now = DateTime(2026, 12, 23, 9, 0);
+      final driver = _FakeBleDriver();
+      final ble = BleBridgeController(
+        driver: driver,
+        simulated: true,
+        registryStore: SessionOnlyDeviceStore(),
+        externalLibrary: extLib,
+        ownerFencingChannel: const UnsupportedPlatformTransportOwnerFencing(),
+        clock: () => now,
+      );
+      addTearDown(() => ble.close());
 
-        const mac = 'AA:BB:CC:DD:EE:99';
-        const lanKey = 'lan:$mac';
-        final threadEp = LanEndpoint.tryParse(
-          'fd05:e38:f42b:1::9999',
-          2446,
-          linkClass: LanLinkClass.thread,
-        )!;
-        await ble.registry.execute(
-          ClaimTargetCommand(
-            deviceKey: lanKey,
-            hardwareId: mac,
-            manualLanEndpoint: threadEp,
-          ),
-        );
-        final lanGen = ble.registry.beginLanDiscovery();
-        ble.registry.recordLanObservation(
-          lanGeneration: lanGen,
+      const mac = 'AA:BB:CC:DD:EE:99';
+      const lanKey = 'lan:$mac';
+      final threadEp = LanEndpoint.tryParse(
+        'fd05:e38:f42b:1::9999',
+        2446,
+        linkClass: LanLinkClass.thread,
+      )!;
+      await ble.registry.execute(
+        ClaimTargetCommand(
           deviceKey: lanKey,
-          endpoint: threadEp,
           hardwareId: mac,
-        );
-        ble.registry.beginBleScan(BigInt.one);
-        ble.registry.recordBleObservation(
-          scanGeneration: BigInt.one,
-          deviceKey: mac,
-          rssi: -60,
-          hardwareId: mac,
-        );
+          manualLanEndpoint: threadEp,
+        ),
+      );
+      final lanGen = ble.registry.beginLanDiscovery();
+      ble.registry.recordLanObservation(
+        lanGeneration: lanGen,
+        deviceKey: lanKey,
+        endpoint: threadEp,
+        hardwareId: mac,
+      );
+      ble.registry.beginBleScan(BigInt.one);
+      ble.registry.recordBleObservation(
+        scanGeneration: BigInt.one,
+        deviceKey: mac,
+        rssi: -60,
+        hardwareId: mac,
+      );
 
-        // Auto prefers strong BLE (-60 dBm) over Thread.
-        expect(ble.routeAvailabilityFor(lanKey).pinnedRoute, isNull);
-        expect(ble.routeAvailabilityFor(lanKey).preferredAutoRoute, 'ble');
+      // Auto prefers strong BLE (-60 dBm) over Thread.
+      expect(ble.routeAvailabilityFor(lanKey).pinnedRoute, isNull);
+      expect(ble.routeAvailabilityFor(lanKey).preferredAutoRoute, 'ble');
 
-        // Tap Thread chip -> temporary preference stored in Rust.
-        ble.toggleRoutePreference(lanKey, 'lan');
-        expect(ble.routeAvailabilityFor(lanKey).pinnedRoute, 'lan');
+      // Tap Thread chip -> temporary preference stored in Rust.
+      ble.toggleRoutePreference(lanKey, 'lan');
+      expect(ble.routeAvailabilityFor(lanKey).pinnedRoute, 'lan');
 
-        // Advance clock past 15-minute TTL -> automatically expires back to Auto.
-        now = now.add(const Duration(minutes: 15));
-        expect(ble.routeAvailabilityFor(lanKey).pinnedRoute, isNull);
+      // Advance clock past 15-minute TTL -> automatically expires back to Auto.
+      now = now.add(const Duration(minutes: 15));
+      expect(ble.routeAvailabilityFor(lanKey).pinnedRoute, isNull);
 
-        // Re-prefer Thread, then tap Thread again -> returns to Auto immediately.
-        ble.toggleRoutePreference(lanKey, 'lan');
-        expect(ble.routeAvailabilityFor(lanKey).pinnedRoute, 'lan');
-        ble.toggleRoutePreference(lanKey, 'lan');
-        expect(ble.routeAvailabilityFor(lanKey).pinnedRoute, isNull);
-      },
-    );
+      // Re-prefer Thread, then tap Thread again -> returns to Auto immediately.
+      ble.toggleRoutePreference(lanKey, 'lan');
+      expect(ble.routeAvailabilityFor(lanKey).pinnedRoute, 'lan');
+      ble.toggleRoutePreference(lanKey, 'lan');
+      expect(ble.routeAvailabilityFor(lanKey).pinnedRoute, isNull);
+    });
 
-    test(
-      'stale auto-discovered LAN route hides LAN badge on BLE-capable devices while manual LAN stays visible',
-      () async {
-        final now = DateTime.utc(2026, 12, 25, 22, 0);
-        final driver = _FakeBleDriver();
-        final ble = BleBridgeController(
-          driver: driver,
-          simulated: true,
-          registryStore: SessionOnlyDeviceStore(),
-          externalLibrary: extLib,
-          ownerFencingChannel: const UnsupportedPlatformTransportOwnerFencing(),
-          clock: () => now,
-        );
-        addTearDown(() => ble.close());
+    test('stale auto-discovered LAN route hides LAN badge on BLE-capable devices while manual LAN stays visible', () async {
+      final now = DateTime.utc(2026, 12, 25, 22, 0);
+      final driver = _FakeBleDriver();
+      final ble = BleBridgeController(
+        driver: driver,
+        simulated: true,
+        registryStore: SessionOnlyDeviceStore(),
+        externalLibrary: extLib,
+        ownerFencingChannel: const UnsupportedPlatformTransportOwnerFencing(),
+        clock: () => now,
+      );
+      addTearDown(() => ble.close());
 
-        // Device 1: was once discovered via mDNS/Thread (`verifiedRoutes` only,
-        // NOT `manualLanEndpoint`), now BLE-only and absent from DNS-SD.
-        const staleMac = 'E1:96:E3:FA:E5:EC';
-        const staleLanKey = 'lan:$staleMac';
-        final oldThreadEp = LanEndpoint.tryParse(
-          'fd05:e38:f42b:1::beef',
-          2446,
-          linkClass: LanLinkClass.thread,
-        )!;
-        await ble.registry.execute(
-          ClaimTargetCommand(
-            deviceKey: staleMac,
-            hardwareId: staleMac,
-          ),
-        );
-        await ble.registry.execute(
-          RecordVerifiedAliasCommand(
-            deviceKey: staleLanKey,
-            hardwareId: staleMac,
-            route: VerifiedRouteBinding(
-              kind: RegistryRouteKind.lan,
-              address: staleLanKey,
-              lanEndpoint: oldThreadEp,
-            ),
-          ),
-        );
-        ble.registry.beginBleScan(BigInt.one);
-        ble.registry.recordBleObservation(
-          scanGeneration: BigInt.one,
-          deviceKey: staleMac,
-          rssi: -62,
+      // Device 1: was once discovered via mDNS/Thread (`verifiedRoutes` only,
+      // NOT `manualLanEndpoint`), now BLE-only and absent from DNS-SD.
+      const staleMac = 'E1:96:E3:FA:E5:EC';
+      const staleLanKey = 'lan:$staleMac';
+      final oldThreadEp = LanEndpoint.tryParse(
+        'fd05:e38:f42b:1::beef',
+        2446,
+        linkClass: LanLinkClass.thread,
+      )!;
+      await ble.registry.execute(
+        ClaimTargetCommand(deviceKey: staleMac, hardwareId: staleMac),
+      );
+      await ble.registry.execute(
+        RecordVerifiedAliasCommand(
+          deviceKey: staleLanKey,
           hardwareId: staleMac,
-        );
-
-        final staleAvail = ble.routeAvailabilityFor(staleMac);
-        expect(staleAvail.bleConfigured, isTrue);
-        expect(staleAvail.bleAvailable, isTrue);
-        expect(staleAvail.hasLan, isFalse);
-        expect(staleAvail.lanEndpoint, isNull);
-
-        // Device 2: explicit manual LAN endpoint still shows unavailable LAN badge.
-        const manualMac = 'AA:BB:CC:DD:EE:02';
-        final manualEp = LanEndpoint.tryParse('192.168.88.55', 2446)!;
-        await ble.registry.execute(
-          ClaimTargetCommand(
-            deviceKey: manualMac,
-            hardwareId: manualMac,
-            manualLanEndpoint: manualEp,
+          route: VerifiedRouteBinding(
+            kind: RegistryRouteKind.lan,
+            address: staleLanKey,
+            lanEndpoint: oldThreadEp,
           ),
-        );
-        final manualAvail = ble.routeAvailabilityFor(manualMac);
-        expect(manualAvail.hasLan, isTrue);
-        expect(manualAvail.lanAvailable, isFalse);
-        expect(manualAvail.lanEndpoint, manualEp);
-      },
-    );
+        ),
+      );
+      ble.registry.beginBleScan(BigInt.one);
+      ble.registry.recordBleObservation(
+        scanGeneration: BigInt.one,
+        deviceKey: staleMac,
+        rssi: -62,
+        hardwareId: staleMac,
+      );
+
+      final staleAvail = ble.routeAvailabilityFor(staleMac);
+      expect(staleAvail.bleConfigured, isTrue);
+      expect(staleAvail.bleAvailable, isTrue);
+      expect(staleAvail.hasLan, isFalse);
+      expect(staleAvail.lanEndpoint, isNull);
+
+      // Device 2: explicit manual LAN endpoint still shows unavailable LAN badge.
+      const manualMac = 'AA:BB:CC:DD:EE:02';
+      final manualEp = LanEndpoint.tryParse('192.168.88.55', 2446)!;
+      await ble.registry.execute(
+        ClaimTargetCommand(
+          deviceKey: manualMac,
+          hardwareId: manualMac,
+          manualLanEndpoint: manualEp,
+        ),
+      );
+      final manualAvail = ble.routeAvailabilityFor(manualMac);
+      expect(manualAvail.hasLan, isTrue);
+      expect(manualAvail.lanAvailable, isFalse);
+      expect(manualAvail.lanEndpoint, manualEp);
+    });
   });
 }

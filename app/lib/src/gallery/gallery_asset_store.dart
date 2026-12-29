@@ -1,12 +1,7 @@
 import 'package:flutter/foundation.dart';
 
 /// Availability status of a retained gallery asset (`OD-150`).
-enum AssetAvailability {
-  available,
-  missing,
-  expired,
-  revoked,
-}
+enum AssetAvailability { available, missing, expired, revoked }
 
 /// Outcome of loading bytes for a retained gallery asset.
 @immutable

@@ -42,8 +42,9 @@ class _StageBleDriver implements BlePlatformDriver {
   Stream<BlePlatformAdv> get scanStream => _scanCtrl.stream;
 
   @override
-  Stream<bool> connectionStream(String deviceKey) =>
-      _connCtrls.putIfAbsent(deviceKey, StreamController<bool>.broadcast).stream;
+  Stream<bool> connectionStream(String deviceKey) => _connCtrls
+      .putIfAbsent(deviceKey, StreamController<bool>.broadcast)
+      .stream;
 
   @override
   Stream<Uint8List> notificationStream(String deviceKey, String charUuid) =>
@@ -52,8 +53,9 @@ class _StageBleDriver implements BlePlatformDriver {
           .stream;
 
   @override
-  Future<BleAdapterStatus> ensureReady({bool requestPermissions = true}) async =>
-      BleAdapterStatus.ready;
+  Future<BleAdapterStatus> ensureReady({
+    bool requestPermissions = true,
+  }) async => BleAdapterStatus.ready;
 
   @override
   Future<void> startScan() async {}
@@ -404,621 +406,597 @@ void main() {
       },
     );
 
-    test(
-      'BLE upload emits monotonic connecting (0.05) -> negotiating (0.12) and clears latestProgress in finally',
-      () async {
-        expect(extLib, isNotNull, reason: 'build od-bridge before running');
-        final connectGate = Completer<void>();
-        final discoverGate = Completer<void>();
-        final driver = _StageBleDriver()
-          ..connectGate = connectGate
-          ..discoverGate = discoverGate;
-        final ctrl = BleBridgeController(
-          driver: driver,
-          simulated: true,
-          externalLibrary: extLib,
-          registryStore: SessionOnlyDeviceStore(),
-          ownerFencingChannel: const UnsupportedPlatformTransportOwnerFencing(),
-        );
-        addTearDown(() async {
-          if (!connectGate.isCompleted) connectGate.complete();
-          if (!discoverGate.isCompleted) discoverGate.complete();
-          await ctrl.close();
-          ctrl.dispose();
-          await driver.dispose();
-        });
+    test('BLE upload emits monotonic connecting (0.05) -> negotiating (0.12) and clears latestProgress in finally', () async {
+      expect(extLib, isNotNull, reason: 'build od-bridge before running');
+      final connectGate = Completer<void>();
+      final discoverGate = Completer<void>();
+      final driver = _StageBleDriver()
+        ..connectGate = connectGate
+        ..discoverGate = discoverGate;
+      final ctrl = BleBridgeController(
+        driver: driver,
+        simulated: true,
+        externalLibrary: extLib,
+        registryStore: SessionOnlyDeviceStore(),
+        ownerFencingChannel: const UnsupportedPlatformTransportOwnerFencing(),
+      );
+      addTearDown(() async {
+        if (!connectGate.isCompleted) connectGate.complete();
+        if (!discoverGate.isCompleted) discoverGate.complete();
+        await ctrl.close();
+        ctrl.dispose();
+        await driver.dispose();
+      });
 
-        const mac = 'AA:BB:CC:DD:97:01';
-        final claimRes = await ctrl.registry.execute(
-          ClaimTargetCommand(deviceKey: mac),
-        );
-        await ctrl.registry.execute(
-          ApplyProbeMetadataCommand(
+      const mac = 'AA:BB:CC:DD:97:01';
+      final claimRes = await ctrl.registry.execute(
+        ClaimTargetCommand(deviceKey: mac),
+      );
+      await ctrl.registry.execute(
+        ApplyProbeMetadataCommand(
+          deviceKey: mac,
+          expectedMembershipGeneration: claimRes.membershipGeneration!,
+          config: const frb_ble.ProbedDisplayConfig(
             deviceKey: mac,
-            expectedMembershipGeneration: claimRes.membershipGeneration!,
-            config: const frb_ble.ProbedDisplayConfig(
-              deviceKey: mac,
-              configReadOk: true,
-              panelWidth: 8,
-              panelHeight: 6,
-              colorSchemeWire: 0,
-              hasCalibration: false,
-              driveModes: [],
-              activeWidthMm: 0,
-              activeHeightMm: 0,
-              screenDiagonalTenthsInch: 0,
-              displayCount: 1,
-            ),
+            configReadOk: true,
+            panelWidth: 8,
+            panelHeight: 6,
+            colorSchemeWire: 0,
+            hasCalibration: false,
+            driveModes: [],
+            activeWidthMm: 0,
+            activeHeightMm: 0,
+            screenDiagonalTenthsInch: 0,
+            displayCount: 1,
           ),
-        );
+        ),
+      );
 
-        final seen = <(String, double)>[];
-        ctrl.addListener(() {
-          final p = ctrl.progressForDevice(mac);
-          if (p != null) {
-            final pair = (p.stage, p.fraction);
-            if (seen.isEmpty || seen.last != pair) {
-              seen.add(pair);
-            }
+      final seen = <(String, double)>[];
+      ctrl.addListener(() {
+        final p = ctrl.progressForDevice(mac);
+        if (p != null) {
+          final pair = (p.stage, p.fraction);
+          if (seen.isEmpty || seen.last != pair) {
+            seen.add(pair);
           }
-        });
-
-        final uploadFuture = ctrl.sendUploadWithRoute(
-          deviceKeyOverride: mac,
-          rgba: Uint8List(8 * 6 * 4),
-          routePreference: TransportRoutePreference.ble,
-        );
-
-        // Wait until BLE connect gate is hit -> must emit connecting (0.05).
-        await Future<void>.delayed(const Duration(milliseconds: 30));
-        expect(ctrl.progressForDevice(mac)?.stage, 'connecting');
-        expect(ctrl.progressForDevice(mac)?.fraction, closeTo(0.05, 1e-6));
-        expect(ctrl.latestProgress?.stage, 'connecting');
-
-        // Release connect -> hits discoverGate -> must emit negotiating (0.12).
-        connectGate.complete();
-        await Future<void>.delayed(const Duration(milliseconds: 30));
-        expect(ctrl.progressForDevice(mac)?.stage, 'negotiating');
-        expect(ctrl.progressForDevice(mac)?.fraction, closeTo(0.12, 1e-6));
-
-        // Release discover -> completes simulated upload.
-        discoverGate.complete();
-        final report = await uploadFuture;
-        expect(report?.outcome, 'completed');
-
-        // Monotonic sequence check.
-        expect(seen.first, ('connecting', 0.05));
-        expect(seen[1], ('negotiating', 0.12));
-        for (var i = 1; i < seen.length; i++) {
-          expect(
-            seen[i].$2,
-            greaterThanOrEqualTo(seen[i - 1].$2),
-            reason: 'progress fraction regressed from ${seen[i - 1]} to ${seen[i]}',
-          );
         }
+      });
 
-        // Finally clears both per-device progress and latestProgress.
-        expect(ctrl.progressForDevice(mac), isNull);
-        expect(ctrl.latestProgress, isNull);
-      },
-    );
+      final uploadFuture = ctrl.sendUploadWithRoute(
+        deviceKeyOverride: mac,
+        rgba: Uint8List(8 * 6 * 4),
+        routePreference: TransportRoutePreference.ble,
+      );
 
-    test(
-      'sendUpload normalizes cancelled disconnect error report to outcome=cancelled, error=null without cache loss',
-      () async {
-        expect(extLib, isNotNull, reason: 'build od-bridge before running');
-        final driver = _StageBleDriver();
-        final uploadCompleter = Completer<frb_ble.TransferSessionReport>();
-        final lan = _ControllableLanAdapter()
-          ..uploadCompleter = uploadCompleter;
-        final ctrl = BleBridgeController(
-          driver: driver,
-          simulated: true,
-          externalLibrary: extLib,
-          registryStore: SessionOnlyDeviceStore(),
-          lanAdapter: lan,
-          ownerFencingChannel: const UnsupportedPlatformTransportOwnerFencing(),
+      // Wait until BLE connect gate is hit -> must emit connecting (0.05).
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      expect(ctrl.progressForDevice(mac)?.stage, 'connecting');
+      expect(ctrl.progressForDevice(mac)?.fraction, closeTo(0.05, 1e-6));
+      expect(ctrl.latestProgress?.stage, 'connecting');
+
+      // Release connect -> hits discoverGate -> must emit negotiating (0.12).
+      connectGate.complete();
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      expect(ctrl.progressForDevice(mac)?.stage, 'negotiating');
+      expect(ctrl.progressForDevice(mac)?.fraction, closeTo(0.12, 1e-6));
+
+      // Release discover -> completes simulated upload.
+      discoverGate.complete();
+      final report = await uploadFuture;
+      expect(report?.outcome, 'completed');
+
+      // Monotonic sequence check.
+      expect(seen.first, ('connecting', 0.05));
+      expect(seen[1], ('negotiating', 0.12));
+      for (var i = 1; i < seen.length; i++) {
+        expect(
+          seen[i].$2,
+          greaterThanOrEqualTo(seen[i - 1].$2),
+          reason:
+              'progress fraction regressed from ${seen[i - 1]} to ${seen[i]}',
         );
-        addTearDown(() async {
-          await ctrl.close();
-          ctrl.dispose();
-          await lan.dispose();
-          await driver.dispose();
-        });
+      }
 
-        const mac = 'AA:BB:CC:DD:97:02';
-        final ep = LanEndpoint.tryParse(
-          '192.168.1.97',
-          2446,
-          linkClass: LanLinkClass.wifi,
-        )!;
-        final claimRes = await ctrl.registry.execute(
-          ClaimTargetCommand(
+      // Finally clears both per-device progress and latestProgress.
+      expect(ctrl.progressForDevice(mac), isNull);
+      expect(ctrl.latestProgress, isNull);
+    });
+
+    test('sendUpload normalizes cancelled disconnect error report to outcome=cancelled, error=null without cache loss', () async {
+      expect(extLib, isNotNull, reason: 'build od-bridge before running');
+      final driver = _StageBleDriver();
+      final uploadCompleter = Completer<frb_ble.TransferSessionReport>();
+      final lan = _ControllableLanAdapter()..uploadCompleter = uploadCompleter;
+      final ctrl = BleBridgeController(
+        driver: driver,
+        simulated: true,
+        externalLibrary: extLib,
+        registryStore: SessionOnlyDeviceStore(),
+        lanAdapter: lan,
+        ownerFencingChannel: const UnsupportedPlatformTransportOwnerFencing(),
+      );
+      addTearDown(() async {
+        await ctrl.close();
+        ctrl.dispose();
+        await lan.dispose();
+        await driver.dispose();
+      });
+
+      const mac = 'AA:BB:CC:DD:97:02';
+      final ep = LanEndpoint.tryParse(
+        '192.168.1.97',
+        2446,
+        linkClass: LanLinkClass.wifi,
+      )!;
+      final claimRes = await ctrl.registry.execute(
+        ClaimTargetCommand(
+          deviceKey: mac,
+          hardwareId: mac,
+          manualLanEndpoint: ep,
+        ),
+      );
+      await ctrl.registry.execute(
+        ApplyProbeMetadataCommand(
+          deviceKey: mac,
+          expectedMembershipGeneration: claimRes.membershipGeneration!,
+          config: const frb_ble.ProbedDisplayConfig(
             deviceKey: mac,
-            hardwareId: mac,
-            manualLanEndpoint: ep,
-          ),
-        );
-        await ctrl.registry.execute(
-          ApplyProbeMetadataCommand(
-            deviceKey: mac,
-            expectedMembershipGeneration: claimRes.membershipGeneration!,
-            config: const frb_ble.ProbedDisplayConfig(
-              deviceKey: mac,
-              configReadOk: true,
-              panelWidth: 800,
-              panelHeight: 480,
-              colorSchemeWire: 4,
-              hasCalibration: false,
-              driveModes: [],
-              activeWidthMm: 0,
-              activeHeightMm: 0,
-              screenDiagonalTenthsInch: 0,
-              displayCount: 1,
-            ),
-          ),
-        );
-
-        final uploadFuture = ctrl.sendUploadWithRoute(
-          deviceKeyOverride: mac,
-          routePreference: TransportRoutePreference.lan,
-        );
-        await Future<void>.delayed(const Duration(milliseconds: 25));
-
-        final activeJobId = ctrl.progressForDevice(mac)!.jobId;
-        // Emit mid-upload progress at 0.61, then cancel!
-        lan.progressCtrl.add(
-          frb_ble.TransferProgressEvent(
-            jobId: activeJobId,
-            stage: 'uploading',
-            fraction: 0.61,
-            bytesSent: BigInt.from(12000),
-            bytesAcked: BigInt.from(10000),
-            totalBytes: BigInt.from(20000),
-            writes: BigInt.from(59),
-            elapsedMs: BigInt.from(400),
-            panelWidth: 800,
-            panelHeight: 480,
-            colorSchemeWire: 4,
-          ),
-        );
-        await Future<void>.delayed(const Duration(milliseconds: 10));
-        expect(ctrl.progressForDevice(mac)?.fraction, closeTo(0.61, 1e-6));
-
-        // User cancels while LAN upload is in flight.
-        final cancelFuture = ctrl.cancelUpload(deviceKey: mac);
-
-        // Simulate disconnect beating Rust's cancel_flag poll and returning an
-        // error report with raw disconnect trace!
-        uploadCompleter.complete(
-          frb_ble.TransferSessionReport(
-            jobId: activeJobId,
-            connectionId: BigInt.one,
-            deviceKey: mac,
-            simulated: true,
-            attMtu: null,
-            maxWriteValue: 1400,
-            maxWriteNrValue: 1400,
-            configReadOk: false,
-            panelWidth: 0,
-            panelHeight: 0,
-            colorSchemeWire: 0xFF,
-            compressedUpload: false,
-            outcome: 'error',
-            writes: BigInt.from(59),
-            retransmissions: BigInt.zero,
-            rawBytes: BigInt.zero,
-            encodedBytes: BigInt.zero,
-            transferUs: BigInt.zero,
-            refreshUs: BigInt.zero,
-            e2EUs: BigInt.zero,
-            error: 'Transport("disconnected") (writes=59, trace=[raw])',
-          ),
-        );
-
-        final report = await uploadFuture;
-        await cancelFuture;
-
-        expect(report, isNotNull);
-        expect(report!.outcome, 'cancelled');
-        expect(report.error, isNull);
-        expect(ctrl.lastError, isNull);
-        expect(ctrl.hasUncertainUpload(mac), isFalse);
-        expect(ctrl.reportForDevice(mac)?.outcome, 'cancelled');
-        expect(ctrl.reportForDevice(mac)?.error, isNull);
-        // Cached config must survive cancelled disconnect untouched.
-        expect(ctrl.cachedConfigFor(mac)?.panelWidth, 800);
-        expect(ctrl.cachedConfigFor(mac)?.panelHeight, 480);
-        expect(ctrl.latestProgress, isNull);
-      },
-    );
-
-    test(
-      'LAN upload preserves last progress fraction (never overwrites with 0.25) on error terminal',
-      () async {
-        expect(extLib, isNotNull, reason: 'build od-bridge before running');
-        final driver = _StageBleDriver();
-        final uploadCompleter = Completer<frb_ble.TransferSessionReport>();
-        final lan = _ControllableLanAdapter()
-          ..uploadCompleter = uploadCompleter;
-        final ctrl = BleBridgeController(
-          driver: driver,
-          simulated: true,
-          externalLibrary: extLib,
-          registryStore: SessionOnlyDeviceStore(),
-          lanAdapter: lan,
-          ownerFencingChannel: const UnsupportedPlatformTransportOwnerFencing(),
-        );
-        addTearDown(() async {
-          await ctrl.close();
-          ctrl.dispose();
-          await lan.dispose();
-          await driver.dispose();
-        });
-
-        const mac = 'AA:BB:CC:DD:97:03';
-        final ep = LanEndpoint.tryParse(
-          '192.168.1.98',
-          2446,
-          linkClass: LanLinkClass.wifi,
-        )!;
-        await ctrl.registry.execute(
-          ClaimTargetCommand(
-            deviceKey: mac,
-            hardwareId: mac,
-            manualLanEndpoint: ep,
-          ),
-        );
-
-        final seen = <frb_ble.TransferProgressEvent>[];
-        ctrl.addListener(() {
-          final p = ctrl.progressForDevice(mac);
-          if (p != null) {
-            seen.add(p);
-          }
-        });
-
-        final uploadFuture = ctrl.sendUploadWithRoute(
-          deviceKeyOverride: mac,
-          routePreference: TransportRoutePreference.lan,
-        );
-        await Future<void>.delayed(const Duration(milliseconds: 25));
-
-        final activeJobId = ctrl.progressForDevice(mac)!.jobId;
-        expect(seen.first.stage, 'connecting');
-        expect(seen.first.fraction, closeTo(0.05, 1e-6));
-
-        // Emit uploading at 0.72, then a backwards 0.12 event (must be clamped!).
-        lan.progressCtrl.add(
-          frb_ble.TransferProgressEvent(
-            jobId: activeJobId,
-            stage: 'uploading',
-            fraction: 0.72,
-            bytesSent: BigInt.from(15000),
-            bytesAcked: BigInt.from(14000),
-            totalBytes: BigInt.from(20000),
-            writes: BigInt.from(20),
-            elapsedMs: BigInt.from(300),
-            panelWidth: 800,
-            panelHeight: 480,
-            colorSchemeWire: 4,
-          ),
-        );
-        lan.progressCtrl.add(
-          frb_ble.TransferProgressEvent(
-            jobId: activeJobId,
-            stage: 'connecting',
-            fraction: 0.12,
-            bytesSent: BigInt.zero,
-            bytesAcked: BigInt.zero,
-            totalBytes: BigInt.zero,
-            writes: BigInt.zero,
-            elapsedMs: BigInt.from(310),
-            panelWidth: 800,
-            panelHeight: 480,
-            colorSchemeWire: 4,
-          ),
-        );
-        await Future<void>.delayed(const Duration(milliseconds: 15));
-        expect(ctrl.progressForDevice(mac)?.fraction, closeTo(0.72, 1e-6));
-
-        // Complete with non-completed error terminal -> must stay at 0.72, NOT 0.25!
-        uploadCompleter.complete(
-          frb_ble.TransferSessionReport(
-            jobId: activeJobId,
-            connectionId: BigInt.one,
-            deviceKey: mac,
-            simulated: true,
-            attMtu: null,
-            maxWriteValue: 1400,
-            maxWriteNrValue: 1400,
             configReadOk: true,
             panelWidth: 800,
             panelHeight: 480,
             colorSchemeWire: 4,
-            compressedUpload: true,
-            outcome: 'error',
-            writes: BigInt.from(20),
-            retransmissions: BigInt.zero,
-            rawBytes: BigInt.from(20000),
-            encodedBytes: BigInt.from(10000),
-            transferUs: BigInt.from(300000),
-            refreshUs: BigInt.zero,
-            e2EUs: BigInt.from(350000),
-            error: 'socket reset',
+            hasCalibration: false,
+            driveModes: [],
+            activeWidthMm: 0,
+            activeHeightMm: 0,
+            screenDiagonalTenthsInch: 0,
+            displayCount: 1,
           ),
-        );
+        ),
+      );
 
-        final report = await uploadFuture;
-        expect(report?.outcome, 'error');
-        expect(seen.last.stage, 'error');
-        expect(seen.last.fraction, closeTo(0.72, 1e-6));
-        expect(seen.last.bytesSent, BigInt.from(15000));
-        expect(seen.last.bytesAcked, BigInt.from(14000));
-        expect(seen.last.totalBytes, BigInt.from(20000));
-        expect(ctrl.latestProgress, isNull);
-      },
-    );
+      final uploadFuture = ctrl.sendUploadWithRoute(
+        deviceKeyOverride: mac,
+        routePreference: TransportRoutePreference.lan,
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 25));
 
-    test(
-      'PhotoEditorController.sendPreCroppedFrame bypasses encodeRgbaToPng on matching BLE target',
-      () async {
-        final driver = _StageBleDriver();
-        final ble = _DirectRgbaRecordingBle(driver: driver);
-        final intake = ImageIntakeController(
-          driver: const NoopImageIntakeDriver(),
-        );
-        const mac = 'AA:BB:CC:DD:97:04';
-        final claimRes = await ble.registry.execute(
-          ClaimTargetCommand(deviceKey: mac),
-        );
-        await ble.registry.execute(
-          ApplyProbeMetadataCommand(
-            deviceKey: mac,
-            expectedMembershipGeneration: claimRes.membershipGeneration!,
-            config: const frb_ble.ProbedDisplayConfig(
-              deviceKey: mac,
-              configReadOk: true,
-              panelWidth: 8,
-              panelHeight: 6,
-              colorSchemeWire: 4,
-              hasCalibration: false,
-              driveModes: [],
-              activeWidthMm: 0,
-              activeHeightMm: 0,
-              screenDiagonalTenthsInch: 0,
-              displayCount: 1,
-            ),
-          ),
-        );
+      final activeJobId = ctrl.progressForDevice(mac)!.jobId;
+      // Emit mid-upload progress at 0.61, then cancel!
+      lan.progressCtrl.add(
+        frb_ble.TransferProgressEvent(
+          jobId: activeJobId,
+          stage: 'uploading',
+          fraction: 0.61,
+          bytesSent: BigInt.from(12000),
+          bytesAcked: BigInt.from(10000),
+          totalBytes: BigInt.from(20000),
+          writes: BigInt.from(59),
+          elapsedMs: BigInt.from(400),
+          panelWidth: 800,
+          panelHeight: 480,
+          colorSchemeWire: 4,
+        ),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      expect(ctrl.progressForDevice(mac)?.fraction, closeTo(0.61, 1e-6));
 
-        final editor = PhotoEditorController(
-          ble: ble,
-          intake: intake,
-          initialDeviceKey: mac,
-          debounce: Duration.zero,
-          enableAlgorithmThumbnails: false,
-          listTonePresets: () async => const [],
-        );
-        addTearDown(() async {
-          editor.dispose();
-          intake.dispose();
-          await ble.close();
-          ble.dispose();
-          await driver.dispose();
-        });
+      // User cancels while LAN upload is in flight.
+      final cancelFuture = ctrl.cancelUpload(deviceKey: mac);
 
-        expect(ble.canSendDirectRgba(mac, width: 8, height: 6), isTrue);
-        expect(ble.canSendDirectRgba(mac, width: 16, height: 12), isFalse);
-
-        final rgba = Uint8List(8 * 6 * 4);
-        final report = await editor.sendPreCroppedFrame(
-          width: 8,
-          height: 6,
-          croppedRgba: rgba,
-          previewRgba: rgba,
-          fingerprintHex: 'deadbeef',
-        );
-
-        expect(report?.outcome, 'completed');
-        expect(ble.sendUploadWithRouteCalls, 1);
-        expect(ble.sendTestPatternCalls, 0);
-        expect(ble.lastDirectRgba, same(rgba));
-        expect(ble.lastEncodedImage, isNull);
-      },
-    );
-
-    test(
-      'sendUpload normalizes raw transport exception during cancelled upload to cancelled without error',
-      () async {
-        expect(extLib, isNotNull, reason: 'build od-bridge before running');
-        final driver = _StageBleDriver();
-        final uploadCompleter = Completer<frb_ble.TransferSessionReport>();
-        final lan = _ControllableLanAdapter()
-          ..uploadCompleter = uploadCompleter;
-        final ctrl = BleBridgeController(
-          driver: driver,
+      // Simulate disconnect beating Rust's cancel_flag poll and returning an
+      // error report with raw disconnect trace!
+      uploadCompleter.complete(
+        frb_ble.TransferSessionReport(
+          jobId: activeJobId,
+          connectionId: BigInt.one,
+          deviceKey: mac,
           simulated: true,
-          externalLibrary: extLib,
-          registryStore: SessionOnlyDeviceStore(),
-          lanAdapter: lan,
-          ownerFencingChannel: const UnsupportedPlatformTransportOwnerFencing(),
-        );
-        addTearDown(() async {
-          await ctrl.close();
-          ctrl.dispose();
-          await lan.dispose();
-          await driver.dispose();
-        });
+          attMtu: null,
+          maxWriteValue: 1400,
+          maxWriteNrValue: 1400,
+          configReadOk: false,
+          panelWidth: 0,
+          panelHeight: 0,
+          colorSchemeWire: 0xFF,
+          compressedUpload: false,
+          outcome: 'error',
+          writes: BigInt.from(59),
+          retransmissions: BigInt.zero,
+          rawBytes: BigInt.zero,
+          encodedBytes: BigInt.zero,
+          transferUs: BigInt.zero,
+          refreshUs: BigInt.zero,
+          e2EUs: BigInt.zero,
+          error: 'Transport("disconnected") (writes=59, trace=[raw])',
+        ),
+      );
 
-        const mac = 'AA:BB:CC:DD:97:05';
-        final ep = LanEndpoint.tryParse(
-          '192.168.1.99',
-          2446,
-          linkClass: LanLinkClass.wifi,
-        )!;
-        await ctrl.registry.execute(
-          ClaimTargetCommand(
-            deviceKey: mac,
-            hardwareId: mac,
-            manualLanEndpoint: ep,
-          ),
-        );
+      final report = await uploadFuture;
+      await cancelFuture;
 
-        final uploadFuture = ctrl.sendUploadWithRoute(
-          deviceKeyOverride: mac,
-          routePreference: TransportRoutePreference.lan,
-        );
-        await Future<void>.delayed(const Duration(milliseconds: 25));
+      expect(report, isNotNull);
+      expect(report!.outcome, 'cancelled');
+      expect(report.error, isNull);
+      expect(ctrl.lastError, isNull);
+      expect(ctrl.hasUncertainUpload(mac), isFalse);
+      expect(ctrl.reportForDevice(mac)?.outcome, 'cancelled');
+      expect(ctrl.reportForDevice(mac)?.error, isNull);
+      // Cached config must survive cancelled disconnect untouched.
+      expect(ctrl.cachedConfigFor(mac)?.panelWidth, 800);
+      expect(ctrl.cachedConfigFor(mac)?.panelHeight, 480);
+      expect(ctrl.latestProgress, isNull);
+    });
 
-        final cancelFuture = ctrl.cancelUpload(deviceKey: mac);
-        uploadCompleter.completeError(
-          StateError('Transport("disconnected") (writes=12, trace=[raw])'),
-        );
+    test('LAN upload preserves last progress fraction (never overwrites with 0.25) on error terminal', () async {
+      expect(extLib, isNotNull, reason: 'build od-bridge before running');
+      final driver = _StageBleDriver();
+      final uploadCompleter = Completer<frb_ble.TransferSessionReport>();
+      final lan = _ControllableLanAdapter()..uploadCompleter = uploadCompleter;
+      final ctrl = BleBridgeController(
+        driver: driver,
+        simulated: true,
+        externalLibrary: extLib,
+        registryStore: SessionOnlyDeviceStore(),
+        lanAdapter: lan,
+        ownerFencingChannel: const UnsupportedPlatformTransportOwnerFencing(),
+      );
+      addTearDown(() async {
+        await ctrl.close();
+        ctrl.dispose();
+        await lan.dispose();
+        await driver.dispose();
+      });
 
-        final report = await uploadFuture;
-        await cancelFuture;
+      const mac = 'AA:BB:CC:DD:97:03';
+      final ep = LanEndpoint.tryParse(
+        '192.168.1.98',
+        2446,
+        linkClass: LanLinkClass.wifi,
+      )!;
+      await ctrl.registry.execute(
+        ClaimTargetCommand(
+          deviceKey: mac,
+          hardwareId: mac,
+          manualLanEndpoint: ep,
+        ),
+      );
 
-        expect(report?.outcome, 'cancelled');
-        expect(report?.error, isNull);
-        expect(ctrl.lastError, isNull);
-        expect(ctrl.reportForDevice(mac)?.outcome, 'cancelled');
-        expect(ctrl.reportForDevice(mac)?.error, isNull);
-        expect(ctrl.latestProgress, isNull);
-      },
-    );
+      final seen = <frb_ble.TransferProgressEvent>[];
+      ctrl.addListener(() {
+        final p = ctrl.progressForDevice(mac);
+        if (p != null) {
+          seen.add(p);
+        }
+      });
 
-    test(
-      'sendUploadWithRoute lazily encodes rgba to PNG on unprobed LAN target (knownWidth == 0)',
-      () async {
-        expect(extLib, isNotNull, reason: 'build od-bridge before running');
-        final driver = _StageBleDriver();
-        final lan = _ControllableLanAdapter();
-        final ctrl = BleBridgeController(
-          driver: driver,
-          simulated: false,
-          externalLibrary: extLib,
-          registryStore: SessionOnlyDeviceStore(),
-          lanAdapter: lan,
-          ownerFencingChannel: const UnsupportedPlatformTransportOwnerFencing(),
-        );
-        addTearDown(() async {
-          await ctrl.close();
-          ctrl.dispose();
-          await lan.dispose();
-          await driver.dispose();
-        });
+      final uploadFuture = ctrl.sendUploadWithRoute(
+        deviceKeyOverride: mac,
+        routePreference: TransportRoutePreference.lan,
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 25));
 
-        const mac = 'AA:BB:CC:DD:97:06';
-        final ep = LanEndpoint.tryParse(
-          '192.168.1.100',
-          2446,
-          linkClass: LanLinkClass.wifi,
-        )!;
-        // Claim with NO cached ProbedDisplayConfig (knownWidth == 0).
-        await ctrl.registry.execute(
-          ClaimTargetCommand(
-            deviceKey: mac,
-            hardwareId: mac,
-            manualLanEndpoint: ep,
-          ),
-        );
+      final activeJobId = ctrl.progressForDevice(mac)!.jobId;
+      expect(seen.first.stage, 'connecting');
+      expect(seen.first.fraction, closeTo(0.05, 1e-6));
 
-        final rgba = Uint8List(8 * 6 * 4);
-        final report = await ctrl.sendUploadWithRoute(
-          deviceKeyOverride: mac,
-          rgba: rgba,
-          rgbaWidth: 8,
-          rgbaHeight: 6,
-          routePreference: TransportRoutePreference.lan,
-        );
+      // Emit uploading at 0.72, then a backwards 0.12 event (must be clamped!).
+      lan.progressCtrl.add(
+        frb_ble.TransferProgressEvent(
+          jobId: activeJobId,
+          stage: 'uploading',
+          fraction: 0.72,
+          bytesSent: BigInt.from(15000),
+          bytesAcked: BigInt.from(14000),
+          totalBytes: BigInt.from(20000),
+          writes: BigInt.from(20),
+          elapsedMs: BigInt.from(300),
+          panelWidth: 800,
+          panelHeight: 480,
+          colorSchemeWire: 4,
+        ),
+      );
+      lan.progressCtrl.add(
+        frb_ble.TransferProgressEvent(
+          jobId: activeJobId,
+          stage: 'connecting',
+          fraction: 0.12,
+          bytesSent: BigInt.zero,
+          bytesAcked: BigInt.zero,
+          totalBytes: BigInt.zero,
+          writes: BigInt.zero,
+          elapsedMs: BigInt.from(310),
+          panelWidth: 800,
+          panelHeight: 480,
+          colorSchemeWire: 4,
+        ),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 15));
+      expect(ctrl.progressForDevice(mac)?.fraction, closeTo(0.72, 1e-6));
 
-        expect(report?.outcome, 'completed');
-        expect(lan.lastEncodedImage, isNotNull);
-        expect(lan.lastEncodedImage!.length, greaterThan(8));
-        // PNG magic header: 0x89 'P' 'N' 'G'
-        expect(lan.lastEncodedImage!.sublist(0, 4), [0x89, 0x50, 0x4E, 0x47]);
-      },
-    );
-
-    test(
-      'cancel racing post-WRITE_END uncertain outcome preserves uncertain and marks hasUncertainUpload',
-      () async {
-        expect(extLib, isNotNull, reason: 'build od-bridge before running');
-        final driver = _StageBleDriver();
-        final uploadCompleter = Completer<frb_ble.TransferSessionReport>();
-        final lan = _ControllableLanAdapter()
-          ..uploadCompleter = uploadCompleter;
-        final ctrl = BleBridgeController(
-          driver: driver,
+      // Complete with non-completed error terminal -> must stay at 0.72, NOT 0.25!
+      uploadCompleter.complete(
+        frb_ble.TransferSessionReport(
+          jobId: activeJobId,
+          connectionId: BigInt.one,
+          deviceKey: mac,
           simulated: true,
-          externalLibrary: extLib,
-          registryStore: SessionOnlyDeviceStore(),
-          lanAdapter: lan,
-          ownerFencingChannel: const UnsupportedPlatformTransportOwnerFencing(),
-        );
-        addTearDown(() async {
-          await ctrl.close();
-          ctrl.dispose();
-          await lan.dispose();
-          await driver.dispose();
-        });
+          attMtu: null,
+          maxWriteValue: 1400,
+          maxWriteNrValue: 1400,
+          configReadOk: true,
+          panelWidth: 800,
+          panelHeight: 480,
+          colorSchemeWire: 4,
+          compressedUpload: true,
+          outcome: 'error',
+          writes: BigInt.from(20),
+          retransmissions: BigInt.zero,
+          rawBytes: BigInt.from(20000),
+          encodedBytes: BigInt.from(10000),
+          transferUs: BigInt.from(300000),
+          refreshUs: BigInt.zero,
+          e2EUs: BigInt.from(350000),
+          error: 'socket reset',
+        ),
+      );
 
-        const mac = 'AA:BB:CC:DD:97:07';
-        final ep = LanEndpoint.tryParse(
-          '192.168.1.101',
-          2446,
-          linkClass: LanLinkClass.wifi,
-        )!;
-        await ctrl.registry.execute(
-          ClaimTargetCommand(
+      final report = await uploadFuture;
+      expect(report?.outcome, 'error');
+      expect(seen.last.stage, 'error');
+      expect(seen.last.fraction, closeTo(0.72, 1e-6));
+      expect(seen.last.bytesSent, BigInt.from(15000));
+      expect(seen.last.bytesAcked, BigInt.from(14000));
+      expect(seen.last.totalBytes, BigInt.from(20000));
+      expect(ctrl.latestProgress, isNull);
+    });
+
+    test('PhotoEditorController.sendPreCroppedFrame bypasses encodeRgbaToPng on matching BLE target', () async {
+      final driver = _StageBleDriver();
+      final ble = _DirectRgbaRecordingBle(driver: driver);
+      final intake = ImageIntakeController(
+        driver: const NoopImageIntakeDriver(),
+      );
+      const mac = 'AA:BB:CC:DD:97:04';
+      final claimRes = await ble.registry.execute(
+        ClaimTargetCommand(deviceKey: mac),
+      );
+      await ble.registry.execute(
+        ApplyProbeMetadataCommand(
+          deviceKey: mac,
+          expectedMembershipGeneration: claimRes.membershipGeneration!,
+          config: const frb_ble.ProbedDisplayConfig(
             deviceKey: mac,
-            hardwareId: mac,
-            manualLanEndpoint: ep,
-          ),
-        );
-
-        final uploadFuture = ctrl.sendUploadWithRoute(
-          deviceKeyOverride: mac,
-          routePreference: TransportRoutePreference.lan,
-        );
-        await Future<void>.delayed(const Duration(milliseconds: 25));
-        final activeJobId = ctrl.progressForDevice(mac)!.jobId;
-
-        final cancelFuture = ctrl.cancelUpload(deviceKey: mac);
-        uploadCompleter.complete(
-          frb_ble.TransferSessionReport(
-            jobId: activeJobId,
-            connectionId: BigInt.one,
-            deviceKey: mac,
-            simulated: true,
-            attMtu: null,
-            maxWriteValue: 1400,
-            maxWriteNrValue: 1400,
             configReadOk: true,
-            panelWidth: 800,
-            panelHeight: 480,
+            panelWidth: 8,
+            panelHeight: 6,
             colorSchemeWire: 4,
-            compressedUpload: true,
-            outcome: 'uncertain',
-            writes: BigInt.from(59),
-            retransmissions: BigInt.zero,
-            rawBytes: BigInt.from(20000),
-            encodedBytes: BigInt.from(10000),
-            transferUs: BigInt.from(300000),
-            refreshUs: BigInt.zero,
-            e2EUs: BigInt.from(350000),
-            error: 'UncertainOutcome: disconnected after WRITE_END',
+            hasCalibration: false,
+            driveModes: [],
+            activeWidthMm: 0,
+            activeHeightMm: 0,
+            screenDiagonalTenthsInch: 0,
+            displayCount: 1,
           ),
-        );
+        ),
+      );
 
-        final report = await uploadFuture;
-        await cancelFuture;
+      final editor = PhotoEditorController(
+        ble: ble,
+        intake: intake,
+        initialDeviceKey: mac,
+        debounce: Duration.zero,
+        enableAlgorithmThumbnails: false,
+        listTonePresets: () async => const [],
+      );
+      addTearDown(() async {
+        editor.dispose();
+        intake.dispose();
+        await ble.close();
+        ble.dispose();
+        await driver.dispose();
+      });
 
-        expect(report?.outcome, 'uncertain');
-        expect(ctrl.hasUncertainUpload(mac), isTrue);
-        expect(ctrl.reportForDevice(mac)?.outcome, 'uncertain');
-      },
-    );
+      expect(ble.canSendDirectRgba(mac, width: 8, height: 6), isTrue);
+      expect(ble.canSendDirectRgba(mac, width: 16, height: 12), isFalse);
+
+      final rgba = Uint8List(8 * 6 * 4);
+      final report = await editor.sendPreCroppedFrame(
+        width: 8,
+        height: 6,
+        croppedRgba: rgba,
+        previewRgba: rgba,
+        fingerprintHex: 'deadbeef',
+      );
+
+      expect(report?.outcome, 'completed');
+      expect(ble.sendUploadWithRouteCalls, 1);
+      expect(ble.sendTestPatternCalls, 0);
+      expect(ble.lastDirectRgba, same(rgba));
+      expect(ble.lastEncodedImage, isNull);
+    });
+
+    test('sendUpload normalizes raw transport exception during cancelled upload to cancelled without error', () async {
+      expect(extLib, isNotNull, reason: 'build od-bridge before running');
+      final driver = _StageBleDriver();
+      final uploadCompleter = Completer<frb_ble.TransferSessionReport>();
+      final lan = _ControllableLanAdapter()..uploadCompleter = uploadCompleter;
+      final ctrl = BleBridgeController(
+        driver: driver,
+        simulated: true,
+        externalLibrary: extLib,
+        registryStore: SessionOnlyDeviceStore(),
+        lanAdapter: lan,
+        ownerFencingChannel: const UnsupportedPlatformTransportOwnerFencing(),
+      );
+      addTearDown(() async {
+        await ctrl.close();
+        ctrl.dispose();
+        await lan.dispose();
+        await driver.dispose();
+      });
+
+      const mac = 'AA:BB:CC:DD:97:05';
+      final ep = LanEndpoint.tryParse(
+        '192.168.1.99',
+        2446,
+        linkClass: LanLinkClass.wifi,
+      )!;
+      await ctrl.registry.execute(
+        ClaimTargetCommand(
+          deviceKey: mac,
+          hardwareId: mac,
+          manualLanEndpoint: ep,
+        ),
+      );
+
+      final uploadFuture = ctrl.sendUploadWithRoute(
+        deviceKeyOverride: mac,
+        routePreference: TransportRoutePreference.lan,
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 25));
+
+      final cancelFuture = ctrl.cancelUpload(deviceKey: mac);
+      uploadCompleter.completeError(
+        StateError('Transport("disconnected") (writes=12, trace=[raw])'),
+      );
+
+      final report = await uploadFuture;
+      await cancelFuture;
+
+      expect(report?.outcome, 'cancelled');
+      expect(report?.error, isNull);
+      expect(ctrl.lastError, isNull);
+      expect(ctrl.reportForDevice(mac)?.outcome, 'cancelled');
+      expect(ctrl.reportForDevice(mac)?.error, isNull);
+      expect(ctrl.latestProgress, isNull);
+    });
+
+    test('sendUploadWithRoute lazily encodes rgba to PNG on unprobed LAN target (knownWidth == 0)', () async {
+      expect(extLib, isNotNull, reason: 'build od-bridge before running');
+      final driver = _StageBleDriver();
+      final lan = _ControllableLanAdapter();
+      final ctrl = BleBridgeController(
+        driver: driver,
+        simulated: false,
+        externalLibrary: extLib,
+        registryStore: SessionOnlyDeviceStore(),
+        lanAdapter: lan,
+        ownerFencingChannel: const UnsupportedPlatformTransportOwnerFencing(),
+      );
+      addTearDown(() async {
+        await ctrl.close();
+        ctrl.dispose();
+        await lan.dispose();
+        await driver.dispose();
+      });
+
+      const mac = 'AA:BB:CC:DD:97:06';
+      final ep = LanEndpoint.tryParse(
+        '192.168.1.100',
+        2446,
+        linkClass: LanLinkClass.wifi,
+      )!;
+      // Claim with NO cached ProbedDisplayConfig (knownWidth == 0).
+      await ctrl.registry.execute(
+        ClaimTargetCommand(
+          deviceKey: mac,
+          hardwareId: mac,
+          manualLanEndpoint: ep,
+        ),
+      );
+
+      final rgba = Uint8List(8 * 6 * 4);
+      final report = await ctrl.sendUploadWithRoute(
+        deviceKeyOverride: mac,
+        rgba: rgba,
+        rgbaWidth: 8,
+        rgbaHeight: 6,
+        routePreference: TransportRoutePreference.lan,
+      );
+
+      expect(report?.outcome, 'completed');
+      expect(lan.lastEncodedImage, isNotNull);
+      expect(lan.lastEncodedImage!.length, greaterThan(8));
+      // PNG magic header: 0x89 'P' 'N' 'G'
+      expect(lan.lastEncodedImage!.sublist(0, 4), [0x89, 0x50, 0x4E, 0x47]);
+    });
+
+    test('cancel racing post-WRITE_END uncertain outcome preserves uncertain and marks hasUncertainUpload', () async {
+      expect(extLib, isNotNull, reason: 'build od-bridge before running');
+      final driver = _StageBleDriver();
+      final uploadCompleter = Completer<frb_ble.TransferSessionReport>();
+      final lan = _ControllableLanAdapter()..uploadCompleter = uploadCompleter;
+      final ctrl = BleBridgeController(
+        driver: driver,
+        simulated: true,
+        externalLibrary: extLib,
+        registryStore: SessionOnlyDeviceStore(),
+        lanAdapter: lan,
+        ownerFencingChannel: const UnsupportedPlatformTransportOwnerFencing(),
+      );
+      addTearDown(() async {
+        await ctrl.close();
+        ctrl.dispose();
+        await lan.dispose();
+        await driver.dispose();
+      });
+
+      const mac = 'AA:BB:CC:DD:97:07';
+      final ep = LanEndpoint.tryParse(
+        '192.168.1.101',
+        2446,
+        linkClass: LanLinkClass.wifi,
+      )!;
+      await ctrl.registry.execute(
+        ClaimTargetCommand(
+          deviceKey: mac,
+          hardwareId: mac,
+          manualLanEndpoint: ep,
+        ),
+      );
+
+      final uploadFuture = ctrl.sendUploadWithRoute(
+        deviceKeyOverride: mac,
+        routePreference: TransportRoutePreference.lan,
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 25));
+      final activeJobId = ctrl.progressForDevice(mac)!.jobId;
+
+      final cancelFuture = ctrl.cancelUpload(deviceKey: mac);
+      uploadCompleter.complete(
+        frb_ble.TransferSessionReport(
+          jobId: activeJobId,
+          connectionId: BigInt.one,
+          deviceKey: mac,
+          simulated: true,
+          attMtu: null,
+          maxWriteValue: 1400,
+          maxWriteNrValue: 1400,
+          configReadOk: true,
+          panelWidth: 800,
+          panelHeight: 480,
+          colorSchemeWire: 4,
+          compressedUpload: true,
+          outcome: 'uncertain',
+          writes: BigInt.from(59),
+          retransmissions: BigInt.zero,
+          rawBytes: BigInt.from(20000),
+          encodedBytes: BigInt.from(10000),
+          transferUs: BigInt.from(300000),
+          refreshUs: BigInt.zero,
+          e2EUs: BigInt.from(350000),
+          error: 'UncertainOutcome: disconnected after WRITE_END',
+        ),
+      );
+
+      final report = await uploadFuture;
+      await cancelFuture;
+
+      expect(report?.outcome, 'uncertain');
+      expect(ctrl.hasUncertainUpload(mac), isTrue);
+      expect(ctrl.reportForDevice(mac)?.outcome, 'uncertain');
+    });
   });
 }

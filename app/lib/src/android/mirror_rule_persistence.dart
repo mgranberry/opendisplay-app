@@ -122,6 +122,7 @@ abstract class MirrorRulePersistence {
   Future<void> saveJson(String json);
   Future<String?> loadPolicyJson() async => null;
   Future<void> savePolicyJson(String json) async {}
+
   /// Optional atomic mutation hook for cross-engine/native owners (e.g.
   /// Android `SharedPreferences` synchronized in Kotlin). Returns the updated
   /// full rules JSON if handled natively, or `null` to fall back to the
@@ -169,7 +170,8 @@ class MethodChannelMirrorRulePersistence implements MirrorRulePersistence {
     MethodChannel? channel,
     bool? requireNativeBootstrap,
   }) : _channel =
-           channel ?? const MethodChannel('org.opendisplay.studio/device_store'),
+           channel ??
+           const MethodChannel('org.opendisplay.studio/device_store'),
        requireNativeBootstrap =
            requireNativeBootstrap ??
            (!kIsWeb && defaultTargetPlatform == TargetPlatform.android);
@@ -403,4 +405,3 @@ class MirrorClaimOutcome {
   final int? deferredUntilMs;
   final String? rejectionReason;
 }
-

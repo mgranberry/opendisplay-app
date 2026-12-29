@@ -55,9 +55,17 @@ class _BrowserWebImagePickerBridge implements WebImagePickerBridge {
       unawaited(_emitJsFileList(filesRaw as JSObject, imagesOnly: true));
     }).toJS;
 
-    win.callMethod<JSAny?>('addEventListener'.toJS, 'dragover'.toJS, _dragOverListener);
+    win.callMethod<JSAny?>(
+      'addEventListener'.toJS,
+      'dragover'.toJS,
+      _dragOverListener,
+    );
     win.callMethod<JSAny?>('addEventListener'.toJS, 'drop'.toJS, _dropListener);
-    win.callMethod<JSAny?>('addEventListener'.toJS, 'paste'.toJS, _pasteListener);
+    win.callMethod<JSAny?>(
+      'addEventListener'.toJS,
+      'paste'.toJS,
+      _pasteListener,
+    );
   }
 
   Future<void> _emitJsFileList(
@@ -147,7 +155,9 @@ class _BrowserWebImagePickerBridge implements WebImagePickerBridge {
     required bool imagesOnly,
   }) async {
     final lenRaw = fileList.getProperty('length'.toJS);
-    final length = lenRaw.isUndefinedOrNull ? 0 : (lenRaw as JSNumber).toDartInt;
+    final length = lenRaw.isUndefinedOrNull
+        ? 0
+        : (lenRaw as JSNumber).toDartInt;
     if (length <= 0) return const [];
 
     final out = <WebPickedImageFile>[];
@@ -157,12 +167,18 @@ class _BrowserWebImagePickerBridge implements WebImagePickerBridge {
       final file = fileRaw as JSObject;
       final nameRaw = file.getProperty('name'.toJS);
       final typeRaw = file.getProperty('type'.toJS);
-      final name = nameRaw.isUndefinedOrNull ? 'image_$i' : (nameRaw as JSString).toDart;
-      final mime = typeRaw.isUndefinedOrNull ? '' : (typeRaw as JSString).toDart;
+      final name = nameRaw.isUndefinedOrNull
+          ? 'image_$i'
+          : (nameRaw as JSString).toDart;
+      final mime = typeRaw.isUndefinedOrNull
+          ? ''
+          : (typeRaw as JSString).toDart;
       if (imagesOnly && mime.isNotEmpty && !mime.startsWith('image/')) {
         continue;
       }
-      final bufPromise = file.callMethod<JSPromise<JSArrayBuffer>>('arrayBuffer'.toJS);
+      final bufPromise = file.callMethod<JSPromise<JSArrayBuffer>>(
+        'arrayBuffer'.toJS,
+      );
       final arrayBuf = await bufPromise.toDart;
       final bytes = Uint8List.fromList(arrayBuf.toDart.asUint8List());
       out.add(
@@ -192,13 +208,25 @@ class _BrowserWebImagePickerBridge implements WebImagePickerBridge {
     final win = _window;
     if (win != null) {
       if (_dragOverListener != null) {
-        win.callMethod<JSAny?>('removeEventListener'.toJS, 'dragover'.toJS, _dragOverListener);
+        win.callMethod<JSAny?>(
+          'removeEventListener'.toJS,
+          'dragover'.toJS,
+          _dragOverListener,
+        );
       }
       if (_dropListener != null) {
-        win.callMethod<JSAny?>('removeEventListener'.toJS, 'drop'.toJS, _dropListener);
+        win.callMethod<JSAny?>(
+          'removeEventListener'.toJS,
+          'drop'.toJS,
+          _dropListener,
+        );
       }
       if (_pasteListener != null) {
-        win.callMethod<JSAny?>('removeEventListener'.toJS, 'paste'.toJS, _pasteListener);
+        win.callMethod<JSAny?>(
+          'removeEventListener'.toJS,
+          'paste'.toJS,
+          _pasteListener,
+        );
       }
     }
     unawaited(_dropController.close());

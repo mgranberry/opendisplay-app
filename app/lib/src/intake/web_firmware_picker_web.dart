@@ -15,7 +15,10 @@ Future<WebPickedFirmwareFile?> pickWebFirmwareFile() async {
 
   final input = doc.callMethod<JSObject>('createElement'.toJS, 'input'.toJS);
   input.setProperty('type'.toJS, 'file'.toJS);
-  input.setProperty('accept'.toJS, '.bin,.zip,application/octet-stream,application/zip'.toJS);
+  input.setProperty(
+    'accept'.toJS,
+    '.bin,.zip,application/octet-stream,application/zip'.toJS,
+  );
   final styleRaw = input.getProperty('style'.toJS);
   if (!styleRaw.isUndefinedOrNull) {
     (styleRaw as JSObject).setProperty('display'.toJS, 'none'.toJS);
@@ -47,7 +50,9 @@ Future<WebPickedFirmwareFile?> pickWebFirmwareFile() async {
     }
     final fileList = filesRaw as JSObject;
     final lenRaw = fileList.getProperty('length'.toJS);
-    final length = lenRaw.isUndefinedOrNull ? 0 : (lenRaw as JSNumber).toDartInt;
+    final length = lenRaw.isUndefinedOrNull
+        ? 0
+        : (lenRaw as JSNumber).toDartInt;
     if (length <= 0) {
       finish(null);
       return;
@@ -59,22 +64,23 @@ Future<WebPickedFirmwareFile?> pickWebFirmwareFile() async {
     }
     final file = fileRaw as JSObject;
     final nameRaw = file.getProperty('name'.toJS);
-    final name = nameRaw.isUndefinedOrNull ? 'firmware.bin' : (nameRaw as JSString).toDart;
-    final bufPromise = file.callMethod<JSPromise<JSArrayBuffer>>('arrayBuffer'.toJS);
+    final name = nameRaw.isUndefinedOrNull
+        ? 'firmware.bin'
+        : (nameRaw as JSString).toDart;
+    final bufPromise = file.callMethod<JSPromise<JSArrayBuffer>>(
+      'arrayBuffer'.toJS,
+    );
     unawaited(
-      bufPromise.toDart.then(
-        (arrayBuf) {
-          final bytes = Uint8List.fromList(arrayBuf.toDart.asUint8List());
-          finish(
-            WebPickedFirmwareFile(
-              name: name,
-              bytes: bytes,
-              kind: WebPickedFirmwareFile.classifyName(name),
-            ),
-          );
-        },
-        onError: (_) => finish(null),
-      ),
+      bufPromise.toDart.then((arrayBuf) {
+        final bytes = Uint8List.fromList(arrayBuf.toDart.asUint8List());
+        finish(
+          WebPickedFirmwareFile(
+            name: name,
+            bytes: bytes,
+            kind: WebPickedFirmwareFile.classifyName(name),
+          ),
+        );
+      }, onError: (_) => finish(null)),
     );
   }).toJS;
 

@@ -66,7 +66,8 @@ Uint8List _buildReadConfigAck({
   required int width,
   required int height,
   int colorScheme = 0,
-  int transmissionModes = 0x11, // PIPE_WRITE (0x10) | STREAMING_DECOMPRESSION (0x01)
+  int transmissionModes =
+      0x11, // PIPE_WRITE (0x10) | STREAMING_DECOMPRESSION (0x01)
 }) {
   final disp = Uint8List(46);
   disp[4] = width & 0xFF;
@@ -79,7 +80,11 @@ Uint8List _buildReadConfigAck({
   const formatVersion = 1;
   const packetNumber = 0;
   const displayPacketId = 0x20;
-  final totalLen = 3 + 2 + disp.length + 2; // header(3) + pkt_hdr(2) + body(46) + crc(2) = 53
+  final totalLen =
+      3 +
+      2 +
+      disp.length +
+      2; // header(3) + pkt_hdr(2) + body(46) + crc(2) = 53
 
   var crc = 0xFFFF;
   crc = _crc16Update(crc, 0x00); // outer length hashed as zero
@@ -314,8 +319,9 @@ class _WireProtocolBleDriver implements BlePlatformDriver {
       _notifyController(deviceKey).stream;
 
   @override
-  Future<BleAdapterStatus> ensureReady({bool requestPermissions = true}) async =>
-      BleAdapterStatus.ready;
+  Future<BleAdapterStatus> ensureReady({
+    bool requestPermissions = true,
+  }) async => BleAdapterStatus.ready;
 
   @override
   Future<void> startScan() async {}
@@ -483,176 +489,171 @@ void main() {
     await frb.fleetVaultInit(storePath: '${tmpVault.path}/vault.db');
   });
 
-  testWidgets(
-    'OD-151 Linux desktop platform card executes real Rust od-bridge TCP upload '
-    'over loopback socket, tags loopback as scripted (never physical), and '
-    'separates uncertain transportAckOnly from completed refresh',
-    (tester) async {
-      final tmpDir = Directory.systemTemp.createTempSync('od151_linux_lan_');
-      final (:tcpServer, :bleDriver, :ble, :intake, :host) =
-          (await tester.runAsync(() async {
-            final srv = await _LoopbackOpenDisplayTcpServer.start(
-              panelWidth: 24,
-              panelHeight: 16,
-              colorScheme: 0,
-            );
-            final drv = _WireProtocolBleDriver();
-            // Even when BleBridgeController is constructed with `simulated: false`,
-            // loopback 127.0.0.1 sends MUST be downgraded to `scripted` provenance!
-            final b = BleBridgeController(
-              ownerFencingChannel:
-                  const UnsupportedPlatformTransportOwnerFencing(),
-              driver: drv,
-              registryStore: SessionOnlyDeviceStore(),
-              simulated: false,
-            );
-            final i = ImageIntakeController(
-              driver: const NoopImageIntakeDriver(),
-            );
-            final cfg = StudioPlatformConfig.forPlatform(
-              StudioRuntimePlatform.linux,
-              playlistStatePath: '${tmpDir.path}/playlist_schedule_v1.json',
-            );
-            final h = StudioPlaylistHost(
-              platformConfig: cfg,
-              ble: b,
-              intake: i,
-              useInMemoryStoresOverride: false,
-            );
-            return (
-              tcpServer: srv,
-              bleDriver: drv,
-              ble: b,
-              intake: i,
-              host: h,
-            );
-          }))!;
+  testWidgets('OD-151 Linux desktop platform card executes real Rust od-bridge TCP upload '
+      'over loopback socket, tags loopback as scripted (never physical), and '
+      'separates uncertain transportAckOnly from completed refresh', (tester) async {
+    final tmpDir = Directory.systemTemp.createTempSync('od151_linux_lan_');
+    final (
+      :tcpServer,
+      :bleDriver,
+      :ble,
+      :intake,
+      :host,
+    ) = (await tester.runAsync(() async {
+      final srv = await _LoopbackOpenDisplayTcpServer.start(
+        panelWidth: 24,
+        panelHeight: 16,
+        colorScheme: 0,
+      );
+      final drv = _WireProtocolBleDriver();
+      // Even when BleBridgeController is constructed with `simulated: false`,
+      // loopback 127.0.0.1 sends MUST be downgraded to `scripted` provenance!
+      final b = BleBridgeController(
+        ownerFencingChannel: const UnsupportedPlatformTransportOwnerFencing(),
+        driver: drv,
+        registryStore: SessionOnlyDeviceStore(),
+        simulated: false,
+      );
+      final i = ImageIntakeController(driver: const NoopImageIntakeDriver());
+      final cfg = StudioPlatformConfig.forPlatform(
+        StudioRuntimePlatform.linux,
+        playlistStatePath: '${tmpDir.path}/playlist_schedule_v1.json',
+      );
+      final h = StudioPlaylistHost(
+        platformConfig: cfg,
+        ble: b,
+        intake: i,
+        useInMemoryStoresOverride: false,
+      );
+      return (tcpServer: srv, bleDriver: drv, ble: b, intake: i, host: h);
+    }))!;
 
-      try {
-        await tester.runAsync(() async {
-          ble.addLanEndpoint(
-            host: '127.0.0.1',
-            port: tcpServer.port,
-            name: 'Desktop Loopback Tag',
-          );
-          await Future<void>.delayed(const Duration(milliseconds: 80));
-        });
-        final targetKey = 'lan:127.0.0.1:${tcpServer.port}';
+    try {
+      await tester.runAsync(() async {
+        ble.addLanEndpoint(
+          host: '127.0.0.1',
+          port: tcpServer.port,
+          name: 'Desktop Loopback Tag',
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 80));
+      });
+      final targetKey = 'lan:127.0.0.1:${tcpServer.port}';
 
-        final runtime = host.ensureRuntime();
-        expect(runtime.scheduler.assetStore, isA<FileGalleryAssetStore>());
-        final pngA = (await tester.runAsync(
-          () => _encodeTestPng(24, 16, seed: 1),
-        ))!;
-        final pngB = (await tester.runAsync(
-          () => _encodeTestPng(24, 16, seed: 5),
-        ))!;
-        runtime.scheduler.assetStore.retainBytes(
-          assetId: 'art-1',
-          bytes: pngA,
-          playlistId: 'studio-default',
-        );
-        runtime.scheduler.assetStore.retainBytes(
-          assetId: 'art-2',
-          bytes: pngB,
-          playlistId: 'studio-default',
-        );
-        runtime.updatePlaylist(
-          runtime.scheduler.playlistOf('studio-default')!.copyWith(
-            assetIds: const ['art-1', 'art-2'],
-            targetIds: [targetKey],
-            playbackMode: PlaylistPlaybackMode.ordered,
-          ),
-        );
+      final runtime = host.ensureRuntime();
+      expect(runtime.scheduler.assetStore, isA<FileGalleryAssetStore>());
+      final pngA = (await tester.runAsync(
+        () => _encodeTestPng(24, 16, seed: 1),
+      ))!;
+      final pngB = (await tester.runAsync(
+        () => _encodeTestPng(24, 16, seed: 5),
+      ))!;
+      runtime.scheduler.assetStore.retainBytes(
+        assetId: 'art-1',
+        bytes: pngA,
+        playlistId: 'studio-default',
+      );
+      runtime.scheduler.assetStore.retainBytes(
+        assetId: 'art-2',
+        bytes: pngB,
+        playlistId: 'studio-default',
+      );
+      runtime.updatePlaylist(
+        runtime.scheduler
+            .playlistOf('studio-default')!
+            .copyWith(
+              assetIds: const ['art-1', 'art-2'],
+              targetIds: [targetKey],
+              playbackMode: PlaylistPlaybackMode.ordered,
+            ),
+      );
 
-        await tester.pumpWidget(
-          MaterialApp(
-            home: Scaffold(
-              body: PlaylistScheduleScreen(
-                runtime: runtime,
-                playlistId: 'studio-default',
-              ),
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: PlaylistScheduleScreen(
+              runtime: runtime,
+              playlistId: 'studio-default',
             ),
           ),
-        );
+        ),
+      );
 
-        expect(find.text('Platform: Linux'), findsOneWidget);
-        expect(find.text('Android mirroring absent'), findsOneWidget);
-        expect(
-          find.byKey(const Key('transport-supported-threadTcp')),
-          findsOneWidget,
-        );
+      expect(find.text('Platform: Linux'), findsOneWidget);
+      expect(find.text('Android mirroring absent'), findsOneWidget);
+      expect(
+        find.byKey(const Key('transport-supported-threadTcp')),
+        findsOneWidget,
+      );
 
-        // 1) Execute real Rust `lanRunUploadSession` over loopback TCP socket.
-        await tester.runAsync(
-          () => runtime.sendNow('studio-default', assetId: 'art-1'),
-        );
-        await tester.pumpAndSettle();
+      // 1) Execute real Rust `lanRunUploadSession` over loopback TCP socket.
+      await tester.runAsync(
+        () => runtime.sendNow('studio-default', assetId: 'art-1'),
+      );
+      await tester.pumpAndSettle();
 
-        expect(tcpServer.connectionsAccepted, greaterThanOrEqualTo(1));
-        expect(
-          tcpServer.observedOpcodes,
-          containsAll(<int>[0x0046, 0x0040, 0x0070, 0x0071, 0x0072]),
-        );
-        final tcpReport = ble.reportForDevice(targetKey)!;
-        expect(tcpReport.configReadOk, isTrue);
-        expect(tcpReport.compressedUpload, isTrue);
-        final tcpDecoded = zlib.decode(tcpServer.deliveredImageBytes.toBytes());
-        // 24x16 @ 1bpp = 48 unpacked bytes delivered via zlib-compressed TCP Direct Write!
-        expect(tcpDecoded.length, (24 * 16) ~/ 8);
+      expect(tcpServer.connectionsAccepted, greaterThanOrEqualTo(1));
+      expect(
+        tcpServer.observedOpcodes,
+        containsAll(<int>[0x0046, 0x0040, 0x0070, 0x0071, 0x0072]),
+      );
+      final tcpReport = ble.reportForDevice(targetKey)!;
+      expect(tcpReport.configReadOk, isTrue);
+      expect(tcpReport.compressedUpload, isTrue);
+      final tcpDecoded = zlib.decode(tcpServer.deliveredImageBytes.toBytes());
+      // 24x16 @ 1bpp = 48 unpacked bytes delivered via zlib-compressed TCP Direct Write!
+      expect(tcpDecoded.length, (24 * 16) ~/ 8);
 
-        final recs = runtime.verificationRecords;
-        expect(recs, hasLength(1));
-        expect(recs.single.platform, StudioRuntimePlatform.linux);
-        expect(recs.single.transportKind, PlaylistTransportKind.threadTcp);
-        expect(recs.single.evidenceKind, VerificationEvidenceKind.scripted);
-        expect(recs.single.outcomeKind, TransportOutcomeKind.refreshCompleted);
+      final recs = runtime.verificationRecords;
+      expect(recs, hasLength(1));
+      expect(recs.single.platform, StudioRuntimePlatform.linux);
+      expect(recs.single.transportKind, PlaylistTransportKind.threadTcp);
+      expect(recs.single.evidenceKind, VerificationEvidenceKind.scripted);
+      expect(recs.single.outcomeKind, TransportOutcomeKind.refreshCompleted);
 
-        final completedAfterFirst = runtime.scheduler
-            .laneOf(PlaylistScheduler.groupLaneId('studio-default'))!
-            .historyFor(targetKey);
-        expect(completedAfterFirst.lastCompletedAssetId, 'art-1');
+      final completedAfterFirst = runtime.scheduler
+          .laneOf(PlaylistScheduler.groupLaneId('studio-default'))!
+          .historyFor(targetKey);
+      expect(completedAfterFirst.lastCompletedAssetId, 'art-1');
 
-        // 2) Mid-refresh TCP disconnect after WRITE_END ACK before 0x0073 ->
-        //    Rust Coordinator reports `uncertain` -> `transportAckOnly` advances
-        //    `lastAttempted` to `art-2` while preserving `lastCompleted` == `art-1`.
-        tcpServer.dropBeforeRefreshSuccess = true;
-        await tester.runAsync(
-          () => runtime.sendNow('studio-default', assetId: 'art-2'),
-        );
-        await tester.pumpAndSettle();
+      // 2) Mid-refresh TCP disconnect after WRITE_END ACK before 0x0073 ->
+      //    Rust Coordinator reports `uncertain` -> `transportAckOnly` advances
+      //    `lastAttempted` to `art-2` while preserving `lastCompleted` == `art-1`.
+      tcpServer.dropBeforeRefreshSuccess = true;
+      await tester.runAsync(
+        () => runtime.sendNow('studio-default', assetId: 'art-2'),
+      );
+      await tester.pumpAndSettle();
 
-        final historyAfterUncertain = runtime.scheduler
-            .laneOf(PlaylistScheduler.groupLaneId('studio-default'))!
-            .historyFor(targetKey);
-        expect(historyAfterUncertain.lastAttemptedAssetId, 'art-2');
-        expect(historyAfterUncertain.lastCompletedAssetId, 'art-1');
-        expect(
-          runtime.verificationRecords.last.outcomeKind,
-          TransportOutcomeKind.transportAckOnly,
-        );
+      final historyAfterUncertain = runtime.scheduler
+          .laneOf(PlaylistScheduler.groupLaneId('studio-default'))!
+          .historyFor(targetKey);
+      expect(historyAfterUncertain.lastAttemptedAssetId, 'art-2');
+      expect(historyAfterUncertain.lastCompletedAssetId, 'art-1');
+      expect(
+        runtime.verificationRecords.last.outcomeKind,
+        TransportOutcomeKind.transportAckOnly,
+      );
 
-        await tester.scrollUntilVisible(
-          find.byKey(const Key('playlist-verification-counts')),
-          200,
-        );
-        expect(
-          find.text('Physical: 0 · Simulator: 0 · Scripted: 2'),
-          findsOneWidget,
-        );
-      } finally {
-        await tester.pumpWidget(const SizedBox.shrink());
-        await tester.runAsync(() async {
-          host.dispose();
-          intake.dispose();
-          ble.dispose();
-          await bleDriver.dispose();
-          await tcpServer.close();
-          tmpDir.deleteSync(recursive: true);
-        });
-      }
-    },
-  );
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('playlist-verification-counts')),
+        200,
+      );
+      expect(
+        find.text('Physical: 0 · Simulator: 0 · Scripted: 2'),
+        findsOneWidget,
+      );
+    } finally {
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.runAsync(() async {
+        host.dispose();
+        intake.dispose();
+        ble.dispose();
+        await bleDriver.dispose();
+        await tcpServer.close();
+        tmpDir.deleteSync(recursive: true);
+      });
+    }
+  });
 
   testWidgets(
     'OD-151 Android platform card executes real Rust BleLink compressed Pipe '
@@ -670,9 +671,7 @@ void main() {
           registryStore: SessionOnlyDeviceStore(),
           simulated: true,
         );
-        final i = ImageIntakeController(
-          driver: const NoopImageIntakeDriver(),
-        );
+        final i = ImageIntakeController(driver: const NoopImageIntakeDriver());
         final h = StudioPlaylistHost(
           platformConfig: StudioPlatformConfig.forPlatform(
             StudioRuntimePlatform.android,
@@ -707,10 +706,12 @@ void main() {
           playlistId: 'studio-default',
         );
         runtime.updatePlaylist(
-          runtime.scheduler.playlistOf('studio-default')!.copyWith(
-            assetIds: const ['ble-art'],
-            targetIds: const [androidTagKey],
-          ),
+          runtime.scheduler
+              .playlistOf('studio-default')!
+              .copyWith(
+                assetIds: const ['ble-art'],
+                targetIds: const [androidTagKey],
+              ),
         );
 
         await tester.pumpWidget(
@@ -787,9 +788,7 @@ void main() {
           registryStore: SessionOnlyDeviceStore(),
           simulated: false,
         );
-        final i = ImageIntakeController(
-          driver: const NoopImageIntakeDriver(),
-        );
+        final i = ImageIntakeController(driver: const NoopImageIntakeDriver());
         final h = StudioPlaylistHost(
           platformConfig: StudioPlatformConfig.forPlatform(
             StudioRuntimePlatform.ios,
@@ -824,10 +823,12 @@ void main() {
           playlistId: 'studio-default',
         );
         runtime.updatePlaylist(
-          runtime.scheduler.playlistOf('studio-default')!.copyWith(
-            assetIds: const ['ios-art'],
-            targetIds: const [iosTagKey],
-          ),
+          runtime.scheduler
+              .playlistOf('studio-default')!
+              .copyWith(
+                assetIds: const ['ios-art'],
+                targetIds: const [iosTagKey],
+              ),
         );
 
         await tester.pumpWidget(
@@ -899,9 +900,7 @@ void main() {
           registryStore: SessionOnlyDeviceStore(),
           simulated: true,
         );
-        final i = ImageIntakeController(
-          driver: const NoopImageIntakeDriver(),
-        );
+        final i = ImageIntakeController(driver: const NoopImageIntakeDriver());
         final h = StudioPlaylistHost(
           platformConfig: StudioPlatformConfig.forPlatform(
             StudioRuntimePlatform.web,
@@ -934,10 +933,12 @@ void main() {
           playlistId: 'studio-default',
         );
         runtime.updatePlaylist(
-          runtime.scheduler.playlistOf('studio-default')!.copyWith(
-            assetIds: const ['web-art'],
-            targetIds: const [webTagKey],
-          ),
+          runtime.scheduler
+              .playlistOf('studio-default')!
+              .copyWith(
+                assetIds: const ['web-art'],
+                targetIds: const [webTagKey],
+              ),
         );
 
         await tester.pumpWidget(

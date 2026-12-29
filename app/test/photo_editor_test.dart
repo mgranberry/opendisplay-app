@@ -85,29 +85,99 @@ void main() {
 
   test('Rust SSOT exposes tone presets', () {
     final presets = frb.listTonePresets();
-    expect(presets.map((p) => p.id), containsAll(['auto', 'balanced', 'vivid', 'portrait', 'crisp_bw']));
+    expect(
+      presets.map((p) => p.id),
+      containsAll(['auto', 'balanced', 'vivid', 'portrait', 'crisp_bw']),
+    );
   });
 
   testWidgets(
     'Unified PhotoEditorScreen loads Rust presets, hides Vibrance on Mono, and sends with S-Curve/Gamma',
     (tester) async {
       final ble = _RecordingEditorBle();
-      ble.addLanEndpoint(host: '192.168.1.50', port: 2446, name: 'Spectra Frame');
-      final intake = ImageIntakeController(driver: const NoopImageIntakeDriver());
+      ble.addLanEndpoint(
+        host: '192.168.1.50',
+        port: 2446,
+        name: 'Spectra Frame',
+      );
+      final intake = ImageIntakeController(
+        driver: const NoopImageIntakeDriver(),
+      );
       addTearDown(ble.dispose);
       addTearDown(intake.dispose);
 
       // Minimal valid 1x1 PNG bytes.
       final png1x1 = Uint8List.fromList(const [
-        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
-        0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
-        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
-        0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
-        0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41,
-        0x54, 0x78, 0x9C, 0x63, 0xF8, 0xCF, 0xC0, 0xF0,
-        0x1F, 0x00, 0x05, 0x00, 0x01, 0xFF, 0x89, 0x99,
-        0x3D, 0x1D, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45,
-        0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        0x89,
+        0x50,
+        0x4E,
+        0x47,
+        0x0D,
+        0x0A,
+        0x1A,
+        0x0A,
+        0x00,
+        0x00,
+        0x00,
+        0x0D,
+        0x49,
+        0x48,
+        0x44,
+        0x52,
+        0x00,
+        0x00,
+        0x00,
+        0x01,
+        0x00,
+        0x00,
+        0x00,
+        0x01,
+        0x08,
+        0x06,
+        0x00,
+        0x00,
+        0x00,
+        0x1F,
+        0x15,
+        0xC4,
+        0x89,
+        0x00,
+        0x00,
+        0x00,
+        0x0D,
+        0x49,
+        0x44,
+        0x41,
+        0x54,
+        0x78,
+        0x9C,
+        0x63,
+        0xF8,
+        0xCF,
+        0xC0,
+        0xF0,
+        0x1F,
+        0x00,
+        0x05,
+        0x00,
+        0x01,
+        0xFF,
+        0x89,
+        0x99,
+        0x3D,
+        0x1D,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x49,
+        0x45,
+        0x4E,
+        0x44,
+        0xAE,
+        0x42,
+        0x60,
+        0x82,
       ]);
 
       final controller = PhotoEditorController(
@@ -161,10 +231,19 @@ void main() {
         find.byKey(const ValueKey('tone_vibrance_slider')),
         120,
       );
-      expect(find.byKey(const ValueKey('tone_shadow_boost_slider')), findsOneWidget);
-      expect(find.byKey(const ValueKey('tone_highlight_compress_slider')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('tone_shadow_boost_slider')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('tone_highlight_compress_slider')),
+        findsOneWidget,
+      );
       expect(find.byKey(const ValueKey('tone_gamma_slider')), findsOneWidget);
-      expect(find.byKey(const ValueKey('tone_vibrance_slider')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('tone_vibrance_slider')),
+        findsOneWidget,
+      );
 
       await tester.runAsync(() async {
         await controller.setTone(

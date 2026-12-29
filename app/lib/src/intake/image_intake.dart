@@ -8,17 +8,9 @@ import '../platform/local_fs.dart';
 import '../rust/api.dart' as frb;
 import '../widgets/error_formatter.dart';
 
-enum ImageIntakeSource {
-  localPicker,
-  cloudPicker,
-  singleShare,
-  multipleShare,
-}
+enum ImageIntakeSource { localPicker, cloudPicker, singleShare, multipleShare }
 
-enum ImageRetentionMode {
-  transient,
-  playlist,
-}
+enum ImageRetentionMode { transient, playlist }
 
 /// One materialized or failed item from Android Photo Picker or Share sheet.
 class IntakeItem {

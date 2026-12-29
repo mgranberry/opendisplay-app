@@ -84,14 +84,15 @@ class WebLastSentPreviewPersistence {
     await _kv.delete(storeName, '$_rgbaPrefix$norm');
   }
 
-  static String _encodeMeta(frb_preview.LastSentPreviewMeta meta) => jsonEncode({
-    'deviceKey': meta.deviceKey,
-    'width': meta.width,
-    'height': meta.height,
-    'paletteId': meta.paletteId,
-    'sentAtMs': meta.sentAtMs.toString(),
-    'fingerprintHex': meta.fingerprintHex,
-  });
+  static String _encodeMeta(frb_preview.LastSentPreviewMeta meta) =>
+      jsonEncode({
+        'deviceKey': meta.deviceKey,
+        'width': meta.width,
+        'height': meta.height,
+        'paletteId': meta.paletteId,
+        'sentAtMs': meta.sentAtMs.toString(),
+        'fingerprintHex': meta.fingerprintHex,
+      });
 
   static frb_preview.LastSentPreviewMeta? _decodeMeta(String raw) {
     try {
@@ -140,10 +141,7 @@ class IndexedDbDeviceRegistryStore implements DeviceRegistryStore {
       if (raw == null || raw.isEmpty) {
         return const DeviceStoreLoadResult(status: DeviceStoreStatus.absent);
       }
-      return DeviceStoreLoadResult(
-        status: DeviceStoreStatus.ok,
-        rawJson: raw,
-      );
+      return DeviceStoreLoadResult(status: DeviceStoreStatus.ok, rawJson: raw);
     } catch (err) {
       return DeviceStoreLoadResult(
         status: DeviceStoreStatus.ioError,

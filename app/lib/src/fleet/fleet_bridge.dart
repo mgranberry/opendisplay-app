@@ -57,10 +57,7 @@ abstract class FleetVaultBridge {
 
   /// Explicit user-initiated Home Assistant interop export (returns lowercase
   /// 32-char hex string; never cached or logged).
-  Future<String> exportDeviceKeyHex({
-    required String hardwareId,
-    int slot = 0,
-  });
+  Future<String> exportDeviceKeyHex({required String hardwareId, int slot = 0});
 
   /// Explicit user-initiated Home Assistant / CLI hex key import into the
   /// protected SQLite vault; returns only the redacted [FleetVaultDevice].
@@ -189,8 +186,7 @@ class RustFleetVaultBridge implements FleetVaultBridge {
         hardwareKey: canonicalizeTargetId(deviceKey),
         outcome: 'error',
         claimState: FleetClaimState.unclaimed,
-        message:
-            'Live SEC2 claim requires an active BLE or LAN transport connection.',
+        message: 'Live SEC2 claim requires an active BLE or LAN transport connection.',
       );
     }
     final raw = await executor(
@@ -370,7 +366,11 @@ class RustFleetVaultBridge implements FleetVaultBridge {
       rssi: rssi,
       routeKind: routeKind,
     );
-    return _mapTelemetrySnapshot(snap, now: now, staleThreshold: staleThreshold);
+    return _mapTelemetrySnapshot(
+      snap,
+      now: now,
+      staleThreshold: staleThreshold,
+    );
   }
 
   @override
@@ -382,8 +382,11 @@ class RustFleetVaultBridge implements FleetVaultBridge {
     return frb
         .fleetTelemetrySnapshots()
         .map(
-          (s) =>
-              _mapTelemetrySnapshot(s, now: now, staleThreshold: staleThreshold),
+          (s) => _mapTelemetrySnapshot(
+            s,
+            now: now,
+            staleThreshold: staleThreshold,
+          ),
         )
         .toList(growable: false);
   }

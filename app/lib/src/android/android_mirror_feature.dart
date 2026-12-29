@@ -81,8 +81,7 @@ class AndroidMirrorFeature extends ChangeNotifier {
     }
     if (capabilities.widgetMirror) {
       widgetMirror = WidgetMirrorController(
-        driver:
-            createWidgetDriver?.call() ?? MethodChannelWidgetMirrorDriver(),
+        driver: createWidgetDriver?.call() ?? MethodChannelWidgetMirrorDriver(),
       )..addListener(_onMirrorChanged);
       widgetLayouts = WidgetLayoutStore(mirrorRuleStore: ruleStore)
         ..addListener(_onMirrorChanged);
@@ -190,8 +189,7 @@ class AndroidMirrorFeature extends ChangeNotifier {
               await _policyEditor.loadPersistedPolicy();
               if (widgetLayouts != null) {
                 await widgetLayouts!.load();
-                if (!_disposed &&
-                    activeLayoutBoard().items.isNotEmpty) {
+                if (!_disposed && activeLayoutBoard().items.isNotEmpty) {
                   unawaited(refreshLayoutPreviews());
                 }
               }
@@ -207,8 +205,7 @@ class AndroidMirrorFeature extends ChangeNotifier {
           widgetLayouts!
               .load()
               .then((_) {
-                if (!_disposed &&
-                    activeLayoutBoard().items.isNotEmpty) {
+                if (!_disposed && activeLayoutBoard().items.isNotEmpty) {
                   unawaited(refreshLayoutPreviews());
                 }
               })
@@ -228,9 +225,8 @@ class AndroidMirrorFeature extends ChangeNotifier {
     if (enableForegroundScheduler) {
       final stream =
           foregroundWorkSignals ??
-          const EventChannel(
-            'org.opendisplay.studio/mirror_work_events',
-          ).receiveBroadcastStream();
+          const EventChannel('org.opendisplay.studio/mirror_work_events')
+              .receiveBroadcastStream();
       try {
         _foregroundWorkSub = stream.listen(
           (_) => _onForegroundWorkAvailable(),
@@ -556,9 +552,8 @@ class AndroidMirrorFeature extends ChangeNotifier {
     return out;
   }
 
-  Future<void> previewCapturedNotification(
-    CapturedNotification notification,
-  ) => _previews.previewCapturedNotification(notification);
+  Future<void> previewCapturedNotification(CapturedNotification notification) =>
+      _previews.previewCapturedNotification(notification);
 
   Future<void> snapshotAndroidWidget(BoundAndroidWidget bound) =>
       _previews.snapshotAndroidWidget(bound);
@@ -684,10 +679,8 @@ class AndroidMirrorFeature extends ChangeNotifier {
     bool enable,
   ) => _layoutEditor.toggleNotificationAutoRule(item, enable);
 
-  Future<void> toggleWidgetAutoRule(
-    BoundAndroidWidget bound,
-    bool enable,
-  ) => _layoutEditor.toggleWidgetAutoRule(bound, enable);
+  Future<void> toggleWidgetAutoRule(BoundAndroidWidget bound, bool enable) =>
+      _layoutEditor.toggleWidgetAutoRule(bound, enable);
 
   Future<void> toggleLayoutAutoRule(bool enable, {WidgetLayoutBoard? board}) =>
       _layoutEditor.toggleLayoutAutoRule(

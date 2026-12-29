@@ -285,55 +285,56 @@ class _PhysicalEpaperPreviewState extends State<PhysicalEpaperPreview>
                         width: 1.2,
                       ),
                     ),
-                  clipBehavior: Clip.antiAlias,
-                  child: img == null
-                      ? Center(
-                          child: Padding(
-                            padding: const EdgeInsets.all(12),
-                            child: Text(
-                              widget.errorText ?? widget.emptyText,
-                              textAlign: TextAlign.center,
-                              style: const TextStyle(
-                                color: StudioColors.mutedInk,
-                                fontSize: 13,
+                    clipBehavior: Clip.antiAlias,
+                    child: img == null
+                        ? Center(
+                            child: Padding(
+                              padding: const EdgeInsets.all(12),
+                              child: Text(
+                                widget.errorText ?? widget.emptyText,
+                                textAlign: TextAlign.center,
+                                style: const TextStyle(
+                                  color: StudioColors.mutedInk,
+                                  fontSize: 13,
+                                ),
                               ),
                             ),
-                          ),
-                        )
-                      : AnimatedBuilder(
-                          animation: _anim,
-                          builder: (context, _) {
-                            final progress = _effectiveProgress;
-                            if (_backend == EpaperPreviewRenderBackend.shader &&
-                                _shader != null) {
-                              return RepaintBoundary(
-                                child: CustomPaint(
-                                  painter: _EpaperShaderPainter(
-                                    shader: _shader!,
-                                    image: img,
-                                    panelWidth: w.toDouble(),
-                                    panelHeight: h.toDouble(),
-                                    grainStrength: widget.grainStrength,
-                                    grainSeed: widget.grainSeed,
-                                    refreshProgress: progress,
-                                    waveformKind: widget.waveform.shaderCode,
+                          )
+                        : AnimatedBuilder(
+                            animation: _anim,
+                            builder: (context, _) {
+                              final progress = _effectiveProgress;
+                              if (_backend ==
+                                      EpaperPreviewRenderBackend.shader &&
+                                  _shader != null) {
+                                return RepaintBoundary(
+                                  child: CustomPaint(
+                                    painter: _EpaperShaderPainter(
+                                      shader: _shader!,
+                                      image: img,
+                                      panelWidth: w.toDouble(),
+                                      panelHeight: h.toDouble(),
+                                      grainStrength: widget.grainStrength,
+                                      grainSeed: widget.grainSeed,
+                                      refreshProgress: progress,
+                                      waveformKind: widget.waveform.shaderCode,
+                                    ),
+                                    child: const SizedBox.expand(),
                                   ),
-                                  child: const SizedBox.expand(),
-                                ),
+                                );
+                              }
+                              return _FallbackEpaperSurface(
+                                image: img,
+                                refreshProgress: progress,
+                                waveform: widget.waveform,
                               );
-                            }
-                            return _FallbackEpaperSurface(
-                              image: img,
-                              refreshProgress: progress,
-                              waveform: widget.waveform,
-                            );
-                          },
-                        ),
+                            },
+                          ),
+                  ),
                 ),
               ),
             ),
           ),
-        ),
         ),
         if (widget.showCaption) ...[
           const SizedBox(height: 8),

@@ -174,9 +174,8 @@ class _DeviceVaultDetailSheetState extends State<DeviceVaultDetailSheet> {
                       onClaimSucceeded: _notifyClaimSucceeded,
                     ),
                   ),
-                  onCopyKey: () => unawaited(
-                    _handleCopyKey(hw, keySlots.first.slot),
-                  ),
+                  onCopyKey: () =>
+                      unawaited(_handleCopyKey(hw, keySlots.first.slot)),
                   onRotateKey: () => unawaited(
                     _controller.runVaultAction(
                       () => widget.fleet.rotateDeviceKey(hw),
@@ -268,4 +267,3 @@ class _VaultSheetHeader extends StatelessWidget {
     );
   }
 }
-

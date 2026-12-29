@@ -13,6 +13,7 @@ import 'package:opendisplay_studio/src/ble/remembered_device_store.dart';
 import 'package:opendisplay_studio/src/ble/universal_ble_adapter.dart';
 import 'package:opendisplay_studio/src/mock/studio_mocks.dart';
 import 'package:opendisplay_studio/src/rust/ble.dart' as frb_ble;
+
 import 'support/rust_mirror_store_test_helper.dart';
 
 class _InMemoryRulePersistence extends RustTestMirrorRulePersistence {}
@@ -100,282 +101,271 @@ void main() {
   setUpAll(ensureTestRustLib);
   TestWidgetsFlutterBinding.ensureInitialized();
 
-  test(
-    'OD-161 item 3: renderLayoutRuleSource prioritizes exhausted tile over sibling transient failure',
-    () async {
-      final board = WidgetLayoutBoard(
-        id: 'default',
-        name: 'Default',
-        items: const [
-          WidgetLayoutItem(
-            id: 'tile-widget',
-            kind: LayoutItemKind.widget,
-            sourceId: '42',
-            label: 'Clock',
-            x: 0.0,
-            y: 0.0,
-            w: 0.5,
-            h: 1.0,
-          ),
-          WidgetLayoutItem(
-            id: 'tile-notif',
-            kind: LayoutItemKind.notification,
-            sourceId: 'com.dexcom.g7',
-            label: 'Dexcom',
-            x: 0.5,
-            y: 0.0,
-            w: 0.5,
-            h: 1.0,
-          ),
-        ],
-      );
-
-      final outcome = await renderLayoutRuleSource(
-        board: board,
-        policyAtStart: const MirrorPolicy(
-          notificationsEnabled: true,
-          widgetsEnabled: true,
-          privacyFilter: MirrorPrivacyFilter.full,
+  test('OD-161 item 3: renderLayoutRuleSource prioritizes exhausted tile over sibling transient failure', () async {
+    final board = WidgetLayoutBoard(
+      id: 'default',
+      name: 'Default',
+      items: const [
+        WidgetLayoutItem(
+          id: 'tile-widget',
+          kind: LayoutItemKind.widget,
+          sourceId: '42',
+          label: 'Clock',
+          x: 0.0,
+          y: 0.0,
+          w: 0.5,
+          h: 1.0,
         ),
-        capturedNotifs: const [
-          CapturedNotification(
-            key: 'k-ex',
-            packageName: 'com.dexcom.g7',
-            appLabel: 'Dexcom',
-            title: '',
-            text: '',
-            subText: '',
-            postTimeMs: 1000,
-            expectsRemoteView: true,
-            hasRemoteView: false,
-            remoteViewRecaptureExhausted: true,
-          ),
-        ],
-        width: 800,
-        height: 480,
-        targetDensity: 1.0,
-        combinePrivacy: mostRestrictivePrivacy,
-        getNotificationAssets: (_) async => null,
-        // Sibling widget snapshot transiently returns null.
-        captureWidgetSnapshot: ({
-          required int appWidgetId,
-          required int width,
-          required int height,
-          required double scaleFactor,
-          required double targetDensity,
-        }) async => null,
-      );
-
-      expect(outcome, isA<SourceRenderExhausted>());
-    },
-  );
-
-  test(
-    'OD-161 item 3: renderNotificationRuleSource returns typed unavailable, exhausted, and ready outcomes',
-    () async {
-      final rule = MirrorRule(
-        id: 'notif:com.dexcom.g7',
-        kind: MirrorRuleKind.notification,
-        sourceId: 'com.dexcom.g7',
-        label: 'Dexcom',
-        targetDeviceKeys: const ['ble:AA:BB:CC:DD:EE:01'],
-        minIntervalSeconds: 60,
-        enabled: true,
-      );
-
-      final missingTransient = await renderNotificationRuleSource(
-        rule: rule,
-        capturedNotifs: const [
-          CapturedNotification(
-            key: 'k1',
-            packageName: 'com.dexcom.g7',
-            appLabel: 'Dexcom',
-            title: '',
-            text: '',
-            subText: '',
-            postTimeMs: 1000,
-            expectsRemoteView: true,
-            hasRemoteView: false,
-          ),
-        ],
-        effectivePrivacy: MirrorPrivacyFilter.full,
-        width: 400,
-        height: 300,
-        getNotificationAssets: (_) async => null,
-      );
-      expect(missingTransient, isA<SourceRenderTemporarilyUnavailable>());
-
-      final assetRace = await renderNotificationRuleSource(
-        rule: rule,
-        capturedNotifs: const [
-          CapturedNotification(
-            key: 'k1',
-            packageName: 'com.dexcom.g7',
-            appLabel: 'Dexcom',
-            title: '',
-            text: '',
-            subText: '',
-            postTimeMs: 1000,
-            expectsRemoteView: true,
-            hasRemoteView: true,
-          ),
-        ],
-        effectivePrivacy: MirrorPrivacyFilter.full,
-        width: 400,
-        height: 300,
-        getNotificationAssets: (_) async => null,
-      );
-      expect(assetRace, isA<SourceRenderTemporarilyUnavailable>());
-
-      final pngBytes = await _solidTestPng(const Color(0xff000000));
-      final ready = await renderNotificationRuleSource(
-        rule: rule,
-        capturedNotifs: const [
-          CapturedNotification(
-            key: 'k1',
-            packageName: 'com.dexcom.g7',
-            appLabel: 'Dexcom',
-            title: '110',
-            text: 'Steady',
-            subText: '',
-            postTimeMs: 1000,
-            expectsRemoteView: true,
-            hasRemoteView: true,
-          ),
-        ],
-        effectivePrivacy: MirrorPrivacyFilter.full,
-        width: 400,
-        height: 300,
-        getNotificationAssets: (_) async =>
-            NotificationAssets(remoteViewPng: pngBytes),
-      );
-      expect(ready, isA<SourceRenderReady>());
-    },
-  );
-
-  test(
-    'OD-161 item 3: dispatcher enforces first full refresh and aborts on revocation between render and send',
-    () async {
-      var nowMs = 1_000_000;
-      final store = MirrorRuleStore(
-        persistence: _InMemoryRulePersistence(),
-        clockMs: () => nowMs,
-      );
-      final layoutStore = WidgetLayoutStore(mirrorRuleStore: store);
-      await store.upsert(
-        MirrorRule(
-          id: 'widget:7',
-          kind: MirrorRuleKind.widget,
-          sourceId: '7',
-          label: 'Weather',
-          targetDeviceKeys: const ['ble:AA:BB:CC:DD:EE:01'],
-          minIntervalSeconds: 0,
-          refreshMode: 'fast',
-          enabled: true,
+        WidgetLayoutItem(
+          id: 'tile-notif',
+          kind: LayoutItemKind.notification,
+          sourceId: 'com.dexcom.g7',
+          label: 'Dexcom',
+          x: 0.5,
+          y: 0.0,
+          w: 0.5,
+          h: 1.0,
         ),
-      );
+      ],
+    );
 
-      final ble = _RecordingBle(
-        store: _InMemoryDeviceStore(
-          jsonEncode({
-            'devices': [
-              {
-                'deviceKey': 'ble:AA:BB:CC:DD:EE:01',
-                'name': 'Tag A',
-                'transport': 'ble',
-                'claimed': true,
-              },
-            ],
-          }),
-        ),
-      );
-      await ble.loadRememberedDevices();
-
-      final png1 = await _solidTestPng(const Color(0xff000000));
-      final png2 = await _solidTestPng(const Color(0xffcc0000));
-      var currentPng = png1;
-      var revokeDuringRender = false;
-      var policy = const MirrorPolicy(
+    final outcome = await renderLayoutRuleSource(
+      board: board,
+      policyAtStart: const MirrorPolicy(
         notificationsEnabled: true,
         widgetsEnabled: true,
         privacyFilter: MirrorPrivacyFilter.full,
-      );
+      ),
+      capturedNotifs: const [
+        CapturedNotification(
+          key: 'k-ex',
+          packageName: 'com.dexcom.g7',
+          appLabel: 'Dexcom',
+          title: '',
+          text: '',
+          subText: '',
+          postTimeMs: 1000,
+          expectsRemoteView: true,
+          hasRemoteView: false,
+          remoteViewRecaptureExhausted: true,
+        ),
+      ],
+      width: 800,
+      height: 480,
+      targetDensity: 1.0,
+      combinePrivacy: mostRestrictivePrivacy,
+      getNotificationAssets: (_) async => null,
+      // Sibling widget snapshot transiently returns null.
+      captureWidgetSnapshot: ({
+        required int appWidgetId,
+        required int width,
+        required int height,
+        required double scaleFactor,
+        required double targetDensity,
+      }) async => null,
+    );
 
-      final dispatcher = MirrorDispatcher(
-        ble: ble,
-        ruleStore: store,
-        layoutStore: layoutStore,
-        getLivePolicy: () => policy,
-        getCapturedNotifications: () async => const [],
-        getNotificationAssets: (_) async => null,
-        captureWidgetSnapshot: ({
-          required int appWidgetId,
-          required int width,
-          required int height,
-          required double scaleFactor,
-          required double targetDensity,
-        }) async {
-          if (revokeDuringRender) {
-            policy = const MirrorPolicy(
-              notificationsEnabled: true,
-              widgetsEnabled: false,
-              privacyFilter: MirrorPrivacyFilter.full,
-            );
-          }
-          return currentPng;
-        },
-      );
+    expect(outcome, isA<SourceRenderExhausted>());
+  });
 
-      // 1. First delivery uses 'full' refresh even though rule prefers 'fast'.
-      final r1 = await dispatcher.dispatchDue();
-      expect(r1.sent, 1);
-      expect(ble.refreshModes, ['full']);
+  test('OD-161 item 3: renderNotificationRuleSource returns typed unavailable, exhausted, and ready outcomes', () async {
+    final rule = MirrorRule(
+      id: 'notif:com.dexcom.g7',
+      kind: MirrorRuleKind.notification,
+      sourceId: 'com.dexcom.g7',
+      label: 'Dexcom',
+      targetDeviceKeys: const ['ble:AA:BB:CC:DD:EE:01'],
+      minIntervalSeconds: 60,
+      enabled: true,
+    );
 
-      // 2. Identical image after cooldown is skipped as unchanged (zero BLE sends).
-      final rUnchanged = await dispatcher.dispatchDue();
-      expect(rUnchanged.sent, 0);
-      expect(rUnchanged.skipped, 1);
-      expect(ble.refreshModes, ['full']);
+    final missingTransient = await renderNotificationRuleSource(
+      rule: rule,
+      capturedNotifs: const [
+        CapturedNotification(
+          key: 'k1',
+          packageName: 'com.dexcom.g7',
+          appLabel: 'Dexcom',
+          title: '',
+          text: '',
+          subText: '',
+          postTimeMs: 1000,
+          expectsRemoteView: true,
+          hasRemoteView: false,
+        ),
+      ],
+      effectivePrivacy: MirrorPrivacyFilter.full,
+      width: 400,
+      height: 300,
+      getNotificationAssets: (_) async => null,
+    );
+    expect(missingTransient, isA<SourceRenderTemporarilyUnavailable>());
 
-      // 3. Watch-region heartbeat: unchanged image still sends when heartbeat is due.
-      final ruleForHb = store.ruleForId('widget:7')!;
-      await store.upsert(ruleForHb.copyWith(maxIntervalSeconds: 60));
-      nowMs += 120_000;
-      final rHeartbeat = await dispatcher.dispatchDue();
-      expect(rHeartbeat.sent, 1);
-      expect(ble.refreshModes, ['full', 'fast']);
+    final assetRace = await renderNotificationRuleSource(
+      rule: rule,
+      capturedNotifs: const [
+        CapturedNotification(
+          key: 'k1',
+          packageName: 'com.dexcom.g7',
+          appLabel: 'Dexcom',
+          title: '',
+          text: '',
+          subText: '',
+          postTimeMs: 1000,
+          expectsRemoteView: true,
+          hasRemoteView: true,
+        ),
+      ],
+      effectivePrivacy: MirrorPrivacyFilter.full,
+      width: 400,
+      height: 300,
+      getNotificationAssets: (_) async => null,
+    );
+    expect(assetRace, isA<SourceRenderTemporarilyUnavailable>());
 
-      // 4. Revocation between render and send aborts upload with zero BLE sends.
-      nowMs += 120_000;
-      currentPng = png2;
-      revokeDuringRender = true;
-      final r2 = await dispatcher.dispatchDue();
-      expect(r2.sent, 0);
-      expect(r2.skipped, 1);
-      expect(ble.refreshModes, ['full', 'fast']);
+    final pngBytes = await _solidTestPng(const Color(0xff000000));
+    final ready = await renderNotificationRuleSource(
+      rule: rule,
+      capturedNotifs: const [
+        CapturedNotification(
+          key: 'k1',
+          packageName: 'com.dexcom.g7',
+          appLabel: 'Dexcom',
+          title: '110',
+          text: 'Steady',
+          subText: '',
+          postTimeMs: 1000,
+          expectsRemoteView: true,
+          hasRemoteView: true,
+        ),
+      ],
+      effectivePrivacy: MirrorPrivacyFilter.full,
+      width: 400,
+      height: 300,
+      getNotificationAssets: (_) async =>
+          NotificationAssets(remoteViewPng: pngBytes),
+    );
+    expect(ready, isA<SourceRenderReady>());
+  });
 
-      ble.dispose();
-      layoutStore.dispose();
-      store.dispose();
-    },
-  );
+  test('OD-161 item 3: dispatcher enforces first full refresh and aborts on revocation between render and send', () async {
+    var nowMs = 1_000_000;
+    final store = MirrorRuleStore(
+      persistence: _InMemoryRulePersistence(),
+      clockMs: () => nowMs,
+    );
+    final layoutStore = WidgetLayoutStore(mirrorRuleStore: store);
+    await store.upsert(
+      MirrorRule(
+        id: 'widget:7',
+        kind: MirrorRuleKind.widget,
+        sourceId: '7',
+        label: 'Weather',
+        targetDeviceKeys: const ['ble:AA:BB:CC:DD:EE:01'],
+        minIntervalSeconds: 0,
+        refreshMode: 'fast',
+        enabled: true,
+      ),
+    );
 
-  test(
-    'OD-161 item 3: mirror_source_renderer has zero access to rule store, claims, or BLE',
-    () {
-      final raw =
-          File('lib/src/android/mirror_source_renderer.dart').readAsStringSync();
-      final code = raw
-          .replaceAll(RegExp(r'/\*.*?\*/', dotAll: true), '')
-          .replaceAll(RegExp(r'//.*'), '');
-      for (final forbidden in [
-        'MirrorRuleStore',
-        'MirrorAttemptClaim',
-        'BleBridgeController',
-        'universal_ble_adapter.dart',
-      ]) {
-        expect(code, isNot(contains(forbidden)));
-      }
-    },
-  );
+    final ble = _RecordingBle(
+      store: _InMemoryDeviceStore(
+        jsonEncode({
+          'devices': [
+            {
+              'deviceKey': 'ble:AA:BB:CC:DD:EE:01',
+              'name': 'Tag A',
+              'transport': 'ble',
+              'claimed': true,
+            },
+          ],
+        }),
+      ),
+    );
+    await ble.loadRememberedDevices();
+
+    final png1 = await _solidTestPng(const Color(0xff000000));
+    final png2 = await _solidTestPng(const Color(0xffcc0000));
+    var currentPng = png1;
+    var revokeDuringRender = false;
+    var policy = const MirrorPolicy(
+      notificationsEnabled: true,
+      widgetsEnabled: true,
+      privacyFilter: MirrorPrivacyFilter.full,
+    );
+
+    final dispatcher = MirrorDispatcher(
+      ble: ble,
+      ruleStore: store,
+      layoutStore: layoutStore,
+      getLivePolicy: () => policy,
+      getCapturedNotifications: () async => const [],
+      getNotificationAssets: (_) async => null,
+      captureWidgetSnapshot:
+          ({
+            required int appWidgetId,
+            required int width,
+            required int height,
+            required double scaleFactor,
+            required double targetDensity,
+          }) async {
+            if (revokeDuringRender) {
+              policy = const MirrorPolicy(
+                notificationsEnabled: true,
+                widgetsEnabled: false,
+                privacyFilter: MirrorPrivacyFilter.full,
+              );
+            }
+            return currentPng;
+          },
+    );
+
+    // 1. First delivery uses 'full' refresh even though rule prefers 'fast'.
+    final r1 = await dispatcher.dispatchDue();
+    expect(r1.sent, 1);
+    expect(ble.refreshModes, ['full']);
+
+    // 2. Identical image after cooldown is skipped as unchanged (zero BLE sends).
+    final rUnchanged = await dispatcher.dispatchDue();
+    expect(rUnchanged.sent, 0);
+    expect(rUnchanged.skipped, 1);
+    expect(ble.refreshModes, ['full']);
+
+    // 3. Watch-region heartbeat: unchanged image still sends when heartbeat is due.
+    final ruleForHb = store.ruleForId('widget:7')!;
+    await store.upsert(ruleForHb.copyWith(maxIntervalSeconds: 60));
+    nowMs += 120_000;
+    final rHeartbeat = await dispatcher.dispatchDue();
+    expect(rHeartbeat.sent, 1);
+    expect(ble.refreshModes, ['full', 'fast']);
+
+    // 4. Revocation between render and send aborts upload with zero BLE sends.
+    nowMs += 120_000;
+    currentPng = png2;
+    revokeDuringRender = true;
+    final r2 = await dispatcher.dispatchDue();
+    expect(r2.sent, 0);
+    expect(r2.skipped, 1);
+    expect(ble.refreshModes, ['full', 'fast']);
+
+    ble.dispose();
+    layoutStore.dispose();
+    store.dispose();
+  });
+
+  test('OD-161 item 3: mirror_source_renderer has zero access to rule store, claims, or BLE', () {
+    final raw = File('lib/src/android/mirror_source_renderer.dart')
+        .readAsStringSync();
+    final code = raw
+        .replaceAll(RegExp(r'/\*.*?\*/', dotAll: true), '')
+        .replaceAll(RegExp(r'//.*'), '');
+    for (final forbidden in [
+      'MirrorRuleStore',
+      'MirrorAttemptClaim',
+      'BleBridgeController',
+      'universal_ble_adapter.dart',
+    ]) {
+      expect(code, isNot(contains(forbidden)));
+    }
+  });
 }

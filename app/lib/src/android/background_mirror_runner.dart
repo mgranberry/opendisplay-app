@@ -41,10 +41,7 @@ Future<void> runBackgroundMirror() async {
     try {
       await ruleStore.load();
       await ruleStore.importNativeDemandInbox();
-      await Future.wait([
-        layoutStore.load(),
-        ble.loadRememberedDevices(),
-      ]);
+      await Future.wait([layoutStore.load(), ble.loadRememberedDevices()]);
       await ble.bind();
 
       final accessEnabled = await notifDriver.isAccessEnabled();
@@ -60,8 +57,7 @@ Future<void> runBackgroundMirror() async {
           final liveAccess = await notifDriver.isAccessEnabled();
           final livePolicy = await ruleStore.loadPolicy();
           return MirrorPolicy(
-            notificationsEnabled:
-                liveAccess && livePolicy.notificationsEnabled,
+            notificationsEnabled: liveAccess && livePolicy.notificationsEnabled,
             widgetsEnabled: livePolicy.widgetsEnabled,
             privacyFilter: livePolicy.privacyFilter,
             generation: livePolicy.generation,

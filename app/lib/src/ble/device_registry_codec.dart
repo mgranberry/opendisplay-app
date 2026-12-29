@@ -138,7 +138,9 @@ class DeviceRegistryCodec {
       }
       final targetId = item['targetId'] as String?;
       final legacyKey =
-          (item['legacyDeviceKey'] as String?) ?? (item['deviceKey'] as String?) ?? targetId;
+          (item['legacyDeviceKey'] as String?) ??
+          (item['deviceKey'] as String?) ??
+          targetId;
       final memGen = item['membershipGeneration'];
       if (targetId == null ||
           targetId.isEmpty ||
@@ -227,7 +229,9 @@ class DeviceRegistryCodec {
     );
   }
 
-  static DeviceRegistryDecodeResult _decodeLegacyV1(Map<String, dynamic> decoded) {
+  static DeviceRegistryDecodeResult _decodeLegacyV1(
+    Map<String, dynamic> decoded,
+  ) {
     final claimedRaw = decoded['claimed'];
     final ignoredRaw = decoded['ignored'];
     final devicesRaw = decoded['devices'];
@@ -406,9 +410,7 @@ class DeviceRegistryCodec {
       'schemaVersion': currentSchemaVersion,
       'revision': snapshot.revision,
       'nextMembershipGeneration': snapshot.nextMembershipGeneration,
-      'targets': [
-        for (final t in snapshot.targets) _encodeTarget(t),
-      ],
+      'targets': [for (final t in snapshot.targets) _encodeTarget(t)],
     };
     return jsonEncode(payload);
   }
@@ -458,7 +460,8 @@ class DeviceRegistryCodec {
       'hasCalibration': cfg.hasCalibration,
       if (cfg.friendlyName != null) 'friendlyName': cfg.friendlyName,
       if (cfg.modelName != null) 'modelName': cfg.modelName,
-      if (cfg.manufacturerName != null) 'manufacturerName': cfg.manufacturerName,
+      if (cfg.manufacturerName != null)
+        'manufacturerName': cfg.manufacturerName,
       if (cfg.deviceLocation != null) 'deviceLocation': cfg.deviceLocation,
       'activeWidthMm': cfg.activeWidthMm,
       'activeHeightMm': cfg.activeHeightMm,

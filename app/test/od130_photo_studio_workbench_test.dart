@@ -305,15 +305,16 @@ void main() {
         -120,
         scrollable: mobileScroll,
       );
-      await tester.ensureVisible(
-        find.byKey(const ValueKey('editor_tab_crop')),
-      );
+      await tester.ensureVisible(find.byKey(const ValueKey('editor_tab_crop')));
       await tester.pump(const Duration(milliseconds: 80));
       await tester.tap(find.byKey(const ValueKey('editor_tab_crop')));
       await tester.pump(const Duration(milliseconds: 260));
       expect(find.byType(RadialRotationDial), findsOneWidget);
       expect(find.byKey(const ValueKey('crop_rotate_180')), findsOneWidget);
-      expect(find.byKey(const ValueKey('mobile_crop_4x3_button')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('mobile_crop_4x3_button')),
+        findsOneWidget,
+      );
 
       // Tap terracotta Send CTA at the sticky bottom bar.
       await tester.tap(find.byKey(const ValueKey('editor_send_button')));
@@ -425,10 +426,7 @@ void main() {
         () => Future<void>.delayed(const Duration(milliseconds: 500)),
       );
       await tester.pump(const Duration(milliseconds: 80));
-      expect(
-        find.textContaining('Dither: Stucki'),
-        findsOneWidget,
-      );
+      expect(find.textContaining('Dither: Stucki'), findsOneWidget);
 
       // Toggle Column 2 `Split Comparison View` switch.
       await tester.tap(find.byKey(const ValueKey('desktop_split_switch')));
@@ -487,113 +485,110 @@ void main() {
     },
   );
 
-  test(
-    'OD-130 PhotoEditorController coalesces 50ms slider burst and discards '
-    'out-of-order stale Rust render responses while populating all 5 algorithm thumbnails',
-    () async {
-      void noopDecode(
-        Uint8List pixels,
-        int width,
-        int height,
-        void Function(ui.Image image) onDecoded,
-      ) {}
+  test('OD-130 PhotoEditorController coalesces 50ms slider burst and discards '
+      'out-of-order stale Rust render responses while populating all 5 algorithm thumbnails', () async {
+    void noopDecode(
+      Uint8List pixels,
+      int width,
+      int height,
+      void Function(ui.Image image) onDecoded,
+    ) {}
 
-      final photo = await _makeGradientPng(32, 24, variant: 3);
-      final ble = _RecordingStudioBle();
-      final intake = ImageIntakeController(driver: const NoopImageIntakeDriver());
+    final photo = await _makeGradientPng(32, 24, variant: 3);
+    final ble = _RecordingStudioBle();
+    final intake = ImageIntakeController(driver: const NoopImageIntakeDriver());
 
-      var fastMainRenderCalls = 0;
-      var lastObservedGen = BigInt.zero;
-      BigInt? gateOnNextFastCall;
-      Completer<frb.PreviewResponse>? activeSlowGate;
+    var fastMainRenderCalls = 0;
+    var lastObservedGen = BigInt.zero;
+    BigInt? gateOnNextFastCall;
+    Completer<frb.PreviewResponse>? activeSlowGate;
 
-      Future<frb.PreviewResponse> controlledRenderEncoded(
-        frb.EncodedPreviewRequest req,
-      ) async {
-        // Distinguish 96x72 mini-thumbnails from full-panel main previews.
-        if (req.width == 96 && req.height == 72) {
-          return frb.renderPreviewEncoded(req: req);
-        }
-        lastObservedGen = req.generation;
-        if (!(req.refineDithering ?? false)) {
-          fastMainRenderCalls += 1;
-          if (gateOnNextFastCall != null &&
-              req.generation == gateOnNextFastCall &&
-              activeSlowGate != null) {
-            return activeSlowGate.future;
-          }
-        }
+    Future<frb.PreviewResponse> controlledRenderEncoded(
+      frb.EncodedPreviewRequest req,
+    ) async {
+      // Distinguish 96x72 mini-thumbnails from full-panel main previews.
+      if (req.width == 96 && req.height == 72) {
         return frb.renderPreviewEncoded(req: req);
       }
-
-      final ctrl = PhotoEditorController(
-        ble: ble,
-        intake: intake,
-        renderEncoded: controlledRenderEncoded,
-        // Force encoded path (return error from rgba handle path) so we observe
-        // exact generation gating on mainRenderCalls.
-        renderRgba: (_) => Future<frb.PreviewResponse>.error('force_encoded'),
-        imageDecoder: noopDecode,
-        debounce: const Duration(milliseconds: 50),
-      );
-
-      try {
-        await ctrl.initialize();
-        await ctrl.setEncodedPhoto(photo);
-        await ctrl.waitForPendingThumbnails();
-        expect(fastMainRenderCalls, 1);
-        for (final card in kDesktopAlgorithmCards) {
-          expect(ctrl.hasAlgorithmThumbnail(card.id), isTrue);
+      lastObservedGen = req.generation;
+      if (!(req.refineDithering ?? false)) {
+        fastMainRenderCalls += 1;
+        if (gateOnNextFastCall != null &&
+            req.generation == gateOnNextFastCall &&
+            activeSlowGate != null) {
+          return activeSlowGate.future;
         }
-
-        // 1) Burst of 5 slider updates within 10 ms (< 50 ms debounce) must
-        //    coalesce into exactly ONE new fast main Rust render call!
-        final beforeBurst = fastMainRenderCalls;
-        unawaited(ctrl.setTone(contrast: 1.1));
-        unawaited(ctrl.setTone(contrast: 1.2));
-        unawaited(ctrl.setTone(contrast: 1.3));
-        unawaited(ctrl.setTone(contrast: 1.4));
-        final lastFuture = ctrl.setTone(contrast: 1.55);
-        await lastFuture;
-        expect(fastMainRenderCalls - beforeBurst, 1);
-        expect(ctrl.contrast, closeTo(1.55, 1e-6));
-
-        // 2) Out-of-order stale response cancellation: hold an older render
-        //    gate open while issuing a newer render, then complete the older
-        //    one with a distinct fake fingerprint; it MUST be ignored!
-        final gatedGen = lastObservedGen + BigInt.one;
-        final slowGate = Completer<frb.PreviewResponse>();
-        gateOnNextFastCall = gatedGen;
-        activeSlowGate = slowGate;
-
-        final slowFuture = ctrl.setTone(contrast: 0.75, immediate: true);
-        await Future<void>.delayed(const Duration(milliseconds: 10));
-        // Supersede immediately while `gatedGen` is still in flight!
-        final newerFuture = ctrl.setTone(contrast: 1.85, immediate: true);
-
-        // Complete the stale older request with a sentinel fingerprint.
-        slowGate.complete(
-          frb.PreviewResponse(
-            generation: gatedGen,
-            width: 800,
-            height: 480,
-            colorSchemeWire: 4,
-            paletteId: 'stale_sentinel_palette',
-            previewRgba: Uint8List(800 * 480 * 4),
-            canonicalPixels: Uint8List(800 * 480),
-            fingerprintHex: 'stale_fingerprint_must_be_dropped',
-          ),
-        );
-        await Future.wait([slowFuture, newerFuture]);
-
-        expect(ctrl.paletteId, isNot('stale_sentinel_palette'));
-        expect(ctrl.fingerprintHex, isNot('stale_fingerprint_must_be_dropped'));
-        expect(ctrl.fingerprintHex, isNotEmpty);
-      } finally {
-        ctrl.dispose();
-        intake.dispose();
-        ble.dispose();
       }
-    },
-  );
+      return frb.renderPreviewEncoded(req: req);
+    }
+
+    final ctrl = PhotoEditorController(
+      ble: ble,
+      intake: intake,
+      renderEncoded: controlledRenderEncoded,
+      // Force encoded path (return error from rgba handle path) so we observe
+      // exact generation gating on mainRenderCalls.
+      renderRgba: (_) => Future<frb.PreviewResponse>.error('force_encoded'),
+      imageDecoder: noopDecode,
+      debounce: const Duration(milliseconds: 50),
+    );
+
+    try {
+      await ctrl.initialize();
+      await ctrl.setEncodedPhoto(photo);
+      await ctrl.waitForPendingThumbnails();
+      expect(fastMainRenderCalls, 1);
+      for (final card in kDesktopAlgorithmCards) {
+        expect(ctrl.hasAlgorithmThumbnail(card.id), isTrue);
+      }
+
+      // 1) Burst of 5 slider updates within 10 ms (< 50 ms debounce) must
+      //    coalesce into exactly ONE new fast main Rust render call!
+      final beforeBurst = fastMainRenderCalls;
+      unawaited(ctrl.setTone(contrast: 1.1));
+      unawaited(ctrl.setTone(contrast: 1.2));
+      unawaited(ctrl.setTone(contrast: 1.3));
+      unawaited(ctrl.setTone(contrast: 1.4));
+      final lastFuture = ctrl.setTone(contrast: 1.55);
+      await lastFuture;
+      expect(fastMainRenderCalls - beforeBurst, 1);
+      expect(ctrl.contrast, closeTo(1.55, 1e-6));
+
+      // 2) Out-of-order stale response cancellation: hold an older render
+      //    gate open while issuing a newer render, then complete the older
+      //    one with a distinct fake fingerprint; it MUST be ignored!
+      final gatedGen = lastObservedGen + BigInt.one;
+      final slowGate = Completer<frb.PreviewResponse>();
+      gateOnNextFastCall = gatedGen;
+      activeSlowGate = slowGate;
+
+      final slowFuture = ctrl.setTone(contrast: 0.75, immediate: true);
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      // Supersede immediately while `gatedGen` is still in flight!
+      final newerFuture = ctrl.setTone(contrast: 1.85, immediate: true);
+
+      // Complete the stale older request with a sentinel fingerprint.
+      slowGate.complete(
+        frb.PreviewResponse(
+          generation: gatedGen,
+          width: 800,
+          height: 480,
+          colorSchemeWire: 4,
+          paletteId: 'stale_sentinel_palette',
+          previewRgba: Uint8List(800 * 480 * 4),
+          canonicalPixels: Uint8List(800 * 480),
+          fingerprintHex: 'stale_fingerprint_must_be_dropped',
+        ),
+      );
+      await Future.wait([slowFuture, newerFuture]);
+
+      expect(ctrl.paletteId, isNot('stale_sentinel_palette'));
+      expect(ctrl.fingerprintHex, isNot('stale_fingerprint_must_be_dropped'));
+      expect(ctrl.fingerprintHex, isNotEmpty);
+    } finally {
+      ctrl.dispose();
+      intake.dispose();
+      ble.dispose();
+    }
+  });
 }

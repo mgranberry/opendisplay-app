@@ -156,7 +156,10 @@ extension _MirrorRuleStoreMutations on MirrorRuleStore {
   Future<bool> _completeClaimUnchangedImpl(int attemptId) async {
     if (!usesRustEngine || !RustLib.instance.initialized) return false;
     try {
-      await _runRustOp({'op': 'completeClaimUnchanged', 'attempt_id': attemptId});
+      await _runRustOp({
+        'op': 'completeClaimUnchanged',
+        'attempt_id': attemptId,
+      });
       return true;
     } catch (_) {
       return false;

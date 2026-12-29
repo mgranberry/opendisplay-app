@@ -103,8 +103,12 @@ class _WatchRegionPickerState extends State<WatchRegionPicker> {
       }
     }
     widget.onChanged(
-      WatchRegion(left: start, top: r.top, right: end, bottom: r.bottom)
-          .normalized(),
+      WatchRegion(
+        left: start,
+        top: r.top,
+        right: end,
+        bottom: r.bottom,
+      ).normalized(),
     );
   }
 
@@ -119,8 +123,12 @@ class _WatchRegionPickerState extends State<WatchRegionPicker> {
       }
     }
     widget.onChanged(
-      WatchRegion(left: r.left, top: start, right: r.right, bottom: end)
-          .normalized(),
+      WatchRegion(
+        left: r.left,
+        top: start,
+        right: r.right,
+        bottom: end,
+      ).normalized(),
     );
   }
 
@@ -305,7 +313,11 @@ class _WatchRegionOverlayPainter extends CustomPainter {
 
     final fullPath = Path()..addRect(Offset.zero & size);
     final holePath = Path()..addRect(rect);
-    final scrimPath = Path.combine(PathOperation.difference, fullPath, holePath);
+    final scrimPath = Path.combine(
+      PathOperation.difference,
+      fullPath,
+      holePath,
+    );
     canvas.drawPath(scrimPath, Paint()..color = const Color(0x73000000));
 
     canvas.drawRect(

@@ -178,7 +178,9 @@ extension _PhotoEditorLifecycleOps on PhotoEditorController {
         _ble.selectedTag?.deviceKey;
     EditorPanelTarget? nextSelected;
     if (preferredKey != null) {
-      nextSelected = built.where((p) => p.deviceKey == preferredKey).firstOrNull;
+      nextSelected = built
+          .where((p) => p.deviceKey == preferredKey)
+          .firstOrNull;
     }
     nextSelected ??= built.where((p) => p.id == currentId).firstOrNull;
     nextSelected ??= built.first;

@@ -85,8 +85,7 @@ extension _TransportRunnerProbeAndClaim on TransportRunner {
           outcome: 'cancelled',
           claimState: 'unclaimed',
           needsRebootAfterWrite: false,
-          message:
-              'Claim cancelled before key provisioning; device identity preserved.',
+          message: 'Claim cancelled before key provisioning; device identity preserved.',
         );
       }
 
@@ -102,8 +101,7 @@ extension _TransportRunnerProbeAndClaim on TransportRunner {
           displayName: displayName,
           firmwareVersion: firmwareVersion,
           routeKind: routeKind,
-          sessionTtlMs:
-              sessionTtlMs != null ? BigInt.from(sessionTtlMs) : null,
+          sessionTtlMs: sessionTtlMs != null ? BigInt.from(sessionTtlMs) : null,
           nowMs: BigInt.from(nowMs),
         );
       }
@@ -125,8 +123,7 @@ extension _TransportRunnerProbeAndClaim on TransportRunner {
         (link) => link.claimSec2(
           displayName: displayName,
           firmwareVersion: firmwareVersion,
-          sessionTtlMs:
-              sessionTtlMs != null ? BigInt.from(sessionTtlMs) : null,
+          sessionTtlMs: sessionTtlMs != null ? BigInt.from(sessionTtlMs) : null,
           jobId: effectiveJobId,
           nowMs: BigInt.from(nowMs),
         ),
@@ -137,8 +134,7 @@ extension _TransportRunnerProbeAndClaim on TransportRunner {
         outcome: 'cancelled',
         claimState: 'unclaimed',
         needsRebootAfterWrite: false,
-        message:
-            'Claim cancelled before key provisioning; device identity preserved.',
+        message: 'Claim cancelled before key provisioning; device identity preserved.',
       );
     } catch (e) {
       return frb_fleet.FleetClaimActionResult(
@@ -327,7 +323,10 @@ extension _TransportRunnerProbeAndClaim on TransportRunner {
       }
       return null;
     } finally {
-      await retireAttempt(attempt, attempt.retirementReason ?? 'probe_finished');
+      await retireAttempt(
+        attempt,
+        attempt.retirementReason ?? 'probe_finished',
+      );
       if (identical(_probingAttempt, attempt)) {
         _probeSlot = const _ProbeIdle();
       }

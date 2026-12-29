@@ -14,6 +14,7 @@ import 'package:opendisplay_studio/src/bridge/studio_bridge.dart';
 import 'package:opendisplay_studio/src/intake/image_intake.dart';
 import 'package:opendisplay_studio/src/mock/studio_mocks.dart';
 import 'package:opendisplay_studio/src/rust/api.dart' as frb;
+
 import 'support/rust_mirror_store_test_helper.dart';
 
 class _OfflineStudioBridge implements StudioBridge {
@@ -273,10 +274,7 @@ void main() {
       subText: '',
       postTimeMs: 1500,
     );
-    expect(
-      bank.applyPrivacy(MirrorPrivacyFilter.sender).headline,
-      'Bank',
-    );
+    expect(bank.applyPrivacy(MirrorPrivacyFilter.sender).headline, 'Bank');
     expect(
       bank.applyPrivacy(MirrorPrivacyFilter.sender).headline,
       isNot(contains('420')),
@@ -305,40 +303,43 @@ void main() {
     expect(sparse.applyPrivacy(MirrorPrivacyFilter.full).headline, 'App');
   });
 
-  test('renderNotificationCardPng embeds Dexcom remoteViewPng only in full mode', () async {
-    const dexcom = CapturedNotification(
-      key: 'dex-rv',
-      packageName: 'com.dexcom.g7',
-      appLabel: 'Dexcom G7',
-      title: '--- mg/dL',
-      text: 'Signal Loss / Out of Range',
-      subText: '',
-      postTimeMs: 2000,
-      hasRemoteView: true,
-    );
-    final redCard = await _makeSolidPng(200, 120, const Color(0xFFC43D33));
-    final assets = NotificationAssets(remoteViewPng: redCard);
+  test(
+    'renderNotificationCardPng embeds Dexcom remoteViewPng only in full mode',
+    () async {
+      const dexcom = CapturedNotification(
+        key: 'dex-rv',
+        packageName: 'com.dexcom.g7',
+        appLabel: 'Dexcom G7',
+        title: '--- mg/dL',
+        text: 'Signal Loss / Out of Range',
+        subText: '',
+        postTimeMs: 2000,
+        hasRemoteView: true,
+      );
+      final redCard = await _makeSolidPng(200, 120, const Color(0xFFC43D33));
+      final assets = NotificationAssets(remoteViewPng: redCard);
 
-    final fullPng = await renderNotificationCardPng(
-      dexcom,
-      width: 200,
-      height: 150,
-      privacyFilter: MirrorPrivacyFilter.full,
-      assets: assets,
-    );
-    final hiddenPng = await renderNotificationCardPng(
-      dexcom,
-      width: 200,
-      height: 150,
-      privacyFilter: MirrorPrivacyFilter.sender,
-      assets: assets,
-    );
+      final fullPng = await renderNotificationCardPng(
+        dexcom,
+        width: 200,
+        height: 150,
+        privacyFilter: MirrorPrivacyFilter.full,
+        assets: assets,
+      );
+      final hiddenPng = await renderNotificationCardPng(
+        dexcom,
+        width: 200,
+        height: 150,
+        privacyFilter: MirrorPrivacyFilter.sender,
+        assets: assets,
+      );
 
-    expect(fullPng.sublist(0, 4), [0x89, 0x50, 0x4E, 0x47]);
-    expect(hiddenPng.sublist(0, 4), [0x89, 0x50, 0x4E, 0x47]);
-    // Full mode draws the red RemoteView image; sender mode suppresses visuals completely.
-    expect(fullPng, isNot(equals(hiddenPng)));
-  });
+      expect(fullPng.sublist(0, 4), [0x89, 0x50, 0x4E, 0x47]);
+      expect(hiddenPng.sublist(0, 4), [0x89, 0x50, 0x4E, 0x47]);
+      // Full mode draws the red RemoteView image; sender mode suppresses visuals completely.
+      expect(fullPng, isNot(equals(hiddenPng)));
+    },
+  );
 
   test('NotificationMirrorController drops stale refresh after clear and guards dispose', () async {
     final driver = _FakeNotificationDriver(enabled: true);
@@ -379,146 +380,153 @@ void main() {
     slowDriver.dispose();
   });
 
-  test('WidgetMirrorController surfaces PlatformException and guards dispose', () async {
-    final driver = _FakeWidgetDriver()
-      ..nextSnapshot = Uint8List.fromList([0x89, 0x50, 0x4E, 0x47]);
-    final ctrl = WidgetMirrorController(driver: driver);
+  test(
+    'WidgetMirrorController surfaces PlatformException and guards dispose',
+    () async {
+      final driver = _FakeWidgetDriver()
+        ..nextSnapshot = Uint8List.fromList([0x89, 0x50, 0x4E, 0x47]);
+      final ctrl = WidgetMirrorController(driver: driver);
 
-    driver.nextListError = PlatformException(
-      code: 'list_failed',
-      message: 'Catalog unavailable',
-    );
-    expect(await ctrl.listInstalledWidgets(), isEmpty);
-    expect(ctrl.lastError, 'Catalog unavailable');
-    driver.nextListError = null;
+      driver.nextListError = PlatformException(
+        code: 'list_failed',
+        message: 'Catalog unavailable',
+      );
+      expect(await ctrl.listInstalledWidgets(), isEmpty);
+      expect(ctrl.lastError, 'Catalog unavailable');
+      driver.nextListError = null;
 
-    await ctrl.refresh();
-    expect(ctrl.boundWidgets, isEmpty);
+      await ctrl.refresh();
+      expect(ctrl.boundWidgets, isEmpty);
 
-    driver.nextBindError = PlatformException(
-      code: 'configure_failed',
-      message: 'Configuration activity failed',
-    );
-    expect(await ctrl.pickAndBindWidget(provider: 'a/b'), isNull);
-    expect(ctrl.lastError, 'Configuration activity failed');
+      driver.nextBindError = PlatformException(
+        code: 'configure_failed',
+        message: 'Configuration activity failed',
+      );
+      expect(await ctrl.pickAndBindWidget(provider: 'a/b'), isNull);
+      expect(ctrl.lastError, 'Configuration activity failed');
 
-    driver.nextBindError = null;
-    final added = await ctrl.pickAndBindWidget(provider: 'a/b');
-    expect(added, isNotNull);
-    expect(ctrl.lastError, isNull);
-    expect(ctrl.boundWidgets.length, 1);
+      driver.nextBindError = null;
+      final added = await ctrl.pickAndBindWidget(provider: 'a/b');
+      expect(added, isNotNull);
+      expect(ctrl.lastError, isNull);
+      expect(ctrl.boundWidgets.length, 1);
 
-    driver.nextSnapshotError = PlatformException(
-      code: 'snapshot_failed',
-      message: 'Widget too large',
-    );
-    expect(
-      await ctrl.captureSnapshot(
-        appWidgetId: added!.appWidgetId,
+      driver.nextSnapshotError = PlatformException(
+        code: 'snapshot_failed',
+        message: 'Widget too large',
+      );
+      expect(
+        await ctrl.captureSnapshot(
+          appWidgetId: added!.appWidgetId,
+          width: 400,
+          height: 300,
+        ),
+        isNull,
+      );
+      expect(ctrl.lastError, 'Widget too large');
+      expect(ctrl.isCapturing, isFalse);
+
+      driver.nextSnapshotError = null;
+      final snap = await ctrl.captureSnapshot(
+        appWidgetId: added.appWidgetId,
         width: 400,
         height: 300,
-      ),
-      isNull,
-    );
-    expect(ctrl.lastError, 'Widget too large');
-    expect(ctrl.isCapturing, isFalse);
+      );
+      expect(snap, isNotNull);
+      expect(snap!.sublist(0, 4), [0x89, 0x50, 0x4E, 0x47]);
 
-    driver.nextSnapshotError = null;
-    final snap = await ctrl.captureSnapshot(
-      appWidgetId: added.appWidgetId,
-      width: 400,
-      height: 300,
-    );
-    expect(snap, isNotNull);
-    expect(snap!.sublist(0, 4), [0x89, 0x50, 0x4E, 0x47]);
+      await ctrl.removeWidget(added.appWidgetId);
+      expect(ctrl.boundWidgets, isEmpty);
 
-    await ctrl.removeWidget(added.appWidgetId);
-    expect(ctrl.boundWidgets, isEmpty);
+      driver.refreshGate = Completer<List<BoundAndroidWidget>>();
+      final refreshFuture = ctrl.refresh();
+      ctrl.dispose();
+      driver.refreshGate!.complete(const []);
+      await refreshFuture;
+    },
+  );
 
-    driver.refreshGate = Completer<List<BoundAndroidWidget>>();
-    final refreshFuture = ctrl.refresh();
-    ctrl.dispose();
-    driver.refreshGate!.complete(const []);
-    await refreshFuture;
-  });
+  test(
+    'ImageIntakeController.loadInMemoryImage sets inlineBytes and isOk',
+    () async {
+      final intake = ImageIntakeController(driver: _FakeIntakeDriver());
+      final bytes = Uint8List.fromList([0x89, 0x50, 0x4E, 0x47, 1, 2, 3, 4]);
+      await intake.loadInMemoryImage(bytes, id: 'notif-test');
 
-  test('ImageIntakeController.loadInMemoryImage sets inlineBytes and isOk', () async {
-    final intake = ImageIntakeController(driver: _FakeIntakeDriver());
-    final bytes = Uint8List.fromList([0x89, 0x50, 0x4E, 0x47, 1, 2, 3, 4]);
-    await intake.loadInMemoryImage(bytes, id: 'notif-test');
+      expect(intake.selectedItem, isNotNull);
+      expect(intake.selectedItem!.isOk, isTrue);
+      expect(intake.selectedItem!.inlineBytes, bytes);
+      expect(intake.selectedBytes, bytes);
 
-    expect(intake.selectedItem, isNotNull);
-    expect(intake.selectedItem!.isOk, isTrue);
-    expect(intake.selectedItem!.inlineBytes, bytes);
-    expect(intake.selectedBytes, bytes);
+      await intake.selectIndex(0);
+      expect(intake.selectedBytes, bytes);
+      expect(intake.intakeError, isNull);
+      intake.dispose();
+    },
+  );
 
-    await intake.selectIndex(0);
-    expect(intake.selectedBytes, bytes);
-    expect(intake.intakeError, isNull);
-    intake.dispose();
-  });
+  testWidgets(
+    'Draft preview stays isolated from Studio and clears on privacy change',
+    (tester) async {
+      final intake = ImageIntakeController(driver: _FakeIntakeDriver());
+      final notifDriver = _FakeNotificationDriver(
+        enabled: true,
+        initial: const [
+          CapturedNotification(
+            key: 'dex-1',
+            packageName: 'com.dexcom.g7',
+            appLabel: 'Dexcom G7',
+            title: '142 mg/dL ↗',
+            text: 'Rising steadily',
+            subText: '',
+            postTimeMs: 5000,
+          ),
+        ],
+      );
+      final mockStore = StudioMockStore();
 
-  testWidgets('Draft preview stays isolated from Studio and clears on privacy change', (
-    tester,
-  ) async {
-    final intake = ImageIntakeController(driver: _FakeIntakeDriver());
-    final notifDriver = _FakeNotificationDriver(
-      enabled: true,
-      initial: const [
-        CapturedNotification(
-          key: 'dex-1',
-          packageName: 'com.dexcom.g7',
-          appLabel: 'Dexcom G7',
-          title: '142 mg/dL ↗',
-          text: 'Rising steadily',
-          subText: '',
-          postTimeMs: 5000,
+      await tester.pumpWidget(
+        OpenDisplayStudioApp(
+          bridge: _OfflineStudioBridge(),
+          intakeController: intake,
+          mockStore: mockStore,
+          autoDiscoverOnBoot: false,
+          notificationMirrorDriver: notifDriver,
+          widgetMirrorDriver: _FakeWidgetDriver(),
         ),
-      ],
-    );
-    final mockStore = StudioMockStore();
+      );
+      await tester.pumpAndSettle();
 
-    await tester.pumpWidget(
-      OpenDisplayStudioApp(
-        bridge: _OfflineStudioBridge(),
-        intakeController: intake,
-        mockStore: mockStore,
-        autoDiscoverOnBoot: false,
-        notificationMirrorDriver: notifDriver,
-        widgetMirrorDriver: _FakeWidgetDriver(),
-      ),
-    );
-    await tester.pumpAndSettle();
+      await tester.tap(find.text('Automate').first);
+      await tester.pumpAndSettle();
 
-    await tester.tap(find.text('Automate').first);
-    await tester.pumpAndSettle();
+      // Preview notification -> inline preview appears, Studio intake stays untouched.
+      await tester.ensureVisible(find.text('Send to Tag').first);
+      await tester.pumpAndSettle();
+      await tester.runAsync(() async {
+        await tester.tap(find.text('Send to Tag').first);
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      });
+      await tester.pumpAndSettle();
+      await tester.drag(find.byType(ListView).first, const Offset(0, 900));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('Open in Studio'));
+      expect(find.text('Open in Studio'), findsOneWidget);
+      expect(intake.selectedBytes, isNull);
 
-    // Preview notification -> inline preview appears, Studio intake stays untouched.
-    await tester.ensureVisible(find.text('Send to Tag').first);
-    await tester.pumpAndSettle();
-    await tester.runAsync(() async {
-      await tester.tap(find.text('Send to Tag').first);
-      await Future<void>.delayed(const Duration(milliseconds: 50));
-    });
-    await tester.pumpAndSettle();
-    await tester.drag(find.byType(ListView).first, const Offset(0, 900));
-    await tester.pumpAndSettle();
-    await tester.ensureVisible(find.text('Open in Studio'));
-    expect(find.text('Open in Studio'), findsOneWidget);
-    expect(intake.selectedBytes, isNull);
+      // Tightening privacy clears the draft preview immediately.
+      await tester.ensureVisible(find.text('App icon only'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('App icon only'));
+      await tester.pumpAndSettle();
+      expect(find.text('Open in Studio'), findsNothing);
+      expect(intake.selectedBytes, isNull);
 
-    // Tightening privacy clears the draft preview immediately.
-    await tester.ensureVisible(find.text('App icon only'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('App icon only'));
-    await tester.pumpAndSettle();
-    expect(find.text('Open in Studio'), findsNothing);
-    expect(intake.selectedBytes, isNull);
-
-    notifDriver.dispose();
-    mockStore.dispose();
-    intake.dispose();
-  });
+      notifDriver.dispose();
+      mockStore.dispose();
+      intake.dispose();
+    },
+  );
 
   testWidgets('Widget search sheet has no overflow with keyboard open', (
     tester,
@@ -571,10 +579,11 @@ void main() {
                                 ),
                               )
                               .toList();
-                          final maxHeight = (MediaQuery.sizeOf(ctx).height -
-                                  MediaQuery.viewInsetsOf(ctx).bottom -
-                                  16)
-                              .clamp(120.0, 460.0);
+                          final maxHeight =
+                              (MediaQuery.sizeOf(ctx).height -
+                                      MediaQuery.viewInsetsOf(ctx).bottom -
+                                      16)
+                                  .clamp(120.0, 460.0);
                           return SafeArea(
                             child: Padding(
                               padding: EdgeInsets.only(
@@ -595,8 +604,8 @@ void main() {
                                       for (final p in filtered)
                                         ListTile(
                                           title: Text(p.label),
-                                          onTap: () => Navigator.of(ctx)
-                                              .pop(p.provider),
+                                          onTap: () =>
+                                              Navigator.of(ctx).pop(p.provider),
                                         ),
                                     ],
                                   ),
@@ -626,146 +635,141 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  test(
-    'OD-131/132 concurrent recordSent preserves both targets and racing disable is not overwritten',
-    () async {
-      final persistence = _AsyncMemoryRulePersistence();
-      var nowMs = 100;
-      final store1 = MirrorRuleStore(
-        persistence: persistence,
-        clockMs: () => nowMs,
-      );
-      final store2 = MirrorRuleStore(
-        persistence: persistence,
-        clockMs: () => nowMs,
-      );
-      await store1.load();
-      await store2.load();
+  test('OD-131/132 concurrent recordSent preserves both targets and racing disable is not overwritten', () async {
+    final persistence = _AsyncMemoryRulePersistence();
+    var nowMs = 100;
+    final store1 = MirrorRuleStore(
+      persistence: persistence,
+      clockMs: () => nowMs,
+    );
+    final store2 = MirrorRuleStore(
+      persistence: persistence,
+      clockMs: () => nowMs,
+    );
+    await store1.load();
+    await store2.load();
 
-      final rule = MirrorRule(
-        id: MirrorRule.notificationId('com.dexcom.g7'),
-        kind: MirrorRuleKind.notification,
-        sourceId: 'com.dexcom.g7',
-        label: 'Dexcom G7',
-        targetDeviceKeys: const ['tag-A', 'tag-B'],
-        refreshMode: 'fast',
-        fullRefreshEvery: 5,
-      );
-      // Fresh fast rule must promote first send to 'full' to establish baseline.
-      expect(rule.effectiveRefreshModeFor('tag-A'), 'full');
+    final rule = MirrorRule(
+      id: MirrorRule.notificationId('com.dexcom.g7'),
+      kind: MirrorRuleKind.notification,
+      sourceId: 'com.dexcom.g7',
+      label: 'Dexcom G7',
+      targetDeviceKeys: const ['tag-A', 'tag-B'],
+      refreshMode: 'fast',
+      fullRefreshEvery: 5,
+    );
+    // Fresh fast rule must promote first send to 'full' to establish baseline.
+    expect(rule.effectiveRefreshModeFor('tag-A'), 'full');
 
-      await store1.upsert(rule);
-      await store2.load();
+    await store1.upsert(rule);
+    await store2.load();
 
-      // Parallel recordSent on one store must keep both target checkpoints.
-      await Future.wait([
-        store1.recordSent(rule.id, 'tag-A', 100, contentKey: 'sigA'),
-        store1.recordSent(rule.id, 'tag-B', 100, contentKey: 'sigB'),
-      ]);
-      await store2.load();
-      final afterBoth = store2.ruleForId(rule.id)!;
-      expect(afterBoth.lastSentByTargetMs['tag-A'], 100);
-      expect(afterBoth.lastSentByTargetMs['tag-B'], 100);
-      // Subsequent send after baseline exists may use fast refresh.
-      expect(afterBoth.effectiveRefreshModeFor('tag-A'), 'fast');
+    // Parallel recordSent on one store must keep both target checkpoints.
+    await Future.wait([
+      store1.recordSent(rule.id, 'tag-A', 100, contentKey: 'sigA'),
+      store1.recordSent(rule.id, 'tag-B', 100, contentKey: 'sigB'),
+    ]);
+    await store2.load();
+    final afterBoth = store2.ruleForId(rule.id)!;
+    expect(afterBoth.lastSentByTargetMs['tag-A'], 100);
+    expect(afterBoth.lastSentByTargetMs['tag-B'], 100);
+    // Subsequent send after baseline exists may use fast refresh.
+    expect(afterBoth.effectiveRefreshModeFor('tag-A'), 'fast');
 
-      // Racing disable on store1 against recordSent on store2 must leave rule disabled.
-      final revBeforeDisable = afterBoth.revision;
-      await Future.wait([
-        store1.setEnabled(rule.id, false),
-        store2.recordSent(
-          rule.id,
-          'tag-A',
-          200,
-          contentKey: 'sigA2',
-          expectedRevision: revBeforeDisable,
-        ),
-      ]);
-      await store1.load();
-      expect(store1.ruleForId(rule.id)!.enabled, isFalse);
+    // Racing disable on store1 against recordSent on store2 must leave rule disabled.
+    final revBeforeDisable = afterBoth.revision;
+    await Future.wait([
+      store1.setEnabled(rule.id, false),
+      store2.recordSent(
+        rule.id,
+        'tag-A',
+        200,
+        contentKey: 'sigA2',
+        expectedRevision: revBeforeDisable,
+      ),
+    ]);
+    await store1.load();
+    expect(store1.ruleForId(rule.id)!.enabled, isFalse);
 
-      // Stale edit from an older copy (revision 0) is rejected by Rust OCC,
-      // preserving live checkpoints and disabled state.
-      final staleCopy = rule.copyWith(minIntervalSeconds: 900, maxIntervalSeconds: 300);
-      await expectLater(store1.upsert(staleCopy), throwsA(isA<Object>()));
-      await store1.load();
-      final afterEdit = store1.ruleForId(rule.id)!;
-      expect(afterEdit.enabled, isFalse);
-      expect(afterEdit.lastSentByTargetMs, {'tag-A': 100, 'tag-B': 100});
-      expect(afterEdit.isHeartbeatDue('tag-A', 301000), isFalse);
+    // Stale edit from an older copy (revision 0) is rejected by Rust OCC,
+    // preserving live checkpoints and disabled state.
+    final staleCopy = rule.copyWith(
+      minIntervalSeconds: 900,
+      maxIntervalSeconds: 300,
+    );
+    await expectLater(store1.upsert(staleCopy), throwsA(isA<Object>()));
+    await store1.load();
+    final afterEdit = store1.ruleForId(rule.id)!;
+    expect(afterEdit.enabled, isFalse);
+    expect(afterEdit.lastSentByTargetMs, {'tag-A': 100, 'tag-B': 100});
+    expect(afterEdit.isHeartbeatDue('tag-A', 301000), isFalse);
 
-      // MirrorPolicy persistence round-trip + fail-closed on corrupt JSON.
-      const policy = MirrorPolicy(
-        notificationsEnabled: false,
-        widgetsEnabled: false,
-        privacyFilter: MirrorPrivacyFilter.icon,
-      );
-      await store1.savePolicy(policy);
-      expect(await store2.loadPolicy(), policy);
+    // MirrorPolicy persistence round-trip + fail-closed on corrupt JSON.
+    const policy = MirrorPolicy(
+      notificationsEnabled: false,
+      widgetsEnabled: false,
+      privacyFilter: MirrorPrivacyFilter.icon,
+    );
+    await store1.savePolicy(policy);
+    expect(await store2.loadPolicy(), policy);
 
-      File(persistence.storePath).writeAsStringSync('{corrupt');
-      final failClosed = await store2.loadPolicy();
-      expect(failClosed.notificationsEnabled, isFalse);
-      expect(failClosed.widgetsEnabled, isFalse);
-      expect(failClosed.privacyFilter, MirrorPrivacyFilter.icon);
+    File(persistence.storePath).writeAsStringSync('{corrupt');
+    final failClosed = await store2.loadPolicy();
+    expect(failClosed.notificationsEnabled, isFalse);
+    expect(failClosed.widgetsEnabled, isFalse);
+    expect(failClosed.privacyFilter, MirrorPrivacyFilter.icon);
 
-      store1.dispose();
-      store2.dispose();
-    },
-  );
+    store1.dispose();
+    store2.dispose();
+  });
 
-  test(
-    'OD-131 inspectRenderedMirrorFrame rejects all-transparent blank frame (91cd05a5 incident)',
-    () async {
-      final recorder = ui.PictureRecorder();
-      final canvas = Canvas(recorder);
-      // Draw nothing -> 16x16 all-zero transparent RGBA pixels.
-      canvas.drawRect(
-        const Rect.fromLTWH(0, 0, 16, 16),
-        Paint()..color = const Color(0x00000000),
-      );
-      final pic = recorder.endRecording();
-      final img = await pic.toImage(16, 16);
-      final png = (await img.toByteData(format: ui.ImageByteFormat.png))!
-          .buffer
-          .asUint8List();
-      img.dispose();
-      pic.dispose();
+  test('OD-131 inspectRenderedMirrorFrame rejects all-transparent blank frame (91cd05a5 incident)', () async {
+    final recorder = ui.PictureRecorder();
+    final canvas = Canvas(recorder);
+    // Draw nothing -> 16x16 all-zero transparent RGBA pixels.
+    canvas.drawRect(
+      const Rect.fromLTWH(0, 0, 16, 16),
+      Paint()..color = const Color(0x00000000),
+    );
+    final pic = recorder.endRecording();
+    final img = await pic.toImage(16, 16);
+    final png = (await img.toByteData(format: ui.ImageByteFormat.png))!.buffer
+        .asUint8List();
+    img.dispose();
+    pic.dispose();
 
-      final bad = await inspectRenderedMirrorFrame(
-        png,
-        expectedWidth: 16,
-        expectedHeight: 16,
-        requireOpaqueBackground: true,
-      );
-      expect(bad.isValid, isFalse);
-      expect(bad.alphaZeroCount, 16 * 16);
+    final bad = await inspectRenderedMirrorFrame(
+      png,
+      expectedWidth: 16,
+      expectedHeight: 16,
+      requireOpaqueBackground: true,
+    );
+    expect(bad.isValid, isFalse);
+    expect(bad.alphaZeroCount, 16 * 16);
 
-      // Opaque white frame passes inspection.
-      final rec2 = ui.PictureRecorder();
-      final c2 = Canvas(rec2);
-      c2.drawRect(
-        const Rect.fromLTWH(0, 0, 16, 16),
-        Paint()..color = const Color(0xFFFFFFFF),
-      );
-      final pic2 = rec2.endRecording();
-      final img2 = await pic2.toImage(16, 16);
-      final png2 = (await img2.toByteData(format: ui.ImageByteFormat.png))!
-          .buffer
-          .asUint8List();
-      img2.dispose();
-      pic2.dispose();
+    // Opaque white frame passes inspection.
+    final rec2 = ui.PictureRecorder();
+    final c2 = Canvas(rec2);
+    c2.drawRect(
+      const Rect.fromLTWH(0, 0, 16, 16),
+      Paint()..color = const Color(0xFFFFFFFF),
+    );
+    final pic2 = rec2.endRecording();
+    final img2 = await pic2.toImage(16, 16);
+    final png2 = (await img2.toByteData(format: ui.ImageByteFormat.png))!.buffer
+        .asUint8List();
+    img2.dispose();
+    pic2.dispose();
 
-      final good = await inspectRenderedMirrorFrame(
-        png2,
-        expectedWidth: 16,
-        expectedHeight: 16,
-        requireOpaqueBackground: true,
-      );
-      expect(good.isValid, isTrue);
-      expect(good.alphaZeroCount, 0);
-    },
-  );
+    final good = await inspectRenderedMirrorFrame(
+      png2,
+      expectedWidth: 16,
+      expectedHeight: 16,
+      requireOpaqueBackground: true,
+    );
+    expect(good.isValid, isTrue);
+    expect(good.alphaZeroCount, 0);
+  });
 }
 
 class _AsyncMemoryRulePersistence extends RustTestMirrorRulePersistence {

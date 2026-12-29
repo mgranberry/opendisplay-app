@@ -53,7 +53,8 @@ extension _DisplayCardControls on _DisplayStudioCardState {
                         style: TextStyle(
                           fontSize: 13,
                           fontWeight: FontWeight.w600,
-                          color: _controlsExpanded && widget.onOpenEditor == null
+                          color:
+                              _controlsExpanded && widget.onOpenEditor == null
                               ? StudioColors.terracotta
                               : StudioColors.charcoal,
                         ),
@@ -80,7 +81,9 @@ extension _DisplayCardControls on _DisplayStudioCardState {
               if (widget.onOpenEditor != null) ...[
                 const SizedBox(width: 6),
                 IconButton(
-                  key: ValueKey('display_more_controls_${widget.tag.deviceKey}'),
+                  key: ValueKey(
+                    'display_more_controls_${widget.tag.deviceKey}',
+                  ),
                   tooltip: 'More options',
                   visualDensity: VisualDensity.compact,
                   style: IconButton.styleFrom(
@@ -201,10 +204,7 @@ extension _DisplayCardControls on _DisplayStudioCardState {
             ),
             Text(
               '${widget.selectedPhotoIndex + 1} / ${widget.photoCount}',
-              style: const TextStyle(
-                fontSize: 12,
-                fontWeight: FontWeight.w600,
-              ),
+              style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
             ),
             IconButton(
               visualDensity: VisualDensity.compact,
@@ -244,7 +244,9 @@ extension _DisplayCardControls on _DisplayStudioCardState {
             children: [
               ActionChip(
                 avatar: const Icon(Icons.photo_library_outlined, size: 16),
-                label: Text(widget.hasPrimedPhoto ? 'Change Photo' : 'Choose Photo'),
+                label: Text(
+                  widget.hasPrimedPhoto ? 'Change Photo' : 'Choose Photo',
+                ),
                 onPressed: widget.onPickPhoto,
               ),
               if (widget.onPickMultiple != null)
@@ -348,39 +350,40 @@ extension _DisplayCardControls on _DisplayStudioCardState {
       ),
     );
   }
+
   List<Color> _channelBarsForWire(int? wire) {
     return switch (wire) {
       0 => const [Color(0xFF23201D), Color(0xFFF2EFE7)],
       1 => const [Color(0xFF23201D), Color(0xFFF2EFE7), Color(0xFFBA3B2E)],
       2 => const [Color(0xFF23201D), Color(0xFFF2EFE7), Color(0xFFD9A72B)],
       3 => const [
-          Color(0xFF23201D),
-          Color(0xFFF2EFE7),
-          Color(0xFFD9A72B),
-          Color(0xFFBA3B2E),
-        ],
+        Color(0xFF23201D),
+        Color(0xFFF2EFE7),
+        Color(0xFFD9A72B),
+        Color(0xFFBA3B2E),
+      ],
       5 => const [
-          Color(0xFF23201D),
-          Color(0xFF63605A),
-          Color(0xFFADA89F),
-          Color(0xFFF2EFE7),
-        ],
+        Color(0xFF23201D),
+        Color(0xFF63605A),
+        Color(0xFFADA89F),
+        Color(0xFFF2EFE7),
+      ],
       6 => const [
-          Color(0xFF23201D),
-          Color(0xFF47443F),
-          Color(0xFF706C65),
-          Color(0xFF9E9990),
-          Color(0xFFCAC5BC),
-          Color(0xFFF2EFE7),
-        ],
+        Color(0xFF23201D),
+        Color(0xFF47443F),
+        Color(0xFF706C65),
+        Color(0xFF9E9990),
+        Color(0xFFCAC5BC),
+        Color(0xFFF2EFE7),
+      ],
       4 || 7 || null => const [
-          Color(0xFF23201D),
-          Color(0xFFF2EFE7),
-          Color(0xFFD9A72B),
-          Color(0xFFBA3B2E),
-          Color(0xFF2D5C99),
-          Color(0xFF377549),
-        ],
+        Color(0xFF23201D),
+        Color(0xFFF2EFE7),
+        Color(0xFFD9A72B),
+        Color(0xFFBA3B2E),
+        Color(0xFF2D5C99),
+        Color(0xFF377549),
+      ],
       _ => const [Color(0xFF23201D), Color(0xFFF2EFE7)],
     };
   }

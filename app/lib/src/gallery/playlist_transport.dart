@@ -42,11 +42,7 @@ class FakePlaylistClock implements PlaylistClock {
 }
 
 /// Job category requesting host admission on a target display.
-enum HostJobKind {
-  scheduledPlaylist,
-  manualPlaylistSend,
-  externalManualSend,
-}
+enum HostJobKind { scheduledPlaylist, manualPlaylistSend, externalManualSend }
 
 /// RAII-style lease token returned by [HostAdmissionGate.tryAcquire].
 class HostAdmissionLease {
@@ -123,9 +119,7 @@ class RustTargetLeaseAdmissionGate implements HostAdmissionGate {
   @override
   bool isTargetBusy(String targetId) {
     if (!RustLib.instance.initialized) return false;
-    return frb.transportIsTargetLeased(
-      canonicalTargetId: _canonical(targetId),
-    );
+    return frb.transportIsTargetLeased(canonicalTargetId: _canonical(targetId));
   }
 
   @override
@@ -485,7 +479,8 @@ class BleControllerPlaylistTransport
         s,
         request.targetProfile,
       );
-      final preCropped = !identical(encodedBytes, request.assetBytes) && hasCustomCrop;
+      final preCropped =
+          !identical(encodedBytes, request.assetBytes) && hasCustomCrop;
       final report = await ble.sendTestPattern(
         deviceKeyOverride: targetId,
         refreshMode: s.refreshMode,

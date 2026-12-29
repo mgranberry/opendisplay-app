@@ -70,7 +70,8 @@ class DisplayCardViewCallbacks {
     final selected = ble.selectedTag;
     final isSelected = selected?.deviceKey == tag.deviceKey;
     final cfg = ble.cachedConfigFor(tag.deviceKey);
-    final isProbingThis = ble.isProbing && ble.probingDeviceKey == tag.deviceKey;
+    final isProbingThis =
+        ble.isProbing && ble.probingDeviceKey == tag.deviceKey;
     final isUploadingThis = ble.isUploadingDevice(tag.deviceKey);
     final lastSent =
         lastSentPreviews[tag.deviceKey] ??
@@ -78,8 +79,8 @@ class DisplayCardViewCallbacks {
     final report = ble.reportForDevice(tag.deviceKey);
     final matchingReport =
         (report != null && !dismissedReportJobIds.contains(report.jobId))
-            ? report
-            : null;
+        ? report
+        : null;
     final activeWire = isSelected && colorModeWire != 0xFF
         ? colorModeWire
         : (cfg?.colorSchemeWire ?? 0);
@@ -166,7 +167,8 @@ class DisplayCardViewCallbacks {
         }
       },
       onSend: onSendToSelectedTag,
-      onCancelUpload: () => unawaited(ble.cancelUpload(deviceKey: tag.deviceKey)),
+      onCancelUpload: () =>
+          unawaited(ble.cancelUpload(deviceKey: tag.deviceKey)),
       onDismissReport: () {
         if (report != null) {
           onDismissReport(report);
@@ -469,10 +471,7 @@ class _AddLanDisplayDialogState extends State<AddLanDisplayDialog> {
           onPressed: () => Navigator.of(context).pop(),
           child: const Text('Cancel'),
         ),
-        FilledButton(
-          onPressed: _submit,
-          child: const Text('Add'),
-        ),
+        FilledButton(onPressed: _submit, child: const Text('Add')),
       ],
     );
   }

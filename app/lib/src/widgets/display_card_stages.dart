@@ -37,7 +37,10 @@ extension _DisplayCardStages on _DisplayStudioCardState {
                 panelWidth: panelW,
                 panelHeight: panelH,
                 colorSchemeWire: effectiveWire,
-                waveform: EpaperRefreshWaveform.forScheme(effectiveWire, 'full'),
+                waveform: EpaperRefreshWaveform.forScheme(
+                  effectiveWire,
+                  'full',
+                ),
                 isRefreshing: isRefreshing,
                 maxHeight: safeMax,
                 showCaption: false,
@@ -53,7 +56,8 @@ extension _DisplayCardStages on _DisplayStudioCardState {
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      if (widget.hasPrimedPhoto && widget.onOpenLoupe != null) ...[
+                      if (widget.hasPrimedPhoto &&
+                          widget.onOpenLoupe != null) ...[
                         _FloatingFramePill(
                           icon: Icons.compare_rounded,
                           label: 'Loupe',
@@ -63,7 +67,9 @@ extension _DisplayCardStages on _DisplayStudioCardState {
                       ],
                       _FloatingFramePill(
                         icon: Icons.photo_library_outlined,
-                        label: widget.hasPrimedPhoto ? 'Change' : 'Choose photo',
+                        label: widget.hasPrimedPhoto
+                            ? 'Change'
+                            : 'Choose photo',
                         onTap: widget.onPickPhoto,
                       ),
                     ],
@@ -100,9 +106,7 @@ extension _DisplayCardStages on _DisplayStudioCardState {
       bezelContent = _EpaperChannelColorBars(
         channels: _channelBarsForWire(effectiveWire),
         aspectRatio: panelW / panelH,
-        label: widget.isSelected
-            ? 'Tap to choose a photo'
-            : 'Tap to prime',
+        label: widget.isSelected ? 'Tap to choose a photo' : 'Tap to prime',
         busy: false,
       );
     }
@@ -192,5 +196,4 @@ extension _DisplayCardStages on _DisplayStudioCardState {
       onDismiss: widget.onDismissReport,
     );
   }
-
 }

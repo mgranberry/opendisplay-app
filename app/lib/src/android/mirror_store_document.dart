@@ -125,10 +125,7 @@ abstract interface class MirrorRuleReader {
 /// Narrow rule/policy editing surface over the same single-writer store (`OD-161` item 4).
 abstract interface class MirrorRuleEditor {
   Future<MirrorPolicy> loadPolicy();
-  Future<void> savePolicy(
-    MirrorPolicy policy, {
-    int? expectedPolicyGeneration,
-  });
+  Future<void> savePolicy(MirrorPolicy policy, {int? expectedPolicyGeneration});
   Future<void> upsert(MirrorRule rule);
   Future<void> setEnabled(String id, bool enabled);
   Future<void> remove(String id);

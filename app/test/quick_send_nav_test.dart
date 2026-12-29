@@ -41,8 +41,9 @@ class _FakeBleDriver implements BlePlatformDriver {
   Stream<Uint8List> notificationStream(String deviceKey, String charUuid) =>
       const Stream.empty();
   @override
-  Future<BleAdapterStatus> ensureReady({bool requestPermissions = true}) async =>
-      BleAdapterStatus.ready;
+  Future<BleAdapterStatus> ensureReady({
+    bool requestPermissions = true,
+  }) async => BleAdapterStatus.ready;
   @override
   Future<void> startScan() async {}
   @override
@@ -293,54 +294,51 @@ void main() {
     },
   );
 
-  test(
-    'QuickSendCoordinator blocks re-entrant trigger while picker is open and rejects post-pick busy',
-    () async {
-      final driver = _FakeQuickSendDriver();
-      final ble = _StubBleController()
-        ..fakeSelected = _tag('AA:BB:CC:DD:EE:01', 'Desk Frame');
-      final pickCompleter = Completer<ImageIntakeBatch?>();
-      final intakeDriver = _StubIntakeDriver()..pickCompleter = pickCompleter;
-      final intake = ImageIntakeController(driver: intakeDriver);
+  test('QuickSendCoordinator blocks re-entrant trigger while picker is open and rejects post-pick busy', () async {
+    final driver = _FakeQuickSendDriver();
+    final ble = _StubBleController()
+      ..fakeSelected = _tag('AA:BB:CC:DD:EE:01', 'Desk Frame');
+    final pickCompleter = Completer<ImageIntakeBatch?>();
+    final intakeDriver = _StubIntakeDriver()..pickCompleter = pickCompleter;
+    final intake = ImageIntakeController(driver: intakeDriver);
 
-      var navigated = 0;
-      var sent = 0;
-      final snacks = <String>[];
-      final coord = QuickSendCoordinator(
-        driver: driver,
-        ble: ble,
-        intake: intake,
-        onShowSnack: snacks.add,
-        onNavigateToStudio: () => navigated += 1,
-        onSendToSelectedTag: ({String trigger = 'foreground'}) async {
-          sent += 1;
-          return true;
-        },
-      );
-      addTearDown(() async {
-        coord.dispose();
-        intake.dispose();
-        ble.dispose();
-        await driver.dispose();
-      });
+    var navigated = 0;
+    var sent = 0;
+    final snacks = <String>[];
+    final coord = QuickSendCoordinator(
+      driver: driver,
+      ble: ble,
+      intake: intake,
+      onShowSnack: snacks.add,
+      onNavigateToStudio: () => navigated += 1,
+      onSendToSelectedTag: ({String trigger = 'foreground'}) async {
+        sent += 1;
+        return true;
+      },
+    );
+    addTearDown(() async {
+      coord.dispose();
+      intake.dispose();
+      ble.dispose();
+      await driver.dispose();
+    });
 
-      final first = coord.handleTrigger();
-      await Future<void>.delayed(Duration.zero);
+    final first = coord.handleTrigger();
+    await Future<void>.delayed(Duration.zero);
 
-      // Second trigger while picker is open -> rejected as busy, no navigation.
-      await coord.handleTrigger();
-      expect(navigated, 0);
-      expect(sent, 0);
-      expect(snacks, ['Transfer already in progress']);
+    // Second trigger while picker is open -> rejected as busy, no navigation.
+    await coord.handleTrigger();
+    expect(navigated, 0);
+    expect(sent, 0);
+    expect(snacks, ['Transfer already in progress']);
 
-      // Device starts uploading before user finishes picking -> post-pick reject.
-      ble.fakeUploading = true;
-      pickCompleter.complete(_singleImageBatch('photo_3'));
-      await first;
+    // Device starts uploading before user finishes picking -> post-pick reject.
+    ble.fakeUploading = true;
+    pickCompleter.complete(_singleImageBatch('photo_3'));
+    await first;
 
-      expect(navigated, 0);
-      expect(sent, 0);
-      expect(snacks.length, 2);
-    },
-  );
+    expect(navigated, 0);
+    expect(sent, 0);
+    expect(snacks.length, 2);
+  });
 }

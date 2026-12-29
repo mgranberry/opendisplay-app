@@ -41,13 +41,12 @@ class PreparedStudioSendRequest {
 }
 
 /// Callback signature for decoding raw RGBA pixels into a GPU [ui.Image].
-typedef RgbaPreviewDecoder =
-    void Function(
-      Uint8List pixels,
-      int width,
-      int height,
-      void Function(ui.Image image) onDecoded,
-    );
+typedef RgbaPreviewDecoder = void Function(
+  Uint8List pixels,
+  int width,
+  int height,
+  void Function(ui.Image image) onDecoded,
+);
 
 void _defaultRgbaDecoder(
   Uint8List pixels,

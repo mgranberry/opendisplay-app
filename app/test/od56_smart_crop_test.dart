@@ -130,111 +130,105 @@ void main() {
   });
 
   group('OD-56 Rust SmartCropBridge & SmartCropController framing', () {
-    test(
-      'portrait, wide, rotated (EXIF + radial), and low-res inputs return exact panel dimensions',
-      () async {
-        final ctrl = SmartCropController(
-          initialDevice: _device42Bwr,
-          renderRgba: _fakeDitherPreview,
-          imageDecoder: _noopImageDecoder,
-        );
-        addTearDown(ctrl.dispose);
+    test('portrait, wide, rotated (EXIF + radial), and low-res inputs return exact panel dimensions', () async {
+      final ctrl = SmartCropController(
+        initialDevice: _device42Bwr,
+        renderRgba: _fakeDitherPreview,
+        imageDecoder: _noopImageDecoder,
+      );
+      addTearDown(ctrl.dispose);
 
-        // 1. Portrait (120x240) with top subject -> saliency selects top crop, exact 400x300.
-        final portrait = _makeSubjectRgba(120, 240, 15, 10, 90, 75);
-        await ctrl.loadSourceRgba(width: 120, height: 240, rgba: portrait);
-        expect(ctrl.renderedFrame, isNotNull);
-        expect(ctrl.renderedFrame!.width, 400);
-        expect(ctrl.renderedFrame!.height, 300);
-        expect(ctrl.renderedFrame!.croppedRgba.length, 400 * 300 * 4);
-        expect(ctrl.renderedFrame!.previewRgba.length, 400 * 300 * 4);
-        expect(ctrl.renderedFrame!.canonicalPixels.length, 400 * 300);
-        expect(
-          ctrl.transform.cropRect.y,
-          lessThan(0.20),
-          reason: 'Saliency should bias toward the top subject in portrait photo',
-        );
+      // 1. Portrait (120x240) with top subject -> saliency selects top crop, exact 400x300.
+      final portrait = _makeSubjectRgba(120, 240, 15, 10, 90, 75);
+      await ctrl.loadSourceRgba(width: 120, height: 240, rgba: portrait);
+      expect(ctrl.renderedFrame, isNotNull);
+      expect(ctrl.renderedFrame!.width, 400);
+      expect(ctrl.renderedFrame!.height, 300);
+      expect(ctrl.renderedFrame!.croppedRgba.length, 400 * 300 * 4);
+      expect(ctrl.renderedFrame!.previewRgba.length, 400 * 300 * 4);
+      expect(ctrl.renderedFrame!.canonicalPixels.length, 400 * 300);
+      expect(
+        ctrl.transform.cropRect.y,
+        lessThan(0.20),
+        reason: 'Saliency should bias toward the top subject in portrait photo',
+      );
 
-        // 2. Wide panorama (320x80) with far-right subject -> saliency frames right, exact 400x300.
-        final wide = _makeSubjectRgba(320, 80, 230, 10, 75, 60);
-        await ctrl.loadSourceRgba(width: 320, height: 80, rgba: wide);
-        expect(ctrl.renderedFrame!.width, 400);
-        expect(ctrl.renderedFrame!.height, 300);
-        expect(ctrl.renderedFrame!.croppedRgba.length, 400 * 300 * 4);
-        expect(
-          ctrl.transform.cropRect.x,
-          greaterThan(0.50),
-          reason: 'Saliency should bias toward the right subject in wide photo',
-        );
+      // 2. Wide panorama (320x80) with far-right subject -> saliency frames right, exact 400x300.
+      final wide = _makeSubjectRgba(320, 80, 230, 10, 75, 60);
+      await ctrl.loadSourceRgba(width: 320, height: 80, rgba: wide);
+      expect(ctrl.renderedFrame!.width, 400);
+      expect(ctrl.renderedFrame!.height, 300);
+      expect(ctrl.renderedFrame!.croppedRgba.length, 400 * 300 * 4);
+      expect(
+        ctrl.transform.cropRect.x,
+        greaterThan(0.50),
+        reason: 'Saliency should bias toward the right subject in wide photo',
+      );
 
-        // 3. Rotated input: EXIF Orientation=6 (90 deg CW) + radial -37.5 deg + flip H/V.
-        await ctrl.loadSourceRgba(
-          width: 120,
-          height: 60,
-          rgba: _makeSubjectRgba(120, 60, 10, 10, 40, 40),
-          exifOrientation: 6,
-        );
-        expect(ctrl.orientedWidth, 60);
-        expect(ctrl.orientedHeight, 120);
-        await ctrl.setRotationDeg(-37.5);
-        await ctrl.toggleFlipHorizontal();
-        await ctrl.toggleFlipVertical();
-        expect(ctrl.renderedFrame!.width, 400);
-        expect(ctrl.renderedFrame!.height, 300);
-        expect(ctrl.renderedFrame!.canonicalPixels.length, 400 * 300);
+      // 3. Rotated input: EXIF Orientation=6 (90 deg CW) + radial -37.5 deg + flip H/V.
+      await ctrl.loadSourceRgba(
+        width: 120,
+        height: 60,
+        rgba: _makeSubjectRgba(120, 60, 10, 10, 40, 40),
+        exifOrientation: 6,
+      );
+      expect(ctrl.orientedWidth, 60);
+      expect(ctrl.orientedHeight, 120);
+      await ctrl.setRotationDeg(-37.5);
+      await ctrl.toggleFlipHorizontal();
+      await ctrl.toggleFlipVertical();
+      expect(ctrl.renderedFrame!.width, 400);
+      expect(ctrl.renderedFrame!.height, 300);
+      expect(ctrl.renderedFrame!.canonicalPixels.length, 400 * 300);
 
-        // 4. Low-resolution input (16x12) upscaled cleanly to exact 400x300.
-        await ctrl.straighten();
-        await ctrl.loadSourceRgba(
-          width: 16,
-          height: 12,
-          rgba: _makeSubjectRgba(16, 12, 4, 3, 8, 6),
-        );
-        expect(ctrl.renderedFrame!.width, 400);
-        expect(ctrl.renderedFrame!.height, 300);
-        expect(ctrl.renderedFrame!.croppedRgba.length, 400 * 300 * 4);
-        expect(ctrl.renderedFrame!.canonicalPixels.length, 400 * 300);
-      },
-    );
+      // 4. Low-resolution input (16x12) upscaled cleanly to exact 400x300.
+      await ctrl.straighten();
+      await ctrl.loadSourceRgba(
+        width: 16,
+        height: 12,
+        rgba: _makeSubjectRgba(16, 12, 4, 3, 8, 6),
+      );
+      expect(ctrl.renderedFrame!.width, 400);
+      expect(ctrl.renderedFrame!.height, 300);
+      expect(ctrl.renderedFrame!.croppedRgba.length, 400 * 300 * 4);
+      expect(ctrl.renderedFrame!.canonicalPixels.length, 400 * 300);
+    });
 
-    test(
-      'device switch keeps exact pixel dimensions, crop aspect, and preview in sync',
-      () async {
-        final ctrl = SmartCropController(
-          initialDevice: _device42Bwr,
-          renderRgba: _fakeDitherPreview,
-          imageDecoder: _noopImageDecoder,
-        );
-        addTearDown(ctrl.dispose);
+    test('device switch keeps exact pixel dimensions, crop aspect, and preview in sync', () async {
+      final ctrl = SmartCropController(
+        initialDevice: _device42Bwr,
+        renderRgba: _fakeDitherPreview,
+        imageDecoder: _noopImageDecoder,
+      );
+      addTearDown(ctrl.dispose);
 
-        await ctrl.loadSourceRgba(
-          width: 200,
-          height: 200,
-          rgba: _makeSubjectRgba(200, 200, 40, 40, 120, 120),
-        );
-        expect(ctrl.renderedFrame!.deviceId, _device42Bwr.deviceId);
-        expect(ctrl.renderedFrame!.width, 400);
-        expect(ctrl.renderedFrame!.height, 300);
+      await ctrl.loadSourceRgba(
+        width: 200,
+        height: 200,
+        rgba: _makeSubjectRgba(200, 200, 40, 40, 120, 120),
+      );
+      expect(ctrl.renderedFrame!.deviceId, _device42Bwr.deviceId);
+      expect(ctrl.renderedFrame!.width, 400);
+      expect(ctrl.renderedFrame!.height, 300);
 
-        // Switch to 800x480 Spectra 6 panel.
-        await ctrl.setTargetDevice(_device73Spectra);
-        expect(ctrl.renderedFrame!.deviceId, _device73Spectra.deviceId);
-        expect(ctrl.renderedFrame!.width, 800);
-        expect(ctrl.renderedFrame!.height, 480);
-        expect(ctrl.renderedFrame!.croppedRgba.length, 800 * 480 * 4);
-        expect(ctrl.renderedFrame!.canonicalPixels.length, 800 * 480);
-        final cropRatio73 =
-            ctrl.transform.cropRect.width / ctrl.transform.cropRect.height;
-        expect(cropRatio73, closeTo(800 / 480, 0.05));
+      // Switch to 800x480 Spectra 6 panel.
+      await ctrl.setTargetDevice(_device73Spectra);
+      expect(ctrl.renderedFrame!.deviceId, _device73Spectra.deviceId);
+      expect(ctrl.renderedFrame!.width, 800);
+      expect(ctrl.renderedFrame!.height, 480);
+      expect(ctrl.renderedFrame!.croppedRgba.length, 800 * 480 * 4);
+      expect(ctrl.renderedFrame!.canonicalPixels.length, 800 * 480);
+      final cropRatio73 =
+          ctrl.transform.cropRect.width / ctrl.transform.cropRect.height;
+      expect(cropRatio73, closeTo(800 / 480, 0.05));
 
-        // Switch to 296x128 wide narrow panel.
-        await ctrl.setTargetDevice(_device29Legacy);
-        expect(ctrl.renderedFrame!.deviceId, _device29Legacy.deviceId);
-        expect(ctrl.renderedFrame!.width, 296);
-        expect(ctrl.renderedFrame!.height, 128);
-        expect(ctrl.renderedFrame!.croppedRgba.length, 296 * 128 * 4);
-      },
-    );
+      // Switch to 296x128 wide narrow panel.
+      await ctrl.setTargetDevice(_device29Legacy);
+      expect(ctrl.renderedFrame!.deviceId, _device29Legacy.deviceId);
+      expect(ctrl.renderedFrame!.width, 296);
+      expect(ctrl.renderedFrame!.height, 128);
+      expect(ctrl.renderedFrame!.croppedRgba.length, 296 * 128 * 4);
+    });
 
     test(
       'EXIF orientation=6 rotates source before canonical palette conversion',
@@ -251,12 +245,13 @@ void main() {
             src[idx + 3] = 255;
           }
         }
-        final oriented = await const RustSmartCropBridge().prepareOrientedSource(
-          srcWidth: 4,
-          srcHeight: 2,
-          srcRgba: src,
-          exifOrientation: 6,
-        );
+        final oriented = await const RustSmartCropBridge()
+            .prepareOrientedSource(
+              srcWidth: 4,
+              srcHeight: 2,
+              srcRgba: src,
+              exifOrientation: 6,
+            );
         expect(oriented.width, 2);
         expect(oriented.height, 4);
         // (0,0) should now be white (255), (1,0) should be black (0).

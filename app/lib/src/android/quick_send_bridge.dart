@@ -19,9 +19,11 @@ class MethodChannelQuickSendDriver implements QuickSendDriver {
     MethodChannel? methodChannel,
     EventChannel? eventChannel,
   }) : _methodChannel =
-           methodChannel ?? const MethodChannel('org.opendisplay.studio/quick_send'),
+           methodChannel ??
+           const MethodChannel('org.opendisplay.studio/quick_send'),
        _eventChannel =
-           eventChannel ?? const EventChannel('org.opendisplay.studio/quick_send_events');
+           eventChannel ??
+           const EventChannel('org.opendisplay.studio/quick_send_events');
 
   final MethodChannel _methodChannel;
   final EventChannel _eventChannel;
@@ -29,7 +31,9 @@ class MethodChannelQuickSendDriver implements QuickSendDriver {
   @override
   Future<bool> consumePendingQuickSend() async {
     try {
-      final res = await _methodChannel.invokeMethod<bool>('consumePendingQuickSend');
+      final res = await _methodChannel.invokeMethod<bool>(
+        'consumePendingQuickSend',
+      );
       return res ?? false;
     } on MissingPluginException {
       return false;

@@ -85,7 +85,9 @@ void main() {
       await tester.pump();
 
       expect(
-        find.text('800×480 px · Spectra 6 · dizzy · spectra_7_3_6color_v2 · Fallback'),
+        find.text(
+          '800×480 px · Spectra 6 · dizzy · spectra_7_3_6color_v2 · Fallback',
+        ),
         findsOneWidget,
       );
       expect(find.byIcon(Icons.replay_rounded), findsOneWidget);
@@ -224,7 +226,9 @@ void main() {
         progressNotifier.dispose();
         final avgMs = sw.elapsedMicroseconds / (frames * 1000.0);
         // ignore: avoid_print
-        print('[od47] ${dims.$1}x${dims.$2} avgFrameMs=${avgMs.toStringAsFixed(2)}');
+        print(
+          '[od47] ${dims.$1}x${dims.$2} avgFrameMs=${avgMs.toStringAsFixed(2)}',
+        );
         expect(
           avgMs,
           lessThan(16.67),

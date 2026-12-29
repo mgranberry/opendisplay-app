@@ -91,23 +91,24 @@ class MirrorLayoutEditor {
       return;
     }
     final existing = ruleStore.ruleForId(id);
-    final rule = (existing ??
-            MirrorRule(
-              id: id,
-              kind: MirrorRuleKind.notification,
-              sourceId: item.packageName,
+    final rule =
+        (existing ??
+                MirrorRule(
+                  id: id,
+                  kind: MirrorRuleKind.notification,
+                  sourceId: item.packageName,
+                  label: item.appLabel,
+                  targetDeviceKeys: seedTargets,
+                  minIntervalSeconds: 60,
+                  privacyFilter: mocks.privacyFilter,
+                  autoContrast: false,
+                ))
+            .copyWith(
               label: item.appLabel,
               targetDeviceKeys: seedTargets,
-              minIntervalSeconds: 60,
+              enabled: true,
               privacyFilter: mocks.privacyFilter,
-              autoContrast: false,
-            ))
-        .copyWith(
-          label: item.appLabel,
-          targetDeviceKeys: seedTargets,
-          enabled: true,
-          privacyFilter: mocks.privacyFilter,
-        );
+            );
     await ruleStore.upsert(rule);
     if (ruleStore.isFailedClosed) {
       onShowSnack('Mirror store unavailable');
@@ -134,21 +135,22 @@ class MirrorLayoutEditor {
       return;
     }
     final existing = ruleStore.ruleForId(id);
-    final rule = (existing ??
-            MirrorRule(
-              id: id,
-              kind: MirrorRuleKind.widget,
-              sourceId: bound.appWidgetId.toString(),
+    final rule =
+        (existing ??
+                MirrorRule(
+                  id: id,
+                  kind: MirrorRuleKind.widget,
+                  sourceId: bound.appWidgetId.toString(),
+                  label: bound.label,
+                  targetDeviceKeys: seedTargets,
+                  minIntervalSeconds: 300,
+                  autoContrast: false,
+                ))
+            .copyWith(
               label: bound.label,
               targetDeviceKeys: seedTargets,
-              minIntervalSeconds: 300,
-              autoContrast: false,
-            ))
-        .copyWith(
-          label: bound.label,
-          targetDeviceKeys: seedTargets,
-          enabled: true,
-        );
+              enabled: true,
+            );
     await ruleStore.upsert(rule);
     if (ruleStore.isFailedClosed) {
       onShowSnack('Mirror store unavailable');
@@ -181,21 +183,22 @@ class MirrorLayoutEditor {
       return;
     }
     final existing = ruleStore.ruleForId(id);
-    final rule = (existing ??
-            MirrorRule(
-              id: id,
-              kind: MirrorRuleKind.layout,
-              sourceId: targetBoard.id,
+    final rule =
+        (existing ??
+                MirrorRule(
+                  id: id,
+                  kind: MirrorRuleKind.layout,
+                  sourceId: targetBoard.id,
+                  label: targetBoard.name,
+                  targetDeviceKeys: seedTargets,
+                  minIntervalSeconds: 300,
+                  autoContrast: false,
+                ))
+            .copyWith(
               label: targetBoard.name,
               targetDeviceKeys: seedTargets,
-              minIntervalSeconds: 300,
-              autoContrast: false,
-            ))
-        .copyWith(
-          label: targetBoard.name,
-          targetDeviceKeys: seedTargets,
-          enabled: true,
-        );
+              enabled: true,
+            );
     await layouts.saveBoard(targetBoard);
     await ruleStore.upsert(rule);
     if (ruleStore.isFailedClosed) {

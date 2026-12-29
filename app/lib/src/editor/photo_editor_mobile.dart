@@ -224,76 +224,76 @@ class _PhotoEditorMobileFlowState extends State<PhotoEditorMobileFlow> {
               ),
             ],
           ),
-            const SizedBox(height: 8),
-            if (!_c.hasPhoto)
-              InkWell(
-                key: const ValueKey('editor_empty_pick_area'),
-                onTap: () => unawaited(_c.pickPhoto()),
-                borderRadius: BorderRadius.circular(12),
-                child: Container(
-                  height: previewMaxHeight,
-                  decoration: BoxDecoration(
-                    color: StudioColors.paperMat,
-                    borderRadius: BorderRadius.circular(12),
-                    border: Border.all(color: StudioColors.paperMatBorder),
-                  ),
-                  child: const Center(
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(
-                          Icons.add_photo_alternate_outlined,
-                          size: 32,
-                          color: StudioColors.terracotta,
+          const SizedBox(height: 8),
+          if (!_c.hasPhoto)
+            InkWell(
+              key: const ValueKey('editor_empty_pick_area'),
+              onTap: () => unawaited(_c.pickPhoto()),
+              borderRadius: BorderRadius.circular(12),
+              child: Container(
+                height: previewMaxHeight,
+                decoration: BoxDecoration(
+                  color: StudioColors.paperMat,
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: StudioColors.paperMatBorder),
+                ),
+                child: const Center(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        Icons.add_photo_alternate_outlined,
+                        size: 32,
+                        color: StudioColors.terracotta,
+                      ),
+                      SizedBox(height: 8),
+                      Text(
+                        'Tap to pick a photo',
+                        style: TextStyle(
+                          fontSize: 14,
+                          fontWeight: FontWeight.w600,
+                          color: StudioColors.charcoal,
                         ),
-                        SizedBox(height: 8),
-                        Text(
-                          'Tap to pick a photo',
-                          style: TextStyle(
-                            fontSize: 14,
-                            fontWeight: FontWeight.w600,
-                            color: StudioColors.charcoal,
-                          ),
+                      ),
+                      SizedBox(height: 2),
+                      Text(
+                        'Auto-cropped & dithered for your display',
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: StudioColors.mutedInk,
                         ),
-                        SizedBox(height: 2),
-                        Text(
-                          'Auto-cropped & dithered for your display',
-                          style: TextStyle(
-                            fontSize: 12,
-                            color: StudioColors.mutedInk,
-                          ),
-                        ),
-                      ],
-                    ),
+                      ),
+                    ],
                   ),
                 ),
-              )
-            else if (_c.splitEnabled && canCompare)
-              _MobileInlineSplitPreview(
-                controller: _c,
-                aspectRatio: aspect,
-                maxHeight: previewMaxHeight,
-              )
-            else
-              PhysicalEpaperPreview(
-                key: const ValueKey('mobile_physical_epaper_preview'),
-                image: _c.previewImage,
-                panelWidth: panel.width,
-                panelHeight: panel.height,
-                colorSchemeWire: _c.effectiveColorSchemeWire,
-                algorithmLabel: friendlyDitherMethodLabel(_c.ditherMethodId),
-                paletteLabel: _c.paletteId ?? _c.effectiveSchemeLabel,
-                waveform: EpaperRefreshWaveform.forScheme(
-                  _c.effectiveColorSchemeWire,
-                  _c.effectiveRefreshMode,
-                ),
-                isRefreshing: _c.isRendering || widget.isDeviceRefreshing,
-                preferFallback: true,
-                showCaption: false,
-                maxHeight: previewMaxHeight,
-                emptyText: 'Preparing e-paper preview…',
-                errorText: _c.renderError,
               ),
+            )
+          else if (_c.splitEnabled && canCompare)
+            _MobileInlineSplitPreview(
+              controller: _c,
+              aspectRatio: aspect,
+              maxHeight: previewMaxHeight,
+            )
+          else
+            PhysicalEpaperPreview(
+              key: const ValueKey('mobile_physical_epaper_preview'),
+              image: _c.previewImage,
+              panelWidth: panel.width,
+              panelHeight: panel.height,
+              colorSchemeWire: _c.effectiveColorSchemeWire,
+              algorithmLabel: friendlyDitherMethodLabel(_c.ditherMethodId),
+              paletteLabel: _c.paletteId ?? _c.effectiveSchemeLabel,
+              waveform: EpaperRefreshWaveform.forScheme(
+                _c.effectiveColorSchemeWire,
+                _c.effectiveRefreshMode,
+              ),
+              isRefreshing: _c.isRendering || widget.isDeviceRefreshing,
+              preferFallback: true,
+              showCaption: false,
+              maxHeight: previewMaxHeight,
+              emptyText: 'Preparing e-paper preview…',
+              errorText: _c.renderError,
+            ),
         ],
       ),
     );

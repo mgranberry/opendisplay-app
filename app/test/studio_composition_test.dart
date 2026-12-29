@@ -13,7 +13,9 @@ import 'package:opendisplay_studio/src/android/notification_mirror_bridge.dart';
 import 'package:opendisplay_studio/src/android/quick_send_bridge.dart';
 import 'package:opendisplay_studio/src/android/widget_layout_composer.dart';
 import 'package:opendisplay_studio/src/android/widget_mirror_bridge.dart';
+
 import 'support/rust_mirror_store_test_helper.dart';
+
 import 'package:opendisplay_studio/src/ble/universal_ble_adapter.dart';
 import 'package:opendisplay_studio/src/bridge/studio_bridge.dart';
 import 'package:opendisplay_studio/src/rust/frb_generated.dart' show RustLib;
@@ -94,8 +96,9 @@ class _StubBleDriver implements BlePlatformDriver {
       const Stream.empty();
 
   @override
-  Future<BleAdapterStatus> ensureReady({bool requestPermissions = true}) async =>
-      BleAdapterStatus.ready;
+  Future<BleAdapterStatus> ensureReady({
+    bool requestPermissions = true,
+  }) async => BleAdapterStatus.ready;
 
   @override
   Future<void> startScan() async {}
@@ -169,7 +172,15 @@ class _ControllableBleController extends BleBridgeController {
   final List<frb_ble.DiscoveredDisplay> _tags;
   frb_ble.DiscoveredDisplay? _selected;
   final Map<String, Completer<String>> delayedUploads = {};
-  final List<({String deviceKey, String trigger, String algorithm, String fitMode, bool autoContrast})>
+  final List<
+    ({
+      String deviceKey,
+      String trigger,
+      String algorithm,
+      String fitMode,
+      bool autoContrast,
+    })
+  >
   sentRequests = [];
 
   bool get hasActiveListeners => hasListeners;
@@ -442,11 +453,7 @@ class _MemoryRulePersistence extends RustTestMirrorRulePersistence {}
 // ---------------------------------------------------------------------------
 
 class _PlaylistSettings {
-  const _PlaylistSettings({
-    this.fitMode,
-    this.autoContrast,
-    this.algorithm,
-  });
+  const _PlaylistSettings({this.fitMode, this.autoContrast, this.algorithm});
 
   final String? fitMode;
   final bool? autoContrast;
@@ -645,75 +652,81 @@ class _FakeRendezvousCoordinator {
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
-  test('OD-147 StudioNavigationResolver matrix across capabilities and widths', () {
-    // 1. Portable (no Android features) at narrow and wide.
-    final portableNarrow = StudioNavigationResolver.resolve(
-      destination: StudioDestination.studio,
-      capabilities: const StudioCapabilities.portable(),
-      isDesktop: false,
-    );
-    expect(portableNarrow.visibleDestinations, [
-      StudioDestination.studio,
-      StudioDestination.tags,
-      StudioDestination.mirror,
-    ]);
-    expect(portableNarrow.title, 'OpenDisplay');
+  test(
+    'OD-147 StudioNavigationResolver matrix across capabilities and widths',
+    () {
+      // 1. Portable (no Android features) at narrow and wide.
+      final portableNarrow = StudioNavigationResolver.resolve(
+        destination: StudioDestination.studio,
+        capabilities: const StudioCapabilities.portable(),
+        isDesktop: false,
+      );
+      expect(portableNarrow.visibleDestinations, [
+        StudioDestination.studio,
+        StudioDestination.tags,
+        StudioDestination.mirror,
+      ]);
+      expect(portableNarrow.title, 'OpenDisplay');
 
-    final portableWide = StudioNavigationResolver.resolve(
-      destination: StudioDestination.settings,
-      capabilities: const StudioCapabilities.portable(),
-      isDesktop: true,
-    );
-    expect(portableWide.visibleDestinations, [
-      StudioDestination.studio,
-      StudioDestination.tags,
-      StudioDestination.mirror,
-      StudioDestination.settings,
-    ]);
-    expect(portableWide.effectiveDestination, StudioDestination.settings);
+      final portableWide = StudioNavigationResolver.resolve(
+        destination: StudioDestination.settings,
+        capabilities: const StudioCapabilities.portable(),
+        isDesktop: true,
+      );
+      expect(portableWide.visibleDestinations, [
+        StudioDestination.studio,
+        StudioDestination.tags,
+        StudioDestination.mirror,
+        StudioDestination.settings,
+      ]);
+      expect(portableWide.effectiveDestination, StudioDestination.settings);
 
-    // 2. Legacy presets destination resolves cleanly to Studio.
-    final presetsOnNarrow = StudioNavigationResolver.resolve(
-      destination: StudioDestination.presets,
-      capabilities: const StudioCapabilities.android(),
-      isDesktop: false,
-    );
-    expect(presetsOnNarrow.effectiveDestination, StudioDestination.studio);
-    expect(presetsOnNarrow.selectedIndex, 0);
-    expect(presetsOnNarrow.title, 'OpenDisplay');
+      // 2. Legacy presets destination resolves cleanly to Studio.
+      final presetsOnNarrow = StudioNavigationResolver.resolve(
+        destination: StudioDestination.presets,
+        capabilities: const StudioCapabilities.android(),
+        isDesktop: false,
+      );
+      expect(presetsOnNarrow.effectiveDestination, StudioDestination.studio);
+      expect(presetsOnNarrow.selectedIndex, 0);
+      expect(presetsOnNarrow.title, 'OpenDisplay');
 
-    // 3. Widgets maps into Automate (mirror destination) across narrow and wide.
-    final widgetsOnAndroidNarrow = StudioNavigationResolver.resolve(
-      destination: StudioDestination.widgets,
-      capabilities: const StudioCapabilities.android(),
-      isDesktop: false,
-    );
-    expect(widgetsOnAndroidNarrow.effectiveDestination, StudioDestination.mirror);
-    expect(widgetsOnAndroidNarrow.isGroupedMirrorOnMobile, isTrue);
-    expect(widgetsOnAndroidNarrow.title, 'Automate');
+      // 3. Widgets maps into Automate (mirror destination) across narrow and wide.
+      final widgetsOnAndroidNarrow = StudioNavigationResolver.resolve(
+        destination: StudioDestination.widgets,
+        capabilities: const StudioCapabilities.android(),
+        isDesktop: false,
+      );
+      expect(
+        widgetsOnAndroidNarrow.effectiveDestination,
+        StudioDestination.mirror,
+      );
+      expect(widgetsOnAndroidNarrow.isGroupedMirrorOnMobile, isTrue);
+      expect(widgetsOnAndroidNarrow.title, 'Automate');
 
-    // 4. Only notificationMirror enabled: Automate title stays consistent.
-    const notifOnly = StudioCapabilities(
-      notificationMirror: true,
-      widgetMirror: false,
-    );
-    final notifOnlyNarrow = StudioNavigationResolver.resolve(
-      destination: StudioDestination.mirror,
-      capabilities: notifOnly,
-      isDesktop: false,
-    );
-    expect(notifOnlyNarrow.isGroupedMirrorOnMobile, isFalse);
-    expect(notifOnlyNarrow.title, 'Automate');
+      // 4. Only notificationMirror enabled: Automate title stays consistent.
+      const notifOnly = StudioCapabilities(
+        notificationMirror: true,
+        widgetMirror: false,
+      );
+      final notifOnlyNarrow = StudioNavigationResolver.resolve(
+        destination: StudioDestination.mirror,
+        capabilities: notifOnly,
+        isDesktop: false,
+      );
+      expect(notifOnlyNarrow.isGroupedMirrorOnMobile, isFalse);
+      expect(notifOnlyNarrow.title, 'Automate');
 
-    // 5. Displays tab resolves cleanly.
-    final displaysNarrow = StudioNavigationResolver.resolve(
-      destination: StudioDestination.tags,
-      capabilities: const StudioCapabilities.android(),
-      isDesktop: false,
-    );
-    expect(displaysNarrow.title, 'Displays');
-    expect(displaysNarrow.selectedIndex, 1);
-  });
+      // 5. Displays tab resolves cleanly.
+      final displaysNarrow = StudioNavigationResolver.resolve(
+        destination: StudioDestination.tags,
+        capabilities: const StudioCapabilities.android(),
+        isDesktop: false,
+      );
+      expect(displaysNarrow.title, 'Displays');
+      expect(displaysNarrow.selectedIndex, 1);
+    },
+  );
 
   testWidgets(
     'OD-147 production startup without Android features invokes zero Android adapters at both widths',
@@ -1131,103 +1144,96 @@ void main() {
     },
   );
 
-  test(
-    'OD-147 delayed preview is rejected after privacy downgrade, widget removal, and disposal',
-    () async {
-      final bleDriver = _StubBleDriver();
-      final ble = _ControllableBleController(driver: bleDriver);
-      final mocks = StudioMockStore();
-      final notifDriver = _DelayedNotificationDriver(
-        enabled: true,
-        initial: const [
-          CapturedNotification(
-            key: 'dex-secret',
-            packageName: 'com.dexcom.g7',
-            appLabel: 'Dexcom G7',
-            title: '142 mg/dL',
-            text: 'Sensitive reading',
-            subText: '',
-            postTimeMs: 1000,
-            hasLargeIcon: true,
-          ),
-        ],
-      );
-      final assetsGate = Completer<NotificationAssets?>();
-      notifDriver.assetsGate = assetsGate;
-
-      final widgetDriver = _DelayedWidgetDriver();
-      const boundWidget = BoundAndroidWidget(
-        appWidgetId: 42,
-        label: 'Weather',
-        provider: 'com.example.weather/.W',
-        packageName: 'com.example.weather',
-      );
-      widgetDriver.bound.add(boundWidget);
-
-      final feature = AndroidMirrorFeature(
-        capabilities: const StudioCapabilities.android(),
-        ble: ble,
-        mocks: mocks,
-        resolveDimensions: () => (width: 200, height: 150),
-        resolveDisplayMetrics: () => const DisplayMetricsSpec(
-          panelWidth: 200,
-          panelHeight: 150,
+  test('OD-147 delayed preview is rejected after privacy downgrade, widget removal, and disposal', () async {
+    final bleDriver = _StubBleDriver();
+    final ble = _ControllableBleController(driver: bleDriver);
+    final mocks = StudioMockStore();
+    final notifDriver = _DelayedNotificationDriver(
+      enabled: true,
+      initial: const [
+        CapturedNotification(
+          key: 'dex-secret',
+          packageName: 'com.dexcom.g7',
+          appLabel: 'Dexcom G7',
+          title: '142 mg/dL',
+          text: 'Sensitive reading',
+          subText: '',
+          postTimeMs: 1000,
+          hasLargeIcon: true,
         ),
-        onShowSnack: (_) {},
-        createNotificationDriver: () => notifDriver,
-        createWidgetDriver: () => widgetDriver,
-        injectedRuleStore: MirrorRuleStore(
-          persistence: _MemoryRulePersistence(),
-        ),
-        queryBackgroundStatus: () async => const {},
-        enableForegroundScheduler: false,
-      );
-      await feature.notificationMirror!.initialize();
-      await feature.widgetMirror!.refresh();
+      ],
+    );
+    final assetsGate = Completer<NotificationAssets?>();
+    notifDriver.assetsGate = assetsGate;
 
-      // 1. Start delayed notification preview in `full` mode, then downgrade privacy.
-      final notifFuture = feature.previewCapturedNotification(
-        notifDriver.items.first,
-      );
-      await Future<void>.delayed(Duration.zero);
-      feature.setPrivacyFilter(MirrorPrivacyFilter.icon);
-      assetsGate.complete(null);
-      await notifFuture;
-      expect(feature.lastMirrorPreviewPng, isNull);
-      expect(feature.cachedNotifPreviewCount, 0);
+    final widgetDriver = _DelayedWidgetDriver();
+    const boundWidget = BoundAndroidWidget(
+      appWidgetId: 42,
+      label: 'Weather',
+      provider: 'com.example.weather/.W',
+      packageName: 'com.example.weather',
+    );
+    widgetDriver.bound.add(boundWidget);
 
-      // 2. Start delayed widget snapshot, then remove widget before completion.
-      final snapGate = Completer<Uint8List?>();
-      widgetDriver.snapshotGate = snapGate;
-      final snapFuture = feature.snapshotAndroidWidget(boundWidget);
-      await Future<void>.delayed(Duration.zero);
-      await feature.removeBoundWidget(boundWidget.appWidgetId);
-      snapGate.complete(Uint8List.fromList([0x89, 0x50, 0x4E, 0x47, 1, 2]));
-      await snapFuture;
-      expect(feature.lastMirrorPreviewPng, isNull);
+    final feature = AndroidMirrorFeature(
+      capabilities: const StudioCapabilities.android(),
+      ble: ble,
+      mocks: mocks,
+      resolveDimensions: () => (width: 200, height: 150),
+      resolveDisplayMetrics: () =>
+          const DisplayMetricsSpec(panelWidth: 200, panelHeight: 150),
+      onShowSnack: (_) {},
+      createNotificationDriver: () => notifDriver,
+      createWidgetDriver: () => widgetDriver,
+      injectedRuleStore: MirrorRuleStore(persistence: _MemoryRulePersistence()),
+      queryBackgroundStatus: () async => const {},
+      enableForegroundScheduler: false,
+    );
+    await feature.notificationMirror!.initialize();
+    await feature.widgetMirror!.refresh();
 
-      // 3. Dispose while a snapshot is in flight -> zero notifications after dispose.
-      var notifications = 0;
-      feature.addListener(() => notifications += 1);
-      widgetDriver.bound.add(boundWidget);
-      await feature.widgetMirror!.refresh();
-      final snapGate2 = Completer<Uint8List?>();
-      widgetDriver.snapshotGate = snapGate2;
-      final snapFuture2 = feature.snapshotAndroidWidget(boundWidget);
-      await Future<void>.delayed(Duration.zero);
-      final countAtDispose = notifications;
-      feature.dispose();
-      snapGate2.complete(Uint8List.fromList([0x89, 0x50, 0x4E, 0x47, 3, 4]));
-      await snapFuture2;
-      expect(notifications, countAtDispose);
-      expect(feature.lastMirrorPreviewPng, isNull);
+    // 1. Start delayed notification preview in `full` mode, then downgrade privacy.
+    final notifFuture = feature.previewCapturedNotification(
+      notifDriver.items.first,
+    );
+    await Future<void>.delayed(Duration.zero);
+    feature.setPrivacyFilter(MirrorPrivacyFilter.icon);
+    assetsGate.complete(null);
+    await notifFuture;
+    expect(feature.lastMirrorPreviewPng, isNull);
+    expect(feature.cachedNotifPreviewCount, 0);
 
-      notifDriver.dispose();
-      ble.dispose();
-      mocks.dispose();
-      await bleDriver.dispose();
-    },
-  );
+    // 2. Start delayed widget snapshot, then remove widget before completion.
+    final snapGate = Completer<Uint8List?>();
+    widgetDriver.snapshotGate = snapGate;
+    final snapFuture = feature.snapshotAndroidWidget(boundWidget);
+    await Future<void>.delayed(Duration.zero);
+    await feature.removeBoundWidget(boundWidget.appWidgetId);
+    snapGate.complete(Uint8List.fromList([0x89, 0x50, 0x4E, 0x47, 1, 2]));
+    await snapFuture;
+    expect(feature.lastMirrorPreviewPng, isNull);
+
+    // 3. Dispose while a snapshot is in flight -> zero notifications after dispose.
+    var notifications = 0;
+    feature.addListener(() => notifications += 1);
+    widgetDriver.bound.add(boundWidget);
+    await feature.widgetMirror!.refresh();
+    final snapGate2 = Completer<Uint8List?>();
+    widgetDriver.snapshotGate = snapGate2;
+    final snapFuture2 = feature.snapshotAndroidWidget(boundWidget);
+    await Future<void>.delayed(Duration.zero);
+    final countAtDispose = notifications;
+    feature.dispose();
+    snapGate2.complete(Uint8List.fromList([0x89, 0x50, 0x4E, 0x47, 3, 4]));
+    await snapFuture2;
+    expect(notifications, countAtDispose);
+    expect(feature.lastMirrorPreviewPng, isNull);
+
+    notifDriver.dispose();
+    ble.dispose();
+    mocks.dispose();
+    await bleDriver.dispose();
+  });
 
   testWidgets(
     'OD-147 two shell lifetimes with same injected controllers leave zero leaked listeners and keep backgroundMirrorEntrypoint independent',
@@ -1420,144 +1426,144 @@ void main() {
     },
   );
 
-  test(
-    'OD-143 delayed emulator rendezvous rejects stale profile, deduplicates offers, isolates proxy vs physical ack, and drops late receipts after cancel',
-    () async {
-      final libCandidates = [
-        '../target/debug/libod_bridge.so',
-        'target/debug/libod_bridge.so',
-      ];
-      final libPath = libCandidates
-          .where((p) => File(p).existsSync())
-          .map((p) => File(p).absolute.path)
-          .firstOrNull;
-      if (libPath == null) {
-        return;
-      }
-      if (!RustLib.instance.initialized) {
-        await RustLib.init(externalLibrary: ExternalLibrary.open(libPath));
-      }
-      final ownerId = frb.bleAllocateOwnerId();
-      final rendezvous = _FakeRendezvousCoordinator(ownerId: ownerId);
-      final bleDriver = _StubBleDriver();
-      final localTag = frb_ble.DiscoveredDisplay(
-        deviceKey: 'ble:33:33:33:33:33:01',
-        scanGeneration: BigInt.one,
-        localName: 'Local Tag',
-        rssi: -48,
-        hasMsd: true,
-      );
-      final ble = _ControllableBleController(
-        driver: bleDriver,
-        initialTags: [localTag],
-      );
+  test('OD-143 delayed emulator rendezvous rejects stale profile, deduplicates offers, isolates proxy vs physical ack, and drops late receipts after cancel', () async {
+    final libCandidates = [
+      '../target/debug/libod_bridge.so',
+      'target/debug/libod_bridge.so',
+    ];
+    final libPath = libCandidates
+        .where((p) => File(p).existsSync())
+        .map((p) => File(p).absolute.path)
+        .firstOrNull;
+    if (libPath == null) {
+      return;
+    }
+    if (!RustLib.instance.initialized) {
+      await RustLib.init(externalLibrary: ExternalLibrary.open(libPath));
+    }
+    final ownerId = frb.bleAllocateOwnerId();
+    final rendezvous = _FakeRendezvousCoordinator(ownerId: ownerId);
+    final bleDriver = _StubBleDriver();
+    final localTag = frb_ble.DiscoveredDisplay(
+      deviceKey: 'ble:33:33:33:33:33:01',
+      scanGeneration: BigInt.one,
+      localName: 'Local Tag',
+      rssi: -48,
+      hasMsd: true,
+    );
+    final ble = _ControllableBleController(
+      driver: bleDriver,
+      initialTags: [localTag],
+    );
 
-      // 1. Submit logical proxy destination with no reachable route -> 0 production leases.
-      final proxyReq = rendezvous.submitDeferred(
-        requestId: 'req-proxy-1',
-        targetId: 'emu-proxy-1',
-        sourceBytes: Uint8List.fromList([0x89, 0x50, 0x4E, 0x47, 42]),
-        initialProfileRevision: 1,
-        isProxyForPhysicalPanel: true,
-      );
-      expect(frb.transportActiveLeaseCount(), 0);
-      expect(frb.transportIsTargetLeased(canonicalTargetId: 'emu-proxy-1'), isFalse);
-      expect(rendezvous.totalDeviceLeasesDuringWait, 0);
+    // 1. Submit logical proxy destination with no reachable route -> 0 production leases.
+    final proxyReq = rendezvous.submitDeferred(
+      requestId: 'req-proxy-1',
+      targetId: 'emu-proxy-1',
+      sourceBytes: Uint8List.fromList([0x89, 0x50, 0x4E, 0x47, 42]),
+      initialProfileRevision: 1,
+      isProxyForPhysicalPanel: true,
+    );
+    expect(frb.transportActiveLeaseCount(), 0);
+    expect(
+      frb.transportIsTargetLeased(canonicalTargetId: 'emu-proxy-1'),
+      isFalse,
+    );
+    expect(rendezvous.totalDeviceLeasesDuringWait, 0);
 
-      // 2. Complete an unrelated local send while remote request waits.
-      final localReport = await ble.sendTestPattern(
-        deviceKeyOverride: localTag.deviceKey,
-        encodedImage: Uint8List.fromList([0x89, 0x50, 0x4E, 0x47, 7]),
-      );
-      expect(localReport?.outcome, 'completed');
+    // 2. Complete an unrelated local send while remote request waits.
+    final localReport = await ble.sendTestPattern(
+      deviceKeyOverride: localTag.deviceKey,
+      encodedImage: Uint8List.fromList([0x89, 0x50, 0x4E, 0x47, 7]),
+    );
+    expect(localReport?.outcome, 'completed');
 
-      // 3. Stale binding cannot claim the remote delivery.
-      final wrongBinding = await rendezvous.onEmulatorOffer(
+    // 3. Stale binding cannot claim the remote delivery.
+    final wrongBinding = await rendezvous.onEmulatorOffer(
+      requestId: 'req-proxy-1',
+      liveProfileRevision: 2,
+      claimingBindingId: 'stale-binding',
+      activeBindingId: 'binding-v2',
+    );
+    expect(wrongBinding, isFalse);
+
+    // 4. Remote profile changes (rev 1 -> rev 2), then emulator offers twice concurrently.
+    final offers = await Future.wait([
+      rendezvous.onEmulatorOffer(
         requestId: 'req-proxy-1',
         liveProfileRevision: 2,
-        claimingBindingId: 'stale-binding',
+        claimingBindingId: 'binding-v2',
         activeBindingId: 'binding-v2',
-      );
-      expect(wrongBinding, isFalse);
+      ),
+      rendezvous.onEmulatorOffer(
+        requestId: 'req-proxy-1',
+        liveProfileRevision: 2,
+        claimingBindingId: 'binding-v2',
+        activeBindingId: 'binding-v2',
+      ),
+    ]);
+    expect(offers.where((ok) => ok).length, 1);
+    expect(proxyReq.rerenderCount, 1);
+    expect(proxyReq.renderedProfileRevision, 2);
+    expect(proxyReq.transferCount, 1);
+    expect(proxyReq.emulatorCommitted, isTrue);
 
-      // 4. Remote profile changes (rev 1 -> rev 2), then emulator offers twice concurrently.
-      final offers = await Future.wait([
-        rendezvous.onEmulatorOffer(
-          requestId: 'req-proxy-1',
-          liveProfileRevision: 2,
-          claimingBindingId: 'binding-v2',
-          activeBindingId: 'binding-v2',
-        ),
-        rendezvous.onEmulatorOffer(
-          requestId: 'req-proxy-1',
-          liveProfileRevision: 2,
-          claimingBindingId: 'binding-v2',
-          activeBindingId: 'binding-v2',
-        ),
-      ]);
-      expect(offers.where((ok) => ok).length, 1);
-      expect(proxyReq.rerenderCount, 1);
-      expect(proxyReq.renderedProfileRevision, 2);
-      expect(proxyReq.transferCount, 1);
-      expect(proxyReq.emulatorCommitted, isTrue);
+    // Proxy ack alone must NOT advance physical panel refresh counter.
+    expect(proxyReq.physicalConfirmed, isFalse);
+    expect(proxyReq.panelRefreshCounter, 0);
 
-      // Proxy ack alone must NOT advance physical panel refresh counter.
-      expect(proxyReq.physicalConfirmed, isFalse);
-      expect(proxyReq.panelRefreshCounter, 0);
+    // Separate physical confirmation advances panel refresh counter once.
+    expect(rendezvous.onPhysicalConfirmation('req-proxy-1'), isTrue);
+    expect(proxyReq.physicalConfirmed, isTrue);
+    expect(proxyReq.panelRefreshCounter, 1);
+    expect(rendezvous.onPhysicalConfirmation('req-proxy-1'), isFalse);
 
-      // Separate physical confirmation advances panel refresh counter once.
-      expect(rendezvous.onPhysicalConfirmation('req-proxy-1'), isTrue);
-      expect(proxyReq.physicalConfirmed, isTrue);
-      expect(proxyReq.panelRefreshCounter, 1);
-      expect(rendezvous.onPhysicalConfirmation('req-proxy-1'), isFalse);
-
-      // 5. Emulator-only target commits panel refresh on emulator ack.
-      final emuOnlyReq = rendezvous.submitDeferred(
+    // 5. Emulator-only target commits panel refresh on emulator ack.
+    final emuOnlyReq = rendezvous.submitDeferred(
+      requestId: 'req-emu-only',
+      targetId: 'emu-standalone',
+      sourceBytes: Uint8List.fromList([0x89, 0x50, 0x4E, 0x47, 99]),
+      initialProfileRevision: 1,
+      isProxyForPhysicalPanel: false,
+    );
+    expect(
+      await rendezvous.onEmulatorOffer(
         requestId: 'req-emu-only',
-        targetId: 'emu-standalone',
-        sourceBytes: Uint8List.fromList([0x89, 0x50, 0x4E, 0x47, 99]),
-        initialProfileRevision: 1,
-        isProxyForPhysicalPanel: false,
-      );
-      expect(
-        await rendezvous.onEmulatorOffer(
-          requestId: 'req-emu-only',
-          liveProfileRevision: 1,
-          claimingBindingId: 'binding-emu',
-          activeBindingId: 'binding-emu',
-        ),
-        isTrue,
-      );
-      expect(emuOnlyReq.emulatorCommitted, isTrue);
-      expect(emuOnlyReq.panelRefreshCounter, 1);
+        liveProfileRevision: 1,
+        claimingBindingId: 'binding-emu',
+        activeBindingId: 'binding-emu',
+      ),
+      isTrue,
+    );
+    expect(emuOnlyReq.emulatorCommitted, isTrue);
+    expect(emuOnlyReq.panelRefreshCounter, 1);
 
-      // 6. Cancel a pending request and deliver a late receipt -> dropped cleanly.
-      final cancelledReq = rendezvous.submitDeferred(
+    // 6. Cancel a pending request and deliver a late receipt -> dropped cleanly.
+    final cancelledReq = rendezvous.submitDeferred(
+      requestId: 'req-cancel-1',
+      targetId: 'emu-proxy-1',
+      sourceBytes: Uint8List.fromList([0x89, 0x50, 0x4E, 0x47, 55]),
+      initialProfileRevision: 2,
+      isProxyForPhysicalPanel: true,
+    );
+    rendezvous.cancel('req-cancel-1');
+    expect(
+      await rendezvous.onEmulatorOffer(
         requestId: 'req-cancel-1',
-        targetId: 'emu-proxy-1',
-        sourceBytes: Uint8List.fromList([0x89, 0x50, 0x4E, 0x47, 55]),
-        initialProfileRevision: 2,
-        isProxyForPhysicalPanel: true,
-      );
-      rendezvous.cancel('req-cancel-1');
-      expect(
-        await rendezvous.onEmulatorOffer(
-          requestId: 'req-cancel-1',
-          liveProfileRevision: 2,
-          claimingBindingId: 'binding-v2',
-          activeBindingId: 'binding-v2',
-        ),
-        isFalse,
-      );
-      expect(rendezvous.onPhysicalConfirmation('req-cancel-1'), isFalse);
-      expect(cancelledReq.emulatorCommitted, isFalse);
-      expect(cancelledReq.panelRefreshCounter, 0);
-      expect(frb.transportActiveLeaseCount(), 0);
+        liveProfileRevision: 2,
+        claimingBindingId: 'binding-v2',
+        activeBindingId: 'binding-v2',
+      ),
+      isFalse,
+    );
+    expect(rendezvous.onPhysicalConfirmation('req-cancel-1'), isFalse);
+    expect(cancelledReq.emulatorCommitted, isFalse);
+    expect(cancelledReq.panelRefreshCounter, 0);
+    expect(frb.transportActiveLeaseCount(), 0);
 
-      ble.dispose();
-      await bleDriver.dispose();
-    },
-  );
+    ble.dispose();
+    await bleDriver.dispose();
+  });
 
   testWidgets(
     'OD-147 desktop widgetsOnly shows scoped Saved Auto-Mirror Rules, hides Add Alert when notificationMirror=false, and disabling widgets drops delayed snapshot',

@@ -47,7 +47,8 @@ class AndroidNotificationMirrorSection extends StatelessWidget {
       children: [
         StudioCardSection(
           title: 'Mirror Notifications',
-          subtitle: 'Show incoming phone notifications on your selected display',
+          subtitle:
+              'Show incoming phone notifications on your selected display',
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
@@ -82,10 +83,7 @@ class AndroidNotificationMirrorSection extends StatelessWidget {
               const SizedBox(height: 6),
               StudioSegmentedPill<MirrorPrivacyFilter>(
                 options: const [
-                  (
-                    value: MirrorPrivacyFilter.full,
-                    label: 'Full notification',
-                  ),
+                  (value: MirrorPrivacyFilter.full, label: 'Full notification'),
                   (value: MirrorPrivacyFilter.sender, label: 'Sender only'),
                   (value: MirrorPrivacyFilter.icon, label: 'App icon only'),
                 ],
@@ -252,17 +250,23 @@ class _CapturedNotificationsTieredSection extends StatelessWidget {
                     ),
                     clipBehavior: Clip.antiAlias,
                     child: Theme(
-                      data: Theme.of(context).copyWith(
-                        dividerColor: Colors.transparent,
-                      ),
+                      data: Theme.of(context)
+                          .copyWith(dividerColor: Colors.transparent),
                       child: ExpansionTile(
-                        key: const ValueKey('ongoing_background_notifications_tile'),
+                        key: const ValueKey(
+                          'ongoing_background_notifications_tile',
+                        ),
                         initiallyExpanded: actionable.isEmpty,
                         tilePadding: const EdgeInsets.symmetric(
                           horizontal: 12,
                           vertical: 2,
                         ),
-                        childrenPadding: const EdgeInsets.fromLTRB(10, 0, 10, 10),
+                        childrenPadding: const EdgeInsets.fromLTRB(
+                          10,
+                          0,
+                          10,
+                          10,
+                        ),
                         title: Text(
                           'Ongoing & Background Services (${background.length})',
                           style: const TextStyle(
@@ -559,11 +563,7 @@ class _NotificationPreviewFrame extends StatelessWidget {
           child: Container(
             color: Colors.white,
             child: png != null
-                ? Image.memory(
-                    png,
-                    fit: BoxFit.contain,
-                    gaplessPlayback: true,
-                  )
+                ? Image.memory(png, fit: BoxFit.contain, gaplessPlayback: true)
                 : const Center(
                     child: Icon(
                       Icons.notifications_outlined,
@@ -610,7 +610,9 @@ class _NotificationCardFooter extends StatelessWidget {
               PopupMenuItem(
                 value: NotificationPieceKind.image,
                 child: Text(
-                  hasVisuals ? 'Image / Chart Only' : 'Image / Chart (fallback)',
+                  hasVisuals
+                      ? 'Image / Chart Only'
+                      : 'Image / Chart (fallback)',
                 ),
               ),
               const PopupMenuItem(

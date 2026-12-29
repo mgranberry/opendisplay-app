@@ -287,8 +287,7 @@ class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
 
         return LayoutBuilder(
           builder: (context, constraints) {
-            final isDesktop =
-                constraints.maxWidth >= StudioBreakpoints.desktop;
+            final isDesktop = constraints.maxWidth >= StudioBreakpoints.desktop;
             _controller.setDesktopLayoutActive(isDesktop);
             final titleText = isDesktop
                 ? (constraints.maxWidth < 960

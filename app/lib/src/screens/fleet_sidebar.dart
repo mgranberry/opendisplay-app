@@ -21,7 +21,9 @@ class _DesktopFleetSidebar extends StatelessWidget {
     final legacyLanCount = entries
         .where((e) => e.lanReachable && !e.isThreadLink && !e.isWifiLink)
         .length;
-    final uploading = entries.where((e) => e.isUploading || e.isProbing).toList();
+    final uploading = entries
+        .where((e) => e.isUploading || e.isProbing)
+        .toList();
 
     return ColoredBox(
       color: StudioColors.surfaceCard,

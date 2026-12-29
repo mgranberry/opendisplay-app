@@ -111,78 +111,75 @@ class _FakeStudioBridge implements StudioBridge {
 }
 
 void main() {
-  test(
-    'stale preview suppression, cancel, resend, and zero callbacks after dispose',
-    () async {
-      final bridge = _FakeStudioBridge();
-      final controller = StudioUploadController(bridge: bridge);
-      var notifications = 0;
-      controller.addListener(() => notifications += 1);
+  test('stale preview suppression, cancel, resend, and zero callbacks after dispose', () async {
+    final bridge = _FakeStudioBridge();
+    final controller = StudioUploadController(bridge: bridge);
+    var notifications = 0;
+    controller.addListener(() => notifications += 1);
 
-      // Start initialization + generation 1 preview.
-      final initFuture = controller.initialize();
-      await Future<void>.delayed(Duration.zero);
-      expect(bridge.pendingPreviews.containsKey(BigInt.one), isTrue);
+    // Start initialization + generation 1 preview.
+    final initFuture = controller.initialize();
+    await Future<void>.delayed(Duration.zero);
+    expect(bridge.pendingPreviews.containsKey(BigInt.one), isTrue);
 
-      // Trigger generation 2 before generation 1 resolves.
-      final gen2Future = controller.setAlgorithm('ordered');
-      await Future<void>.delayed(Duration.zero);
-      expect(bridge.pendingPreviews.containsKey(BigInt.two), isTrue);
+    // Trigger generation 2 before generation 1 resolves.
+    final gen2Future = controller.setAlgorithm('ordered');
+    await Future<void>.delayed(Duration.zero);
+    expect(bridge.pendingPreviews.containsKey(BigInt.two), isTrue);
 
-      // Deliver generation 2 first, then stale generation 1.
-      bridge.completePreview(BigInt.two, paletteId: 'gen2_palette');
-      await gen2Future;
-      bridge.completePreview(BigInt.one, paletteId: 'stale_gen1');
-      await initFuture;
+    // Deliver generation 2 first, then stale generation 1.
+    bridge.completePreview(BigInt.two, paletteId: 'gen2_palette');
+    await gen2Future;
+    bridge.completePreview(BigInt.one, paletteId: 'stale_gen1');
+    await initFuture;
 
-      expect(controller.previewGeneration, BigInt.two);
-      expect(controller.latestPreview?.paletteId, 'gen2_palette');
-      expect(controller.previewRgba, isNotNull);
-      expect(controller.canonicalPixels, isNotNull);
+    expect(controller.previewGeneration, BigInt.two);
+    expect(controller.latestPreview?.paletteId, 'gen2_palette');
+    expect(controller.previewRgba, isNotNull);
+    expect(controller.canonicalPixels, isNotNull);
 
-      // Start streaming upload and cancel mid-flight.
-      final sendFuture = controller.send();
-      await Future<void>.delayed(Duration.zero);
-      expect(controller.jobState, UploadJobState.running);
-      final firstJob = controller.activeJobId!;
-      await controller.cancel();
-      await sendFuture;
-      expect(bridge.cancelledJobs, contains(firstJob));
-      expect(controller.jobState, UploadJobState.cancelled);
+    // Start streaming upload and cancel mid-flight.
+    final sendFuture = controller.send();
+    await Future<void>.delayed(Duration.zero);
+    expect(controller.jobState, UploadJobState.running);
+    final firstJob = controller.activeJobId!;
+    await controller.cancel();
+    await sendFuture;
+    expect(bridge.cancelledJobs, contains(firstJob));
+    expect(controller.jobState, UploadJobState.cancelled);
 
-      // Resend via single-call upload allocates a fresh job ID.
-      final summary = await controller.sendOnce();
-      expect(summary?.outcome, 'completed');
-      expect(controller.activeJobId, isNot(firstJob));
-      expect(controller.jobState, UploadJobState.completed);
+    // Resend via single-call upload allocates a fresh job ID.
+    final summary = await controller.sendOnce();
+    expect(summary?.outcome, 'completed');
+    expect(controller.activeJobId, isNot(firstJob));
+    expect(controller.jobState, UploadJobState.completed);
 
-      // Queue another preview + stream, then dispose: verify buffer release and zero callbacks.
-      unawaited(controller.setAlgorithm('dizzy'));
-      unawaited(controller.send());
-      await Future<void>.delayed(Duration.zero);
-      final notificationsAtDispose = notifications;
-      controller.dispose();
+    // Queue another preview + stream, then dispose: verify buffer release and zero callbacks.
+    unawaited(controller.setAlgorithm('dizzy'));
+    unawaited(controller.send());
+    await Future<void>.delayed(Duration.zero);
+    final notificationsAtDispose = notifications;
+    controller.dispose();
 
-      expect(controller.previewRgba, isNull);
-      expect(controller.canonicalPixels, isNull);
-      expect(controller.latestPreview, isNull);
+    expect(controller.previewRgba, isNull);
+    expect(controller.canonicalPixels, isNull);
+    expect(controller.latestPreview, isNull);
 
-      bridge.completePreview(BigInt.from(3), paletteId: 'post_dispose');
-      bridge.activeStream?.add(
-        frb.UploadProgressEvent(
-          jobId: controller.activeJobId ?? BigInt.zero,
-          stage: 'writing',
-          bytesSent: BigInt.one,
-          totalBytes: BigInt.from(10),
-          elapsedMs: BigInt.one,
-        ),
-      );
-      await bridge.activeStream?.close();
-      await Future<void>.delayed(Duration.zero);
+    bridge.completePreview(BigInt.from(3), paletteId: 'post_dispose');
+    bridge.activeStream?.add(
+      frb.UploadProgressEvent(
+        jobId: controller.activeJobId ?? BigInt.zero,
+        stage: 'writing',
+        bytesSent: BigInt.one,
+        totalBytes: BigInt.from(10),
+        elapsedMs: BigInt.one,
+      ),
+    );
+    await bridge.activeStream?.close();
+    await Future<void>.delayed(Duration.zero);
 
-      expect(notifications, notificationsAtDispose);
-    },
-  );
+    expect(notifications, notificationsAtDispose);
+  });
 
   testWidgets('StudioShellPage renders warm-paper shell and sends/resends', (
     WidgetTester tester,

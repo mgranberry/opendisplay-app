@@ -1,13 +1,6 @@
 /// Semantic destinations shared across narrow (`< 768 px`) and wide (`>= 768 px`)
 /// Studio shells.
-enum StudioDestination {
-  studio,
-  widgets,
-  mirror,
-  tags,
-  presets,
-  settings,
-}
+enum StudioDestination { studio, widgets, mirror, tags, presets, settings }
 
 /// Platform feature capabilities used to compose Studio navigation, screens,
 /// and optional foreground workers without scattering platform checks through UI.
@@ -22,19 +15,19 @@ class StudioCapabilities {
 
   /// Full Android Studio capability set.
   const StudioCapabilities.android()
-      : notificationMirror = true,
-        widgetMirror = true,
-        quickSend = true,
-        galleryInput = true,
-        presets = true;
+    : notificationMirror = true,
+      widgetMirror = true,
+      quickSend = true,
+      galleryInput = true,
+      presets = true;
 
   /// Portable Studio capability set (web, iOS, desktop without Android mirroring).
   const StudioCapabilities.portable()
-      : notificationMirror = false,
-        widgetMirror = false,
-        quickSend = false,
-        galleryInput = true,
-        presets = true;
+    : notificationMirror = false,
+      widgetMirror = false,
+      quickSend = false,
+      galleryInput = true,
+      presets = true;
 
   final bool notificationMirror;
   final bool widgetMirror;

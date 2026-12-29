@@ -65,7 +65,9 @@ class BatteryHealthBar extends StatelessWidget {
               style: TextStyle(
                 fontSize: 11.5,
                 fontWeight: FontWeight.w600,
-                color: isStale ? StudioColors.crimsonAccent : StudioColors.mutedInk,
+                color: isStale
+                    ? StudioColors.crimsonAccent
+                    : StudioColors.mutedInk,
               ),
             ),
           ],
@@ -313,10 +315,7 @@ class DeviceTelemetryChartsPanel extends StatelessWidget {
 }
 
 class _SparklinePainter extends CustomPainter {
-  const _SparklinePainter({
-    required this.values,
-    required this.lineColor,
-  });
+  const _SparklinePainter({required this.values, required this.lineColor});
 
   final List<double> values;
   final Color lineColor;

@@ -459,11 +459,11 @@ class SmartCropUploadOutcome {
   final String? summaryMessage;
 }
 
-typedef SmartCropProgressSink =
-    void Function(SmartCropTransferProgress progress);
+typedef SmartCropProgressSink = void Function(
+  SmartCropTransferProgress progress,
+);
 
-typedef SmartCropSendHandler =
-    Future<SmartCropUploadOutcome> Function(
-      SmartCropUploadPayload payload,
-      SmartCropProgressSink onProgress,
-    );
+typedef SmartCropSendHandler = Future<SmartCropUploadOutcome> Function(
+  SmartCropUploadPayload payload,
+  SmartCropProgressSink onProgress,
+);

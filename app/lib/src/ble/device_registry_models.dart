@@ -25,11 +25,7 @@ class LanEndpoint {
   final int port;
   final LanLinkClass? linkClass;
 
-  const LanEndpoint._(
-    this.host,
-    this.port, {
-    this.linkClass,
-  });
+  const LanEndpoint._(this.host, this.port, {this.linkClass});
 
   static LanEndpoint? tryParse(
     String rawHost,
@@ -40,11 +36,7 @@ class LanEndpoint {
     if (trimmed.isEmpty || port < 1 || port > 65535) {
       return null;
     }
-    return LanEndpoint._(
-      trimmed,
-      port,
-      linkClass: linkClass,
-    );
+    return LanEndpoint._(trimmed, port, linkClass: linkClass);
   }
 
   /// Classifies whether this LAN endpoint is a Thread 6LoWPAN link (`OD-183`),
@@ -127,9 +119,11 @@ class TransportRouteAvailability {
   bool get isBlePinned => pinnedRoute == 'ble';
   bool get isLanPinned => pinnedRoute == 'lan';
   bool get isBlePreferred =>
-      isBlePinned || (pinnedRoute == null && bleAvailable && preferredAutoRoute == 'ble');
+      isBlePinned ||
+      (pinnedRoute == null && bleAvailable && preferredAutoRoute == 'ble');
   bool get isLanPreferred =>
-      isLanPinned || (pinnedRoute == null && lanAvailable && preferredAutoRoute == 'lan');
+      isLanPinned ||
+      (pinnedRoute == null && lanAvailable && preferredAutoRoute == 'lan');
 
   @override
   bool operator ==(Object other) =>
@@ -188,11 +182,7 @@ enum DeviceStoreStatus {
 }
 
 /// High-level storage durability mode exposed to Studio UI and callers.
-enum RegistryStorageMode {
-  durable,
-  sessionOnly,
-  repairRequired,
-}
+enum RegistryStorageMode { durable, sessionOnly, repairRequired }
 
 /// Typed error codes for registry operations.
 enum RegistryErrorCode {
@@ -221,16 +211,12 @@ class RegistryError implements Exception {
   final bool retryable;
 
   @override
-  String toString() => 'RegistryError(${code.name}, retryable=$retryable): $message';
+  String toString() =>
+      'RegistryError(${code.name}, retryable=$retryable): $message';
 }
 
 /// Transport route kind for observations and OD-149 candidate export.
-enum RegistryRouteKind {
-  ble,
-  lan,
-  manualLan,
-  remoteProxy,
-}
+enum RegistryRouteKind { ble, lan, manualLan, remoteProxy }
 
 /// Ephemeral discovery observation kept separate from remembered membership.
 class DiscoveryObservation {
@@ -305,7 +291,9 @@ class VerifiedRouteBinding {
     final kindStr = raw['kind'] as String?;
     final address = raw['address'] as String?;
     if (kindStr == null || address == null || address.isEmpty) return null;
-    final kind = RegistryRouteKind.values.where((k) => k.name == kindStr).firstOrNull;
+    final kind = RegistryRouteKind.values
+        .where((k) => k.name == kindStr)
+        .firstOrNull;
     if (kind == null) return null;
     LanEndpoint? endpoint;
     final host = raw['lanHost'] as String?;
@@ -507,8 +495,9 @@ class RememberedTarget {
   final Map<String, dynamic> configExtraFields;
 
   /// Display name shown in UI projections: user rename wins over observed name.
-  String? get effectiveName =>
-      (userLabel != null && userLabel!.isNotEmpty) ? userLabel : observedLocalName;
+  String? get effectiveName => (userLabel != null && userLabel!.isNotEmpty)
+      ? userLabel
+      : observedLocalName;
 
   bool matchesKey(String key) {
     if (key == targetId || key == legacyDeviceKey) return true;
@@ -585,4 +574,3 @@ class RememberedTarget {
 }
 
 const Object _sentinel = Object();
-

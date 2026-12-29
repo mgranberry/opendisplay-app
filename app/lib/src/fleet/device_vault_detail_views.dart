@@ -325,9 +325,7 @@ class _VaultImportKeyBox extends StatelessWidget {
   Widget build(BuildContext context) {
     final importError = switch (controller.actionState) {
       VaultActionImportError(:final message) => message,
-      VaultActionIdle() ||
-      VaultActionBusy() ||
-      VaultActionFeedback() => null,
+      VaultActionIdle() || VaultActionBusy() || VaultActionFeedback() => null,
     };
 
     return Container(
@@ -358,8 +356,7 @@ class _VaultImportKeyBox extends StatelessWidget {
               labelText: 'Device Key (Hex, Base64, or QR URL)',
               hintText:
                   '32-char hex, base64, or https://opendisplay.org/l/?...',
-              helperText:
-                  'Accepts 32-char hex (0x/colons/spaces), 16-byte base64, or opendisplay.org/l/?... URL.',
+              helperText: 'Accepts 32-char hex (0x/colons/spaces), 16-byte base64, or opendisplay.org/l/?... URL.',
               isDense: true,
             ),
           ),

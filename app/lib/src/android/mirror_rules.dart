@@ -147,7 +147,8 @@ class MirrorRuleStore extends ChangeNotifier
     }
   }
 
-  static final Expando<Future<void>> _persistenceLocks = Expando<Future<void>>();
+  static final Expando<Future<void>> _persistenceLocks =
+      Expando<Future<void>>();
   static Future<void> _methodChannelLock = Future<void>.value();
 
   Future<T> _withPersistenceLock<T>(Future<T> Function() action) {
@@ -162,12 +163,9 @@ class MirrorRuleStore extends ChangeNotifier
     } else {
       _persistenceLocks[_persistence] = next;
     }
-    return prev
-        .catchError((_) {})
-        .then((_) => action())
-        .whenComplete(() {
-          if (!completer.isCompleted) completer.complete();
-        });
+    return prev.catchError((_) {}).then((_) => action()).whenComplete(() {
+      if (!completer.isCompleted) completer.complete();
+    });
   }
 
   @visibleForTesting

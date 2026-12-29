@@ -48,18 +48,18 @@ class WebImageIntakeDriver implements ImageIntakeDriver {
   int _batchSeq = 0;
 
   @override
-  Stream<ImageIntakeBatch> get incomingShareStream =>
-      _bridge.droppedOrPastedImages
-          .where((files) => files.isNotEmpty)
-          .map(
-            (files) => _buildBatch(
-              files,
-              source: files.length > 1
-                  ? ImageIntakeSource.multipleShare
-                  : ImageIntakeSource.singleShare,
-              retention: ImageRetentionMode.transient,
-            ),
-          );
+  Stream<ImageIntakeBatch> get incomingShareStream => _bridge
+      .droppedOrPastedImages
+      .where((files) => files.isNotEmpty)
+      .map(
+        (files) => _buildBatch(
+          files,
+          source: files.length > 1
+              ? ImageIntakeSource.multipleShare
+              : ImageIntakeSource.singleShare,
+          retention: ImageRetentionMode.transient,
+        ),
+      );
 
   @override
   Future<ImageIntakeBatch?> getInitialSharedBatch() async => null;

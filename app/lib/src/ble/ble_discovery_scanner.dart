@@ -115,9 +115,9 @@ class BleDiscoveryScanner {
   }
 
   Future<BleAdapterStatus> startScan({bool requestPermissions = true}) =>
-      _enqueueScanOp(() => _startScanSerialized(
-        requestPermissions: requestPermissions,
-      ));
+      _enqueueScanOp(
+        () => _startScanSerialized(requestPermissions: requestPermissions),
+      );
 
   Future<BleAdapterStatus> _startScanSerialized({
     required bool requestPermissions,
@@ -264,7 +264,9 @@ class BleDiscoveryScanner {
       } catch (_) {}
       await _ensureBound();
       _bound = true;
-      final found = await frb.lanDiscoverTags(timeoutMs: BigInt.from(timeoutMs));
+      final found = await frb.lanDiscoverTags(
+        timeoutMs: BigInt.from(timeoutMs),
+      );
       if (_isDisposed()) return;
       var anyRecorded = false;
       for (final item in found) {

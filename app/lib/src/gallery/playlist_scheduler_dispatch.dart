@@ -350,9 +350,7 @@ extension _PlaylistSchedulerDispatch on PlaylistScheduler {
     }
 
     _lanes[laneId] = lane.copyWith(
-      activeSlot: slot.copyWith(
-        targetStates: Map.unmodifiable(updatedTargets),
-      ),
+      activeSlot: slot.copyWith(targetStates: Map.unmodifiable(updatedTargets)),
       perTargetHistory: updatedHistory,
     );
   }

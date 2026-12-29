@@ -11,8 +11,9 @@ import 'studio_bridge.dart';
 import 'web_storage_adapters.dart';
 
 typedef LoadAppPrefsFn = Future<frb_prefs.StudioAppPrefs> Function();
-typedef SaveAppPrefsFn =
-    Future<frb_prefs.StudioAppPrefs> Function(frb_prefs.StudioAppPrefs prefs);
+typedef SaveAppPrefsFn = Future<frb_prefs.StudioAppPrefs> Function(
+  frb_prefs.StudioAppPrefs prefs,
+);
 
 const frb_prefs.StudioAppPrefs kDefaultStudioAppPrefs =
     frb_prefs.StudioAppPrefs(

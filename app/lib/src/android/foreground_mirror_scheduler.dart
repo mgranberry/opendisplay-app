@@ -20,8 +20,10 @@ class _DartMirrorTimer implements MirrorTimerHandle {
   void cancel() => _timer.cancel();
 }
 
-typedef MirrorTimerFactory =
-    MirrorTimerHandle Function(Duration delay, void Function() callback);
+typedef MirrorTimerFactory = MirrorTimerHandle Function(
+  Duration delay,
+  void Function() callback,
+);
 
 /// Owns ONLY foreground visibility, one timer, burst debounce (1.2 s with 3 s
 /// ceiling), and one outstanding run request (`OD-146`).

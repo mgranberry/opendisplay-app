@@ -12,7 +12,8 @@ import 'gallery_asset_store.dart';
 /// app restarts cleanly.
 class FileGalleryAssetStore implements GalleryAssetStore {
   FileGalleryAssetStore({required String directoryPath})
-    : _directoryPath = directoryPath { // ignore: prefer_initializing_formals
+    // ignore: prefer_initializing_formals
+    : _directoryPath = directoryPath {
     _loadIndexSync();
   }
 

@@ -89,7 +89,8 @@ class TransportRunner {
   final bool _simulated;
   final ExternalLibrary? _externalLibrary;
   final LanEndpoint? Function(String deviceKey) _pendingLanEndpointFor;
-  final frb_ble.ProbedDisplayConfig? Function(String deviceKey) _cachedConfigFor;
+  final frb_ble.ProbedDisplayConfig? Function(String deviceKey)
+  _cachedConfigFor;
   final Future<void> Function() _stopScanBeforeBle;
   final void Function(TransportProbeMetadataDelta delta) _onProbeMetadata;
   final VoidCallback _onStateChanged;

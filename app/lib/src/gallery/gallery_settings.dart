@@ -568,7 +568,8 @@ ResolvedImageSettings resolveImageSettings({
         field: 'algorithm',
         requestedValue: algorithm,
         appliedFallback: fallback,
-        reason: 'Algorithm "$algorithm" is not supported by ${targetProfile.targetId}',
+        reason:
+            'Algorithm "$algorithm" is not supported by ${targetProfile.targetId}',
       ),
     );
     algorithm = fallback;
@@ -581,7 +582,8 @@ ResolvedImageSettings resolveImageSettings({
         field: 'saturation',
         requestedValue: saturation,
         appliedFallback: 1.0,
-        reason: 'Color saturation adjustment is unsupported on monochrome panel ${targetProfile.targetId}',
+        reason:
+            'Color saturation adjustment is unsupported on monochrome panel ${targetProfile.targetId}',
       ),
     );
     saturation = 1.0;

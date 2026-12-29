@@ -96,7 +96,9 @@ extension _BleControllerRegistryOps on BleBridgeController {
 
   Future<T> _enqueueRegistryOp<T>(Future<T> Function() op) {
     final completer = Completer<T>();
-    _pendingRegistryOps = _pendingRegistryOps.catchError((_) {}).then((_) async {
+    _pendingRegistryOps = _pendingRegistryOps.catchError((_) {}).then((
+      _,
+    ) async {
       try {
         completer.complete(await op());
       } catch (err, st) {

@@ -187,10 +187,8 @@ class StudioLabeledSlider extends StatelessWidget {
           ],
         ),
         SliderTheme(
-          data: SliderTheme.of(context).copyWith(
-            activeTrackColor: trackColor,
-            thumbColor: trackColor,
-          ),
+          data: SliderTheme.of(context)
+              .copyWith(activeTrackColor: trackColor, thumbColor: trackColor),
           child: Slider(
             key: sliderKey,
             value: value.clamp(min, max),
@@ -244,11 +242,7 @@ class StudioPrimaryButton extends StatelessWidget {
               : Icon(icon ?? Icons.send_outlined, size: 18),
           const SizedBox(width: 8),
           Flexible(
-            child: Text(
-              label,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-            ),
+            child: Text(label, maxLines: 1, overflow: TextOverflow.ellipsis),
           ),
         ],
       ),
@@ -295,11 +289,7 @@ class StudioSecondaryButton extends StatelessWidget {
           )
         : OutlinedButton(
             onPressed: onPressed,
-            child: Text(
-              label,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-            ),
+            child: Text(label, maxLines: 1, overflow: TextOverflow.ellipsis),
           );
     if (!expand) return btn;
     return SizedBox(width: double.infinity, child: btn);

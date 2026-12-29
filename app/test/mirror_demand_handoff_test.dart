@@ -9,6 +9,7 @@ import 'package:opendisplay_studio/src/android/mirror_rules.dart';
 import 'package:opendisplay_studio/src/android/widget_layout_composer.dart';
 import 'package:opendisplay_studio/src/ble/remembered_device_store.dart';
 import 'package:opendisplay_studio/src/ble/universal_ble_adapter.dart';
+
 import 'support/rust_mirror_store_test_helper.dart';
 
 class _FakeClock {
@@ -68,237 +69,222 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   group('OD-146 ForegroundMirrorScheduler', () {
-    test(
-      'burst debounce coalesces at 1.2s, caps at 3s ceiling, and never postpones earlier hard deadline',
-      () async {
-        final clock = _FakeClock();
-        var runs = 0;
-        final scheduler = ForegroundMirrorScheduler(
-          clock: () => clock.now,
-          timerFactory: clock.createTimer,
-          onRunRequested: () async {
-            runs++;
-            return null;
-          },
-        );
+    test('burst debounce coalesces at 1.2s, caps at 3s ceiling, and never postpones earlier hard deadline', () async {
+      final clock = _FakeClock();
+      var runs = 0;
+      final scheduler = ForegroundMirrorScheduler(
+        clock: () => clock.now,
+        timerFactory: clock.createTimer,
+        onRunRequested: () async {
+          runs++;
+          return null;
+        },
+      );
 
-        // Hard deadline at +500ms; a subsequent 1200ms debounce MUST NOT postpone it!
-        scheduler.scheduleHardDeadline(const Duration(milliseconds: 500));
-        scheduler.requestDebounced();
-        clock.advance(const Duration(milliseconds: 499));
-        expect(runs, 0);
-        clock.advance(const Duration(milliseconds: 1));
-        await Future<void>.delayed(Duration.zero);
-        expect(runs, 1);
+      // Hard deadline at +500ms; a subsequent 1200ms debounce MUST NOT postpone it!
+      scheduler.scheduleHardDeadline(const Duration(milliseconds: 500));
+      scheduler.requestDebounced();
+      clock.advance(const Duration(milliseconds: 499));
+      expect(runs, 0);
+      clock.advance(const Duration(milliseconds: 1));
+      await Future<void>.delayed(Duration.zero);
+      expect(runs, 1);
 
-        // Rapid burst every 800ms hits the 3s ceiling instead of starving forever.
-        scheduler.requestDebounced(); // t=0 -> fire at 1200, ceiling at 3000
-        clock.advance(const Duration(milliseconds: 800));
-        scheduler.requestDebounced(); // t=800 -> fire at 2000
-        clock.advance(const Duration(milliseconds: 800));
-        scheduler.requestDebounced(); // t=1600 -> fire at 2800
-        clock.advance(const Duration(milliseconds: 800));
-        scheduler.requestDebounced(); // t=2400 -> capped at ceiling 3000!
-        clock.advance(const Duration(milliseconds: 599));
-        expect(runs, 1);
-        clock.advance(const Duration(milliseconds: 1));
-        await Future<void>.delayed(Duration.zero);
-        expect(runs, 2);
+      // Rapid burst every 800ms hits the 3s ceiling instead of starving forever.
+      scheduler.requestDebounced(); // t=0 -> fire at 1200, ceiling at 3000
+      clock.advance(const Duration(milliseconds: 800));
+      scheduler.requestDebounced(); // t=800 -> fire at 2000
+      clock.advance(const Duration(milliseconds: 800));
+      scheduler.requestDebounced(); // t=1600 -> fire at 2800
+      clock.advance(const Duration(milliseconds: 800));
+      scheduler.requestDebounced(); // t=2400 -> capped at ceiling 3000!
+      clock.advance(const Duration(milliseconds: 599));
+      expect(runs, 1);
+      clock.advance(const Duration(milliseconds: 1));
+      await Future<void>.delayed(Duration.zero);
+      expect(runs, 2);
 
-        scheduler.dispose();
-      },
-    );
+      scheduler.dispose();
+    });
 
-    test(
-      'hide at 400ms cancels debounce timer and triggers native reconciliation; resume reconciles immediately',
-      () async {
-        final clock = _FakeClock();
-        var runs = 0;
-        var hideReconciles = 0;
-        final scheduler = ForegroundMirrorScheduler(
-          clock: () => clock.now,
-          timerFactory: clock.createTimer,
-          onRunRequested: () async {
-            runs++;
-            return null;
-          },
-          onHideReconcile: () => hideReconciles++,
-        );
+    test('hide at 400ms cancels debounce timer and triggers native reconciliation; resume reconciles immediately', () async {
+      final clock = _FakeClock();
+      var runs = 0;
+      var hideReconciles = 0;
+      final scheduler = ForegroundMirrorScheduler(
+        clock: () => clock.now,
+        timerFactory: clock.createTimer,
+        onRunRequested: () async {
+          runs++;
+          return null;
+        },
+        onHideReconcile: () => hideReconciles++,
+      );
 
-        scheduler.requestDebounced();
-        clock.advance(const Duration(milliseconds: 400));
-        scheduler.onHidden();
-        expect(scheduler.hasActiveTimer, isFalse);
-        expect(hideReconciles, 1);
+      scheduler.requestDebounced();
+      clock.advance(const Duration(milliseconds: 400));
+      scheduler.onHidden();
+      expect(scheduler.hasActiveTimer, isFalse);
+      expect(hideReconciles, 1);
 
-        // Advancing past original 1.2s debounce does NOT fire while hidden.
-        clock.advance(const Duration(seconds: 5));
-        await Future<void>.delayed(Duration.zero);
-        expect(runs, 0);
+      // Advancing past original 1.2s debounce does NOT fire while hidden.
+      clock.advance(const Duration(seconds: 5));
+      await Future<void>.delayed(Duration.zero);
+      expect(runs, 0);
 
-        // Resume triggers reconciliation even without a new feed event.
-        scheduler.onResumed(settleDelay: const Duration(milliseconds: 200));
-        clock.advance(const Duration(milliseconds: 200));
-        await Future<void>.delayed(Duration.zero);
-        expect(runs, 1);
+      // Resume triggers reconciliation even without a new feed event.
+      scheduler.onResumed(settleDelay: const Duration(milliseconds: 200));
+      clock.advance(const Duration(milliseconds: 200));
+      await Future<void>.delayed(Duration.zero);
+      expect(runs, 1);
 
-        scheduler.dispose();
-      },
-    );
+      scheduler.dispose();
+    });
 
-    test(
-      'coalesces wake hints during active run and schedules returned hard deadline cleanly',
-      () async {
-        final clock = _FakeClock();
-        final run1Done = Completer<int?>();
-        var runCount = 0;
-        final scheduler = ForegroundMirrorScheduler(
-          clock: () => clock.now,
-          timerFactory: clock.createTimer,
-          onRunRequested: () async {
-            runCount++;
-            if (runCount == 1) return run1Done.future;
-            return 5000; // Next hard deadline in 5s.
-          },
-        );
+    test('coalesces wake hints during active run and schedules returned hard deadline cleanly', () async {
+      final clock = _FakeClock();
+      final run1Done = Completer<int?>();
+      var runCount = 0;
+      final scheduler = ForegroundMirrorScheduler(
+        clock: () => clock.now,
+        timerFactory: clock.createTimer,
+        onRunRequested: () async {
+          runCount++;
+          if (runCount == 1) return run1Done.future;
+          return 5000; // Next hard deadline in 5s.
+        },
+      );
 
-        scheduler.requestDebounced(delay: Duration.zero);
-        clock.advance(Duration.zero);
-        expect(runCount, 1);
-        expect(scheduler.isRunning, isTrue);
+      scheduler.requestDebounced(delay: Duration.zero);
+      clock.advance(Duration.zero);
+      expect(runCount, 1);
+      expect(scheduler.isRunning, isTrue);
 
-        // Multiple posts arrive while run 1 is active -> coalesced into one rerun!
-        scheduler.requestDebounced();
-        scheduler.requestDebounced();
-        run1Done.complete(null);
-        await Future<void>.delayed(Duration.zero);
+      // Multiple posts arrive while run 1 is active -> coalesced into one rerun!
+      scheduler.requestDebounced();
+      scheduler.requestDebounced();
+      run1Done.complete(null);
+      await Future<void>.delayed(Duration.zero);
 
-        expect(scheduler.hasActiveTimer, isTrue);
-        clock.advance(const Duration(milliseconds: 1200));
-        await Future<void>.delayed(Duration.zero);
-        expect(runCount, 2);
+      expect(scheduler.hasActiveTimer, isTrue);
+      clock.advance(const Duration(milliseconds: 1200));
+      await Future<void>.delayed(Duration.zero);
+      expect(runCount, 2);
 
-        // Run 2 returned 5000ms hard deadline -> fires at +5s.
-        clock.advance(const Duration(milliseconds: 4999));
-        expect(runCount, 2);
-        clock.advance(const Duration(milliseconds: 1));
-        await Future<void>.delayed(Duration.zero);
-        expect(runCount, 3);
+      // Run 2 returned 5000ms hard deadline -> fires at +5s.
+      clock.advance(const Duration(milliseconds: 4999));
+      expect(runCount, 2);
+      clock.advance(const Duration(milliseconds: 1));
+      await Future<void>.delayed(Duration.zero);
+      expect(runCount, 3);
 
-        scheduler.dispose();
-      },
-    );
+      scheduler.dispose();
+    });
   });
 
   group('OD-146 Demand Inbox & Dispatcher Resilience', () {
-    test(
-      'importNativeDemandInbox never acknowledges inbox when Rust engine is inactive',
-      () async {
-        var ackCalls = 0;
-        final persistence = _FakeInboxPersistence(
-          snapshot: const MirrorDemandInboxSnapshot(
-            epoch: 'e-1',
-            entries: [
-              MirrorDemandInboxEntry(
-                packageName: 'com.dexcom.g7',
-                changeKind: 'updated',
-                eventNumber: 1,
-              ),
+    test('importNativeDemandInbox never acknowledges inbox when Rust engine is inactive', () async {
+      var ackCalls = 0;
+      final persistence = _FakeInboxPersistence(
+        snapshot: const MirrorDemandInboxSnapshot(
+          epoch: 'e-1',
+          entries: [
+            MirrorDemandInboxEntry(
+              packageName: 'com.dexcom.g7',
+              changeKind: 'updated',
+              eventNumber: 1,
+            ),
+          ],
+        ),
+        onAck: (_, _, _) => ackCalls++,
+      );
+      final store = MirrorRuleStore(
+        persistence: _FailClosedInboxPersistence(
+          snapshot: persistence.snapshot,
+          onAck: persistence.onAck,
+        ),
+      );
+      final imported = await store.importNativeDemandInbox();
+      expect(imported, 0);
+      expect(ackCalls, 0);
+      store.dispose();
+    });
+
+    test('MirrorDispatcher defers with 5s retry floor on transient missing layout widget snapshot', () async {
+      final persistence = _FakeInboxPersistence();
+      final ruleStore = MirrorRuleStore(persistence: persistence);
+      final layoutStore = WidgetLayoutStore(mirrorRuleStore: ruleStore);
+      await layoutStore.saveBoard(
+        WidgetLayoutBoard(
+          id: 'b1',
+          name: 'Home',
+          items: const [
+            WidgetLayoutItem(
+              id: 'w1',
+              kind: LayoutItemKind.widget,
+              sourceId: '42',
+              label: 'Clock',
+              x: 0.0,
+              y: 0.0,
+              w: 0.5,
+              h: 0.5,
+            ),
+          ],
+        ),
+      );
+      await ruleStore.upsert(
+        MirrorRule(
+          id: MirrorRule.layoutId('b1'),
+          kind: MirrorRuleKind.layout,
+          sourceId: 'b1',
+          label: 'Home',
+          targetDeviceKeys: const ['ble:AA:BB:CC:DD:EE:01'],
+          minIntervalSeconds: 60,
+        ),
+      );
+
+      final ble = BleBridgeController(
+        driver: _StubBleDriver(),
+        store: _InMemoryDeviceStore(
+          jsonEncode({
+            'devices': [
+              {
+                'deviceKey': 'ble:AA:BB:CC:DD:EE:01',
+                'name': 'Tag A',
+                'transport': 'ble',
+                'claimed': true,
+              },
             ],
-          ),
-          onAck: (_, _, _) => ackCalls++,
-        );
-        final store = MirrorRuleStore(
-          persistence: _FailClosedInboxPersistence(
-            snapshot: persistence.snapshot,
-            onAck: persistence.onAck,
-          ),
-        );
-        final imported = await store.importNativeDemandInbox();
-        expect(imported, 0);
-        expect(ackCalls, 0);
-        store.dispose();
-      },
-    );
+          }),
+        ),
+      );
+      await ble.loadRememberedDevices();
 
-    test(
-      'MirrorDispatcher defers with 5s retry floor on transient missing layout widget snapshot',
-      () async {
-        final persistence = _FakeInboxPersistence();
-        final ruleStore = MirrorRuleStore(persistence: persistence);
-        final layoutStore = WidgetLayoutStore(mirrorRuleStore: ruleStore);
-        await layoutStore.saveBoard(
-          WidgetLayoutBoard(
-            id: 'b1',
-            name: 'Home',
-            items: const [
-              WidgetLayoutItem(
-                id: 'w1',
-                kind: LayoutItemKind.widget,
-                sourceId: '42',
-                label: 'Clock',
-                x: 0.0,
-                y: 0.0,
-                w: 0.5,
-                h: 0.5,
-              ),
-            ],
-          ),
-        );
-        await ruleStore.upsert(
-          MirrorRule(
-            id: MirrorRule.layoutId('b1'),
-            kind: MirrorRuleKind.layout,
-            sourceId: 'b1',
-            label: 'Home',
-            targetDeviceKeys: const ['ble:AA:BB:CC:DD:EE:01'],
-            minIntervalSeconds: 60,
-          ),
-        );
+      final dispatcher = MirrorDispatcher(
+        ble: ble,
+        ruleStore: ruleStore,
+        layoutStore: layoutStore,
+        getCapturedNotifications: () async => const [],
+        getNotificationAssets: (_) async => null,
+        captureWidgetSnapshot: ({
+          required int appWidgetId,
+          required int width,
+          required int height,
+          required double scaleFactor,
+          required double targetDensity,
+        }) async => null, // Simulate transient capture failure!
+      );
 
-        final ble = BleBridgeController(
-          driver: _StubBleDriver(),
-          store: _InMemoryDeviceStore(
-            jsonEncode({
-              'devices': [
-                {
-                  'deviceKey': 'ble:AA:BB:CC:DD:EE:01',
-                  'name': 'Tag A',
-                  'transport': 'ble',
-                  'claimed': true,
-                },
-              ],
-            }),
-          ),
-        );
-        await ble.loadRememberedDevices();
+      final report = await dispatcher.dispatchDue();
+      expect(report.sent, 0);
+      expect(report.skipped, 1);
+      expect(report.nextPendingDelayMs, isNotNull);
+      expect(report.nextPendingDelayMs!, lessThanOrEqualTo(5000));
 
-        final dispatcher = MirrorDispatcher(
-          ble: ble,
-          ruleStore: ruleStore,
-          layoutStore: layoutStore,
-          getCapturedNotifications: () async => const [],
-          getNotificationAssets: (_) async => null,
-          captureWidgetSnapshot: ({
-            required int appWidgetId,
-            required int width,
-            required int height,
-            required double scaleFactor,
-            required double targetDensity,
-          }) async => null, // Simulate transient capture failure!
-        );
-
-        final report = await dispatcher.dispatchDue();
-        expect(report.sent, 0);
-        expect(report.skipped, 1);
-        expect(report.nextPendingDelayMs, isNotNull);
-        expect(report.nextPendingDelayMs!, lessThanOrEqualTo(5000));
-
-        ble.dispose();
-        layoutStore.dispose();
-        ruleStore.dispose();
-      },
-    );
+      ble.dispose();
+      layoutStore.dispose();
+      ruleStore.dispose();
+    });
   });
 }
 
@@ -306,7 +292,7 @@ class _FailClosedInboxPersistence extends MirrorRulePersistence {
   _FailClosedInboxPersistence({this.snapshot, this.onAck});
   final MirrorDemandInboxSnapshot? snapshot;
   final void Function(String epoch, Map<String, int> entries, int rescanEv)?
-      onAck;
+  onAck;
   @override
   Future<String?> loadJson() async => null;
   @override
@@ -331,7 +317,7 @@ class _FakeInboxPersistence extends RustTestMirrorRulePersistence {
 
   final MirrorDemandInboxSnapshot? snapshot;
   final void Function(String epoch, Map<String, int> entries, int rescanEv)?
-      onAck;
+  onAck;
 
   @override
   Future<MirrorDemandInboxSnapshot?> readDemandInbox() async => snapshot;
@@ -374,8 +360,9 @@ class _StubBleDriver implements BlePlatformDriver {
       const Stream.empty();
 
   @override
-  Future<BleAdapterStatus> ensureReady({bool requestPermissions = true}) async =>
-      BleAdapterStatus.ready;
+  Future<BleAdapterStatus> ensureReady({
+    bool requestPermissions = true,
+  }) async => BleAdapterStatus.ready;
 
   @override
   Future<void> startScan() async {}

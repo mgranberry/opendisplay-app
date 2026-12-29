@@ -35,9 +35,10 @@ class _BrowserIndexedDbStore implements WebBlobKvStore {
         final db = request.getProperty('result'.toJS) as JSObject;
         final existing = db.getProperty('objectStoreNames'.toJS) as JSObject;
         for (final name in StudioWebObjectStores.all) {
-          final hasStore =
-              (existing.callMethod<JSBoolean>('contains'.toJS, name.toJS))
-                  .toDart;
+          final hasStore = (existing.callMethod<JSBoolean>(
+            'contains'.toJS,
+            name.toJS,
+          )).toDart;
           if (!hasStore) {
             db.callMethod<JSObject>('createObjectStore'.toJS, name.toJS);
           }
@@ -125,11 +126,7 @@ class _BrowserIndexedDbStore implements WebBlobKvStore {
     await _runRequest(
       storeName,
       'readwrite',
-      (store) => store.callMethod<JSObject>(
-        'put'.toJS,
-        value.toJS,
-        key.toJS,
-      ),
+      (store) => store.callMethod<JSObject>('put'.toJS, value.toJS, key.toJS),
     );
   }
 
@@ -152,11 +149,7 @@ class _BrowserIndexedDbStore implements WebBlobKvStore {
     await _runRequest(
       storeName,
       'readwrite',
-      (store) => store.callMethod<JSObject>(
-        'put'.toJS,
-        value.toJS,
-        key.toJS,
-      ),
+      (store) => store.callMethod<JSObject>('put'.toJS, value.toJS, key.toJS),
     );
   }
 

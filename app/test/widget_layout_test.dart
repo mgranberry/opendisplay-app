@@ -396,155 +396,149 @@ void main() {
     },
   );
 
-  test(
-    'composeLayoutPng alpha-blends transparent top tile without erasing underlying tile',
-    () async {
-      // Bottom tile: solid black 64x64.
-      final recBottom = ui.PictureRecorder();
-      final cBottom = ui.Canvas(recBottom);
-      cBottom.drawRect(
-        const ui.Rect.fromLTWH(0, 0, 64, 64),
-        ui.Paint()..color = const ui.Color(0xFF000000),
-      );
-      final imgBottom = await recBottom.endRecording().toImage(64, 64);
-      final bottomPng = (await imgBottom.toByteData(
-        format: ui.ImageByteFormat.png,
-      ))!.buffer.asUint8List();
-      imgBottom.dispose();
+  test('composeLayoutPng alpha-blends transparent top tile without erasing underlying tile', () async {
+    // Bottom tile: solid black 64x64.
+    final recBottom = ui.PictureRecorder();
+    final cBottom = ui.Canvas(recBottom);
+    cBottom.drawRect(
+      const ui.Rect.fromLTWH(0, 0, 64, 64),
+      ui.Paint()..color = const ui.Color(0xFF000000),
+    );
+    final imgBottom = await recBottom.endRecording().toImage(64, 64);
+    final bottomPng = (await imgBottom.toByteData(
+      format: ui.ImageByteFormat.png,
+    ))!.buffer.asUint8List();
+    imgBottom.dispose();
 
-      // Top tile: fully transparent 64x64 with only a small red dot in corner (0..8, 0..8).
-      final recTop = ui.PictureRecorder();
-      final cTop = ui.Canvas(recTop);
-      cTop.drawRect(
-        const ui.Rect.fromLTWH(0, 0, 8, 8),
-        ui.Paint()..color = const ui.Color(0xFFFF0000),
-      );
-      final imgTop = await recTop.endRecording().toImage(64, 64);
-      final topPng = (await imgTop.toByteData(
-        format: ui.ImageByteFormat.png,
-      ))!.buffer.asUint8List();
-      imgTop.dispose();
+    // Top tile: fully transparent 64x64 with only a small red dot in corner (0..8, 0..8).
+    final recTop = ui.PictureRecorder();
+    final cTop = ui.Canvas(recTop);
+    cTop.drawRect(
+      const ui.Rect.fromLTWH(0, 0, 8, 8),
+      ui.Paint()..color = const ui.Color(0xFFFF0000),
+    );
+    final imgTop = await recTop.endRecording().toImage(64, 64);
+    final topPng = (await imgTop.toByteData(format: ui.ImageByteFormat.png))!
+        .buffer
+        .asUint8List();
+    imgTop.dispose();
 
-      final board = WidgetLayoutBoard(
-        id: 'alpha-test',
-        name: 'Alpha Test',
-        items: const [
-          WidgetLayoutItem(
-            id: 'bottom',
-            kind: LayoutItemKind.widget,
-            sourceId: '1',
-            label: 'Bottom',
-            x: 0,
-            y: 0,
-            w: 1,
-            h: 1,
-          ),
-          WidgetLayoutItem(
-            id: 'top',
-            kind: LayoutItemKind.widget,
-            sourceId: '2',
-            label: 'Top',
-            x: 0,
-            y: 0,
-            w: 1,
-            h: 1,
-          ),
-        ],
-      );
+    final board = WidgetLayoutBoard(
+      id: 'alpha-test',
+      name: 'Alpha Test',
+      items: const [
+        WidgetLayoutItem(
+          id: 'bottom',
+          kind: LayoutItemKind.widget,
+          sourceId: '1',
+          label: 'Bottom',
+          x: 0,
+          y: 0,
+          w: 1,
+          h: 1,
+        ),
+        WidgetLayoutItem(
+          id: 'top',
+          kind: LayoutItemKind.widget,
+          sourceId: '2',
+          label: 'Top',
+          x: 0,
+          y: 0,
+          w: 1,
+          h: 1,
+        ),
+      ],
+    );
 
-      final composed = await composeLayoutPng(
-        board,
-        width: 64,
-        height: 64,
-        itemPngs: {'bottom': bottomPng, 'top': topPng},
-      );
-      final codec = await ui.instantiateImageCodec(composed);
-      final frame = await codec.getNextFrame();
-      final rgba = (await frame.image.toByteData(
-        format: ui.ImageByteFormat.rawRgba,
-      ))!.buffer.asUint8List();
-      frame.image.dispose();
-      codec.dispose();
+    final composed = await composeLayoutPng(
+      board,
+      width: 64,
+      height: 64,
+      itemPngs: {'bottom': bottomPng, 'top': topPng},
+    );
+    final codec = await ui.instantiateImageCodec(composed);
+    final frame = await codec.getNextFrame();
+    final rgba = (await frame.image.toByteData(
+      format: ui.ImageByteFormat.rawRgba,
+    ))!.buffer.asUint8List();
+    frame.image.dispose();
+    codec.dispose();
 
-      // Pixel (4, 4) should be red from top tile.
-      final redIdx = (4 * 64 + 4) * 4;
-      expect(rgba[redIdx], 255);
-      expect(rgba[redIdx + 1], 0);
-      expect(rgba[redIdx + 2], 0);
-      expect(rgba[redIdx + 3], 255);
+    // Pixel (4, 4) should be red from top tile.
+    final redIdx = (4 * 64 + 4) * 4;
+    expect(rgba[redIdx], 255);
+    expect(rgba[redIdx + 1], 0);
+    expect(rgba[redIdx + 2], 0);
+    expect(rgba[redIdx + 3], 255);
 
-      // Pixel (32, 32) is transparent in top tile -> MUST show black from bottom tile, NOT white!
-      final midIdx = (32 * 64 + 32) * 4;
-      expect(rgba[midIdx], 0);
-      expect(rgba[midIdx + 1], 0);
-      expect(rgba[midIdx + 2], 0);
-      expect(rgba[midIdx + 3], 255);
-    },
-  );
+    // Pixel (32, 32) is transparent in top tile -> MUST show black from bottom tile, NOT white!
+    final midIdx = (32 * 64 + 32) * 4;
+    expect(rgba[midIdx], 0);
+    expect(rgba[midIdx + 1], 0);
+    expect(rgba[midIdx + 2], 0);
+    expect(rgba[midIdx + 3], 255);
+  });
 
-  test(
-    'WidgetLayoutEditorController initializes draft on edge resize, snaps on finish, and ignores post-dispose mutations',
-    () {
-      const item = WidgetLayoutItem(
-        id: 'w1',
-        kind: LayoutItemKind.widget,
-        sourceId: '1',
-        label: 'Clock',
-        x: 0.2,
-        y: 0.2,
-        w: 0.4,
-        h: 0.4,
-      );
-      final board = WidgetLayoutBoard(id: 'b', name: 'B', items: const [item]);
-      const metrics = DisplayMetricsSpec(
-        panelWidth: 800,
-        panelHeight: 480,
-        activeWidthMm: 163,
-        activeHeightMm: 98,
-        screenDiagonalTenthsInch: 75,
-      );
+  test('WidgetLayoutEditorController initializes draft on edge resize, snaps on finish, and ignores post-dispose mutations', () {
+    const item = WidgetLayoutItem(
+      id: 'w1',
+      kind: LayoutItemKind.widget,
+      sourceId: '1',
+      label: 'Clock',
+      x: 0.2,
+      y: 0.2,
+      w: 0.4,
+      h: 0.4,
+    );
+    final board = WidgetLayoutBoard(id: 'b', name: 'B', items: const [item]);
+    const metrics = DisplayMetricsSpec(
+      panelWidth: 800,
+      panelHeight: 480,
+      activeWidthMm: 163,
+      activeHeightMm: 98,
+      screenDiagonalTenthsInch: 75,
+    );
 
-      final ctrl = WidgetLayoutEditorController();
-      var notifyCount = 0;
-      ctrl.addListener(() => notifyCount++);
+    final ctrl = WidgetLayoutEditorController();
+    var notifyCount = 0;
+    ctrl.addListener(() => notifyCount++);
 
-      // Edge resize initializes draft immediately on beginResize.
-      ctrl.beginResize(board, item);
-      expect(ctrl.activeItemId, 'w1');
-      expect(ctrl.selectedItemId, 'w1');
-      ctrl.updateResize(
-        board,
-        item,
-        WidgetLayoutResizeEdge.left,
-        -0.1,
-        0.0,
-        metrics,
-      );
-      final draft = ctrl.itemById(board, 'w1')!;
-      expect(draft.x, closeTo(0.1, 1e-6));
-      expect(draft.w, closeTo(0.5, 1e-6));
+    // Edge resize initializes draft immediately on beginResize.
+    ctrl.beginResize(board, item);
+    expect(ctrl.activeItemId, 'w1');
+    expect(ctrl.selectedItemId, 'w1');
+    ctrl.updateResize(
+      board,
+      item,
+      WidgetLayoutResizeEdge.left,
+      -0.1,
+      0.0,
+      metrics,
+    );
+    final draft = ctrl.itemById(board, 'w1')!;
+    expect(draft.x, closeTo(0.1, 1e-6));
+    expect(draft.w, closeTo(0.5, 1e-6));
 
-      final snapped = ctrl.finishGesture(board, item, metrics)!;
-      expect(ctrl.activeItemId, isNull);
-      expect(snapped.w, greaterThan(0.4));
+    final snapped = ctrl.finishGesture(board, item, metrics)!;
+    expect(ctrl.activeItemId, isNull);
+    expect(snapped.w, greaterThan(0.4));
 
-      // External board deletion clears active/selected state and finishGesture
-      // returns null without resurrecting the deleted item.
-      ctrl.beginDrag(item);
-      final emptyBoard = WidgetLayoutBoard(id: 'b', name: 'B', items: const []);
-      ctrl.syncWithBoard(emptyBoard);
-      expect(ctrl.selectedItemId, isNull);
-      expect(ctrl.activeItemId, isNull);
-      expect(ctrl.itemById(emptyBoard, 'w1'), isNull);
-      expect(ctrl.finishGesture(emptyBoard, item, metrics), isNull);
+    // External board deletion clears active/selected state and finishGesture
+    // returns null without resurrecting the deleted item.
+    ctrl.beginDrag(item);
+    final emptyBoard = WidgetLayoutBoard(id: 'b', name: 'B', items: const []);
+    ctrl.syncWithBoard(emptyBoard);
+    expect(ctrl.selectedItemId, isNull);
+    expect(ctrl.activeItemId, isNull);
+    expect(ctrl.itemById(emptyBoard, 'w1'), isNull);
+    expect(ctrl.finishGesture(emptyBoard, item, metrics), isNull);
 
-      // Post-dispose calls must be safe no-ops with zero notifications.
-      final beforeDispose = notifyCount;
-      ctrl.dispose();
-      ctrl.cycleGridPreset();
-      ctrl.setSnapToGrid(false);
-      ctrl.beginDrag(item);
-      expect(notifyCount, beforeDispose);
-    },
-  );
+    // Post-dispose calls must be safe no-ops with zero notifications.
+    final beforeDispose = notifyCount;
+    ctrl.dispose();
+    ctrl.cycleGridPreset();
+    ctrl.setSnapToGrid(false);
+    ctrl.beginDrag(item);
+    expect(notifyCount, beforeDispose);
+  });
 }

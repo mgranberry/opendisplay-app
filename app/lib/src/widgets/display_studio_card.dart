@@ -196,19 +196,19 @@ class _DisplayStudioCardState extends State<DisplayStudioCard> {
       1 => const [Color(0xFF1F1D1A), Color(0xFFF5F3EC), Color(0xFFB83227)],
       2 => const [Color(0xFF1F1D1A), Color(0xFFF5F3EC), Color(0xFFD9A326)],
       3 => const [
-          Color(0xFF1F1D1A),
-          Color(0xFFF5F3EC),
-          Color(0xFFD9A326),
-          Color(0xFFB83227),
-        ],
+        Color(0xFF1F1D1A),
+        Color(0xFFF5F3EC),
+        Color(0xFFD9A326),
+        Color(0xFFB83227),
+      ],
       4 || 7 => const [
-          Color(0xFF1F1D1A),
-          Color(0xFFF5F3EC),
-          Color(0xFFD9A326),
-          Color(0xFFB83227),
-          Color(0xFF28589C),
-          Color(0xFF337345),
-        ],
+        Color(0xFF1F1D1A),
+        Color(0xFFF5F3EC),
+        Color(0xFFD9A326),
+        Color(0xFFB83227),
+        Color(0xFF28589C),
+        Color(0xFF337345),
+      ],
       _ => const [Color(0xFF1F1D1A), Color(0xFFF5F3EC)],
     };
   }
@@ -303,10 +303,7 @@ class _DisplayStudioCardState extends State<DisplayStudioCard> {
                   duration: const Duration(milliseconds: 300),
                   curve: Curves.easeOutCubic,
                   alignment: Alignment.topCenter,
-                  child: _buildFooter(
-                    isColorPanel: isColorPanel,
-                    cfg: cfg,
-                  ),
+                  child: _buildFooter(isColorPanel: isColorPanel, cfg: cfg),
                 ),
               ],
             ),
@@ -347,7 +344,9 @@ class _DisplayStudioCardState extends State<DisplayStudioCard> {
     if (mfr != null && mfr.isNotEmpty) return '$mfr Display';
     if (cfg != null && cfg.panelWidth > 0) {
       final scheme = _schemeLabel(cfg.colorSchemeWire);
-      return diag != null ? '$diag $scheme' : '${cfg.panelWidth}×${cfg.panelHeight} $scheme';
+      return diag != null
+          ? '$diag $scheme'
+          : '${cfg.panelWidth}×${cfg.panelHeight} $scheme';
     }
     return 'OpenDisplay';
   }
@@ -355,7 +354,8 @@ class _DisplayStudioCardState extends State<DisplayStudioCard> {
   String? _hardwareDetails(frb_ble.ProbedDisplayConfig? cfg) {
     if (cfg == null) return null;
     final parts = <String>[
-      if (cfg.manufacturerName != null && cfg.manufacturerName!.trim().isNotEmpty)
+      if (cfg.manufacturerName != null &&
+          cfg.manufacturerName!.trim().isNotEmpty)
         cfg.manufacturerName!.trim(),
       if (cfg.modelName != null && cfg.modelName!.trim().isNotEmpty)
         cfg.modelName!.trim(),
@@ -367,7 +367,8 @@ class _DisplayStudioCardState extends State<DisplayStudioCard> {
   }
 
   Widget? _buildBatteryPill(frb_ble.DiscoveredDisplay tag) {
-    final isUsb = widget.usbPowered || widget.powerModeWire == PowerModeWire.usb;
+    final isUsb =
+        widget.usbPowered || widget.powerModeWire == PowerModeWire.usb;
     final mv = tag.batteryMv;
     if (isUsb) {
       final tooltip = (mv != null && mv > 0)
@@ -463,5 +464,4 @@ class _DisplayStudioCardState extends State<DisplayStudioCard> {
       ),
     );
   }
-
 }

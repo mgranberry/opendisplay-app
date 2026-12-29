@@ -172,12 +172,7 @@ class WidgetLayoutItem {
     final spanY = (h * r).round().clamp(1, r);
     final cellX = (x * c).round().clamp(0, c - spanX);
     final cellY = (y * r).round().clamp(0, r - spanY);
-    return copyWith(
-      x: cellX / c,
-      y: cellY / r,
-      w: spanX / c,
-      h: spanY / r,
-    );
+    return copyWith(x: cellX / c, y: cellY / r, w: spanX / c, h: spanY / r);
   }
 
   /// Returns integer launcher cell coordinates (`col`, `row`, `colSpan`, `rowSpan`).
@@ -615,12 +610,9 @@ class WidgetLayoutStore extends ChangeNotifier {
     final prev = _saveQueue;
     final completer = Completer<void>();
     _saveQueue = completer.future;
-    return prev
-        .catchError((_) {})
-        .then((_) => action())
-        .whenComplete(() {
-          if (!completer.isCompleted) completer.complete();
-        });
+    return prev.catchError((_) {}).then((_) => action()).whenComplete(() {
+      if (!completer.isCompleted) completer.complete();
+    });
   }
 
   bool get isLoaded => _loaded;
@@ -683,9 +675,8 @@ class WidgetLayoutStore extends ChangeNotifier {
     _boards.clear();
     for (final entry in store.committedBoardsJson.entries) {
       try {
-        final board = WidgetLayoutBoard.fromJson(entry.value).copyWith(
-          generation: store.boardGenerationFor(entry.key),
-        );
+        final board = WidgetLayoutBoard.fromJson(entry.value)
+            .copyWith(generation: store.boardGenerationFor(entry.key));
         if (board.id.isNotEmpty) {
           _boards[board.id] = board;
         }
@@ -773,36 +764,34 @@ class WidgetLayoutStore extends ChangeNotifier {
     return board;
   });
 
-  Future<void> removeBoard(
-    String id, {
-    int? expectedBoardGeneration,
-  }) => _serializeOp(() async {
-    final store = _mirrorRuleStore;
-    if (store != null) {
-      if (!store.isLoaded) {
-        await store.load();
-      }
-      if (store.usesRustEngine) {
-        final expGen =
-            expectedBoardGeneration ??
-            (_boards[id]?.generation ?? store.boardGenerationFor(id));
-        await store.removeBoard(id, expectedBoardGeneration: expGen);
-        if (_disposed) return;
-        _syncFromMirrorRuleStore();
+  Future<void> removeBoard(String id, {int? expectedBoardGeneration}) =>
+      _serializeOp(() async {
+        final store = _mirrorRuleStore;
+        if (store != null) {
+          if (!store.isLoaded) {
+            await store.load();
+          }
+          if (store.usesRustEngine) {
+            final expGen =
+                expectedBoardGeneration ??
+                (_boards[id]?.generation ?? store.boardGenerationFor(id));
+            await store.removeBoard(id, expectedBoardGeneration: expGen);
+            if (_disposed) return;
+            _syncFromMirrorRuleStore();
+            _safeNotify();
+            return;
+          }
+          if (store.isFailedClosed) {
+            return;
+          }
+        }
+        if (_boards.remove(id) == null) return;
         _safeNotify();
-        return;
-      }
-      if (store.isFailedClosed) {
-        return;
-      }
-    }
-    if (_boards.remove(id) == null) return;
-    _safeNotify();
-    final encoded = jsonEncode(
-      _boards.values.map((b) => b.toJson()).toList(growable: false),
-    );
-    await _persistence.saveJson(encoded);
-  });
+        final encoded = jsonEncode(
+          _boards.values.map((b) => b.toJson()).toList(growable: false),
+        );
+        await _persistence.saveJson(encoded);
+      });
 
   @override
   void dispose() {

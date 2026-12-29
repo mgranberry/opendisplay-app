@@ -135,8 +135,7 @@ extension _PhotoEditorMobileTuneTabs on _PhotoEditorMobileFlowState {
               style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
             ),
             value: _c.refineDithering,
-            onChanged: (v) =>
-                unawaited(_c.setDbs(enabled: v, immediate: true)),
+            onChanged: (v) => unawaited(_c.setDbs(enabled: v, immediate: true)),
           ),
           StudioLabeledSlider(
             sliderKey: const ValueKey('dither_matte_slider'),

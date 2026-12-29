@@ -1,7 +1,8 @@
 // ignore_for_file: deprecated_member_use
 part of 'photo_editor_desktop.dart';
 
-extension _PhotoEditorDesktopPreviewColumn on _PhotoEditorDesktopWorkbenchState {
+extension _PhotoEditorDesktopPreviewColumn
+    on _PhotoEditorDesktopWorkbenchState {
   Widget _buildCenterPreviewColumn(BuildContext context) {
     final panel = _c.selectedPanel;
     final refreshEst = panel.estimatedRefreshLabel(
@@ -167,7 +168,9 @@ extension _PhotoEditorDesktopPreviewColumn on _PhotoEditorDesktopWorkbenchState 
                                 alpha: 0.94,
                               ),
                               borderRadius: BorderRadius.circular(10),
-                              border: Border.all(color: StudioColors.terracotta),
+                              border: Border.all(
+                                color: StudioColors.terracotta,
+                              ),
                             ),
                             child: const Row(
                               mainAxisSize: MainAxisSize.min,

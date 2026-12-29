@@ -10,122 +10,131 @@ import 'support/rust_mirror_store_test_helper.dart';
 void main() {
   setUpAll(ensureTestRustLib);
 
-  test('estimateBatteryPercent matches od-proto curves for all 5 chemistries', () {
-    // LiIon (1) and unknown/unset default to LiIon.
-    expect(
-      estimateBatteryPercent(
-        batteryMv: 3790,
-        capacityEstimatorWire: CapacityEstimatorWire.liIon,
-      ),
-      50,
-    );
-    expect(estimateBatteryPercent(batteryMv: 3790), 50);
-    expect(
-      estimateBatteryPercent(batteryMv: 3790, capacityEstimatorWire: 0),
-      50,
-    );
+  test(
+    'estimateBatteryPercent matches od-proto curves for all 5 chemistries',
+    () {
+      // LiIon (1) and unknown/unset default to LiIon.
+      expect(
+        estimateBatteryPercent(
+          batteryMv: 3790,
+          capacityEstimatorWire: CapacityEstimatorWire.liIon,
+        ),
+        50,
+      );
+      expect(estimateBatteryPercent(batteryMv: 3790), 50);
+      expect(
+        estimateBatteryPercent(batteryMv: 3790, capacityEstimatorWire: 0),
+        50,
+      );
 
-    // Lifepo4 (2): 3.27 V is 50%, 3.15 V is still healthy (>10%).
-    expect(
-      estimateBatteryPercent(
-        batteryMv: 3270,
-        capacityEstimatorWire: CapacityEstimatorWire.lifepo4,
-      ),
-      50,
-    );
+      // Lifepo4 (2): 3.27 V is 50%, 3.15 V is still healthy (>10%).
+      expect(
+        estimateBatteryPercent(
+          batteryMv: 3270,
+          capacityEstimatorWire: CapacityEstimatorWire.lifepo4,
+        ),
+        50,
+      );
 
-    // Supercap (3): 3.75 V is 50%.
-    expect(
-      estimateBatteryPercent(
-        batteryMv: 3750,
-        capacityEstimatorWire: CapacityEstimatorWire.supercap,
-      ),
-      50,
-    );
+      // Supercap (3): 3.75 V is 50%.
+      expect(
+        estimateBatteryPercent(
+          batteryMv: 3750,
+          capacityEstimatorWire: CapacityEstimatorWire.supercap,
+        ),
+        50,
+      );
 
-    // LithiumPrimary (4): 3.0 V is 100%, 2.8 V is 50%, 2.6 V is 0%.
-    expect(
-      estimateBatteryPercent(
-        batteryMv: 3000,
-        capacityEstimatorWire: CapacityEstimatorWire.lithiumPrimary,
-      ),
-      100,
-    );
-    expect(
-      estimateBatteryPercent(
-        batteryMv: 2800,
-        capacityEstimatorWire: CapacityEstimatorWire.lithiumPrimary,
-      ),
-      50,
-    );
-    expect(
-      estimateBatteryPercent(
-        batteryMv: 2600,
-        capacityEstimatorWire: CapacityEstimatorWire.lithiumPrimary,
-      ),
-      0,
-    );
+      // LithiumPrimary (4): 3.0 V is 100%, 2.8 V is 50%, 2.6 V is 0%.
+      expect(
+        estimateBatteryPercent(
+          batteryMv: 3000,
+          capacityEstimatorWire: CapacityEstimatorWire.lithiumPrimary,
+        ),
+        100,
+      );
+      expect(
+        estimateBatteryPercent(
+          batteryMv: 2800,
+          capacityEstimatorWire: CapacityEstimatorWire.lithiumPrimary,
+        ),
+        50,
+      );
+      expect(
+        estimateBatteryPercent(
+          batteryMv: 2600,
+          capacityEstimatorWire: CapacityEstimatorWire.lithiumPrimary,
+        ),
+        0,
+      );
 
-    // SeeedLiIon (5): 3.75 V is 50%, 4.15 V is 100%.
-    expect(
-      estimateBatteryPercent(
-        batteryMv: 3750,
-        capacityEstimatorWire: CapacityEstimatorWire.seeedLiIon,
-      ),
-      50,
-    );
-    expect(
-      estimateBatteryPercent(
-        batteryMv: 4150,
-        capacityEstimatorWire: CapacityEstimatorWire.seeedLiIon,
-      ),
-      100,
-    );
-  });
+      // SeeedLiIon (5): 3.75 V is 50%, 4.15 V is 100%.
+      expect(
+        estimateBatteryPercent(
+          batteryMv: 3750,
+          capacityEstimatorWire: CapacityEstimatorWire.seeedLiIon,
+        ),
+        50,
+      );
+      expect(
+        estimateBatteryPercent(
+          batteryMv: 4150,
+          capacityEstimatorWire: CapacityEstimatorWire.seeedLiIon,
+        ),
+        100,
+      );
+    },
+  );
 
-  test('estimateBatteryPercent returns null for USB mode or missing/zero voltage', () {
-    expect(estimateBatteryPercent(batteryMv: null), isNull);
-    expect(estimateBatteryPercent(batteryMv: 0), isNull);
-    expect(
-      estimateBatteryPercent(
-        batteryMv: 4100,
-        capacityEstimatorWire: CapacityEstimatorWire.liIon,
-        powerModeWire: PowerModeWire.usb,
-      ),
-      isNull,
-    );
-  });
+  test(
+    'estimateBatteryPercent returns null for USB mode or missing/zero voltage',
+    () {
+      expect(estimateBatteryPercent(batteryMv: null), isNull);
+      expect(estimateBatteryPercent(batteryMv: 0), isNull);
+      expect(
+        estimateBatteryPercent(
+          batteryMv: 4100,
+          capacityEstimatorWire: CapacityEstimatorWire.liIon,
+          powerModeWire: PowerModeWire.usb,
+        ),
+        isNull,
+      );
+    },
+  );
 
-  test('batteryMinSafeWriteMv exposes per-chemistry cutoffs and USB bypass', () {
-    expect(
-      batteryMinSafeWriteMv(
-        capacityEstimatorWire: CapacityEstimatorWire.liIon,
-        powerModeWire: PowerModeWire.battery,
-      ),
-      3350,
-    );
-    expect(
-      batteryMinSafeWriteMv(
-        capacityEstimatorWire: CapacityEstimatorWire.lifepo4,
-        powerModeWire: PowerModeWire.battery,
-      ),
-      2750,
-    );
-    expect(
-      batteryMinSafeWriteMv(
-        capacityEstimatorWire: CapacityEstimatorWire.lithiumPrimary,
-        powerModeWire: PowerModeWire.battery,
-      ),
-      2620,
-    );
-    expect(
-      batteryMinSafeWriteMv(
-        capacityEstimatorWire: CapacityEstimatorWire.liIon,
-        powerModeWire: PowerModeWire.usb,
-      ),
-      0,
-    );
-  });
+  test(
+    'batteryMinSafeWriteMv exposes per-chemistry cutoffs and USB bypass',
+    () {
+      expect(
+        batteryMinSafeWriteMv(
+          capacityEstimatorWire: CapacityEstimatorWire.liIon,
+          powerModeWire: PowerModeWire.battery,
+        ),
+        3350,
+      );
+      expect(
+        batteryMinSafeWriteMv(
+          capacityEstimatorWire: CapacityEstimatorWire.lifepo4,
+          powerModeWire: PowerModeWire.battery,
+        ),
+        2750,
+      );
+      expect(
+        batteryMinSafeWriteMv(
+          capacityEstimatorWire: CapacityEstimatorWire.lithiumPrimary,
+          powerModeWire: PowerModeWire.battery,
+        ),
+        2620,
+      );
+      expect(
+        batteryMinSafeWriteMv(
+          capacityEstimatorWire: CapacityEstimatorWire.liIon,
+          powerModeWire: PowerModeWire.usb,
+        ),
+        0,
+      );
+    },
+  );
 
   testWidgets(
     'DisplayStudioCard displays chemistry-aware % + mV and USB indicator',
@@ -185,7 +194,10 @@ void main() {
           capacityEstimatorWire: CapacityEstimatorWire.lithiumPrimary,
         ),
       );
-      expect(find.byKey(const ValueKey('display_battery_pill')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('display_battery_pill')),
+        findsOneWidget,
+      );
       expect(find.text('50%'), findsOneWidget);
       expect(find.byIcon(Icons.battery_3_bar), findsOneWidget);
       expect(find.byTooltip('50% (2800mV)'), findsOneWidget);
@@ -208,7 +220,10 @@ void main() {
           usbPowered: true,
         ),
       );
-      expect(find.byKey(const ValueKey('display_battery_pill')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('display_battery_pill')),
+        findsOneWidget,
+      );
       expect(find.text('USB'), findsOneWidget);
       expect(find.byIcon(Icons.usb), findsOneWidget);
       expect(find.byTooltip('USB powered (4120mV)'), findsOneWidget);

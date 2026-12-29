@@ -177,7 +177,11 @@ class MirrorDispatcher {
       // Mark cooling sibling targets pending only in non-Rust fallback mode.
       if (!force && !ruleStore.usesRustEngine && targets.isNotEmpty) {
         final coolingSiblings = rule.targetDeviceKeys
-            .where((k) => !targets.contains(k) && rule.remainingCooldownMs(k, nowMs) > 0)
+            .where(
+              (k) =>
+                  !targets.contains(k) &&
+                  rule.remainingCooldownMs(k, nowMs) > 0,
+            )
             .toList(growable: false);
         if (coolingSiblings.isNotEmpty) {
           await ruleStore.markPending(rule.id, coolingSiblings);
@@ -199,7 +203,10 @@ class MirrorDispatcher {
     // Track the soonest typed deferral deadline reported by Rust claim admission.
     int? deferredWakeAtMs;
 
-    Future<void> runDevice(String targetKey, List<MirrorRule> rulesForDevice) async {
+    Future<void> runDevice(
+      String targetKey,
+      List<MirrorRule> rulesForDevice,
+    ) async {
       if (shouldContinue != null && !shouldContinue()) return;
       if (ble.isUploadingDevice(targetKey)) return;
 
@@ -398,7 +405,10 @@ class MirrorDispatcher {
               await resolveNoSend(liveRule.id, c);
               skipped++;
               continue;
-            case SourceRenderTemporarilyUnavailable(:final reason, :final retryDelayMs):
+            case SourceRenderTemporarilyUnavailable(
+              :final reason,
+              :final retryDelayMs,
+            ):
               debugPrint(
                 '[mirror] rule=${liveRule.id} target=$targetKey deferred: $reason',
               );
@@ -423,8 +433,12 @@ class MirrorDispatcher {
             png,
             tag: renderTag,
             watchRegion: liveRule.watchRegion,
-            expectedWidth: liveRule.kind == MirrorRuleKind.widget ? null : width,
-            expectedHeight: liveRule.kind == MirrorRuleKind.widget ? null : height,
+            expectedWidth: liveRule.kind == MirrorRuleKind.widget
+                ? null
+                : width,
+            expectedHeight: liveRule.kind == MirrorRuleKind.widget
+                ? null
+                : height,
             requireOpaqueBackground: liveRule.kind != MirrorRuleKind.widget,
           );
           if (!inspection.isValid) {
@@ -628,9 +642,7 @@ class MirrorDispatcher {
               expectedRevision: capturedRevision,
             );
           }
-          debugPrint(
-            '[mirror] rule=${rule.id} target=$targetKey error=$err',
-          );
+          debugPrint('[mirror] rule=${rule.id} target=$targetKey error=$err');
           break;
         } finally {
           if (activeClaim != null) {

@@ -38,9 +38,8 @@ class TransferStatusPanel extends StatelessWidget {
   Widget build(BuildContext context) {
     return switch (snapshot.phase) {
       TransferIdle() => const SizedBox.shrink(),
-      TransferActive() && final active => _compact
-          ? _buildCompactActive(active)
-          : _buildCardActive(active),
+      TransferActive() && final active =>
+        _compact ? _buildCompactActive(active) : _buildCardActive(active),
       TransferCompleted(message: final msg) => _buildReport(
         message: msg,
         tone: StudioColors.sageSuccess,

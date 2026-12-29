@@ -298,95 +298,89 @@ void main() {
     },
   );
 
-  test(
-    'OD-56 PhotoEditorController.send transmits exact smart-cropped/flipped pixels instead of raw uncropped source',
-    () async {
-      void noopDecode(
-        Uint8List pixels,
-        int width,
-        int height,
-        void Function(ui.Image image) onDecoded,
-      ) {}
+  test('OD-56 PhotoEditorController.send transmits exact smart-cropped/flipped pixels instead of raw uncropped source', () async {
+    void noopDecode(
+      Uint8List pixels,
+      int width,
+      int height,
+      void Function(ui.Image image) onDecoded,
+    ) {}
 
-      final pngBytes = await _makeAsymmetricPng(32, 20);
-      final ble = _CapturingSendBle();
-      ble.addLanEndpoint(host: '127.0.0.1', port: 2446, name: 'Crop Frame');
-      final intake = ImageIntakeController(driver: const NoopImageIntakeDriver());
-      final ctrl = PhotoEditorController(
-        ble: ble,
-        intake: intake,
-        imageDecoder: noopDecode,
-        debounce: Duration.zero,
+    final pngBytes = await _makeAsymmetricPng(32, 20);
+    final ble = _CapturingSendBle();
+    ble.addLanEndpoint(host: '127.0.0.1', port: 2446, name: 'Crop Frame');
+    final intake = ImageIntakeController(driver: const NoopImageIntakeDriver());
+    final ctrl = PhotoEditorController(
+      ble: ble,
+      intake: intake,
+      imageDecoder: noopDecode,
+      debounce: Duration.zero,
+    );
+    try {
+      await ctrl.initialize();
+      await ctrl.setEncodedPhoto(pngBytes);
+      await ctrl.setGeometry(
+        flipHorizontal: true,
+        userRotationDeg: 12.5,
+        saliencyFraming: true,
+        immediate: true,
       );
-      try {
-        await ctrl.initialize();
-        await ctrl.setEncodedPhoto(pngBytes);
-        await ctrl.setGeometry(
-          flipHorizontal: true,
-          userRotationDeg: 12.5,
-          saliencyFraming: true,
-          immediate: true,
+
+      expect(ctrl.hasCustomGeometry, isTrue);
+      expect(ctrl.latestSourceRgba, isNotNull);
+
+      final ok = await ctrl.send();
+      expect(ok, isTrue);
+      expect(ble.lastEncodedImage, isNotNull);
+      // Custom geometry must send the pre-cropped panel PNG (fitMode: stretch, rotationDeg: 0),
+      // NOT the raw uncropped input PNG bytes.
+      expect(ble.lastFitMode, 'stretch');
+      expect(ble.lastRotationDeg, 0);
+      expect(ble.lastEncodedImage, isNot(equals(pngBytes)));
+    } finally {
+      await ble.transportRunner.cancelInFlightProbe();
+      ctrl.dispose();
+      intake.dispose();
+      ble.dispose();
+    }
+  });
+
+  test('OD-151 StudioPlaylistHost.pickAndAddPhoto retains asset bytes in scheduler.assetStore on in-memory/Web stores', () async {
+    final pngBytes = await _makeAsymmetricPng(16, 12);
+    final ble = _CapturingSendBle();
+    final intake = ImageIntakeController(
+      driver: _FakeMultiPickDriver(pngBytes),
+    );
+    final host = StudioPlaylistHost(
+      platformConfig: StudioPlatformConfig.portable(),
+      ble: ble,
+      intake: intake,
+      useInMemoryStoresOverride: true,
+    );
+    try {
+      final runtime = host.ensureRuntime();
+      expect(runtime.scheduler.assetStore, isA<InMemoryGalleryAssetStore>());
+
+      final added = await host.pickAndAddPhoto();
+      expect(added, isTrue);
+
+      final playlist = runtime.scheduler.playlistOf('studio-default');
+      expect(playlist, isNotNull);
+      expect(playlist!.assetIds, hasLength(2));
+
+      for (final assetId in playlist.assetIds) {
+        expect(
+          runtime.scheduler.assetStore.availabilityOf(assetId),
+          AssetAvailability.available,
         );
-
-        expect(ctrl.hasCustomGeometry, isTrue);
-        expect(ctrl.latestSourceRgba, isNotNull);
-
-        final ok = await ctrl.send();
-        expect(ok, isTrue);
-        expect(ble.lastEncodedImage, isNotNull);
-        // Custom geometry must send the pre-cropped panel PNG (fitMode: stretch, rotationDeg: 0),
-        // NOT the raw uncropped input PNG bytes.
-        expect(ble.lastFitMode, 'stretch');
-        expect(ble.lastRotationDeg, 0);
-        expect(ble.lastEncodedImage, isNot(equals(pngBytes)));
-      } finally {
-        await ble.transportRunner.cancelInFlightProbe();
-        ctrl.dispose();
-        intake.dispose();
-        ble.dispose();
+        final loaded = await runtime.scheduler.assetStore.loadAsset(assetId);
+        expect(loaded.isAvailable, isTrue);
+        expect(loaded.bytes, equals(pngBytes));
       }
-    },
-  );
-
-  test(
-    'OD-151 StudioPlaylistHost.pickAndAddPhoto retains asset bytes in scheduler.assetStore on in-memory/Web stores',
-    () async {
-      final pngBytes = await _makeAsymmetricPng(16, 12);
-      final ble = _CapturingSendBle();
-      final intake = ImageIntakeController(
-        driver: _FakeMultiPickDriver(pngBytes),
-      );
-      final host = StudioPlaylistHost(
-        platformConfig: StudioPlatformConfig.portable(),
-        ble: ble,
-        intake: intake,
-        useInMemoryStoresOverride: true,
-      );
-      try {
-        final runtime = host.ensureRuntime();
-        expect(runtime.scheduler.assetStore, isA<InMemoryGalleryAssetStore>());
-
-        final added = await host.pickAndAddPhoto();
-        expect(added, isTrue);
-
-        final playlist = runtime.scheduler.playlistOf('studio-default');
-        expect(playlist, isNotNull);
-        expect(playlist!.assetIds, hasLength(2));
-
-        for (final assetId in playlist.assetIds) {
-          expect(
-            runtime.scheduler.assetStore.availabilityOf(assetId),
-            AssetAvailability.available,
-          );
-          final loaded = await runtime.scheduler.assetStore.loadAsset(assetId);
-          expect(loaded.isAvailable, isTrue);
-          expect(loaded.bytes, equals(pngBytes));
-        }
-      } finally {
-        host.dispose();
-        intake.dispose();
-        ble.dispose();
-      }
-    },
-  );
+    } finally {
+      host.dispose();
+      intake.dispose();
+      ble.dispose();
+    }
+  });
 }

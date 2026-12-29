@@ -112,9 +112,8 @@ class UniversalBlePlatformDriver implements BlePlatformDriver {
 
   /// Builds the Chromium Web Bluetooth `ScanFilter` so `navigator.bluetooth.requestDevice`
   /// lists OpenDisplay tags and grants GATT access to service `0x2446`.
-  static uble.ScanFilter buildWebScanFilter() => uble.ScanFilter(
-    withServices: const [openDisplayServiceUuid],
-  );
+  static uble.ScanFilter buildWebScanFilter() =>
+      uble.ScanFilter(withServices: const [openDisplayServiceUuid]);
 
   /// Builds the Chromium Web Bluetooth `PlatformConfig` declaring optional
   /// GATT services (OpenDisplay `0x2446` + SMP OTA) and manufacturer data IDs.
@@ -136,7 +135,10 @@ class UniversalBlePlatformDriver implements BlePlatformDriver {
       localName: d.name ?? d.rawName,
       serviceUuids16: _extract16BitServices(d.services),
       manufacturerEntries: d.manufacturerDataList
-          .map((m) => frb_ble.BleMsdEntry(companyId: m.companyId, payload: m.payload))
+          .map(
+            (m) =>
+                frb_ble.BleMsdEntry(companyId: m.companyId, payload: m.payload),
+          )
           .toList(growable: false),
       rssi: d.rssi,
     ),
@@ -260,7 +262,11 @@ class UniversalBlePlatformDriver implements BlePlatformDriver {
     String deviceKey,
     String serviceUuid,
     String charUuid,
-  ) => uble.UniversalBle.subscribeNotifications(deviceKey, serviceUuid, charUuid);
+  ) => uble.UniversalBle.subscribeNotifications(
+    deviceKey,
+    serviceUuid,
+    charUuid,
+  );
 
   @override
   Future<void> unsubscribe(
@@ -305,4 +311,3 @@ class UniversalBlePlatformDriver implements BlePlatformDriver {
     return out;
   }
 }
-

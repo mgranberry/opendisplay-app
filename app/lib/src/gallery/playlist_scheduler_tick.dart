@@ -90,7 +90,9 @@ extension PlaylistSchedulerTick on PlaylistScheduler {
           (t) => t.needsDelivery,
         );
         if (withinSlot && hasRetryable) {
-          futures.add(_fanOutPendingTargets(playlist: playlist, laneId: laneId));
+          futures.add(
+            _fanOutPendingTargets(playlist: playlist, laneId: laneId),
+          );
         }
       }
     }
@@ -273,10 +275,7 @@ extension PlaylistSchedulerTick on PlaylistScheduler {
       targetStates: initialTargets,
     );
 
-    _lanes[laneId] = lane.copyWith(
-      selectedAssetId: assetId,
-      activeSlot: slot,
-    );
+    _lanes[laneId] = lane.copyWith(selectedAssetId: assetId, activeSlot: slot);
 
     // Persist BEFORE fan-out so crashes/retries keep the exact same choice.
     _persist();
@@ -320,8 +319,7 @@ extension PlaylistSchedulerTick on PlaylistScheduler {
 
     if (!loadResult.isAvailable) {
       final now = _clock.nowUtc();
-      final reason =
-          loadResult.reason ?? 'Asset "${slot.assetId}" unavailable';
+      final reason = loadResult.reason ?? 'Asset "${slot.assetId}" unavailable';
       _emit(
         AssetUnavailableEvent(
           atUtc: now,
@@ -350,7 +348,11 @@ extension PlaylistSchedulerTick on PlaylistScheduler {
         final prevHistory =
             updatedHistory[targetId] ?? TargetDeliveryRecord.empty;
         updatedHistory[targetId] = prevHistory
-            .recordAttempt(assetId: slot.assetId, atUtc: now, slotId: slot.slotId)
+            .recordAttempt(
+              assetId: slot.assetId,
+              atUtc: now,
+              slotId: slot.slotId,
+            )
             .recordFailure(reason);
         _emit(
           TargetTerminalFailureEvent(
@@ -393,5 +395,4 @@ extension PlaylistSchedulerTick on PlaylistScheduler {
 
     await Future.wait(deliveryFutures);
   }
-
 }

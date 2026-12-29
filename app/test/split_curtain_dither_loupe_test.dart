@@ -94,7 +94,10 @@ void main() {
       expect(find.text('100% (Fit)'), findsOneWidget);
       expect(find.text('Split Comparison View'), findsOneWidget);
       expect(find.byKey(const ValueKey('loupe_source_clip')), findsOneWidget);
-      expect(find.byKey(const ValueKey('split_curtain_handle')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('split_curtain_handle')),
+        findsOneWidget,
+      );
 
       // Apply zoom + pan and verify source & dithered Transform matrices match identically.
       final viewportBox = tester.renderObject<RenderBox>(
@@ -111,7 +114,10 @@ void main() {
       final dithTransform = tester.widget<Transform>(
         find.byKey(const ValueKey('loupe_dithered_transform')),
       );
-      expect(srcTransform.transform.storage, equals(dithTransform.transform.storage));
+      expect(
+        srcTransform.transform.storage,
+        equals(dithTransform.transform.storage),
+      );
       expect(controller.zoomScale, closeTo(2.0, 0.01));
 
       // Pan via scale-pan API and re-verify exact lockstep transform.
@@ -131,7 +137,10 @@ void main() {
       final dithAfterPan = tester.widget<Transform>(
         find.byKey(const ValueKey('loupe_dithered_transform')),
       );
-      expect(srcAfterPan.transform.storage, equals(dithAfterPan.transform.storage));
+      expect(
+        srcAfterPan.transform.storage,
+        equals(dithAfterPan.transform.storage),
+      );
 
       // Drag split curtain handle right and verify curtainPosition moves without shifting viewport pan/zoom.
       final matrixBeforeDrag = Matrix4.copy(controller.viewportTransform.value);
@@ -154,7 +163,10 @@ void main() {
       expect(controller.splitComparisonEnabled, isFalse);
       expect(find.byKey(const ValueKey('loupe_source_clip')), findsNothing);
       expect(find.byKey(const ValueKey('split_curtain_handle')), findsNothing);
-      expect(find.byKey(const ValueKey('loupe_dithered_transform')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('loupe_dithered_transform')),
+        findsOneWidget,
+      );
 
       // Double-tap resets zoom to 100% (Fit).
       await tester.tap(find.byKey(const ValueKey('loupe_pan_zoom_surface')));
@@ -189,7 +201,9 @@ void main() {
 
       // Kick off gen 1 (initial source), then rapidly change all 5 parameters
       // before earlier requests resolve.
-      final f1 = controller.setSourceRgba(_makeSolidRgba(16, 12, 120, 120, 120));
+      final f1 = controller.setSourceRgba(
+        _makeSolidRgba(16, 12, 120, 120, 120),
+      );
       final f2 = controller.setExposure(1.25);
       final f3 = controller.setContrast(1.40);
       final f4 = controller.setSaturation(1.60);
@@ -278,10 +292,8 @@ void main() {
         panelWidth: repWidth,
         panelHeight: repHeight,
         colorSchemeWire: 4, // Spectra 6
-        renderRgba: (req) async => _fakeResponse(
-          req,
-          previewRgba: ditheredRgba,
-        ),
+        renderRgba: (req) async =>
+            _fakeResponse(req, previewRgba: ditheredRgba),
       );
       addTearDown(controller.dispose);
 
@@ -352,10 +364,10 @@ void main() {
       final sorted = [...frameTimesMs]..sort();
       final minMs = sorted.first;
       final medianMs = sorted[sorted.length ~/ 2];
-      final p95Ms = sorted[(sorted.length * 0.95).floor().clamp(0, sorted.length - 1)];
+      final p95Ms =
+          sorted[(sorted.length * 0.95).floor().clamp(0, sorted.length - 1)];
       final maxMs = sorted.last;
-      final avgMs =
-          frameTimesMs.reduce((a, b) => a + b) / frameTimesMs.length;
+      final avgMs = frameTimesMs.reduce((a, b) => a + b) / frameTimesMs.length;
 
       // Report frame timing evidence clearly in test output.
       // ignore: avoid_print
@@ -501,7 +513,9 @@ void main() {
 
       // 1) Initial encoded load decodes once with fast pass (refineDithering: false)
       //    and caches source_rgba.
-      await controller.setEncodedSource(Uint8List.fromList([0x89, 0x50, 0x4E, 0x47]));
+      await controller.setEncodedSource(
+        Uint8List.fromList([0x89, 0x50, 0x4E, 0x47]),
+      );
       expect(encodedReqs.length, 1);
       expect(encodedReqs.single.refineDithering, isFalse);
       expect(controller.hasCachedDecodedSource, isTrue);
@@ -556,7 +570,10 @@ void main() {
       expect(rgbaReqs.last.refineDithering, isTrue);
       expect(rgbaReqs.last.autoContrast, isTrue);
       expect(controller.isRefining, isTrue);
-      expect(find.byKey(const ValueKey('loupe_refining_indicator')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('loupe_refining_indicator')),
+        findsOneWidget,
+      );
       expect(find.text('Refining…'), findsOneWidget);
 
       // 4) New adjustment arrives while DBS refine is in-flight -> supersedes it.
@@ -597,7 +614,10 @@ void main() {
       expect(controller.isRefining, isFalse);
       expect(controller.isRefined, isTrue);
       expect(controller.latestResponse?.fingerprintHex, 'refined-exp-1.2');
-      expect(find.byKey(const ValueKey('loupe_refining_indicator')), findsNothing);
+      expect(
+        find.byKey(const ValueKey('loupe_refining_indicator')),
+        findsNothing,
+      );
       expect(find.text('Measured: spectra_7_3_6color_v2'), findsOneWidget);
 
       // 5) Changing target dimensions invalidates cached source_rgba and re-decodes once.

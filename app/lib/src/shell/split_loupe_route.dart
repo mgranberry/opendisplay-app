@@ -93,7 +93,8 @@ class _SplitLoupeRouteState extends State<SplitLoupeRoute> {
 
   Widget _buildFooterAction() {
     final ble = widget.ble;
-    final sendLabel = (widget.displayName != null && widget.displayName!.isNotEmpty)
+    final sendLabel =
+        (widget.displayName != null && widget.displayName!.isNotEmpty)
         ? 'Send to ${widget.displayName}'
         : 'Send to Display';
     if (ble == null) {

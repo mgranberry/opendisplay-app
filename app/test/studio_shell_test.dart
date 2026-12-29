@@ -70,10 +70,7 @@ void main() {
 
       final mocks = StudioMockStore();
       await tester.pumpWidget(
-        OpenDisplayStudioApp(
-          bridge: _OfflineStudioBridge(),
-          mockStore: mocks,
-        ),
+        OpenDisplayStudioApp(bridge: _OfflineStudioBridge(), mockStore: mocks),
       );
       await tester.pumpAndSettle();
 
@@ -90,7 +87,10 @@ void main() {
       // Navigate to Displays (empty mobile state has 1 primary Scan CTA + Claim/LAN links).
       await tester.tap(find.text('Displays'));
       await tester.pumpAndSettle();
-      expect(find.byKey(const ValueKey('add_claim_new_tag_card')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('add_claim_new_tag_card')),
+        findsOneWidget,
+      );
 
       // Navigate to Automate -> Notifications tab exercises SegmentedButton,
       // and collapsible E-Paper Rendering Tuning reveals the 3 sliders.
@@ -153,10 +153,7 @@ void main() {
 
       final mocks = StudioMockStore();
       await tester.pumpWidget(
-        OpenDisplayStudioApp(
-          bridge: _OfflineStudioBridge(),
-          mockStore: mocks,
-        ),
+        OpenDisplayStudioApp(bridge: _OfflineStudioBridge(), mockStore: mocks),
       );
       await tester.pumpAndSettle();
 
@@ -189,10 +186,7 @@ void main() {
 
       final mocks = StudioMockStore();
       await tester.pumpWidget(
-        OpenDisplayStudioApp(
-          bridge: _OfflineStudioBridge(),
-          mockStore: mocks,
-        ),
+        OpenDisplayStudioApp(bridge: _OfflineStudioBridge(), mockStore: mocks),
       );
       await tester.pumpAndSettle();
 
@@ -210,41 +204,37 @@ void main() {
     },
   );
 
-  testWidgets(
-    'Desktop (>=768 px) renders top bar and 4-item NavigationRail',
-    (tester) async {
-      tester.view.physicalSize = const Size(1280, 800);
-      tester.view.devicePixelRatio = 1.0;
-      addTearDown(() {
-        tester.view.resetPhysicalSize();
-        tester.view.resetDevicePixelRatio();
-      });
+  testWidgets('Desktop (>=768 px) renders top bar and 4-item NavigationRail', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1280, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
 
-      final mocks = StudioMockStore();
-      await tester.pumpWidget(
-        OpenDisplayStudioApp(
-          bridge: _OfflineStudioBridge(),
-          mockStore: mocks,
-        ),
-      );
-      await tester.pumpAndSettle();
+    final mocks = StudioMockStore();
+    await tester.pumpWidget(
+      OpenDisplayStudioApp(bridge: _OfflineStudioBridge(), mockStore: mocks),
+    );
+    await tester.pumpAndSettle();
 
-      expect(find.byType(NavigationRail), findsOneWidget);
-      expect(find.text('OpenDisplay Studio'), findsOneWidget);
-      expect(find.text('Add Display'), findsOneWidget);
-      expect(find.text('Displays (0 Connected)'), findsOneWidget);
+    expect(find.byType(NavigationRail), findsOneWidget);
+    expect(find.text('OpenDisplay Studio'), findsOneWidget);
+    expect(find.text('Add Display'), findsOneWidget);
+    expect(find.text('Displays (0 Connected)'), findsOneWidget);
 
-      expect(find.text('Studio'), findsOneWidget);
-      expect(find.text('Displays'), findsOneWidget);
-      expect(find.text('Automate'), findsOneWidget);
-      expect(find.text('Settings'), findsOneWidget);
+    expect(find.text('Studio'), findsOneWidget);
+    expect(find.text('Displays'), findsOneWidget);
+    expect(find.text('Automate'), findsOneWidget);
+    expect(find.text('Settings'), findsOneWidget);
 
-      await tester.tap(find.text('Automate'));
-      await tester.pumpAndSettle();
-      expect(find.text('Mirror Notifications'), findsOneWidget);
+    await tester.tap(find.text('Automate'));
+    await tester.pumpAndSettle();
+    expect(find.text('Mirror Notifications'), findsOneWidget);
 
-      await tester.pumpWidget(const SizedBox.shrink());
-      await tester.pump();
-    },
-  );
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump();
+  });
 }

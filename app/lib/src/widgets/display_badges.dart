@@ -264,7 +264,9 @@ class TransportAvailabilityStrip extends StatelessWidget {
   final ValueChanged<String>? onToggleRoute;
 
   bool get _canToggle =>
-      onToggleRoute != null && availability.hasLan && availability.bleConfigured;
+      onToggleRoute != null &&
+      availability.hasLan &&
+      availability.bleConfigured;
 
   String _lanTooltip() {
     final name = lanRouteLabel(availability.lanEndpoint);

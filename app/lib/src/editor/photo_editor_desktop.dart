@@ -305,7 +305,8 @@ class _PhotoEditorDesktopWorkbenchState
                             onTap: () {
                               if (!_c.flipHorizontal && !_c.flipVertical) {
                                 unawaited(_c.setGeometry(flipHorizontal: true));
-                              } else if (_c.flipHorizontal && !_c.flipVertical) {
+                              } else if (_c.flipHorizontal &&
+                                  !_c.flipVertical) {
                                 unawaited(
                                   _c.setGeometry(
                                     flipHorizontal: false,
@@ -396,9 +397,8 @@ class _PhotoEditorDesktopWorkbenchState
                       key: const ValueKey('desktop_straighten_reset'),
                       icon: Icons.straighten_rounded,
                       label: 'Straighten',
-                      onTap: () => unawaited(
-                        _c.setGeometry(userRotationDeg: 0.0),
-                      ),
+                      onTap: () =>
+                          unawaited(_c.setGeometry(userRotationDeg: 0.0)),
                     ),
                   ],
                 ),

@@ -1,9 +1,7 @@
 // ignore_for_file: prefer_initializing_formals
 import 'device_registry_models.dart';
 
-final RegExp _macHexPattern = RegExp(
-  r'^[0-9A-F]{2}(?::[0-9A-F]{2}){5}$',
-);
+final RegExp _macHexPattern = RegExp(r'^[0-9A-F]{2}(?::[0-9A-F]{2}){5}$');
 
 /// Normalizes a 6-octet colon-separated hex MAC address (optionally prefixed
 /// with `ble:` or `lan:`) to uppercase `XX:XX:XX:XX:XX:XX`. Returns `null` for
@@ -259,7 +257,8 @@ TargetResolution resolveTargetFromSnapshot({
 
     final routes = <RouteCandidate>[];
     final seenAddresses = <String>{};
-    final effectiveHwId = t.hardwareId ?? normalizeHardwareMac(t.legacyDeviceKey);
+    final effectiveHwId =
+        t.hardwareId ?? normalizeHardwareMac(t.legacyDeviceKey);
     final companionPresent =
         effectiveHwId != null && companionPresentMacs.contains(effectiveHwId);
 

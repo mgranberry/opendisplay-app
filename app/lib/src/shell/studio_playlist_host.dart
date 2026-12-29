@@ -106,10 +106,9 @@ class StudioPlaylistHost {
     );
 
     final runtime = _runtime;
-    final preHydrateDefault =
-        (runtime != null && !runtime.isDisposed)
-            ? runtime.scheduler.playlistOf(defaultPlaylistId)
-            : null;
+    final preHydrateDefault = (runtime != null && !runtime.isDisposed)
+        ? runtime.scheduler.playlistOf(defaultPlaylistId)
+        : null;
 
     await assetStore.hydrate();
     final restoredSnapshot = await stateStore.hydrate();
@@ -279,7 +278,8 @@ class StudioPlaylistHost {
     final dataDir = _resolveDataDir();
     _activeDataDir = dataDir;
     final statePath =
-        platformConfig.playlistStatePath ?? '$dataDir/playlist_schedule_v1.json';
+        platformConfig.playlistStatePath ??
+        '$dataDir/playlist_schedule_v1.json';
     const clock = SystemPlaylistClock();
     final PlaylistStateStore store;
     final GalleryAssetStore assetStore;

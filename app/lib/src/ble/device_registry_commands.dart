@@ -91,20 +91,14 @@ class ForgetTargetCommand extends RegistryCommand {
 }
 
 class RenameTargetCommand extends RegistryCommand {
-  const RenameTargetCommand({
-    required this.deviceKey,
-    required this.label,
-  });
+  const RenameTargetCommand({required this.deviceKey, required this.label});
 
   final String deviceKey;
   final String? label;
 }
 
 class SetManualLanEndpointCommand extends RegistryCommand {
-  const SetManualLanEndpointCommand({
-    required this.endpoint,
-    this.name,
-  });
+  const SetManualLanEndpointCommand({required this.endpoint, this.name});
 
   final LanEndpoint endpoint;
   final String? name;
@@ -169,4 +163,3 @@ class RegistryMutationResult {
 
   bool get isOk => error == null && rejectedReason == null;
 }
-

@@ -76,7 +76,8 @@ class QuickSendCoordinator {
     final targetName = selected != null
         ? ble.displayNameForKey(selected.deviceKey)
         : null;
-    final state = (selected != null && ble.isUploadingDevice(selected.deviceKey))
+    final state =
+        (selected != null && ble.isUploadingDevice(selected.deviceKey))
         ? 'uploading'
         : (selected == null
               ? 'no_device'

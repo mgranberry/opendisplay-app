@@ -30,8 +30,8 @@ enum StudioRuntimePlatform {
       TargetPlatform.android => StudioRuntimePlatform.android,
       TargetPlatform.macOS => StudioRuntimePlatform.macos,
       TargetPlatform.windows => StudioRuntimePlatform.windows,
-      TargetPlatform.linux || TargetPlatform.fuchsia =>
-        StudioRuntimePlatform.linux,
+      TargetPlatform.linux ||
+      TargetPlatform.fuchsia => StudioRuntimePlatform.linux,
     };
   }
 
@@ -51,19 +51,10 @@ enum StudioRuntimePlatform {
 }
 
 /// Physical or browser transport adapters available across Studio platforms.
-enum PlaylistTransportKind {
-  ble,
-  webBluetooth,
-  threadTcp,
-  serialUsb,
-}
+enum PlaylistTransportKind { ble, webBluetooth, threadTcp, serialUsb }
 
 /// Support level of a transport on a specific [StudioRuntimePlatform].
-enum TransportSupportState {
-  supported,
-  foregroundOnly,
-  unsupported,
-}
+enum TransportSupportState { supported, foregroundOnly, unsupported }
 
 /// Describes whether one transport is supported on a platform and why it may
 /// be restricted or unavailable.
@@ -246,14 +237,14 @@ class StudioPlatformConfig {
         kind: PlaylistTransportKind.ble,
         label: 'Native BLE',
         support: TransportSupportState.unsupported,
-        limitationReason:
-            'Native BLE sockets are unavailable in browser sandboxes; use Web Bluetooth.',
+        limitationReason: 'Native BLE sockets are unavailable in browser sandboxes; use Web Bluetooth.',
       ),
       const PlatformTransportCapability(
         kind: PlaylistTransportKind.threadTcp,
         label: 'Thread TCP',
         support: TransportSupportState.unsupported,
-        limitationReason: 'Raw TCP sockets are unavailable in browser sandboxes.',
+        limitationReason:
+            'Raw TCP sockets are unavailable in browser sandboxes.',
       ),
       const PlatformTransportCapability(
         kind: PlaylistTransportKind.serialUsb,
@@ -281,7 +272,8 @@ class StudioPlatformConfig {
         kind: PlaylistTransportKind.serialUsb,
         label: 'USB Serial',
         support: TransportSupportState.unsupported,
-        limitationReason: 'iOS does not expose raw USB serial adapters to Studio.',
+        limitationReason:
+            'iOS does not expose raw USB serial adapters to Studio.',
       ),
       PlatformTransportCapability(
         kind: PlaylistTransportKind.webBluetooth,

@@ -136,10 +136,9 @@ class TransferStatusSnapshot {
     final totalBytes = math.max(0, prog?.totalBytes.toInt() ?? 0);
     final bytesSent = math.max(0, prog?.bytesSent.toInt() ?? 0);
     final ackCap = totalBytes > 0 ? totalBytes : bytesSent;
-    final bytesAcked = math.max(0, prog?.bytesAcked.toInt() ?? 0).clamp(
-      0,
-      ackCap,
-    );
+    final bytesAcked = math
+        .max(0, prog?.bytesAcked.toInt() ?? 0)
+        .clamp(0, ackCap);
 
     final double sentFraction;
     if (stage == 'uploading' && totalBytes > 0) {

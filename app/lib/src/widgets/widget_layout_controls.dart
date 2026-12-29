@@ -149,15 +149,12 @@ class SelectedLayoutItemControls extends StatelessWidget {
                         children: [
                           for (final piece in NotificationPieceKind.values)
                             ChoiceChip(
-                              label: Text(
-                                switch (piece) {
-                                  NotificationPieceKind.fullCard => 'Full Card',
-                                  NotificationPieceKind.image => 'Image',
-                                  NotificationPieceKind.text => 'Text',
-                                  NotificationPieceKind.icon => 'Icon',
-                                },
-                                style: const TextStyle(fontSize: 11),
-                              ),
+                              label: Text(switch (piece) {
+                                NotificationPieceKind.fullCard => 'Full Card',
+                                NotificationPieceKind.image => 'Image',
+                                NotificationPieceKind.text => 'Text',
+                                NotificationPieceKind.icon => 'Icon',
+                              }, style: const TextStyle(fontSize: 11)),
                               selected: item.pieceKind == piece,
                               visualDensity: VisualDensity.compact,
                               onSelected: (_) => onChangePieceKind!(piece),
@@ -173,17 +170,13 @@ class SelectedLayoutItemControls extends StatelessWidget {
                           children: [
                             for (final slice in NotificationTextSlice.values)
                               ChoiceChip(
-                                label: Text(
-                                  switch (slice) {
-                                    NotificationTextSlice.titleAndBody =>
-                                      'Title + Body',
-                                    NotificationTextSlice.titleOnly =>
-                                      'Title Only',
-                                    NotificationTextSlice.bodyOnly =>
-                                      'Body Only',
-                                  },
-                                  style: const TextStyle(fontSize: 11),
-                                ),
+                                label: Text(switch (slice) {
+                                  NotificationTextSlice.titleAndBody =>
+                                    'Title + Body',
+                                  NotificationTextSlice.titleOnly =>
+                                    'Title Only',
+                                  NotificationTextSlice.bodyOnly => 'Body Only',
+                                }, style: const TextStyle(fontSize: 11)),
                                 selected: item.textSlice == slice,
                                 visualDensity: VisualDensity.compact,
                                 onSelected: (_) => onChangeTextSlice!(slice),
@@ -232,7 +225,10 @@ class SelectedLayoutItemControls extends StatelessWidget {
             spacing: 6,
             runSpacing: 4,
             children: [
-              _PresetChip(label: 'Full', onTap: () => onApplyPreset(0, 0, 1, 1)),
+              _PresetChip(
+                label: 'Full',
+                onTap: () => onApplyPreset(0, 0, 1, 1),
+              ),
               _PresetChip(
                 label: 'Left ½',
                 onTap: () => onApplyPreset(0, 0, 0.5, 1),

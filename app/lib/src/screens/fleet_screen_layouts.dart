@@ -188,8 +188,7 @@ extension _FleetScreenLayouts on _FleetScreenState {
                         label: const Text('Add LAN Display'),
                       ),
                       FilledButton.icon(
-                        onPressed: () =>
-                            unawaited(_openClaimSheet(allEntries)),
+                        onPressed: () => unawaited(_openClaimSheet(allEntries)),
                         icon: const Icon(Icons.add_circle_outline, size: 17),
                         label: const Text('Add & Claim New Tag'),
                       ),

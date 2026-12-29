@@ -71,7 +71,9 @@ class SettingsScreen extends ConsumerWidget {
           children: [
             StudioPageContainer(
               maxWidth: StudioPageWidths.singleColumn,
-              child: SettingsAppearanceSection(prefsController: prefsController),
+              child: SettingsAppearanceSection(
+                prefsController: prefsController,
+              ),
             ),
             const SizedBox(height: 12),
             StudioPageContainer(

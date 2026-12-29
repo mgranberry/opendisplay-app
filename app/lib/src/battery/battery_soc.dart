@@ -45,10 +45,7 @@ int? estimateBatteryPercent({
 /// Return the chemistry-aware minimum safe write voltage (mV) from `od-proto`
 /// (`0` when [powerModeWire] is [PowerModeWire.usb]), or `null` if the native
 /// Rust bridge is not initialized.
-int? batteryMinSafeWriteMv({
-  int? capacityEstimatorWire,
-  int? powerModeWire,
-}) {
+int? batteryMinSafeWriteMv({int? capacityEstimatorWire, int? powerModeWire}) {
   if (!RustLib.instance.initialized) return null;
   final estWire = (capacityEstimatorWire ?? 0).clamp(0, 0xFF);
   final modeWire = (powerModeWire ?? PowerModeWire.battery).clamp(0, 0xFF);

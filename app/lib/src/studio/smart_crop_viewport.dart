@@ -47,11 +47,7 @@ class _SmartCropViewportState extends State<SmartCropViewport> {
     final ctrl = widget.controller;
     final imgW = ctrl.orientedWidth > 0 ? ctrl.orientedWidth.toDouble() : 4.0;
     final imgH = ctrl.orientedHeight > 0 ? ctrl.orientedHeight.toDouble() : 3.0;
-    final fitted = applyBoxFit(
-      BoxFit.contain,
-      Size(imgW, imgH),
-      viewportSize,
-    );
+    final fitted = applyBoxFit(BoxFit.contain, Size(imgW, imgH), viewportSize);
     final dst = fitted.destination;
     return Rect.fromCenter(
       center: Offset(viewportSize.width * 0.5, viewportSize.height * 0.5),

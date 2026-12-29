@@ -221,7 +221,8 @@ class DeviceRegistry {
             code: decoded.status == DeviceStoreStatus.unsupportedSchema
                 ? RegistryErrorCode.unsupportedSchema
                 : RegistryErrorCode.corruptedData,
-            message: decoded.errorMessage ?? 'Corrupted device registry payload',
+            message:
+                decoded.errorMessage ?? 'Corrupted device registry payload',
           );
         }
       case DeviceStoreStatus.corrupted:
@@ -374,9 +375,8 @@ class DeviceRegistry {
   /// Unignored tags with claimed targets sorted first (preserving existing order).
   List<frb_ble.DiscoveredDisplay> get visibleTags => _visibleTagsImpl;
 
-  List<frb_ble.DiscoveredDisplay> get ignoredTags => List.unmodifiable(
-    projectedTags.where((tag) => isIgnored(tag.deviceKey)),
-  );
+  List<frb_ble.DiscoveredDisplay> get ignoredTags =>
+      List.unmodifiable(projectedTags.where((tag) => isIgnored(tag.deviceKey)));
 
   /// Finds a projected tag by `targetId`, `legacyDeviceKey`, or verified alias.
   /// Works even when the target is remembered and offline with zero live routes.

@@ -49,19 +49,20 @@ abstract final class StudioBreakpoints {
 }
 
 ThemeData buildStudioTheme() {
-  final scheme = ColorScheme.fromSeed(
-    seedColor: StudioColors.terracotta,
-    brightness: Brightness.light,
-    surface: StudioColors.surfaceCard,
-  ).copyWith(
-    primary: StudioColors.terracotta,
-    onPrimary: Colors.white,
-    secondary: StudioColors.terracottaSoft,
-    onSecondary: StudioColors.charcoal,
-    surface: StudioColors.surfaceCard,
-    onSurface: StudioColors.charcoal,
-    outlineVariant: StudioColors.hairline,
-  );
+  final scheme =
+      ColorScheme.fromSeed(
+        seedColor: StudioColors.terracotta,
+        brightness: Brightness.light,
+        surface: StudioColors.surfaceCard,
+      ).copyWith(
+        primary: StudioColors.terracotta,
+        onPrimary: Colors.white,
+        secondary: StudioColors.terracottaSoft,
+        onSecondary: StudioColors.charcoal,
+        surface: StudioColors.surfaceCard,
+        onSurface: StudioColors.charcoal,
+        outlineVariant: StudioColors.hairline,
+      );
 
   return ThemeData(
     useMaterial3: true,
@@ -214,7 +215,10 @@ ThemeData buildStudioTheme() {
       ),
       focusedBorder: OutlineInputBorder(
         borderRadius: BorderRadius.circular(StudioRadii.control),
-        borderSide: const BorderSide(color: StudioColors.terracotta, width: 1.4),
+        borderSide: const BorderSide(
+          color: StudioColors.terracotta,
+          width: 1.4,
+        ),
       ),
     ),
     appBarTheme: const AppBarTheme(

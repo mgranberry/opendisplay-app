@@ -209,8 +209,7 @@ class _FleetScreenState extends ConsumerState<FleetScreen> {
         supportsCompression:
             vaultDev.compatibility.supportsCompression || cfg != null,
         supportsPartial:
-            vaultDev.compatibility.supportsPartial ||
-            cfg?.colorSchemeWire == 0,
+            vaultDev.compatibility.supportsPartial || cfg?.colorSchemeWire == 0,
         supportsFastRefresh:
             vaultDev.compatibility.supportsFastRefresh ||
             (cfg != null &&
@@ -244,9 +243,7 @@ class _FleetScreenState extends ConsumerState<FleetScreen> {
     final diagStr = diag > 0 ? '${(diag / 10).toStringAsFixed(1)}" ' : '';
     final w = cfg?.panelWidth ?? compat.panelWidth;
     final h = cfg?.panelHeight ?? compat.panelHeight;
-    final dimStr = (w != null && h != null && w > 0 && h > 0)
-        ? ' · $w×$h'
-        : '';
+    final dimStr = (w != null && h != null && w > 0 && h > 0) ? ' · $w×$h' : '';
     return '$diagStr${compat.colorLabel} tag$dimStr';
   }
 
@@ -343,5 +340,4 @@ class _FleetScreenState extends ConsumerState<FleetScreen> {
       },
     );
   }
-
 }

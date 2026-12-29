@@ -332,17 +332,21 @@ void main() {
         await tester.pumpAndSettle();
 
         // Guidance banner shown when no target displays are selected yet.
-        expect(find.byKey(const Key('playlist-guidance-banner')), findsOneWidget);
+        expect(
+          find.byKey(const Key('playlist-guidance-banner')),
+          findsOneWidget,
+        );
         expect(find.text('Living Room Frame (800×480)'), findsOneWidget);
         expect(find.text('Desk X4 (480×800)'), findsOneWidget);
 
         // Toggle Living Room Frame ON via UI chip.
-        await tester.tap(find.byKey(const Key('playlist-target-chip-tag-living')));
-        await tester.pumpAndSettle();
-        expect(
-          scheduler.playlistOf('studio-default')!.targetIds,
-          ['tag-living'],
+        await tester.tap(
+          find.byKey(const Key('playlist-target-chip-tag-living')),
         );
+        await tester.pumpAndSettle();
+        expect(scheduler.playlistOf('studio-default')!.targetIds, [
+          'tag-living',
+        ]);
         expect(find.byKey(const Key('playlist-guidance-banner')), findsNothing);
 
         // Select Daily (24h) cadence.
@@ -386,22 +390,21 @@ void main() {
         await tester.pumpAndSettle();
         await tester.tap(find.byKey(const Key('playlist-asset-left-photo-2')));
         await tester.pumpAndSettle();
-        expect(
-          scheduler.playlistOf('studio-default')!.assetIds,
-          ['photo-2', 'photo-1'],
-        );
+        expect(scheduler.playlistOf('studio-default')!.assetIds, [
+          'photo-2',
+          'photo-1',
+        ]);
 
         // Remove photo-1 -> deleted from playlist and FileGalleryAssetStore!
         await tester.ensureVisible(
           find.byKey(const Key('playlist-asset-remove-photo-1')),
         );
         await tester.pumpAndSettle();
-        await tester.tap(find.byKey(const Key('playlist-asset-remove-photo-1')));
-        await tester.pumpAndSettle();
-        expect(
-          scheduler.playlistOf('studio-default')!.assetIds,
-          ['photo-2'],
+        await tester.tap(
+          find.byKey(const Key('playlist-asset-remove-photo-1')),
         );
+        await tester.pumpAndSettle();
+        expect(scheduler.playlistOf('studio-default')!.assetIds, ['photo-2']);
         expect(assetStore.availabilityOf('photo-1'), AssetAvailability.missing);
 
         // Verify friendly error formatting in delivery activity when send fails.
@@ -508,8 +511,7 @@ void main() {
         final hostARestart = StudioPlaylistHost(
           platformConfig: StudioPlatformConfig.forPlatform(
             StudioRuntimePlatform.linux,
-            playlistStatePath:
-                '${durableEmpty.path}/playlist_schedule_v1.json',
+            playlistStatePath: '${durableEmpty.path}/playlist_schedule_v1.json',
           ),
           ble: ble,
           intake: intake,
@@ -578,9 +580,8 @@ void main() {
         )!;
         expect(merged.assetIds, ['existing-durable-photo', newTempId]);
         expect(
-          (await rtB.scheduler.assetStore.loadAsset(
-            'existing-durable-photo',
-          )).isAvailable,
+          (await rtB.scheduler.assetStore.loadAsset('existing-durable-photo'))
+              .isAvailable,
           isTrue,
         );
         expect(
@@ -699,70 +700,67 @@ void main() {
       },
     );
 
-    test(
-      'pickAndAddPhotos returns 0 when ImageIntakeController is busy with a '
-      'concurrent Studio single-pick (never ingests Studio pick into playlist)',
-      () async {
-        final gateCompleter = Completer<ImageIntakeBatch?>();
-        final busyDriver = _ControllableIntakeDriver(
-          onPick: ({required allowMultiple}) => gateCompleter.future,
-        );
-        addTearDown(busyDriver.dispose);
-        final intake = ImageIntakeController(driver: busyDriver);
-        addTearDown(intake.dispose);
-        final ble = BleBridgeController(
-          driver: UniversalBlePlatformDriver(),
-          simulated: true,
-        );
-        addTearDown(ble.dispose);
-        final host = StudioPlaylistHost(
-          platformConfig: StudioPlatformConfig.portable(),
-          ble: ble,
-          intake: intake,
-          useInMemoryStoresOverride: true,
-        );
-        addTearDown(host.dispose);
-        final runtime = host.ensureRuntime();
+    test('pickAndAddPhotos returns 0 when ImageIntakeController is busy with a '
+        'concurrent Studio single-pick (never ingests Studio pick into playlist)', () async {
+      final gateCompleter = Completer<ImageIntakeBatch?>();
+      final busyDriver = _ControllableIntakeDriver(
+        onPick: ({required allowMultiple}) => gateCompleter.future,
+      );
+      addTearDown(busyDriver.dispose);
+      final intake = ImageIntakeController(driver: busyDriver);
+      addTearDown(intake.dispose);
+      final ble = BleBridgeController(
+        driver: UniversalBlePlatformDriver(),
+        simulated: true,
+      );
+      addTearDown(ble.dispose);
+      final host = StudioPlaylistHost(
+        platformConfig: StudioPlatformConfig.portable(),
+        ble: ble,
+        intake: intake,
+        useInMemoryStoresOverride: true,
+      );
+      addTearDown(host.dispose);
+      final runtime = host.ensureRuntime();
 
-        // Start a Studio single-pick that is still open.
-        final studioPickFuture = intake.pickSingle();
-        await Future<void>.delayed(Duration.zero);
+      // Start a Studio single-pick that is still open.
+      final studioPickFuture = intake.pickSingle();
+      await Future<void>.delayed(Duration.zero);
 
-        // While Studio picker is busy, call pickAndAddPhotos() -> must return 0.
-        final playlistPickFuture = host.pickAndAddPhotos();
+      // While Studio picker is busy, call pickAndAddPhotos() -> must return 0.
+      final playlistPickFuture = host.pickAndAddPhotos();
 
-        // Now Studio single-pick finishes with a photo.
-        gateCompleter.complete(
-          ImageIntakeBatch(
-            source: ImageIntakeSource.localPicker,
-            retention: ImageRetentionMode.transient,
-            items: [
-              IntakeItem(
-                id: 'studio-only-photo',
-                orderIndex: 0,
-                source: ImageIntakeSource.localPicker,
-                retention: ImageRetentionMode.transient,
-                mimeType: 'image/png',
-                cachedPath: null,
-                byteLength: _valid1x1Png.length,
-                inlineBytes: _valid1x1Png,
-                errorCode: null,
-                errorMessage: null,
-              ),
-            ],
-          ),
-        );
+      // Now Studio single-pick finishes with a photo.
+      gateCompleter.complete(
+        ImageIntakeBatch(
+          source: ImageIntakeSource.localPicker,
+          retention: ImageRetentionMode.transient,
+          items: [
+            IntakeItem(
+              id: 'studio-only-photo',
+              orderIndex: 0,
+              source: ImageIntakeSource.localPicker,
+              retention: ImageRetentionMode.transient,
+              mimeType: 'image/png',
+              cachedPath: null,
+              byteLength: _valid1x1Png.length,
+              inlineBytes: _valid1x1Png,
+              errorCode: null,
+              errorMessage: null,
+            ),
+          ],
+        ),
+      );
 
-        expect(await playlistPickFuture, 0);
-        await studioPickFuture;
-        expect(
-          runtime.scheduler
-              .playlistOf(StudioPlaylistHost.defaultPlaylistId)!
-              .assetIds,
-          isEmpty,
-        );
-      },
-    );
+      expect(await playlistPickFuture, 0);
+      await studioPickFuture;
+      expect(
+        runtime.scheduler
+            .playlistOf(StudioPlaylistHost.defaultPlaylistId)!
+            .assetIds,
+        isEmpty,
+      );
+    });
   });
 }
 

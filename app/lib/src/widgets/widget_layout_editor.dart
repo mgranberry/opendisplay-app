@@ -127,26 +127,15 @@ class _WidgetLayoutEditorCardState extends State<WidgetLayoutEditorCard> {
       final item = items[i];
       final (double x, double y, double w, double h) = switch (preset) {
         'full' => (0.0, 0.0, 1.0, 1.0),
-        'left_right' =>
-          i == 0
-              ? (0.0, 0.0, 0.5, 1.0)
-              : (0.5, 0.0, 0.5, 1.0),
-        'top_bottom' =>
-          i == 0
-              ? (0.0, 0.0, 1.0, 0.5)
-              : (0.0, 0.5, 1.0, 0.5),
+        'left_right' => i == 0 ? (0.0, 0.0, 0.5, 1.0) : (0.5, 0.0, 0.5, 1.0),
+        'top_bottom' => i == 0 ? (0.0, 0.0, 1.0, 0.5) : (0.0, 0.5, 1.0, 0.5),
         'hero_2' =>
           i == 0
               ? (0.0, 0.0, 0.6, 1.0)
               : i == 1
-                  ? (0.6, 0.0, 0.4, 0.5)
-                  : (0.6, 0.5, 0.4, 0.5),
-        _ => (
-            (i % 2) * 0.5,
-            ((i ~/ 2) % 2) * 0.5,
-            0.5,
-            0.5,
-          ),
+              ? (0.6, 0.0, 0.4, 0.5)
+              : (0.6, 0.5, 0.4, 0.5),
+        _ => ((i % 2) * 0.5, ((i ~/ 2) % 2) * 0.5, 0.5, 0.5),
       };
       updated.add(item.copyWith(x: x, y: y, w: w, h: h).normalized());
     }

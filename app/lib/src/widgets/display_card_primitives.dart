@@ -110,95 +110,95 @@ class _EpaperChannelColorBars extends StatelessWidget {
               borderRadius: BorderRadius.circular(4),
               border: Border.all(color: StudioColors.epaperInnerBorder),
             ),
-          clipBehavior: Clip.antiAlias,
-          child: Stack(
-            fit: StackFit.expand,
-            children: [
-              Row(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  for (var i = 0; i < channels.length; i++)
-                    Expanded(
-                      child: Container(
-                        decoration: BoxDecoration(
-                          color: channels[i],
-                          border: i < channels.length - 1
-                              ? Border(
-                                  right: BorderSide(
-                                    color: StudioColors.charcoal.withValues(
-                                      alpha: 0.08,
+            clipBehavior: Clip.antiAlias,
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    for (var i = 0; i < channels.length; i++)
+                      Expanded(
+                        child: Container(
+                          decoration: BoxDecoration(
+                            color: channels[i],
+                            border: i < channels.length - 1
+                                ? Border(
+                                    right: BorderSide(
+                                      color: StudioColors.charcoal.withValues(
+                                        alpha: 0.08,
+                                      ),
+                                      width: 1,
                                     ),
-                                    width: 1,
-                                  ),
-                                )
-                              : null,
+                                  )
+                                : null,
+                          ),
                         ),
                       ),
-                    ),
-                ],
-              ),
-              DecoratedBox(
-                decoration: BoxDecoration(
-                  gradient: LinearGradient(
-                    begin: Alignment.topCenter,
-                    end: Alignment.bottomCenter,
-                    colors: [
-                      const Color(0xFFF4F1EA).withValues(alpha: 0.06),
-                      const Color(0xFF1F1D1A).withValues(alpha: 0.12),
-                    ],
-                  ),
+                  ],
                 ),
-              ),
-              Align(
-                alignment: Alignment.bottomCenter,
-                child: Padding(
-                  padding: const EdgeInsets.only(bottom: 10),
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 11,
-                      vertical: 5,
-                    ),
-                    decoration: BoxDecoration(
-                      color: const Color(0xFFFAF7F2).withValues(alpha: 0.90),
-                      borderRadius: BorderRadius.circular(StudioRadii.pill),
-                      border: Border.all(color: StudioColors.hairline),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        if (busy) ...[
-                          const SizedBox(
-                            width: 11,
-                            height: 11,
-                            child: CircularProgressIndicator(
-                              strokeWidth: 1.8,
-                              color: StudioColors.terracotta,
-                            ),
-                          ),
-                          const SizedBox(width: 6),
-                        ],
-                        Flexible(
-                          child: Text(
-                            label,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                              fontSize: 11.5,
-                              fontWeight: FontWeight.w600,
-                              color: StudioColors.charcoal,
-                            ),
-                          ),
-                        ),
+                DecoratedBox(
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(
+                      begin: Alignment.topCenter,
+                      end: Alignment.bottomCenter,
+                      colors: [
+                        const Color(0xFFF4F1EA).withValues(alpha: 0.06),
+                        const Color(0xFF1F1D1A).withValues(alpha: 0.12),
                       ],
                     ),
                   ),
                 ),
-              ),
-            ],
+                Align(
+                  alignment: Alignment.bottomCenter,
+                  child: Padding(
+                    padding: const EdgeInsets.only(bottom: 10),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 11,
+                        vertical: 5,
+                      ),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFFFAF7F2).withValues(alpha: 0.90),
+                        borderRadius: BorderRadius.circular(StudioRadii.pill),
+                        border: Border.all(color: StudioColors.hairline),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          if (busy) ...[
+                            const SizedBox(
+                              width: 11,
+                              height: 11,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 1.8,
+                                color: StudioColors.terracotta,
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                          ],
+                          Flexible(
+                            child: Text(
+                              label,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w600,
+                                color: StudioColors.charcoal,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
           ),
         ),
       ),
-    ),
     );
   }
 }

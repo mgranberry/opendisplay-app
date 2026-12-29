@@ -158,11 +158,7 @@ class LastSentPreviewStore extends ChangeNotifier {
       if (rec.width <= 0 || rec.height <= 0) return;
       final expectedLen = rec.width * rec.height * 4;
       if (rec.previewRgba.length < expectedLen) return;
-      final image = await _decodeRgba(
-        rec.previewRgba,
-        rec.width,
-        rec.height,
-      );
+      final image = await _decodeRgba(rec.previewRgba, rec.width, rec.height);
       if (_disposed || image == null) {
         image?.dispose();
         return;

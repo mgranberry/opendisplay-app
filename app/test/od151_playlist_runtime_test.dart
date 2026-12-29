@@ -226,17 +226,16 @@ void main() {
 
           // Active foreground timing: two scheduled slots fire cleanly.
           await wheel.advanceAndFire(const Duration(minutes: 2));
-          expect(
-            transport.sentRequests.map((r) => r.assetId).toList(),
-            ['img-a'],
-          );
+          expect(transport.sentRequests.map((r) => r.assetId).toList(), [
+            'img-a',
+          ]);
           expect(runtime.armedDeadlineUtc, t0.add(const Duration(minutes: 4)));
 
           await wheel.advanceAndFire(const Duration(minutes: 2));
-          expect(
-            transport.sentRequests.map((r) => r.assetId).toList(),
-            ['img-a', 'img-b'],
-          );
+          expect(transport.sentRequests.map((r) => r.assetId).toList(), [
+            'img-a',
+            'img-b',
+          ]);
           expect(runtime.armedDeadlineUtc, t0.add(const Duration(minutes: 6)));
 
           // Suspend app for 11 minutes (5 missed slots). Timer must be cancelled
@@ -253,18 +252,16 @@ void main() {
           // current slot ('img-c'), and arms next future deadline cleanly.
           await runtime.handleLifecycleState(AppLifecycleState.resumed);
           expect(runtime.isForegroundActive, isTrue);
-          expect(
-            transport.sentRequests.map((r) => r.assetId).toList(),
-            ['img-a', 'img-b', 'img-c'],
-          );
+          expect(transport.sentRequests.map((r) => r.assetId).toList(), [
+            'img-a',
+            'img-b',
+            'img-c',
+          ]);
           expect(
             scheduler.events.whereType<MissedSlotsSkippedEvent>().length,
             1,
           );
-          expect(
-            runtime.armedDeadlineUtc,
-            t0.add(const Duration(minutes: 16)),
-          );
+          expect(runtime.armedDeadlineUtc, t0.add(const Duration(minutes: 16)));
           expect(runtime.hasActiveTimer, isTrue);
         },
       );
@@ -403,274 +400,287 @@ void main() {
     );
   });
 
-  group('OD-151 Desktop & Android foreground runtime + mirror independence', () {
-    test(
-      'Android foreground runtime: simultaneous mirror deadline, reschedule, '
-      'or mirror hide cannot cancel a playlist wake',
-      () async {
-        final clock = FakePlaylistClock(t0);
-        final wheel = _FakeTimerWheel(clock);
-        final transport = _ScriptedTransport();
-        final scheduler = _createScheduler(clock: clock, transport: transport);
-
-        final runtime = PlaylistRuntime(
-          scheduler: scheduler,
-          clock: clock,
-          capabilities: StudioPlatformConfig.forPlatform(
-            StudioRuntimePlatform.android,
-            androidMirrorAvailable: true,
-          ),
-          timerFactory: wheel.schedulePlaylist,
-        );
-        addTearDown(runtime.dispose);
-
-        var mirrorRuns = 0;
-        final mirrorScheduler = ForegroundMirrorScheduler(
-          clock: clock.nowUtc,
-          timerFactory: wheel.scheduleMirror,
-          onRunRequested: () async {
-            mirrorRuns++;
-            return null;
-          },
-        );
-        addTearDown(mirrorScheduler.dispose);
-
-        runtime.registerPlaylist(
-          const PlaylistDefinition(
-            id: 'pl-main',
-            assetIds: ['img-a', 'img-b', 'img-c'],
-            targetIds: ['tag-alpha'],
-            interval: Duration(seconds: 60),
-            playbackMode: PlaylistPlaybackMode.ordered,
-          ),
-        );
-
-        await runtime.play('pl-main');
-        expect(runtime.armedDeadlineUtc, t0.add(const Duration(seconds: 60)));
-
-        // Arm a simultaneous mirror hard deadline at the exact same instant.
-        mirrorScheduler.scheduleHardDeadline(const Duration(seconds: 60));
-        expect(wheel.activeTimers(tag: 'playlist').length, 1);
-        expect(wheel.activeTimers(tag: 'mirror').length, 1);
-
-        // Even if mirror reschedules a debounced run or cancels/hides its own
-        // timer, the playlist wake remains armed and untouched.
-        mirrorScheduler.requestDebounced(delay: const Duration(seconds: 10));
-        mirrorScheduler.onHidden();
-        expect(wheel.activeTimers(tag: 'mirror'), isEmpty);
-        expect(wheel.activeTimers(tag: 'playlist').length, 1);
-        expect(runtime.armedDeadlineUtc, t0.add(const Duration(seconds: 60)));
-
-        // Re-enable mirror at the exact same deadline and advance to +60s:
-        // BOTH mirror and playlist fire independently without interference.
-        mirrorScheduler.onResumed(settleDelay: const Duration(seconds: 60));
-        await wheel.advanceAndFire(const Duration(seconds: 60));
-
-        expect(mirrorRuns, 1);
-        expect(
-          transport.sentRequests.map((r) => r.assetId).toList(),
-          ['img-a'],
-        );
-        expect(runtime.armedDeadlineUtc, t0.add(const Duration(seconds: 120)));
-      },
-    );
-
-    for (final desktopPlatform in const [
-      StudioRuntimePlatform.macos,
-      StudioRuntimePlatform.windows,
-      StudioRuntimePlatform.linux,
-    ]) {
+  group(
+    'OD-151 Desktop & Android foreground runtime + mirror independence',
+    () {
       test(
-        '${desktopPlatform.displayName} desktop runtime runs without Android '
-        'mirroring and reports desktop capabilities accurately',
+        'Android foreground runtime: simultaneous mirror deadline, reschedule, '
+        'or mirror hide cannot cancel a playlist wake',
         () async {
           final clock = FakePlaylistClock(t0);
           final wheel = _FakeTimerWheel(clock);
           final transport = _ScriptedTransport();
-          final caps = StudioPlatformConfig.forPlatform(
-            desktopPlatform,
-          );
-          expect(caps.androidMirrorAvailable, isFalse);
-          expect(caps.supportsBackgroundScheduling, isTrue);
-          expect(caps.supportsTransport(PlaylistTransportKind.ble), isTrue);
-          expect(
-            caps.supportsTransport(PlaylistTransportKind.threadTcp),
-            isTrue,
-          );
-          expect(
-            caps.supportsTransport(PlaylistTransportKind.serialUsb),
-            isTrue,
-          );
-          expect(
-            caps.supportsTransport(PlaylistTransportKind.webBluetooth),
-            isFalse,
-          );
-
           final scheduler = _createScheduler(
             clock: clock,
             transport: transport,
           );
+
           final runtime = PlaylistRuntime(
             scheduler: scheduler,
             clock: clock,
-            capabilities: caps,
+            capabilities: StudioPlatformConfig.forPlatform(
+              StudioRuntimePlatform.android,
+              androidMirrorAvailable: true,
+            ),
             timerFactory: wheel.schedulePlaylist,
           );
           addTearDown(runtime.dispose);
 
+          var mirrorRuns = 0;
+          final mirrorScheduler = ForegroundMirrorScheduler(
+            clock: clock.nowUtc,
+            timerFactory: wheel.scheduleMirror,
+            onRunRequested: () async {
+              mirrorRuns++;
+              return null;
+            },
+          );
+          addTearDown(mirrorScheduler.dispose);
+
           runtime.registerPlaylist(
             const PlaylistDefinition(
               id: 'pl-main',
-              assetIds: ['img-a', 'img-b'],
+              assetIds: ['img-a', 'img-b', 'img-c'],
               targetIds: ['tag-alpha'],
-              interval: Duration(minutes: 5),
+              interval: Duration(seconds: 60),
               playbackMode: PlaylistPlaybackMode.ordered,
             ),
           );
 
           await runtime.play('pl-main');
-          await wheel.advanceAndFire(const Duration(minutes: 5));
+          expect(runtime.armedDeadlineUtc, t0.add(const Duration(seconds: 60)));
+
+          // Arm a simultaneous mirror hard deadline at the exact same instant.
+          mirrorScheduler.scheduleHardDeadline(const Duration(seconds: 60));
+          expect(wheel.activeTimers(tag: 'playlist').length, 1);
+          expect(wheel.activeTimers(tag: 'mirror').length, 1);
+
+          // Even if mirror reschedules a debounced run or cancels/hides its own
+          // timer, the playlist wake remains armed and untouched.
+          mirrorScheduler.requestDebounced(delay: const Duration(seconds: 10));
+          mirrorScheduler.onHidden();
+          expect(wheel.activeTimers(tag: 'mirror'), isEmpty);
+          expect(wheel.activeTimers(tag: 'playlist').length, 1);
+          expect(runtime.armedDeadlineUtc, t0.add(const Duration(seconds: 60)));
+
+          // Re-enable mirror at the exact same deadline and advance to +60s:
+          // BOTH mirror and playlist fire independently without interference.
+          mirrorScheduler.onResumed(settleDelay: const Duration(seconds: 60));
+          await wheel.advanceAndFire(const Duration(seconds: 60));
+
+          expect(mirrorRuns, 1);
+          expect(transport.sentRequests.map((r) => r.assetId).toList(), [
+            'img-a',
+          ]);
           expect(
-            transport.sentRequests.map((r) => r.assetId).toList(),
-            ['img-a'],
+            runtime.armedDeadlineUtc,
+            t0.add(const Duration(seconds: 120)),
           );
         },
       );
-    }
-  });
 
-  group('OD-151 Platform adapter verification (physical vs simulator vs scripted)', () {
-    test(
-      'verifies sends through each supported platform adapter, blocks '
-      'unsupported transports, and keeps evidence kinds distinct',
-      () async {
-        final clock = FakePlaylistClock(t0);
-        final allRecords = <PlatformSendVerificationRecord>[];
+      for (final desktopPlatform in const [
+        StudioRuntimePlatform.macos,
+        StudioRuntimePlatform.windows,
+        StudioRuntimePlatform.linux,
+      ]) {
+        test(
+          '${desktopPlatform.displayName} desktop runtime runs without Android '
+          'mirroring and reports desktop capabilities accurately',
+          () async {
+            final clock = FakePlaylistClock(t0);
+            final wheel = _FakeTimerWheel(clock);
+            final transport = _ScriptedTransport();
+            final caps = StudioPlatformConfig.forPlatform(desktopPlatform);
+            expect(caps.androidMirrorAvailable, isFalse);
+            expect(caps.supportsBackgroundScheduling, isTrue);
+            expect(caps.supportsTransport(PlaylistTransportKind.ble), isTrue);
+            expect(
+              caps.supportsTransport(PlaylistTransportKind.threadTcp),
+              isTrue,
+            );
+            expect(
+              caps.supportsTransport(PlaylistTransportKind.serialUsb),
+              isTrue,
+            );
+            expect(
+              caps.supportsTransport(PlaylistTransportKind.webBluetooth),
+              isFalse,
+            );
 
-        Future<void> runAdapterCase({
-          required StudioRuntimePlatform platform,
-          required PlaylistTransportKind transportKind,
-          required VerificationEvidenceKind evidenceKind,
-          required bool expectSupported,
-          bool webBluetoothAvailable = false,
-        }) async {
-          final caps = StudioPlatformConfig.forPlatform(
-            platform,
-            webBluetoothAvailable: webBluetoothAvailable,
-          );
-          final delegate = _ScriptedTransport();
-          final adapter = PlatformAdapterPlaylistTransport(
-            capabilities: caps,
-            transportKind: transportKind,
-            evidenceKind: evidenceKind,
-            delegate: delegate,
-            clock: clock,
-          );
-          final scheduler = _createScheduler(clock: clock, transport: adapter);
-          final runtime = PlaylistRuntime(
-            scheduler: scheduler,
-            clock: clock,
-            capabilities: caps,
-            adapterTransport: adapter,
-          );
-          addTearDown(runtime.dispose);
+            final scheduler = _createScheduler(
+              clock: clock,
+              transport: transport,
+            );
+            final runtime = PlaylistRuntime(
+              scheduler: scheduler,
+              clock: clock,
+              capabilities: caps,
+              timerFactory: wheel.schedulePlaylist,
+            );
+            addTearDown(runtime.dispose);
 
-          runtime.registerPlaylist(
-            const PlaylistDefinition(
-              id: 'pl-main',
-              assetIds: ['img-a'],
-              targetIds: ['tag-alpha'],
-              interval: Duration(minutes: 5),
-              playbackMode: PlaylistPlaybackMode.ordered,
-            ),
-          );
+            runtime.registerPlaylist(
+              const PlaylistDefinition(
+                id: 'pl-main',
+                assetIds: ['img-a', 'img-b'],
+                targetIds: ['tag-alpha'],
+                interval: Duration(minutes: 5),
+                playbackMode: PlaylistPlaybackMode.ordered,
+              ),
+            );
 
-          await runtime.sendNow('pl-main', assetId: 'img-a');
+            await runtime.play('pl-main');
+            await wheel.advanceAndFire(const Duration(minutes: 5));
+            expect(transport.sentRequests.map((r) => r.assetId).toList(), [
+              'img-a',
+            ]);
+          },
+        );
+      }
+    },
+  );
 
-          expect(adapter.verificationRecords.length, 1);
-          final rec = adapter.verificationRecords.single;
-          expect(rec.platform, platform);
-          expect(rec.transportKind, transportKind);
-          expect(rec.evidenceKind, evidenceKind);
+  group(
+    'OD-151 Platform adapter verification (physical vs simulator vs scripted)',
+    () {
+      test(
+        'verifies sends through each supported platform adapter, blocks '
+        'unsupported transports, and keeps evidence kinds distinct',
+        () async {
+          final clock = FakePlaylistClock(t0);
+          final allRecords = <PlatformSendVerificationRecord>[];
 
-          if (expectSupported) {
-            expect(rec.outcomeKind, TransportOutcomeKind.refreshCompleted);
-            expect(delegate.sentRequests.length, 1);
-          } else {
-            expect(rec.outcomeKind, TransportOutcomeKind.failed);
-            expect(delegate.sentRequests, isEmpty);
+          Future<void> runAdapterCase({
+            required StudioRuntimePlatform platform,
+            required PlaylistTransportKind transportKind,
+            required VerificationEvidenceKind evidenceKind,
+            required bool expectSupported,
+            bool webBluetoothAvailable = false,
+          }) async {
+            final caps = StudioPlatformConfig.forPlatform(
+              platform,
+              webBluetoothAvailable: webBluetoothAvailable,
+            );
+            final delegate = _ScriptedTransport();
+            final adapter = PlatformAdapterPlaylistTransport(
+              capabilities: caps,
+              transportKind: transportKind,
+              evidenceKind: evidenceKind,
+              delegate: delegate,
+              clock: clock,
+            );
+            final scheduler = _createScheduler(
+              clock: clock,
+              transport: adapter,
+            );
+            final runtime = PlaylistRuntime(
+              scheduler: scheduler,
+              clock: clock,
+              capabilities: caps,
+              adapterTransport: adapter,
+            );
+            addTearDown(runtime.dispose);
+
+            runtime.registerPlaylist(
+              const PlaylistDefinition(
+                id: 'pl-main',
+                assetIds: ['img-a'],
+                targetIds: ['tag-alpha'],
+                interval: Duration(minutes: 5),
+                playbackMode: PlaylistPlaybackMode.ordered,
+              ),
+            );
+
+            await runtime.sendNow('pl-main', assetId: 'img-a');
+
+            expect(adapter.verificationRecords.length, 1);
+            final rec = adapter.verificationRecords.single;
+            expect(rec.platform, platform);
+            expect(rec.transportKind, transportKind);
+            expect(rec.evidenceKind, evidenceKind);
+
+            if (expectSupported) {
+              expect(rec.outcomeKind, TransportOutcomeKind.refreshCompleted);
+              expect(delegate.sentRequests.length, 1);
+            } else {
+              expect(rec.outcomeKind, TransportOutcomeKind.failed);
+              expect(delegate.sentRequests, isEmpty);
+            }
+
+            allRecords.add(rec);
           }
 
-          allRecords.add(rec);
-        }
+          // Supported platform adapters across distinct evidence kinds
+          // (Web Bluetooth opt-in preview contract when OD-45 is enabled):
+          await runAdapterCase(
+            platform: StudioRuntimePlatform.web,
+            transportKind: PlaylistTransportKind.webBluetooth,
+            evidenceKind: VerificationEvidenceKind.scripted,
+            expectSupported: true,
+            webBluetoothAvailable: true,
+          );
+          await runAdapterCase(
+            platform: StudioRuntimePlatform.ios,
+            transportKind: PlaylistTransportKind.ble,
+            evidenceKind: VerificationEvidenceKind.simulator,
+            expectSupported: true,
+          );
+          await runAdapterCase(
+            platform: StudioRuntimePlatform.android,
+            transportKind: PlaylistTransportKind.ble,
+            evidenceKind: VerificationEvidenceKind.physical,
+            expectSupported: true,
+          );
+          await runAdapterCase(
+            platform: StudioRuntimePlatform.linux,
+            transportKind: PlaylistTransportKind.threadTcp,
+            evidenceKind: VerificationEvidenceKind.physical,
+            expectSupported: true,
+          );
 
-        // Supported platform adapters across distinct evidence kinds
-        // (Web Bluetooth opt-in preview contract when OD-45 is enabled):
-        await runAdapterCase(
-          platform: StudioRuntimePlatform.web,
-          transportKind: PlaylistTransportKind.webBluetooth,
-          evidenceKind: VerificationEvidenceKind.scripted,
-          expectSupported: true,
-          webBluetoothAvailable: true,
-        );
-        await runAdapterCase(
-          platform: StudioRuntimePlatform.ios,
-          transportKind: PlaylistTransportKind.ble,
-          evidenceKind: VerificationEvidenceKind.simulator,
-          expectSupported: true,
-        );
-        await runAdapterCase(
-          platform: StudioRuntimePlatform.android,
-          transportKind: PlaylistTransportKind.ble,
-          evidenceKind: VerificationEvidenceKind.physical,
-          expectSupported: true,
-        );
-        await runAdapterCase(
-          platform: StudioRuntimePlatform.linux,
-          transportKind: PlaylistTransportKind.threadTcp,
-          evidenceKind: VerificationEvidenceKind.physical,
-          expectSupported: true,
-        );
+          // Unsupported transports must be rejected by the platform adapter
+          // without calling the delegate (including default production Web
+          // where OD-45 Web Bluetooth is honestly blocked until it lands):
+          await runAdapterCase(
+            platform: StudioRuntimePlatform.web,
+            transportKind: PlaylistTransportKind.webBluetooth,
+            evidenceKind: VerificationEvidenceKind.scripted,
+            expectSupported: false,
+          );
+          await runAdapterCase(
+            platform: StudioRuntimePlatform.web,
+            transportKind: PlaylistTransportKind.threadTcp,
+            evidenceKind: VerificationEvidenceKind.scripted,
+            expectSupported: false,
+          );
+          await runAdapterCase(
+            platform: StudioRuntimePlatform.ios,
+            transportKind: PlaylistTransportKind.serialUsb,
+            evidenceKind: VerificationEvidenceKind.simulator,
+            expectSupported: false,
+          );
 
-        // Unsupported transports must be rejected by the platform adapter
-        // without calling the delegate (including default production Web
-        // where OD-45 Web Bluetooth is honestly blocked until it lands):
-        await runAdapterCase(
-          platform: StudioRuntimePlatform.web,
-          transportKind: PlaylistTransportKind.webBluetooth,
-          evidenceKind: VerificationEvidenceKind.scripted,
-          expectSupported: false,
-        );
-        await runAdapterCase(
-          platform: StudioRuntimePlatform.web,
-          transportKind: PlaylistTransportKind.threadTcp,
-          evidenceKind: VerificationEvidenceKind.scripted,
-          expectSupported: false,
-        );
-        await runAdapterCase(
-          platform: StudioRuntimePlatform.ios,
-          transportKind: PlaylistTransportKind.serialUsb,
-          evidenceKind: VerificationEvidenceKind.simulator,
-          expectSupported: false,
-        );
+          final physical = allRecords
+              .where((r) => r.evidenceKind == VerificationEvidenceKind.physical)
+              .toList();
+          final simulator = allRecords
+              .where(
+                (r) => r.evidenceKind == VerificationEvidenceKind.simulator,
+              )
+              .toList();
+          final scripted = allRecords
+              .where((r) => r.evidenceKind == VerificationEvidenceKind.scripted)
+              .toList();
 
-        final physical = allRecords
-            .where((r) => r.evidenceKind == VerificationEvidenceKind.physical)
-            .toList();
-        final simulator = allRecords
-            .where((r) => r.evidenceKind == VerificationEvidenceKind.simulator)
-            .toList();
-        final scripted = allRecords
-            .where((r) => r.evidenceKind == VerificationEvidenceKind.scripted)
-            .toList();
-
-        expect(physical.length, 2);
-        expect(simulator.length, 2);
-        expect(scripted.length, 3);
-        expect(physical.every((r) => r.isRefreshCompleted), isTrue);
-      },
-    );
-  });
+          expect(physical.length, 2);
+          expect(simulator.length, 2);
+          expect(scripted.length, 3);
+          expect(physical.every((r) => r.isRefreshCompleted), isTrue);
+        },
+      );
+    },
+  );
 
   group('OD-151 PlaylistScheduleScreen UI, lifecycle & delivery history', () {
     testWidgets(

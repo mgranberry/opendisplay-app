@@ -26,17 +26,10 @@ enum PlaylistScheduleScope {
 }
 
 /// Lifecycle state of a scheduled lane.
-enum PlaylistRunState {
-  playing,
-  paused,
-}
+enum PlaylistRunState { playing, paused }
 
 /// What initiated an [ActiveSlotState].
-enum SlotTrigger {
-  scheduled,
-  manualSendNow,
-  manualNext,
-}
+enum SlotTrigger { scheduled, manualSendNow, manualNext }
 
 /// Delivery phase of one target within an [ActiveSlotState].
 enum SlotTargetPhase {
@@ -169,9 +162,8 @@ class ActiveSlotState {
     return ActiveSlotState(
       slotId: (json['slotId'] as num).toInt(),
       assetId: json['assetId'] as String,
-      slotStartedAtUtc: DateTime.parse(
-        json['slotStartedAtUtc'] as String,
-      ).toUtc(),
+      slotStartedAtUtc: DateTime.parse(json['slotStartedAtUtc'] as String)
+          .toUtc(),
       slotExpiresAtUtc: json['slotExpiresAtUtc'] is String
           ? DateTime.parse(json['slotExpiresAtUtc']! as String).toUtc()
           : null,
@@ -596,8 +588,7 @@ class PlaylistSchedulerSnapshot {
 
   factory PlaylistSchedulerSnapshot.fromJson(Map<String, Object?> json) {
     final rawLanes = json['lanes'] as Map<String, Object?>? ?? const {};
-    final rawPlaylists =
-        json['playlists'] as Map<String, Object?>? ?? const {};
+    final rawPlaylists = json['playlists'] as Map<String, Object?>? ?? const {};
     return PlaylistSchedulerSnapshot(
       schemaVersion:
           (json['schemaVersion'] as num?)?.toInt() ?? currentSchemaVersion,

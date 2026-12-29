@@ -122,8 +122,9 @@ class _FakeBleDriver implements BlePlatformDriver {
       const Stream.empty();
 
   @override
-  Future<BleAdapterStatus> ensureReady({bool requestPermissions = true}) async =>
-      nextStatus;
+  Future<BleAdapterStatus> ensureReady({
+    bool requestPermissions = true,
+  }) async => nextStatus;
 
   @override
   Future<void> startScan() async {}
@@ -189,9 +190,7 @@ class _FakeBleDriver implements BlePlatformDriver {
 }
 
 class _FakeBleController extends BleBridgeController {
-  _FakeBleController({
-    required super.driver,
-  }) : super(simulated: true);
+  _FakeBleController({required super.driver}) : super(simulated: true);
 
   bool _fakeUploading = false;
   bool _fakeScanning = false;
@@ -360,7 +359,11 @@ void main() {
       expect(ble.admittedUploads, 0);
 
       // 4) Background/pause stops active BLE scan cleanly.
-      ble.setFakeState(uploading: false, scanning: true, selected: ble.selectedTag);
+      ble.setFakeState(
+        uploading: false,
+        scanning: true,
+        selected: ble.selectedTag,
+      );
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
       await tester.pumpAndSettle();
       expect(ble.isScanning, isFalse);

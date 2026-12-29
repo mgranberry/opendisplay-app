@@ -328,7 +328,8 @@ class _PlaylistHeroControlsCard extends StatelessWidget {
                       label: Text(
                         _targetChipLabel(targetId, knownProfiles[targetId]),
                       ),
-                      onSelected: (selected) => _toggleTarget(targetId, selected),
+                      onSelected: (selected) =>
+                          _toggleTarget(targetId, selected),
                     ),
                 ],
               ),
