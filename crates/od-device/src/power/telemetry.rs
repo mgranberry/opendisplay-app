@@ -130,6 +130,34 @@ impl BoardTelemetry {
         PowerMode::from_wire(u32::from(self.power_mode.load(Ordering::Relaxed)))
     }
 
+    /// Returns `true` only when the board is explicitly configured for
+    /// [`PowerMode::Battery`] (`power_mode == 1`) and is not currently USB-powered.
+    ///
+    /// Shared single source of truth for both command-driven (`CMD_DEEP_SLEEP`) and
+    /// automatic idle deep-sleep eligibility.
+    pub fn is_battery_deep_sleep_eligible(&self) -> bool {
+        self.raw_power_mode() == Some(PowerMode::Battery) && !self.snapshot().usb_powered
+    }
+
+    /// Advances `tracker` for automatic idle deep sleep, enforcing the same
+    /// battery-only eligibility gate ([`Self::is_battery_deep_sleep_eligible`]) as
+    /// [`Self::evaluate_deep_sleep`].
+    pub fn tick_idle_deep_sleep(
+        &self,
+        tracker: &mut super::sleep_plan::IdleSleepTracker,
+        dt_ms: u32,
+        stay_awake: bool,
+    ) -> bool {
+        let ineligible_or_awake = stay_awake || !self.is_battery_deep_sleep_eligible();
+        tracker.tick(
+            dt_ms,
+            ineligible_or_awake,
+            self.sleep_timeout_ms(),
+            self.deep_sleep_time_seconds(),
+            self.min_wake_time_seconds(),
+        )
+    }
+
     pub fn capacity_estimator(&self) -> CapacityEstimator {
         capacity_estimator_or_default(self.capacity_estimator.load(Ordering::Relaxed))
     }
@@ -254,7 +282,7 @@ impl BoardTelemetry {
         if configured_cycle == 0 {
             return Err(DeepSleepError::Disabled);
         }
-        if self.raw_power_mode() != Some(PowerMode::Battery) || self.snapshot().usb_powered {
+        if !self.is_battery_deep_sleep_eligible() {
             return Err(DeepSleepError::NotBattery);
         }
         match req {
@@ -600,5 +628,91 @@ impl BoardTelemetry {
             self.capacity_estimator(),
             self.power_mode(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::num::{NonZeroU16, NonZeroU32};
+
+    use od_proto::generated::wire_constants::PowerMode;
+
+    use super::*;
+    use crate::power::sleep_plan::IdleSleepTracker;
+
+    #[test]
+    fn non_battery_power_modes_are_ineligible_for_command_and_idle_deep_sleep() {
+        let telemetry = BoardTelemetry::new();
+        telemetry.update_usb_powered(false);
+
+        // Exact Astra R3 scenario: power_mode = 3 (Solar), sleep_timeout_ms = 4000,
+        // deep_sleep_time_seconds = 65535, min_wake_time_seconds = 0, USB absent.
+        // Also cover unset (0), Usb (2), and unknown wire values (99).
+        for raw_mode in [PowerMode::Solar as u8, 0u8, PowerMode::Usb as u8, 99u8] {
+            telemetry.apply_config(&DevicePowerConfig {
+                power_mode: raw_mode,
+                sleep_timeout_ms: 4_000,
+                deep_sleep_time_seconds: u16::MAX,
+                min_wake_time_seconds: 0,
+                ..DevicePowerConfig::default()
+            });
+
+            assert!(!telemetry.is_battery_deep_sleep_eligible());
+            assert_eq!(
+                telemetry.evaluate_deep_sleep(DeepSleepRequest::Short { wake_seconds: None }),
+                Err(DeepSleepError::NotBattery)
+            );
+            assert_eq!(
+                telemetry.evaluate_deep_sleep(DeepSleepRequest::Short {
+                    wake_seconds: NonZeroU16::new(120),
+                }),
+                Err(DeepSleepError::NotBattery)
+            );
+            assert_eq!(
+                telemetry.evaluate_deep_sleep(DeepSleepRequest::Extended {
+                    first_seconds: NonZeroU32::new(600),
+                    cycle_seconds: NonZeroU32::new(3600),
+                    persist: false,
+                }),
+                Err(DeepSleepError::NotBattery)
+            );
+            assert!(!telemetry.is_deep_sleep_requested());
+
+            let mut tracker = IdleSleepTracker::new();
+            assert!(!telemetry.tick_idle_deep_sleep(&mut tracker, 4_000, false));
+            assert!(!telemetry.tick_idle_deep_sleep(&mut tracker, 60_000, false));
+        }
+
+        // Battery mode with USB present is also ineligible for both paths.
+        telemetry.apply_config(&DevicePowerConfig {
+            power_mode: PowerMode::Battery as u8,
+            sleep_timeout_ms: 4_000,
+            deep_sleep_time_seconds: u16::MAX,
+            min_wake_time_seconds: 0,
+            ..DevicePowerConfig::default()
+        });
+        telemetry.update_usb_powered(true);
+        assert!(!telemetry.is_battery_deep_sleep_eligible());
+        assert_eq!(
+            telemetry.evaluate_deep_sleep(DeepSleepRequest::Short { wake_seconds: None }),
+            Err(DeepSleepError::NotBattery)
+        );
+        let mut tracker = IdleSleepTracker::new();
+        assert!(!telemetry.tick_idle_deep_sleep(&mut tracker, 10_000, false));
+
+        // Battery mode with USB absent is eligible for both command and idle deep sleep,
+        // and the idle window starts fresh once USB disconnects.
+        telemetry.update_usb_powered(false);
+        assert!(telemetry.is_battery_deep_sleep_eligible());
+        assert_eq!(
+            telemetry.evaluate_deep_sleep(DeepSleepRequest::Short { wake_seconds: None }),
+            Ok((DeepSleepAck::Short, None))
+        );
+        assert_eq!(
+            telemetry.take_deep_sleep_requested(),
+            Some(NonZeroU32::new(u32::from(u16::MAX)))
+        );
+        assert!(!telemetry.tick_idle_deep_sleep(&mut tracker, 3_999, false));
+        assert!(telemetry.tick_idle_deep_sleep(&mut tracker, 1, false));
     }
 }

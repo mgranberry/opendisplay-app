@@ -898,7 +898,8 @@ fn maybe_enter_deep_sleep(
     state: &mut MonitorState,
     #[cfg(feature = "calibrated-guard")] usb_high: bool,
 ) -> SleepDecision {
-    let stay_awake = snap.usb_high
+    let battery_eligible = !snap.usb_high && app::TELEMETRY.is_battery_deep_sleep_eligible();
+    let stay_awake = !battery_eligible
         || snap.stay_awake
         || app::TELEMETRY.is_ble_connected()
         || app::TELEMETRY.is_heavy_load_active();
@@ -911,17 +912,11 @@ fn maybe_enter_deep_sleep(
         if let Some(override_secs) = app::TELEMETRY.take_deep_sleep_requested() {
             return SleepDecision::DeepSleep(override_secs);
         }
-    } else if snap.usb_high {
+    } else if !battery_eligible {
         app::TELEMETRY.clear_deep_sleep_requested();
     }
 
-    if state.idle_sleep.tick(
-        snap.dt_ms,
-        stay_awake,
-        app::TELEMETRY.sleep_timeout_ms(),
-        app::TELEMETRY.deep_sleep_time_seconds(),
-        app::TELEMETRY.min_wake_time_seconds(),
-    ) {
+    if app::TELEMETRY.tick_idle_deep_sleep(&mut state.idle_sleep, snap.dt_ms, stay_awake) {
         return SleepDecision::DeepSleep(None);
     }
 
