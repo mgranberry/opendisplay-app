@@ -7,6 +7,27 @@ import 'package:flutter/services.dart';
 
 import '../mock/studio_mocks.dart';
 import '../theme/studio_theme.dart';
+import 'widget_layout_composer.dart';
+
+/// Deterministic classifier separating noisy ongoing/background foreground
+/// service banners from actionable user-facing notifications (`OD-189`).
+bool isBackgroundOrOngoingNotification(CapturedNotification item) {
+  if (item.isOngoing) return true;
+  final cat = (item.category ?? '').toLowerCase();
+  if (cat == 'service' || cat == 'sys' || cat == 'progress' || cat == 'status') {
+    return true;
+  }
+  if (!item.hasVisuals && item.text.trim().isEmpty && item.subText.trim().isEmpty) {
+    final lowerTitle = item.title.toLowerCase();
+    if (lowerTitle.contains('running') ||
+        lowerTitle.contains('connected') ||
+        lowerTitle.contains('syncing') ||
+        lowerTitle.contains('background')) {
+      return true;
+    }
+  }
+  return false;
+}
 
 /// Visual assets fetched on demand for one captured notification key.
 @immutable
@@ -604,6 +625,325 @@ Future<Uint8List> renderNotificationCardPng(
     pictureImage?.dispose();
     iconImage?.dispose();
     renderedImage?.dispose();
+    recorded?.dispose();
+  }
+}
+
+
+/// Renders one composable notification piece (`fullCard`, `image`, `text`, or
+/// `icon`) for a Widget Dashboard tile while strictly enforcing
+/// [MirrorPrivacyFilter] (`OD-189`).
+Future<Uint8List> renderNotificationPiecePng(
+  CapturedNotification item, {
+  required int width,
+  required int height,
+  required NotificationPieceKind pieceKind,
+  NotificationTextSlice textSlice = NotificationTextSlice.titleAndBody,
+  MirrorPrivacyFilter privacyFilter = MirrorPrivacyFilter.full,
+  NotificationAssets? assets,
+}) async {
+  // Privacy invariant: `icon` mode always redacts to icon + app label only.
+  if (privacyFilter == MirrorPrivacyFilter.icon) {
+    return _renderIconPiecePng(
+      item,
+      width: width,
+      height: height,
+      assets: assets,
+    );
+  }
+
+  // Privacy invariant: `sender` mode never renders private picture/body pixels.
+  if (privacyFilter == MirrorPrivacyFilter.sender) {
+    if (pieceKind == NotificationPieceKind.image ||
+        pieceKind == NotificationPieceKind.text) {
+      return _renderTextPiecePng(
+        item,
+        width: width,
+        height: height,
+        headline: item.sender?.trim().isNotEmpty == true
+            ? item.sender!.trim()
+            : item.appLabel,
+        body: '',
+      );
+    }
+    if (pieceKind == NotificationPieceKind.icon) {
+      return _renderIconPiecePng(
+        item,
+        width: width,
+        height: height,
+        assets: assets,
+      );
+    }
+    return renderNotificationCardPng(
+      item,
+      width: width,
+      height: height,
+      privacyFilter: privacyFilter,
+      assets: null,
+    );
+  }
+
+  switch (pieceKind) {
+    case NotificationPieceKind.fullCard:
+      return renderNotificationCardPng(
+        item,
+        width: width,
+        height: height,
+        privacyFilter: privacyFilter,
+        assets: assets,
+      );
+    case NotificationPieceKind.image:
+      return _renderImagePiecePng(
+        item,
+        width: width,
+        height: height,
+        assets: assets,
+      );
+    case NotificationPieceKind.text:
+      final headline = switch (textSlice) {
+        NotificationTextSlice.titleAndBody =>
+          item.title.trim().isNotEmpty ? item.title.trim() : item.appLabel,
+        NotificationTextSlice.titleOnly =>
+          item.title.trim().isNotEmpty ? item.title.trim() : item.appLabel,
+        NotificationTextSlice.bodyOnly =>
+          item.text.trim().isNotEmpty ? item.text.trim() : item.title.trim(),
+      };
+      final body = switch (textSlice) {
+        NotificationTextSlice.titleAndBody => item.text.trim(),
+        NotificationTextSlice.titleOnly => '',
+        NotificationTextSlice.bodyOnly => '',
+      };
+      return _renderTextPiecePng(
+        item,
+        width: width,
+        height: height,
+        headline: headline,
+        body: body,
+      );
+    case NotificationPieceKind.icon:
+      return _renderIconPiecePng(
+        item,
+        width: width,
+        height: height,
+        assets: assets,
+      );
+  }
+}
+
+Future<Uint8List> _renderImagePiecePng(
+  CapturedNotification item, {
+  required int width,
+  required int height,
+  NotificationAssets? assets,
+}) async {
+  final w = width.clamp(32, 1600);
+  final h = height.clamp(32, 1600);
+  final recorder = ui.PictureRecorder();
+  final canvas = Canvas(recorder, Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble()));
+  canvas.drawRect(
+    Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble()),
+    Paint()..color = Colors.white,
+  );
+  ui.Image? img;
+  ui.Picture? recorded;
+  ui.Image? outImg;
+  TextPainter? fallbackPainter;
+  try {
+    img = await _decodePng(assets?.picturePng ?? assets?.remoteViewPng);
+    if (img != null) {
+      _drawContain(
+        canvas,
+        img,
+        Rect.fromLTWH(2, 2, (w - 4).toDouble(), (h - 4).toDouble()),
+      );
+    } else {
+      final pad = (w * 0.08).clamp(6.0, 16.0);
+      fallbackPainter = TextPainter(
+        text: TextSpan(
+          text: '${item.appLabel}\nNo image in latest alert',
+          style: TextStyle(
+            color: StudioColors.primaryInk,
+            fontSize: (h * 0.14).clamp(10.0, 18.0),
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+        textAlign: TextAlign.center,
+        maxLines: 3,
+        ellipsis: '…',
+        textDirection: TextDirection.ltr,
+      )..layout(maxWidth: w - pad * 2);
+      fallbackPainter.paint(
+        canvas,
+        Offset(
+          (w - fallbackPainter.width) / 2,
+          (h - fallbackPainter.height) / 2,
+        ),
+      );
+    }
+    recorded = recorder.endRecording();
+    outImg = await recorded.toImage(w, h);
+    final bytes = await outImg.toByteData(format: ui.ImageByteFormat.png);
+    return bytes!.buffer.asUint8List();
+  } finally {
+    fallbackPainter?.dispose();
+    img?.dispose();
+    outImg?.dispose();
+    recorded?.dispose();
+  }
+}
+
+Future<Uint8List> _renderTextPiecePng(
+  CapturedNotification item, {
+  required int width,
+  required int height,
+  required String headline,
+  required String body,
+}) async {
+  final w = width.clamp(32, 1600);
+  final h = height.clamp(32, 1600);
+  final recorder = ui.PictureRecorder();
+  final canvas = Canvas(recorder, Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble()));
+  canvas.drawRect(
+    Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble()),
+    Paint()..color = Colors.white,
+  );
+  final pad = (w * 0.06).clamp(6.0, 16.0);
+  TextPainter? headPainter;
+  TextPainter? bodyPainter;
+  ui.Picture? recorded;
+  ui.Image? outImg;
+  try {
+    final headSize = (h * (body.isEmpty ? 0.28 : 0.20)).clamp(12.0, 32.0);
+    headPainter = TextPainter(
+      text: TextSpan(
+        text: headline.isNotEmpty ? headline : item.appLabel,
+        style: TextStyle(
+          color: StudioColors.primaryInk,
+          fontSize: headSize,
+          fontWeight: FontWeight.w800,
+          height: 1.15,
+        ),
+      ),
+      maxLines: body.isEmpty ? 3 : 2,
+      ellipsis: '…',
+      textDirection: TextDirection.ltr,
+    )..layout(maxWidth: w - pad * 2);
+    headPainter.paint(canvas, Offset(pad, pad));
+    if (body.isNotEmpty) {
+      final topY = pad + headPainter.height + 6;
+      if (topY < h - pad) {
+        final bodySize = (h * 0.14).clamp(11.0, 22.0);
+        bodyPainter = TextPainter(
+          text: TextSpan(
+            text: body,
+            style: TextStyle(
+              color: StudioColors.secondaryInk,
+              fontSize: bodySize,
+              fontWeight: FontWeight.w500,
+              height: 1.25,
+            ),
+          ),
+          maxLines: ((h - topY - pad) / (bodySize * 1.25)).floor().clamp(1, 6),
+          ellipsis: '…',
+          textDirection: TextDirection.ltr,
+        )..layout(maxWidth: w - pad * 2);
+        bodyPainter.paint(canvas, Offset(pad, topY));
+      }
+    }
+    recorded = recorder.endRecording();
+    outImg = await recorded.toImage(w, h);
+    final bytes = await outImg.toByteData(format: ui.ImageByteFormat.png);
+    return bytes!.buffer.asUint8List();
+  } finally {
+    headPainter?.dispose();
+    bodyPainter?.dispose();
+    outImg?.dispose();
+    recorded?.dispose();
+  }
+}
+
+Future<Uint8List> _renderIconPiecePng(
+  CapturedNotification item, {
+  required int width,
+  required int height,
+  NotificationAssets? assets,
+}) async {
+  final w = width.clamp(32, 1600);
+  final h = height.clamp(32, 1600);
+  final recorder = ui.PictureRecorder();
+  final canvas = Canvas(recorder, Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble()));
+  canvas.drawRect(
+    Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble()),
+    Paint()..color = Colors.white,
+  );
+  ui.Image? iconImg;
+  TextPainter? labelPainter;
+  TextPainter? glyphPainter;
+  ui.Picture? recorded;
+  ui.Image? outImg;
+  try {
+    iconImg = await _decodePng(assets?.largeIconPng);
+    final labelH = (h * 0.28).clamp(14.0, 26.0);
+    final iconBoxH = (h - labelH - 8).clamp(16.0, h.toDouble());
+    if (iconImg != null) {
+      _drawContain(
+        canvas,
+        iconImg,
+        Rect.fromLTWH(4, 4, (w - 8).toDouble(), iconBoxH),
+      );
+    } else {
+      final initial = item.appLabel.trim().isNotEmpty
+          ? item.appLabel.trim().substring(0, 1).toUpperCase()
+          : '!';
+      final radius = (iconBoxH * 0.42).clamp(10.0, 32.0);
+      final center = Offset(w / 2, 4 + iconBoxH / 2);
+      canvas.drawCircle(center, radius, Paint()..color = StudioColors.primaryInk);
+      glyphPainter = TextPainter(
+        text: TextSpan(
+          text: initial,
+          style: TextStyle(
+            color: Colors.white,
+            fontSize: radius * 1.15,
+            fontWeight: FontWeight.w800,
+          ),
+        ),
+        textDirection: TextDirection.ltr,
+      )..layout();
+      glyphPainter.paint(
+        canvas,
+        Offset(
+          center.dx - glyphPainter.width / 2,
+          center.dy - glyphPainter.height / 2,
+        ),
+      );
+    }
+    labelPainter = TextPainter(
+      text: TextSpan(
+        text: item.appLabel,
+        style: TextStyle(
+          color: StudioColors.primaryInk,
+          fontSize: (labelH * 0.58).clamp(9.0, 15.0),
+          fontWeight: FontWeight.w700,
+        ),
+      ),
+      maxLines: 1,
+      ellipsis: '…',
+      textAlign: TextAlign.center,
+      textDirection: TextDirection.ltr,
+    )..layout(maxWidth: (w - 8).toDouble());
+    labelPainter.paint(
+      canvas,
+      Offset((w - labelPainter.width) / 2, h - labelH),
+    );
+    recorded = recorder.endRecording();
+    outImg = await recorded.toImage(w, h);
+    final bytes = await outImg.toByteData(format: ui.ImageByteFormat.png);
+    return bytes!.buffer.asUint8List();
+  } finally {
+    iconImg?.dispose();
+    labelPainter?.dispose();
+    glyphPainter?.dispose();
+    outImg?.dispose();
     recorded?.dispose();
   }
 }

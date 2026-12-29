@@ -588,10 +588,89 @@ class AndroidMirrorFeature extends ChangeNotifier {
 
   Future<void> refreshLayoutPreviews() => _previews.refreshLayoutPreviews();
 
+  String? _activeLayoutDeviceKey;
+
+  /// Active target display key for the multi-display Widget Dashboard (`OD-189`).
+  String? get activeLayoutDeviceKey =>
+      _activeLayoutDeviceKey ?? ble.selectedTag?.deviceKey;
+
+  void setActiveLayoutDeviceKey(String? deviceKey) {
+    if (_activeLayoutDeviceKey == deviceKey) return;
+    _activeLayoutDeviceKey = deviceKey;
+    _previews.invalidateLayoutCache();
+    _safeNotify();
+  }
+
+  /// Resolves pixel/physical metrics for [deviceKey] from cached BLE config,
+  /// falling back to [resolveDisplayMetrics].
+  DisplayMetricsSpec resolveMetricsForDevice(String? deviceKey) {
+    if (deviceKey != null) {
+      final cfg = ble.cachedConfigFor(deviceKey);
+      if (cfg != null && cfg.panelWidth > 0 && cfg.panelHeight > 0) {
+        return DisplayMetricsSpec(
+          panelWidth: cfg.panelWidth,
+          panelHeight: cfg.panelHeight,
+          activeWidthMm: cfg.activeWidthMm,
+          activeHeightMm: cfg.activeHeightMm,
+          screenDiagonalTenthsInch: cfg.screenDiagonalTenthsInch,
+        );
+      }
+    }
+    return resolveDisplayMetrics();
+  }
+
+  /// Returns the per-display [WidgetLayoutBoard] for [activeLayoutDeviceKey],
+  /// or [WidgetLayoutStore.defaultBoard] when no displays are known yet.
+  WidgetLayoutBoard activeLayoutBoard() {
+    final layouts = widgetLayouts;
+    if (layouts == null) {
+      return WidgetLayoutBoard(
+        id: WidgetLayoutBoard.defaultId,
+        name: 'Dashboard Layout',
+        items: const [],
+      );
+    }
+    final key = activeLayoutDeviceKey;
+    if (key == null || key.isEmpty) {
+      return layouts.defaultBoard;
+    }
+    final cfg = ble.cachedConfigFor(key);
+    final metrics = resolveMetricsForDevice(key);
+    return layouts.boardForDevice(
+      key,
+      name: cfg?.friendlyName ?? key,
+      width: metrics.panelWidth,
+      height: metrics.panelHeight,
+      colorScheme: cfg?.colorSchemeWire,
+    );
+  }
+
+  /// Copies the current active board onto [targetDeviceKey], proportionally
+  /// snapping coordinates to the target display's launcher grid.
+  Future<WidgetLayoutBoard?> copyActiveLayoutToDevice(
+    String targetDeviceKey,
+  ) async {
+    final source = activeLayoutBoard();
+    final cfg = ble.cachedConfigFor(targetDeviceKey);
+    final metrics = resolveMetricsForDevice(targetDeviceKey);
+    final remapped = source.remapForDisplay(
+      targetDeviceKey: targetDeviceKey,
+      targetName: cfg?.friendlyName ?? targetDeviceKey,
+      targetWidth: metrics.panelWidth,
+      targetHeight: metrics.panelHeight,
+      targetColorScheme: cfg?.colorSchemeWire,
+    );
+    final saved = await saveLayoutBoard(remapped);
+    setActiveLayoutDeviceKey(targetDeviceKey);
+    onShowSnack('Copied ${remapped.items.length} item(s) to ${remapped.name}');
+    return saved;
+  }
+
   Future<WidgetLayoutBoard?> saveLayoutBoard(WidgetLayoutBoard board) =>
       _layoutEditor.saveLayoutBoard(board);
 
-  Future<void> sendComposedLayout() => _layoutEditor.sendComposedLayout();
+  Future<void> sendComposedLayout({WidgetLayoutBoard? board}) =>
+      _layoutEditor.sendComposedLayout(board: board ?? activeLayoutBoard());
 
   Future<Uint8List?> renderRulePreviewOnDemand(MirrorRule rule) =>
       _previews.renderRulePreviewOnDemand(rule);
@@ -606,8 +685,11 @@ class AndroidMirrorFeature extends ChangeNotifier {
     bool enable,
   ) => _layoutEditor.toggleWidgetAutoRule(bound, enable);
 
-  Future<void> toggleLayoutAutoRule(bool enable) =>
-      _layoutEditor.toggleLayoutAutoRule(enable);
+  Future<void> toggleLayoutAutoRule(bool enable, {WidgetLayoutBoard? board}) =>
+      _layoutEditor.toggleLayoutAutoRule(
+        enable,
+        board: board ?? activeLayoutBoard(),
+      );
 
   void _safeNotify() {
     if (!_disposed) {

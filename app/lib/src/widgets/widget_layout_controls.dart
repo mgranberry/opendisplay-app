@@ -85,6 +85,7 @@ class SelectedLayoutItemControls extends StatelessWidget {
     required this.onSendToBack,
     required this.onRemove,
     required this.onApplyPreset,
+    this.onChangePieceKind,
   });
 
   final WidgetLayoutItem item;
@@ -94,6 +95,7 @@ class SelectedLayoutItemControls extends StatelessWidget {
   final VoidCallback onSendToBack;
   final VoidCallback onRemove;
   final void Function(double x, double y, double w, double h) onApplyPreset;
+  final ValueChanged<NotificationPieceKind>? onChangePieceKind;
 
   @override
   Widget build(BuildContext context) {
@@ -129,9 +131,34 @@ class SelectedLayoutItemControls extends StatelessWidget {
                       '${cell.colSpan}×${cell.rowSpan} cells · ${px.width}×${px.height} px · ${(item.scaleFactor * 100).round()}% scale',
                       style: const TextStyle(
                         fontSize: 11,
-                        color: StudioColors.mutedInk,
+                        color: StudioColors.secondaryInk,
                       ),
                     ),
+                    if (item.kind == LayoutItemKind.notification &&
+                        onChangePieceKind != null) ...[
+                      const SizedBox(height: 6),
+                      Wrap(
+                        spacing: 4,
+                        runSpacing: 4,
+                        children: [
+                          for (final piece in NotificationPieceKind.values)
+                            ChoiceChip(
+                              label: Text(
+                                switch (piece) {
+                                  NotificationPieceKind.fullCard => 'Full Card',
+                                  NotificationPieceKind.image => 'Image',
+                                  NotificationPieceKind.text => 'Text',
+                                  NotificationPieceKind.icon => 'Icon',
+                                },
+                                style: const TextStyle(fontSize: 11),
+                              ),
+                              selected: item.pieceKind == piece,
+                              visualDensity: VisualDensity.compact,
+                              onSelected: (_) => onChangePieceKind!(piece),
+                            ),
+                        ],
+                      ),
+                    ],
                   ],
                 ),
               ),

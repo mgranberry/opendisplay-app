@@ -50,14 +50,17 @@ class MirrorLayoutEditor {
     }
   }
 
-  Future<void> sendComposedLayout() async {
+  Future<void> sendComposedLayout({WidgetLayoutBoard? board}) async {
     final layouts = widgetLayouts();
     if (isDisposed() || layouts == null) return;
-    final dims = resolveDimensions();
+    final targetBoard = board ?? layouts.defaultBoard;
+    final fallbackDims = resolveDimensions();
+    final width = targetBoard.targetWidth ?? fallbackDims.width;
+    final height = targetBoard.targetHeight ?? fallbackDims.height;
     final Uint8List? png = await previews.renderLayoutPng(
-      layouts.defaultBoard,
-      width: dims.width,
-      height: dims.height,
+      targetBoard,
+      width: width,
+      height: height,
       updatePreviewCache: true,
     );
     if (isDisposed() || png == null || png.isEmpty) {
@@ -67,10 +70,10 @@ class MirrorLayoutEditor {
     previews.setComposedLayoutPreview(
       png: png,
       id: 'layout-${clock().millisecondsSinceEpoch}',
-      width: dims.width,
-      height: dims.height,
+      width: width,
+      height: height,
     );
-    onShowSnack('Composed layout ready (${dims.width}×${dims.height} px)');
+    onShowSnack('Composed layout ready ($width×$height px)');
   }
 
   Future<void> toggleNotificationAutoRule(
@@ -157,16 +160,22 @@ class MirrorLayoutEditor {
     onScheduleMirrorWork(const Duration(milliseconds: 250));
   }
 
-  Future<void> toggleLayoutAutoRule(bool enable) async {
+  Future<void> toggleLayoutAutoRule(
+    bool enable, {
+    WidgetLayoutBoard? board,
+  }) async {
     final layouts = widgetLayouts();
     if (layouts == null) return;
-    final board = layouts.defaultBoard;
-    final id = MirrorRule.layoutId(board.id);
+    final targetBoard = board ?? layouts.defaultBoard;
+    final id = MirrorRule.layoutId(targetBoard.id);
     if (!enable) {
       await ruleStore.setEnabled(id, false);
       return;
     }
-    final seedTargets = _resolveSeedTargets(id);
+    final explicitTarget = targetBoard.targetDeviceKey;
+    final seedTargets = (explicitTarget != null && explicitTarget.isNotEmpty)
+        ? [explicitTarget]
+        : _resolveSeedTargets(id);
     if (seedTargets.isEmpty) {
       onShowSnack('Select a target e-paper tag first');
       return;
@@ -176,18 +185,18 @@ class MirrorLayoutEditor {
             MirrorRule(
               id: id,
               kind: MirrorRuleKind.layout,
-              sourceId: board.id,
-              label: board.name,
+              sourceId: targetBoard.id,
+              label: targetBoard.name,
               targetDeviceKeys: seedTargets,
               minIntervalSeconds: 300,
               autoContrast: false,
             ))
         .copyWith(
-          label: board.name,
+          label: targetBoard.name,
           targetDeviceKeys: seedTargets,
           enabled: true,
         );
-    await layouts.saveBoard(board);
+    await layouts.saveBoard(targetBoard);
     await ruleStore.upsert(rule);
     if (ruleStore.isFailedClosed) {
       onShowSnack('Mirror store unavailable');

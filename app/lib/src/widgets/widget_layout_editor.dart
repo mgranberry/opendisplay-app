@@ -314,6 +314,13 @@ class _WidgetLayoutEditorCardState extends State<WidgetLayoutEditorCard> {
                           },
                           onApplyPreset: (x, y, w, h) =>
                               _applyPreset(selected, x, y, w, h),
+                          onChangePieceKind: (piece) {
+                            final updated = selected.copyWith(pieceKind: piece);
+                            widget.onBoardChanged(
+                              widget.board.upsertItem(updated),
+                            );
+                            widget.onItemResized?.call(updated);
+                          },
                         ),
                 ),
               ],

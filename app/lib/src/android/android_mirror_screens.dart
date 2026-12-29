@@ -45,6 +45,7 @@ class AndroidMirrorScreenHost extends StatelessWidget {
               AndroidNotificationMirrorSection(
                 feature: feature,
                 onConfigureRule: _openMirrorRuleConfig,
+                onAddPieceToBoard: _addNotificationPieceToActiveBoard,
               ),
             ],
           ),
@@ -69,6 +70,7 @@ class AndroidMirrorScreenHost extends StatelessWidget {
                 AndroidNotificationMirrorSection(
                   feature: feature,
                   onConfigureRule: _openMirrorRuleConfig,
+                  onAddPieceToBoard: _addNotificationPieceToActiveBoard,
                 ),
               if (feature.capabilities.hasBothMirrorSources)
                 const SizedBox(height: 12),
@@ -175,7 +177,7 @@ class AndroidMirrorScreenHost extends StatelessWidget {
       onBindAnother: () => unawaited(_pickAndBindAndroidWidget(context)),
     );
     if (picked == null) return;
-    final board = layouts.defaultBoard;
+    final board = feature.activeLayoutBoard();
     final offset = (board.items.length * 0.08).clamp(0.0, 0.45);
     final item = WidgetLayoutItem(
       id: 'w-${picked.appWidgetId}-${DateTime.now().millisecondsSinceEpoch}',
@@ -189,6 +191,43 @@ class AndroidMirrorScreenHost extends StatelessWidget {
     );
     await feature.saveLayoutBoard(board.upsertItem(item));
     unawaited(feature.refreshLayoutPreviews());
+  }
+
+  Future<void> _addNotificationPieceToActiveBoard(
+    CapturedNotification picked,
+    NotificationPieceKind pieceKind,
+  ) async {
+    final layouts = feature.widgetLayouts;
+    if (layouts == null) return;
+    final board = feature.activeLayoutBoard();
+    final offset = (board.items.length * 0.08).clamp(0.0, 0.45);
+    final (w, h) = switch (pieceKind) {
+      NotificationPieceKind.icon => (0.22, 0.25),
+      NotificationPieceKind.text => (0.55, 0.35),
+      NotificationPieceKind.image => (0.6, 0.5),
+      NotificationPieceKind.fullCard => (0.6, 0.45),
+    };
+    final pieceLabel = switch (pieceKind) {
+      NotificationPieceKind.fullCard => picked.appLabel,
+      NotificationPieceKind.image => '${picked.appLabel} · Image',
+      NotificationPieceKind.text => '${picked.appLabel} · Text',
+      NotificationPieceKind.icon => '${picked.appLabel} · Icon',
+    };
+    final item = WidgetLayoutItem(
+      id: 'n-${picked.packageName}-${pieceKind.name}-${DateTime.now().millisecondsSinceEpoch}',
+      kind: LayoutItemKind.notification,
+      sourceId: picked.packageName,
+      label: pieceLabel,
+      x: offset,
+      y: offset,
+      w: w,
+      h: h,
+      privacyFilter: feature.mocks.privacyFilter,
+      pieceKind: pieceKind,
+    );
+    await feature.saveLayoutBoard(board.upsertItem(item));
+    unawaited(feature.refreshLayoutPreviews());
+    feature.onShowSnack('Added $pieceLabel to ${board.name}');
   }
 
   Future<void> _addNotificationToLayout(BuildContext context) async {
@@ -205,21 +244,10 @@ class AndroidMirrorScreenHost extends StatelessWidget {
       notifications: notifs,
     );
     if (picked == null) return;
-    final board = layouts.defaultBoard;
-    final offset = (board.items.length * 0.08).clamp(0.0, 0.45);
-    final item = WidgetLayoutItem(
-      id: 'n-${picked.packageName}-${DateTime.now().millisecondsSinceEpoch}',
-      kind: LayoutItemKind.notification,
-      sourceId: picked.packageName,
-      label: picked.appLabel,
-      x: offset,
-      y: offset,
-      w: 0.6,
-      h: 0.45,
-      privacyFilter: feature.mocks.privacyFilter,
+    await _addNotificationPieceToActiveBoard(
+      picked,
+      NotificationPieceKind.fullCard,
     );
-    await feature.saveLayoutBoard(board.upsertItem(item));
-    unawaited(feature.refreshLayoutPreviews());
   }
 
   Widget _buildInlineMirrorPreviewCard() {
@@ -283,32 +311,174 @@ class AndroidMirrorScreenHost extends StatelessWidget {
   Widget _buildWidgetLayoutEditorCard(BuildContext context) {
     final layouts = feature.widgetLayouts;
     if (layouts == null) return const SizedBox.shrink();
-    final board = layouts.defaultBoard;
-    final metrics = feature.resolveDisplayMetrics();
+    final board = feature.activeLayoutBoard();
+    final metrics = feature.resolveMetricsForDevice(
+      feature.activeLayoutDeviceKey,
+    );
     final layoutRule = feature.ruleStore.ruleForId(
       MirrorRule.layoutId(board.id),
     );
+    final tags = feature.ble.visibleTags;
     return Padding(
       padding: const EdgeInsets.only(bottom: 12),
-      child: WidgetLayoutEditorCard(
-        board: board,
-        panelWidth: metrics.panelWidth,
-        panelHeight: metrics.panelHeight,
-        metrics: metrics,
-        itemPreviews: feature.layoutItemPreviews,
-        isRefreshing: feature.layoutRefreshing,
-        onBoardChanged: (next) => unawaited(feature.saveLayoutBoard(next)),
-        onCommitBoard: feature.saveLayoutBoard,
-        onItemResized: (item) =>
-            unawaited(feature.refreshSingleLayoutItem(item)),
-        onAddWidget: () => unawaited(_addWidgetToLayout(context)),
-        onAddNotification: feature.capabilities.notificationMirror
-            ? () => unawaited(_addNotificationToLayout(context))
-            : null,
-        onRefreshPreviews: () => unawaited(feature.refreshLayoutPreviews()),
-        onSendLayout: () => unawaited(feature.sendComposedLayout()),
-        autoRuleEnabled: layoutRule?.enabled ?? false,
-        onToggleAutoRule: (v) => unawaited(feature.toggleLayoutAutoRule(v)),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (tags.isNotEmpty) ...[
+            _TargetDisplaySwitcherBar(
+              feature: feature,
+              activeDeviceKey: feature.activeLayoutDeviceKey,
+              onSelectDevice: feature.setActiveLayoutDeviceKey,
+              onCopyToDevice: (targetKey) =>
+                  unawaited(feature.copyActiveLayoutToDevice(targetKey)),
+            ),
+            const SizedBox(height: 10),
+          ],
+          WidgetLayoutEditorCard(
+            board: board,
+            panelWidth: metrics.panelWidth,
+            panelHeight: metrics.panelHeight,
+            metrics: metrics,
+            itemPreviews: feature.layoutItemPreviews,
+            isRefreshing: feature.layoutRefreshing,
+            onBoardChanged: (next) => unawaited(feature.saveLayoutBoard(next)),
+            onCommitBoard: feature.saveLayoutBoard,
+            onItemResized: (item) =>
+                unawaited(feature.refreshSingleLayoutItem(item)),
+            onAddWidget: () => unawaited(_addWidgetToLayout(context)),
+            onAddNotification: feature.capabilities.notificationMirror
+                ? () => unawaited(_addNotificationToLayout(context))
+                : null,
+            onRefreshPreviews: () => unawaited(feature.refreshLayoutPreviews()),
+            onSendLayout: () =>
+                unawaited(feature.sendComposedLayout(board: board)),
+            autoRuleEnabled: layoutRule?.enabled ?? false,
+            onToggleAutoRule: (v) =>
+                unawaited(feature.toggleLayoutAutoRule(v, board: board)),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _TargetDisplaySwitcherBar extends StatelessWidget {
+  const _TargetDisplaySwitcherBar({
+    required this.feature,
+    required this.activeDeviceKey,
+    required this.onSelectDevice,
+    required this.onCopyToDevice,
+  });
+
+  final AndroidMirrorFeature feature;
+  final String? activeDeviceKey;
+  final ValueChanged<String> onSelectDevice;
+  final ValueChanged<String> onCopyToDevice;
+
+  @override
+  Widget build(BuildContext context) {
+    final tags = feature.ble.visibleTags;
+    final layouts = feature.widgetLayouts;
+    return Container(
+      key: const ValueKey('target_display_switcher_bar'),
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: const Color(0xFFE6DFD5)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              const Icon(Icons.devices_outlined, size: 16),
+              const SizedBox(width: 6),
+              const Expanded(
+                child: Text(
+                  'Target Display Dashboard',
+                  style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
+                ),
+              ),
+              if (tags.length > 1)
+                PopupMenuButton<String>(
+                  tooltip: 'Copy layout to another display',
+                  onSelected: onCopyToDevice,
+                  itemBuilder: (context) => [
+                    for (final tag in tags)
+                      if (tag.deviceKey != activeDeviceKey)
+                        PopupMenuItem(
+                          value: tag.deviceKey,
+                          child: Text(
+                            feature.ble
+                                    .cachedConfigFor(tag.deviceKey)
+                                    ?.friendlyName ??
+                                tag.localName ??
+                                tag.deviceKey,
+                          ),
+                        ),
+                  ],
+                  child: const Padding(
+                    padding: EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(Icons.copy_all_outlined, size: 15),
+                        SizedBox(width: 4),
+                        Text(
+                          'Copy to...',
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            children: [
+              for (final tag in tags)
+                Builder(
+                  builder: (context) {
+                    final cfg = feature.ble.cachedConfigFor(tag.deviceKey);
+                    final name =
+                        cfg?.friendlyName ??
+                        ((tag.localName ?? '').isNotEmpty
+                            ? tag.localName!
+                            : tag.deviceKey);
+                    final metrics = feature.resolveMetricsForDevice(
+                      tag.deviceKey,
+                    );
+                    final boardId = WidgetLayoutBoard.boardIdForDevice(
+                      tag.deviceKey,
+                    );
+                    final itemCount =
+                        layouts?.boardForId(boardId)?.items.length ?? 0;
+                    final selected = tag.deviceKey == activeDeviceKey;
+                    return ChoiceChip(
+                      selected: selected,
+                      onSelected: (_) => onSelectDevice(tag.deviceKey),
+                      label: Text(
+                        '$name · ${metrics.panelWidth}×${metrics.panelHeight} · $itemCount items',
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: selected
+                              ? FontWeight.w700
+                              : FontWeight.w500,
+                        ),
+                      ),
+                    );
+                  },
+                ),
+            ],
+          ),
+        ],
       ),
     );
   }

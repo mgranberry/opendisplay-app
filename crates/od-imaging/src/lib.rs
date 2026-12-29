@@ -4,6 +4,7 @@
 
 mod framebuffer;
 mod layout;
+pub mod odl;
 mod profile;
 mod scanline;
 mod scheme;

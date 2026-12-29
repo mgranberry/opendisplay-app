@@ -29,9 +29,6 @@ class AndroidWidgetStudioSection extends StatelessWidget {
     final wm = feature.widgetMirror;
     if (wm == null) return const SizedBox.shrink();
     final mocks = feature.mocks;
-    final widgetFixture = kMockMirrorFixtures.firstWhere(
-      (f) => f.id == 'calendar-widget',
-    );
     final boundWidgets = wm.boundWidgets;
     final dims = feature.resolveDimensions();
 
@@ -90,23 +87,6 @@ class AndroidWidgetStudioSection extends StatelessWidget {
                   if (bound != boundWidgets.last) const Divider(height: 8),
                 ],
               ],
-              const Divider(height: 12),
-              SwitchListTile(
-                contentPadding: EdgeInsets.zero,
-                title: Text(
-                  widgetFixture.title,
-                  style: const TextStyle(
-                    fontSize: 14,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-                subtitle: Text(
-                  '${widgetFixture.headline} · ${widgetFixture.detail}',
-                  style: const TextStyle(fontSize: 12),
-                ),
-                value: mocks.isFixtureActive(widgetFixture.id),
-                onChanged: (v) => mocks.toggleFixture(widgetFixture.id, v),
-              ),
             ],
           ),
         ),

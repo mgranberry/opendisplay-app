@@ -197,7 +197,11 @@ Future<SourceRenderOutcome> renderLayoutRuleSource({
         policyAtStart.privacyFilter,
         item.privacyFilter,
       );
-      if (itemPrivacy == MirrorPrivacyFilter.full &&
+      final needsVisualAssets =
+          itemPrivacy == MirrorPrivacyFilter.full &&
+          (item.pieceKind == NotificationPieceKind.fullCard ||
+              item.pieceKind == NotificationPieceKind.image);
+      if (needsVisualAssets &&
           match.expectsRemoteView &&
           !match.hasRemoteView) {
         if (match.remoteViewRecaptureExhausted) {
@@ -211,16 +215,22 @@ Future<SourceRenderOutcome> renderLayoutRuleSource({
       if (itemPrivacy == MirrorPrivacyFilter.full &&
           (match.hasVisuals || match.hasLargeIcon)) {
         assets = await getNotificationAssets(match.key);
-        if (match.hasRemoteView &&
+        if (needsVisualAssets &&
+            match.hasRemoteView &&
             (assets == null || assets.remoteViewPng == null)) {
           transientLayoutTileFailure = true;
           continue;
         }
+      } else if (item.pieceKind == NotificationPieceKind.icon &&
+          match.hasLargeIcon) {
+        assets = await getNotificationAssets(match.key);
       }
-      itemPngs[item.id] = await renderNotificationCardPng(
+      itemPngs[item.id] = await renderNotificationPiecePng(
         match,
         width: rect.width,
         height: rect.height,
+        pieceKind: item.pieceKind,
+        textSlice: item.textSlice,
         privacyFilter: itemPrivacy,
         assets: assets,
       );

@@ -10,6 +10,12 @@ import 'mirror_rules.dart';
 
 enum LayoutItemKind { widget, notification }
 
+/// Composable notification element type for Widget Dashboards (`OD-189`).
+enum NotificationPieceKind { fullCard, image, text, icon }
+
+/// Text slice selection when [NotificationPieceKind.text] is active.
+enum NotificationTextSlice { titleAndBody, titleOnly, bodyOnly }
+
 /// Physical and pixel geometry for a target e-paper display, used to drive
 /// launcher-style cell grids and realistic Android `AppWidget` dp scaling.
 @immutable
@@ -132,6 +138,8 @@ class WidgetLayoutItem {
     required this.h,
     this.privacyFilter = MirrorPrivacyFilter.full,
     this.scaleFactor = 1.0,
+    this.pieceKind = NotificationPieceKind.fullCard,
+    this.textSlice = NotificationTextSlice.titleAndBody,
   });
 
   static const double minWidth = 0.08;
@@ -148,6 +156,8 @@ class WidgetLayoutItem {
   final double h;
   final MirrorPrivacyFilter privacyFilter;
   final double scaleFactor;
+  final NotificationPieceKind pieceKind;
+  final NotificationTextSlice textSlice;
 
   static double _snap(double value, bool snap) {
     if (!snap) return value;
@@ -234,6 +244,8 @@ class WidgetLayoutItem {
     double? h,
     MirrorPrivacyFilter? privacyFilter,
     double? scaleFactor,
+    NotificationPieceKind? pieceKind,
+    NotificationTextSlice? textSlice,
   }) {
     return WidgetLayoutItem(
       id: id,
@@ -246,6 +258,8 @@ class WidgetLayoutItem {
       h: h ?? this.h,
       privacyFilter: privacyFilter ?? this.privacyFilter,
       scaleFactor: scaleFactor ?? this.scaleFactor,
+      pieceKind: pieceKind ?? this.pieceKind,
+      textSlice: textSlice ?? this.textSlice,
     );
   }
 
@@ -260,11 +274,17 @@ class WidgetLayoutItem {
     'h': h,
     'privacyFilter': privacyFilter.name,
     'scaleFactor': scaleFactor,
+    if (kind == LayoutItemKind.notification) 'pieceKind': pieceKind.name,
+    if (kind == LayoutItemKind.notification &&
+        pieceKind == NotificationPieceKind.text)
+      'textSlice': textSlice.name,
   };
 
   factory WidgetLayoutItem.fromJson(Map<String, Object?> json) {
     final kindStr = json['kind'] as String? ?? 'widget';
     final privacyStr = json['privacyFilter'] as String? ?? 'full';
+    final pieceStr = json['pieceKind'] as String? ?? 'fullCard';
+    final sliceStr = json['textSlice'] as String? ?? 'titleAndBody';
     return WidgetLayoutItem(
       id: (json['id'] as String?) ?? '',
       kind: kindStr == 'notification'
@@ -281,6 +301,14 @@ class WidgetLayoutItem {
         orElse: () => MirrorPrivacyFilter.icon,
       ),
       scaleFactor: ((json['scaleFactor'] as num?)?.toDouble() ?? 1.0),
+      pieceKind: NotificationPieceKind.values.firstWhere(
+        (p) => p.name == pieceStr,
+        orElse: () => NotificationPieceKind.fullCard,
+      ),
+      textSlice: NotificationTextSlice.values.firstWhere(
+        (s) => s.name == sliceStr,
+        orElse: () => NotificationTextSlice.titleAndBody,
+      ),
     ).normalized();
   }
 }
@@ -294,26 +322,167 @@ class WidgetLayoutBoard {
     required this.name,
     required List<WidgetLayoutItem> items,
     this.generation = 0,
+    this.targetDeviceKey,
+    this.targetWidth,
+    this.targetHeight,
+    this.targetColorScheme,
   }) : items = List.unmodifiable(items);
 
   static const String defaultId = 'default';
+
+  /// Canonical per-display board identifier for [deviceKey].
+  static String boardIdForDevice(String deviceKey) => 'device:$deviceKey';
 
   final String id;
   final String name;
   final List<WidgetLayoutItem> items;
   final int generation;
+  final String? targetDeviceKey;
+  final int? targetWidth;
+  final int? targetHeight;
+  final int? targetColorScheme;
 
   WidgetLayoutBoard copyWith({
     String? name,
     List<WidgetLayoutItem>? items,
     int? generation,
+    String? targetDeviceKey,
+    int? targetWidth,
+    int? targetHeight,
+    int? targetColorScheme,
   }) {
     return WidgetLayoutBoard(
       id: id,
       name: name ?? this.name,
       items: items ?? this.items,
       generation: generation ?? this.generation,
+      targetDeviceKey: targetDeviceKey ?? this.targetDeviceKey,
+      targetWidth: targetWidth ?? this.targetWidth,
+      targetHeight: targetHeight ?? this.targetHeight,
+      targetColorScheme: targetColorScheme ?? this.targetColorScheme,
     );
+  }
+
+  /// Proportionally remaps this board's normalized items onto another display's
+  /// board, snapping to the target display's launcher grid.
+  WidgetLayoutBoard remapForDisplay({
+    required String targetDeviceKey,
+    required String targetName,
+    required int targetWidth,
+    required int targetHeight,
+    int? targetColorScheme,
+  }) {
+    final metrics = DisplayMetricsSpec(
+      panelWidth: targetWidth,
+      panelHeight: targetHeight,
+    );
+    final remapped = items
+        .map(
+          (item) => item
+              .snapToGrid(metrics.gridColumns, metrics.gridRows)
+              .normalized(),
+        )
+        .toList(growable: false);
+    return WidgetLayoutBoard(
+      id: boardIdForDevice(targetDeviceKey),
+      name: targetName,
+      items: remapped,
+      targetDeviceKey: targetDeviceKey,
+      targetWidth: targetWidth,
+      targetHeight: targetHeight,
+      targetColorScheme: targetColorScheme,
+    );
+  }
+
+  /// Exports this board into canonical OpenDisplay Language (ODL) JSON schema
+  /// (`text`, `multiline`, `icon`, `dlimg`, `rectangle`) ready for Studio &
+  /// Home Assistant Web/WASM ODL pipelines (`OD-189`).
+  Map<String, Object?> toOdlJson({
+    required int canvasWidth,
+    required int canvasHeight,
+    String background = 'white',
+  }) {
+    final elements = <Map<String, Object?>>[];
+    for (final item in items) {
+      final rect = item.pixelRect(canvasWidth, canvasHeight);
+      elements.add({
+        'type': 'rectangle',
+        'x_start': rect.left,
+        'y_start': rect.top,
+        'x_end': rect.left + rect.width,
+        'y_end': rect.top + rect.height,
+        'fill': 'white',
+        'outline': 'black',
+        'width': 1,
+        'id': '${item.id}:frame',
+      });
+      if (item.kind == LayoutItemKind.widget) {
+        elements.add({
+          'type': 'dlimg',
+          'x': rect.left,
+          'y': rect.top,
+          'xsize': rect.width,
+          'ysize': rect.height,
+          'source': 'widget:${item.sourceId}',
+          'label': item.label,
+        });
+      } else {
+        switch (item.pieceKind) {
+          case NotificationPieceKind.icon:
+            elements.add({
+              'type': 'icon',
+              'x': rect.left + (rect.width ~/ 2),
+              'y': rect.top + (rect.height ~/ 2),
+              'anchor': 'mm',
+              'color': 'black',
+              'source': 'notification:${item.sourceId}:icon',
+              'label': item.label,
+            });
+          case NotificationPieceKind.text:
+            elements.add({
+              'type': 'multiline',
+              'x': rect.left + 6,
+              'y': rect.top + 6,
+              'max_width': (rect.width - 12).clamp(16, canvasWidth),
+              'color': 'black',
+              'source': 'notification:${item.sourceId}:${item.textSlice.name}',
+              'value': item.label,
+              'privacy': item.privacyFilter.name,
+            });
+          case NotificationPieceKind.image:
+            elements.add({
+              'type': 'dlimg',
+              'x': rect.left,
+              'y': rect.top,
+              'xsize': rect.width,
+              'ysize': rect.height,
+              'source': 'notification:${item.sourceId}:image',
+              'privacy': item.privacyFilter.name,
+            });
+          case NotificationPieceKind.fullCard:
+            elements.add({
+              'type': 'dlimg',
+              'x': rect.left,
+              'y': rect.top,
+              'xsize': rect.width,
+              'ysize': rect.height,
+              'source': 'notification:${item.sourceId}:fullCard',
+              'privacy': item.privacyFilter.name,
+            });
+        }
+      }
+    }
+    return {
+      'schema': 'odl/v1',
+      'board_id': id,
+      if (targetDeviceKey != null) 'target_device_key': targetDeviceKey,
+      'canvas': {
+        'width': canvasWidth,
+        'height': canvasHeight,
+        'background': background,
+      },
+      'elements': elements,
+    };
   }
 
   WidgetLayoutBoard upsertItem(WidgetLayoutItem item) {
@@ -351,6 +520,10 @@ class WidgetLayoutBoard {
   Map<String, Object?> toJson() => {
     'id': id,
     'name': name,
+    if (targetDeviceKey != null) 'targetDeviceKey': targetDeviceKey,
+    if (targetWidth != null) 'targetWidth': targetWidth,
+    if (targetHeight != null) 'targetHeight': targetHeight,
+    if (targetColorScheme != null) 'targetColorScheme': targetColorScheme,
     'items': items.map((it) => it.toJson()).toList(growable: false),
   };
 
@@ -371,6 +544,10 @@ class WidgetLayoutBoard {
       id: (json['id'] as String?) ?? defaultId,
       name: (json['name'] as String?) ?? 'Main Layout',
       items: parsed,
+      targetDeviceKey: json['targetDeviceKey'] as String?,
+      targetWidth: (json['targetWidth'] as num?)?.toInt(),
+      targetHeight: (json['targetHeight'] as num?)?.toInt(),
+      targetColorScheme: (json['targetColorScheme'] as num?)?.toInt(),
     );
   }
 }
@@ -461,6 +638,38 @@ class WidgetLayoutStore extends ChangeNotifier {
       );
 
   WidgetLayoutBoard? boardForId(String id) => _boards[id];
+
+  /// Returns the per-display board for [deviceKey], seamlessly migrating items
+  /// from the legacy `'default'` board if this is the first per-display lookup
+  /// and no per-display board has been saved yet.
+  WidgetLayoutBoard boardForDevice(
+    String deviceKey, {
+    String? name,
+    int? width,
+    int? height,
+    int? colorScheme,
+  }) {
+    final id = WidgetLayoutBoard.boardIdForDevice(deviceKey);
+    final existing = _boards[id];
+    if (existing != null) {
+      return existing;
+    }
+    final legacy = _boards[WidgetLayoutBoard.defaultId];
+    final hasAnyDeviceBoard = _boards.keys.any((k) => k.startsWith('device:'));
+    final seedItems = (!hasAnyDeviceBoard && legacy != null)
+        ? legacy.items
+        : const <WidgetLayoutItem>[];
+    return WidgetLayoutBoard(
+      id: id,
+      name: name ?? 'Dashboard Layout',
+      items: seedItems,
+      generation: _mirrorRuleStore?.boardGenerationFor(id) ?? 0,
+      targetDeviceKey: deviceKey,
+      targetWidth: width,
+      targetHeight: height,
+      targetColorScheme: colorScheme,
+    );
+  }
 
   void _safeNotify() {
     if (!_disposed) {

@@ -11,7 +11,16 @@ abstract final class StudioColors {
   static const Color terracottaSoft = Color(0xFFF3E5DC);
   static const Color pillSurface = Color(0xFFF3ECE2);
   static const Color charcoal = Color(0xFF1F1D1A);
+  static const Color primaryInk = Color(0xFF171615);
+  static const Color secondaryInk = Color(0xFF4A453F);
   static const Color mutedInk = Color(0xFF6B655D);
+  static const Color bezelSurface = Color(0xFF171615);
+  static const Color onBezelInk = Color(0xFFF8F6F1);
+  static const Color onBezelMuted = Color(0xFFC8C2B8);
+  static const Color subduedSurface = Color(0xFFF5F1EB);
+  static const Color subduedBorder = Color(0xFFE0D8CC);
+  static const Color statusActiveBg = Color(0xFFE4EFE6);
+  static const Color statusActiveInk = Color(0xFF234D2C);
   static const Color epaperSubstrate = Color(0xFFE8E6DF);
   static const Color sageSuccess = Color(0xFF3E6B48);
   static const Color crimsonAccent = Color(0xFFC43D33);

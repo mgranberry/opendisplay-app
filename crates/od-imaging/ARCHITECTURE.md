@@ -18,6 +18,7 @@ Follows the [repository architecture and ownership registry rule](../../AGENTS.m
 | Streaming zlib compression & upload-source adapter | [src/stream.rs](src/stream.rs#L37-L369) (`CompressedFrameStream`, `ScanlineUploadGenerator`, `NoZlibEncoder`) | `CompressedFrameStream` owns `ScanlinePacker`, caller-borrowed `raw: &'a mut [u8]`, `consumed`/`available`, sticky `finished`/`failed`; `ScanlineUploadGenerator` owns `mode: Option<GeneratorMode>`, `source`, `pixel_scratch`, `allow_raw_fallback` | `CompressedFrameStream::next_payload`, `ScanlineUploadGenerator::pull_bytes`, `reset_to_raw` | Implements `od_proto::image_upload::NonSeekableUploadGenerator` for `od-proto` upload pipelines (`OD-114` / `OD-117`); delegates compression to pluggable `od_proto::compress::ZlibEncoder` |
 | Scene baseline revision & in-flight attempt tracking | [src/update.rs](src/update.rs#L276-L407) (`SceneBaseline`) | `etag`, `revision`, `active_attempt`, monotonic non-zero `next_attempt`, `flags` (`BASELINE_HAS_REVISION`, `BASELINE_HAS_PRIOR_PIXELS`) | `begin_update`, `abort_refresh`, `invalidate`, `commit_refresh` | Partial-refresh callers deciding whether prior-scene pixels and ETag/revision remain valid across reconnects, aborts, and stale completions |
 | Partial-update scopes, rect alignment, two-plane packing, diffing & stripe replay | [src/update.rs](src/update.rs#L21-L274), [src/update.rs](src/update.rs#L409-L1150) (`DisplayRect`, `checked_aligned`, `align_horizontal`, `enclosing_aligned`, `plane_bytes`, `pack_two_plane_partial`, `RegionScope<'a>`, `PatchOriginSource`, `ComposedPatchSource`, `PatchedScanlineSource`, `diff_scanline_sources`, `ClippedStripeTarget`, `ReplayDrawTargetSource`) | Mostly stateless / caller-owned scratch (`RegionScope`, `PatchedScanlineSource`, `ClippedStripeTarget`); `ReplayDrawTargetSource` owns `replay_count: usize` and wraps a deterministic draw closure | `RegionScope::normalize` (caller rect slice), `pack_two_plane_partial` (caller output slice), `PatchedScanlineSource` / `ComposedPatchSource` / `ReplayDrawTargetSource::render_block`, `ClippedStripeTarget` (`DrawTarget`) | Feeds `ScanlinePacker` / `ScanlineUploadGenerator` and `od-host::update` without full-frame allocation; `diff_scanline_sources` compares two `ScanlineSource`s into caller-owned `hints` |
+| Streaming ODL scene model, color/coord resolution, spatial culling & WYSIWYG preview | [src/odl/mod.rs](src/odl/mod.rs), [src/odl/coords.rs](src/odl/coords.rs), [src/odl/color.rs](src/odl/color.rs), [src/odl/types.rs](src/odl/types.rs), [src/odl/render.rs](src/odl/render.rs) (`OdlScene`, `OdlElement`, `OdlColor`, `OdlCoord`, `OdlAnchor`, `OdlScanlineSource`, `OdlPixelColor`, `OdlRenderLimits`) | Immutable borrow `&[OdlElement]` + `OdlRenderLimits`; `OdlScanlineSource` tracks `culled_elements` / `drawn_elements` counters | `OdlScanlineSource::render_block`, `OdlScene::render_to_framebuffer`, `render_to_profile_framebuffer`, `render_to_rgba8888`, `dirty_regions` | Feeds `ScanlinePacker` / `CompressedFrameStream` (with per-stripe bounding-box culling across all `FrameLayout` quirks), `Framebuffer`, and Studio/WASM `RGBA8888` WYSIWYG previews; zero heap allocation, zero I/O |
 
 ## Architecture Diagram
 
@@ -33,6 +34,7 @@ flowchart LR
     Scanline["scanline.rs (ScanlinePacker, ScanlinePlan, ScanlineSource)"]
     Stream["stream.rs (CompressedFrameStream, ScanlineUploadGenerator)"]
     Update["update.rs (DisplayRect, SceneBaseline, RegionScope, Patched/Replay sources, diff)"]
+    Odl["odl/ (OdlScene, OdlScanlineSource, RGBA8888 preview, dirty_regions)"]
     Boot["od-device::boot_screen (external caller)"]
     HostUpdate["od-host::update (external caller)"]
 
@@ -48,6 +50,9 @@ flowchart LR
     Layout --> Scanline
     Profile --> Scanline
     Update -->|"ScanlineSource impls"| Scanline
+    Odl -->|"OdlScanlineSource (culled)"| Scanline
+    Odl -->|"render_to_framebuffer"| FB
+    Odl -->|"enclosing_aligned"| Update
     EG -->|"ClippedStripeTarget"| Update
 
     Scheme -->|"8-scheme row packing"| Boot
@@ -91,6 +96,7 @@ flowchart LR
 | Raw panel-code profiles cannot be bypassed via `Framebuffer::set_pixel` and apply panel/calibration maps exactly once | `raw_panel_codes` flag checked in `set_pixel` (`ProfileDrawTargetRequired`) and `draw_profile_target` (`CodeModeMismatch`) | [src/profile/tests.rs](src/profile/tests.rs) |
 | Scanline source/index errors preserve valid output prefix and leave failing byte pending | `cursor` and `written` advance per packed byte after validation | [tests/scanline_stream.rs](tests/scanline_stream.rs#L422-L538) |
 | `DisplayRect::align_horizontal` preserves coverage (`aligned.contains_rect(raw)`), panel bounds, 8-px alignment, and overflow-free `plane_bytes` across all 8 `ColorScheme`s | Checked `u32` alignment math + `checked_aligned` + `plane_bytes` | Kani proof `update::kani_proofs::proof_display_rect_align_horizontal_invariants` ([src/update.rs](src/update.rs), 4/4 cover properties satisfied, `< 10 s` at `-j10`) |
+| `OdlScanlineSource` produces byte-identical wire streams to `Framebuffer::pack_layout` across all 8 `ColorScheme`s, non-trivial `FrameLayout` quirks (`FRAME_SPLIT_HALVES`, `COLUMN_MAJOR`, `MIRROR_X/Y`, `PIXEL_PACK_NIBBLE`, `ROW_ORDER_FOLD/INTERLEAVE`, `plane_invert`), and `0x0028` `ColorProfile` while spatially culling off-stripe elements | Shared `resolve_element` + `draw_element` + `OdlRenderLimits` | [tests/odl_renderer.rs](tests/odl_renderer.rs) |
 
 ### Known Gaps & Follow-Ups
 - **Remaining Kani harnesses in `od-imaging`**: `SceneBaseline` attempt correlation/stale-completion invariants, `RegionScope::normalize` fixed-point merge bounds, `CompressedFrameStream` sticky failure/encoder-progress validation, and `ScanlineUploadGenerator::reset_to_raw` are not yet backed by Kani proofs.
