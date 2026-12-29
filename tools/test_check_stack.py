@@ -184,6 +184,55 @@ class FallbackPrologueTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             check_stack.fallback_prologue("arm", [" 100: sub sp, r7"], "bad")
 
+    def test_arm_fallback_handles_predicated_epilogue_and_shrink_wrapping(self) -> None:
+        # Short branchless function with Thumb-2 IT block epilogue before panic call.
+        predicated_epilogue = [
+            " 6772c: push {r7, lr}",
+            " 6772e: mov r7, sp",
+            " 67730: sub sp, #0x8",
+            " 67732: cmp r0, #0x2",
+            " 67734: itttt ls",
+            " 6773e: addls sp, #0x8",
+            " 67740: popls {r7, pc}",
+            " 67742: bl 1000 <core::panicking::panic_bounds_check>",
+        ]
+        self.assertEqual(
+            check_stack.fallback_prologue("arm", predicated_epilogue, "num_char_count_bits"),
+            16,
+        )
+
+        # Predicated addlo sp, #0x64 + poplo.w epilogue.
+        predicated_wide = [
+            " 3d9f0: push.w {r4, r5, r6, r7, lr}",
+            " 3d9f4: sub sp, #0x64",
+            " 3da04: itt lo",
+            " 3da06: addlo sp, #0x64",
+            " 3da08: poplo.w {r4, r5, r6, r7, pc}",
+        ]
+        self.assertEqual(
+            check_stack.fallback_prologue("arm", predicated_wide, "wide_pred"),
+            20 + 0x64,
+        )
+
+        # Shrink-wrapped early exit (`it ne; bxne lr`) BEFORE `push {r7, lr}; sub sp, #0x10`.
+        shrink_wrapped = [
+            " 431e: ldrb.w r1, [r0, #0x91]",
+            " 4322: cmp r1, #0x1",
+            " 4324: it ne",
+            " 4326: bxne lr",
+            " 4328: push {r7, lr}",
+            " 432a: mov r7, sp",
+            " 432c: sub sp, #0x10",
+        ]
+        self.assertEqual(
+            check_stack.fallback_prologue("arm", shrink_wrapped, "on_abort"),
+            24,
+        )
+
+        # Unknown conditional `sub<cond> sp` must still fail loud.
+        with self.assertRaises(ValueError):
+            check_stack.fallback_prologue("arm", [" 100: subls sp, #0x8"], "bad_cond_sub")
+
     def test_riscv_fallback_tracks_li_slli_and_rejects_dynamic_sll(self) -> None:
         lines = [
             " 100: li a2, 0x17",

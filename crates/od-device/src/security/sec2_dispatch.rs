@@ -344,9 +344,9 @@ impl Sec2SessionDispatcher {
         &mut self,
         aes_engine: &dyn BlockCipher128,
         frame: &[u8],
-        qd: [u8; POINT_LEN],
-        nd: [u8; 16],
-        k_new: [u8; CRYPTO_KEY_LEN],
+        qd: &[u8; POINT_LEN],
+        nd: &[u8; 16],
+        k_new: &[u8; CRYPTO_KEY_LEN],
         ecdh_z: Sec2EcdhFn<'_>,
         emit: Sec2EmitFn<'_>,
     ) -> Sec2DispatchOutcome {
@@ -359,28 +359,36 @@ impl Sec2SessionDispatcher {
         {
             return Sec2DispatchOutcome::Unhandled;
         }
-        let mut body_buf = [0u8; SEC2_MAX_BODY_LEN];
-        let (cmd_lo, sub_op, body_len) = match self.reassembler.push(frame) {
-            Ok(Some(m)) => {
-                body_buf[..m.body.len()].copy_from_slice(m.body);
-                (m.cmd_lo, m.sub_op, m.body.len())
-            }
+        let msg = match self.reassembler.push(frame) {
+            Ok(Some(m)) => m,
             Ok(None) => return Sec2DispatchOutcome::NeedMoreFragments,
             Err(_) => return Sec2DispatchOutcome::Error(wire::OD_SEC_ERR_MALFORMED as u8),
         };
-        let msg = Sec2Message {
-            cmd_lo,
-            sub_op,
-            body: &body_buf[..body_len],
-        };
         let mut out_body = [0u8; SEC2_MAX_BODY_LEN];
         match u32::from(msg.cmd_lo) {
-            wire::CMD_SEC_CLAIM => {
-                self.dispatch_claim(aes_engine, msg, qd, nd, k_new, ecdh_z, &mut out_body, emit)
-            }
-            wire::CMD_SEC_AUTH => {
-                self.dispatch_auth(aes_engine, msg, qd, nd, ecdh_z, &mut out_body, emit)
-            }
+            wire::CMD_SEC_CLAIM => Self::dispatch_claim(
+                &mut self.claim,
+                self.frag_max,
+                aes_engine,
+                msg,
+                qd,
+                nd,
+                k_new,
+                ecdh_z,
+                &mut out_body,
+                emit,
+            ),
+            wire::CMD_SEC_AUTH => Self::dispatch_auth(
+                self.auth.as_mut(),
+                self.frag_max,
+                aes_engine,
+                msg,
+                qd,
+                nd,
+                ecdh_z,
+                &mut out_body,
+                emit,
+            ),
             _ => Sec2DispatchOutcome::Unhandled,
         }
     }
@@ -409,9 +417,9 @@ impl Sec2SessionDispatcher {
         let outcome = self.handle_fragment_with_engine(
             backend.aes_engine().as_dyn(),
             frame,
-            qd,
-            nd,
-            k_new,
+            &qd,
+            &nd,
+            &k_new,
             &mut ecdh_cb,
             &mut emit_cb,
         );
@@ -430,25 +438,27 @@ impl Sec2SessionDispatcher {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
     fn dispatch_claim(
-        &mut self,
+        claim: &mut Sec2ClaimDevice,
+        frag_max: usize,
         aes_engine: &dyn BlockCipher128,
         msg: Sec2Message<'_>,
-        qd: [u8; POINT_LEN],
-        nd: [u8; 16],
-        k_new: [u8; CRYPTO_KEY_LEN],
+        qd: &[u8; POINT_LEN],
+        nd: &[u8; 16],
+        k_new: &[u8; CRYPTO_KEY_LEN],
         ecdh_z: Sec2EcdhFn<'_>,
         out_body: &mut [u8; SEC2_MAX_BODY_LEN],
         emit: Sec2EmitFn<'_>,
     ) -> Sec2DispatchOutcome {
         match u32::from(msg.sub_op) {
             wire::OD_SEC2_CLAIM_BEGIN => {
-                match self.claim.handle_begin_with_engine(
+                match claim.handle_begin_with_engine(
                     aes_engine,
                     msg.body,
-                    qd,
-                    nd,
-                    k_new,
+                    *qd,
+                    *nd,
+                    *k_new,
                     |peer_xy| ecdh_z(peer_xy),
                     out_body,
                 ) {
@@ -457,7 +467,7 @@ impl Sec2SessionDispatcher {
                             msg.cmd_lo,
                             msg.sub_op,
                             &out_body[..n],
-                            self.frag_max,
+                            frag_max,
                             &mut *emit,
                         )
                         .is_err()
@@ -469,49 +479,45 @@ impl Sec2SessionDispatcher {
                     Err(e) => Sec2DispatchOutcome::Error(map_handshake_err(e)),
                 }
             }
-            wire::OD_SEC2_CLAIM_NONCE => match self
-                .claim
-                .handle_nonce_with_engine::<()>(aes_engine, msg.body, out_body)
-            {
-                Ok((n, _code)) => {
-                    if encode_sec2_fragments(
-                        msg.cmd_lo,
-                        msg.sub_op,
-                        &out_body[..n],
-                        self.frag_max,
-                        &mut *emit,
-                    )
-                    .is_err()
-                    {
-                        return Sec2DispatchOutcome::Error(wire::OD_SEC_ERR_CRYPTO_ERROR as u8);
-                    }
-                    Sec2DispatchOutcome::Replied
-                }
-                Err(e) => Sec2DispatchOutcome::Error(map_handshake_err(e)),
-            },
-            wire::OD_SEC2_CLAIM_CONFIRM => {
-                match self.claim.handle_confirm::<()>(msg.body, out_body) {
-                    Ok((n, outcome)) => {
+            wire::OD_SEC2_CLAIM_NONCE => {
+                match claim.handle_nonce_with_engine::<()>(aes_engine, msg.body, out_body) {
+                    Ok((n, _code)) => {
                         if encode_sec2_fragments(
                             msg.cmd_lo,
                             msg.sub_op,
                             &out_body[..n],
-                            self.frag_max,
+                            frag_max,
                             &mut *emit,
                         )
                         .is_err()
                         {
                             return Sec2DispatchOutcome::Error(wire::OD_SEC_ERR_CRYPTO_ERROR as u8);
                         }
-                        Sec2DispatchOutcome::Claimed(outcome)
+                        Sec2DispatchOutcome::Replied
                     }
                     Err(e) => Sec2DispatchOutcome::Error(map_handshake_err(e)),
                 }
             }
-            wire::OD_SEC2_CLAIM_ABORT | wire::OD_SEC2_CLAIM_EXIT => {
-                self.claim.abort();
-                if encode_sec2_fragments(msg.cmd_lo, msg.sub_op, &[], self.frag_max, &mut *emit)
+            wire::OD_SEC2_CLAIM_CONFIRM => match claim.handle_confirm::<()>(msg.body, out_body) {
+                Ok((n, outcome)) => {
+                    if encode_sec2_fragments(
+                        msg.cmd_lo,
+                        msg.sub_op,
+                        &out_body[..n],
+                        frag_max,
+                        &mut *emit,
+                    )
                     .is_err()
+                    {
+                        return Sec2DispatchOutcome::Error(wire::OD_SEC_ERR_CRYPTO_ERROR as u8);
+                    }
+                    Sec2DispatchOutcome::Claimed(outcome)
+                }
+                Err(e) => Sec2DispatchOutcome::Error(map_handshake_err(e)),
+            },
+            wire::OD_SEC2_CLAIM_ABORT | wire::OD_SEC2_CLAIM_EXIT => {
+                claim.abort();
+                if encode_sec2_fragments(msg.cmd_lo, msg.sub_op, &[], frag_max, &mut *emit).is_err()
                 {
                     return Sec2DispatchOutcome::Error(wire::OD_SEC_ERR_CRYPTO_ERROR as u8);
                 }
@@ -522,25 +528,27 @@ impl Sec2SessionDispatcher {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
     fn dispatch_auth(
-        &mut self,
+        auth: Option<&mut Sec2AuthDevice>,
+        frag_max: usize,
         aes_engine: &dyn BlockCipher128,
         msg: Sec2Message<'_>,
-        qd: [u8; POINT_LEN],
-        nd: [u8; 16],
+        qd: &[u8; POINT_LEN],
+        nd: &[u8; 16],
         ecdh_z: Sec2EcdhFn<'_>,
         out_body: &mut [u8; SEC2_MAX_BODY_LEN],
         emit: Sec2EmitFn<'_>,
     ) -> Sec2DispatchOutcome {
-        let Some(auth) = self.auth.as_mut() else {
+        let Some(auth) = auth else {
             return Sec2DispatchOutcome::Error(wire::OD_SEC_ERR_NOT_CLAIMED as u8);
         };
         match u32::from(msg.sub_op) {
             wire::OD_SEC2_AUTH_HELLO => match auth.handle_hello_with_engine(
                 aes_engine,
                 msg.body,
-                qd,
-                nd,
+                *qd,
+                *nd,
                 |peer_xy| ecdh_z(peer_xy),
                 out_body,
             ) {
@@ -549,7 +557,7 @@ impl Sec2SessionDispatcher {
                         msg.cmd_lo,
                         msg.sub_op,
                         &out_body[..n],
-                        self.frag_max,
+                        frag_max,
                         &mut *emit,
                     )
                     .is_err()
@@ -566,7 +574,7 @@ impl Sec2SessionDispatcher {
                         msg.cmd_lo,
                         msg.sub_op,
                         &out_body[..n],
-                        self.frag_max,
+                        frag_max,
                         &mut *emit,
                     )
                     .is_err()

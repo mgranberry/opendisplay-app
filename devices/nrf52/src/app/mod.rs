@@ -285,8 +285,13 @@ fn init_thread_device(
     display: DisplayConfiguration,
 ) -> Option<&'static mut od_device::SharedDevice<FRAME_CAPACITY>> {
     static THREAD_DEVICE: StaticCell<od_device::SharedDevice<FRAME_CAPACITY>> = StaticCell::new();
-    match od_device::SharedDevice::<FRAME_CAPACITY>::new(display) {
-        Ok(dev) => Some(THREAD_DEVICE.init(dev.with_shared_etag(&SHARED_COMMITTED_ETAG))),
+    match od_device::SharedDevice::<FRAME_CAPACITY>::validate_display(display) {
+        Ok(validated) => {
+            let dev =
+                THREAD_DEVICE.init_with(|| od_device::SharedDevice::from_validated(validated));
+            dev.set_shared_etag(&SHARED_COMMITTED_ETAG);
+            Some(dev)
+        }
         Err(err) => {
             crate::usb_println!("thread: device init failed: {:?}", err);
             None
@@ -300,11 +305,14 @@ fn init_shared_device(
 ) -> Option<&'static core::cell::RefCell<od_device::SharedDevice<FRAME_CAPACITY>>> {
     static SHARED_DEVICE: StaticCell<core::cell::RefCell<od_device::SharedDevice<FRAME_CAPACITY>>> =
         StaticCell::new();
-    match od_device::SharedDevice::<FRAME_CAPACITY>::new(display) {
-        Ok(dev) => {
+    match od_device::SharedDevice::<FRAME_CAPACITY>::validate_display(display) {
+        Ok(validated) => {
+            let dev = SHARED_DEVICE.init_with(|| {
+                core::cell::RefCell::new(od_device::SharedDevice::from_validated(validated))
+            });
             #[cfg(all(feature = "ble", feature = "thread"))]
-            let dev = dev.with_shared_etag(&SHARED_COMMITTED_ETAG);
-            Some(SHARED_DEVICE.init(core::cell::RefCell::new(dev)))
+            dev.borrow_mut().set_shared_etag(&SHARED_COMMITTED_ETAG);
+            Some(dev)
         }
         Err(err) => {
             crate::usb_println!("ble: device init failed: {:?}", err);

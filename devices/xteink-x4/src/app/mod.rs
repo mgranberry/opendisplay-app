@@ -273,11 +273,14 @@ fn init_shared_device(
 ) -> Option<&'static core::cell::RefCell<od_device::SharedDevice<FRAME_CAPACITY>>> {
     static SHARED_DEVICE: StaticCell<core::cell::RefCell<od_device::SharedDevice<FRAME_CAPACITY>>> =
         StaticCell::new();
-    match od_device::SharedDevice::<FRAME_CAPACITY>::new(display) {
-        Ok(dev) => {
+    match od_device::SharedDevice::<FRAME_CAPACITY>::validate_display(display) {
+        Ok(validated) => {
+            let dev = SHARED_DEVICE.init_with(|| {
+                core::cell::RefCell::new(od_device::SharedDevice::from_validated(validated))
+            });
             #[cfg(feature = "wifi")]
-            let dev = dev.with_shared_etag(&SHARED_COMMITTED_ETAG);
-            Some(SHARED_DEVICE.init(core::cell::RefCell::new(dev)))
+            dev.borrow_mut().set_shared_etag(&SHARED_COMMITTED_ETAG);
+            Some(dev)
         }
         Err(err) => {
             esp_println::println!("ble: device init failed: {:?}", err);
@@ -317,8 +320,12 @@ fn init_wifi_device(
     display: DisplayConfiguration,
 ) -> Option<&'static mut od_device::SharedDevice<FRAME_CAPACITY>> {
     static WIFI_DEVICE: StaticCell<od_device::SharedDevice<FRAME_CAPACITY>> = StaticCell::new();
-    match od_device::SharedDevice::<FRAME_CAPACITY>::new(display) {
-        Ok(dev) => Some(WIFI_DEVICE.init(dev.with_shared_etag(&SHARED_COMMITTED_ETAG))),
+    match od_device::SharedDevice::<FRAME_CAPACITY>::validate_display(display) {
+        Ok(validated) => {
+            let dev = WIFI_DEVICE.init_with(|| od_device::SharedDevice::from_validated(validated));
+            dev.set_shared_etag(&SHARED_COMMITTED_ETAG);
+            Some(dev)
+        }
         Err(err) => {
             esp_println::println!("wifi: device init failed: {:?}", err);
             None

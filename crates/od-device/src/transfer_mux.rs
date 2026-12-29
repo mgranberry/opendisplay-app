@@ -131,8 +131,20 @@ pub struct TransferMux {
     inflater: DeviceInflater,
 }
 
+/// Pre-validated display configuration carrying initialized Direct and Pipe receivers,
+/// allowing [`SharedDevice::from_validated`] to construct the large `DeviceInflater`
+/// and optional reorder buffer directly in place (e.g. inside `StaticCell::init_with`)
+/// without a `Result<SharedDevice, _>` stack copy.
+pub struct ValidatedDisplay {
+    receiver: DirectReceiver,
+    pipe_receiver: PipeReceiver,
+}
+
 impl TransferMux {
-    pub(crate) fn new(display: DisplayConfiguration, capacity: usize) -> Result<Self, DeviceError> {
+    pub(crate) fn validate(
+        display: DisplayConfiguration,
+        capacity: usize,
+    ) -> Result<ValidatedDisplay, DeviceError> {
         let expected = display.frame_len().ok_or(DeviceError::UnsupportedDisplay)?;
         if expected > capacity {
             return Err(DeviceError::FrameTooLarge);
@@ -163,15 +175,22 @@ impl TransferMux {
             initial_etag: None,
         })
         .map_err(|_| DeviceError::UnsupportedDisplay)?;
-        Ok(Self {
+        Ok(ValidatedDisplay {
             receiver,
             pipe_receiver,
+        })
+    }
+
+    pub(crate) fn from_validated(validated: ValidatedDisplay) -> Self {
+        Self {
+            receiver: validated.receiver,
+            pipe_receiver: validated.pipe_receiver,
             #[cfg(feature = "pipe-sr")]
             pipe_reorder: [0u8; PIPE_SR_REORDER_LEN],
             active: ActiveProtocol::Idle,
             temperature_c: UNKNOWN_TEMPERATURE_C,
             inflater: DeviceInflater::new(),
-        })
+        }
     }
 
     pub(crate) fn set_temperature_c(&mut self, temp_c: i8) {
@@ -726,10 +745,20 @@ impl<const CAPACITY: usize> DeviceProtocol for DeviceCore<CAPACITY> {
 }
 
 impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
+    pub fn validate_display(
+        display: DisplayConfiguration,
+    ) -> Result<ValidatedDisplay, DeviceError> {
+        TransferMux::validate(display, CAPACITY)
+    }
+
+    pub fn from_validated(validated: ValidatedDisplay) -> Self {
+        Self {
+            mux: TransferMux::from_validated(validated),
+        }
+    }
+
     pub fn new(display: DisplayConfiguration) -> Result<Self, DeviceError> {
-        Ok(Self {
-            mux: TransferMux::new(display, CAPACITY)?,
-        })
+        Ok(Self::from_validated(Self::validate_display(display)?))
     }
 
     /// Update the live board temperature (°C) reported in `CMD_DRIVE_WRITE_START` ACKs.
@@ -973,21 +1002,36 @@ impl<const CAPACITY: usize> Drop for SharedDevice<CAPACITY> {
 }
 
 impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
-    pub fn new(display: DisplayConfiguration) -> Result<Self, DeviceError> {
-        Ok(Self {
-            core: DeviceCore::new(display)?,
+    pub fn validate_display(
+        display: DisplayConfiguration,
+    ) -> Result<ValidatedDisplay, DeviceError> {
+        DeviceCore::<CAPACITY>::validate_display(display)
+    }
+
+    pub fn from_validated(validated: ValidatedDisplay) -> Self {
+        Self {
+            core: DeviceCore::from_validated(validated),
             owner_lease: LeaseSlot::empty(),
             next_generation: TransferGen::new(0),
             connections: [None; 4],
             shared_etag: None,
-        })
+        }
+    }
+
+    pub fn new(display: DisplayConfiguration) -> Result<Self, DeviceError> {
+        Ok(Self::from_validated(Self::validate_display(display)?))
+    }
+
+    /// Attach a shared cross-transport ETag cell in place without moving `Self` by value.
+    pub fn set_shared_etag(&mut self, shared: &'static SharedCommittedEtag) {
+        self.shared_etag = Some(shared);
+        self.sync_etag_from_shared();
     }
 
     /// Attach a shared cross-transport ETag cell so concurrent transports
     /// (BLE + Thread/Wi-Fi) driving the same physical panel stay synchronized (`T11`).
     pub fn with_shared_etag(mut self, shared: &'static SharedCommittedEtag) -> Self {
-        self.shared_etag = Some(shared);
-        self.sync_etag_from_shared();
+        self.set_shared_etag(shared);
         self
     }
 

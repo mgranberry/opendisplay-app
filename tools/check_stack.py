@@ -238,16 +238,32 @@ def _count_arm_reg_list(reg_list: str) -> tuple[int, int]:
     return len(items), width
 
 
+ARM_COND_PATTERN = r"(?:eq|ne|cs|hs|cc|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le)"
+ARM_COND_BX_LR_RE = re.compile(rf"\bbx{ARM_COND_PATTERN}\s+lr\b")
+ARM_COND_POP_PC_RE = re.compile(rf"\bpop{ARM_COND_PATTERN}(?:\.w)?\s+\{{[^}}]*\bpc\b")
+ARM_COND_ADD_SP_IMM_RE = re.compile(
+    rf"\badd{ARM_COND_PATTERN}(?:w|\.w)?\s+sp,\s*(?:sp,\s*)?#(0x[0-9a-f]+|\d+)"
+)
+
+
 def fallback_prologue_arm(lines: list[str], func_name: str) -> int:
     alloc = 0
     regs: dict[str, int] = {}
     sp_alias: dict[str, int] = {}
 
     for line in lines[:32]:
+        if ARM_COND_BX_LR_RE.search(line):
+            if alloc > 0:
+                break
+            continue
         if ARM_BRANCH_OR_CALL_RE.search(line):
             break
         if re.search(r"\bpop(?:\.w)?\s+\{[^}]*\bpc\b", line):
             break
+        if ARM_COND_POP_PC_RE.search(line):
+            if alloc > 0:
+                break
+            continue
 
         m = re.search(r"\b(?:push(?:\.w)?|stmdb\s+sp!,)\s*\{([^}]+)\}", line)
         if m:
@@ -273,6 +289,11 @@ def fallback_prologue_arm(lines: list[str], func_name: str) -> int:
 
         if re.search(r"\badd(?:w|\.w)?\s+sp,\s*(?:sp,\s*)?#(0x[0-9a-f]+|\d+)", line):
             break
+
+        if ARM_COND_ADD_SP_IMM_RE.search(line):
+            if alloc > 0:
+                break
+            continue
 
         m = re.search(r"\bmov(?:\.w)?\s+(\w+),\s*sp\b", line)
         if m:

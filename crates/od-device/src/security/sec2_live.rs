@@ -547,23 +547,22 @@ impl LiveSec2Session {
             {
                 return Err(());
             }
-            let mut body = [0u8; SEC2_MAX_BODY_LEN];
             let body_len = frag.len() - SEC2_FRAG_HDR_LEN;
-            body[..body_len].copy_from_slice(&frag[SEC2_FRAG_HDR_LEN..]);
-            staged = Some(Sec2LogicalReply {
+            let reply = staged.insert(Sec2LogicalReply {
                 cmd_lo: frag[1],
                 sub_op: frag[2],
                 body_len: body_len as u16,
-                body,
+                body: [0u8; SEC2_MAX_BODY_LEN],
             });
+            reply.body[..body_len].copy_from_slice(&frag[SEC2_FRAG_HDR_LEN..]);
             Ok(())
         };
         let outcome = self.dispatcher.handle_fragment_with_engine(
             aes_engine,
             frame,
-            qd,
-            nd,
-            k_new,
+            &qd,
+            &nd,
+            &k_new,
             &mut ecdh_cb,
             &mut emit_cb,
         );
