@@ -40,7 +40,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -1816282597;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 1244558027;
 
 // Section: executor
 
@@ -2408,6 +2408,39 @@ fn wire__crate__api__release_job_id_impl(
         },
     )
 }
+fn wire__crate__api__render_odl_preview_rgba_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "render_odl_preview_rgba",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_req = <crate::odl_preview::OdlPreviewRequest>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, String>((move || {
+                    let output_ok = crate::api::render_odl_preview_rgba(api_req)?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
 fn wire__crate__api__render_preview_encoded_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -3666,6 +3699,13 @@ impl SseDecode for i16 {
     }
 }
 
+impl SseDecode for i32 {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        deserializer.cursor.read_i32::<NativeEndian>().unwrap()
+    }
+}
+
 impl SseDecode for i64 {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -3938,6 +3978,32 @@ impl SseDecode for Vec<crate::preview_store::LastSentPreviewMeta> {
     }
 }
 
+impl SseDecode for Vec<crate::odl_preview::OdlPreviewElement> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut len_ = <i32>::sse_decode(deserializer);
+        let mut ans_ = Vec::with_capacity(len_ as usize);
+        for idx_ in 0..len_ {
+            ans_.push(<crate::odl_preview::OdlPreviewElement>::sse_decode(
+                deserializer,
+            ));
+        }
+        return ans_;
+    }
+}
+
+impl SseDecode for Vec<i32> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut len_ = <i32>::sse_decode(deserializer);
+        let mut ans_ = Vec::with_capacity(len_ as usize);
+        for idx_ in 0..len_ {
+            ans_.push(<i32>::sse_decode(deserializer));
+        }
+        return ans_;
+    }
+}
+
 impl SseDecode for Vec<u16> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -3983,6 +4049,97 @@ impl SseDecode for Vec<crate::fleet::TelemetrySample> {
             ans_.push(<crate::fleet::TelemetrySample>::sse_decode(deserializer));
         }
         return ans_;
+    }
+}
+
+impl SseDecode for crate::odl_preview::OdlPreviewElement {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_kind = <String>::sse_decode(deserializer);
+        let mut var_x = <i32>::sse_decode(deserializer);
+        let mut var_y = <i32>::sse_decode(deserializer);
+        let mut var_xEnd = <Option<i32>>::sse_decode(deserializer);
+        let mut var_yEnd = <Option<i32>>::sse_decode(deserializer);
+        let mut var_text = <Option<String>>::sse_decode(deserializer);
+        let mut var_size = <Option<u16>>::sse_decode(deserializer);
+        let mut var_color = <Option<String>>::sse_decode(deserializer);
+        let mut var_fill = <Option<String>>::sse_decode(deserializer);
+        let mut var_outline = <Option<String>>::sse_decode(deserializer);
+        let mut var_background = <Option<String>>::sse_decode(deserializer);
+        let mut var_anchor = <Option<String>>::sse_decode(deserializer);
+        let mut var_strokeWidth = <Option<u16>>::sse_decode(deserializer);
+        let mut var_radius = <Option<u16>>::sse_decode(deserializer);
+        let mut var_maxWidth = <Option<u16>>::sse_decode(deserializer);
+        let mut var_lineSpacing = <Option<u8>>::sse_decode(deserializer);
+        let mut var_maxLines = <Option<u16>>::sse_decode(deserializer);
+        let mut var_percent = <Option<u8>>::sse_decode(deserializer);
+        let mut var_direction = <Option<String>>::sse_decode(deserializer);
+        let mut var_showPercentage = <Option<bool>>::sse_decode(deserializer);
+        let mut var_iconName = <Option<String>>::sse_decode(deserializer);
+        let mut var_plotValues = <Option<Vec<i32>>>::sse_decode(deserializer);
+        let mut var_plotStyle = <Option<String>>::sse_decode(deserializer);
+        let mut var_showGrid = <Option<bool>>::sse_decode(deserializer);
+        return crate::odl_preview::OdlPreviewElement {
+            kind: var_kind,
+            x: var_x,
+            y: var_y,
+            x_end: var_xEnd,
+            y_end: var_yEnd,
+            text: var_text,
+            size: var_size,
+            color: var_color,
+            fill: var_fill,
+            outline: var_outline,
+            background: var_background,
+            anchor: var_anchor,
+            stroke_width: var_strokeWidth,
+            radius: var_radius,
+            max_width: var_maxWidth,
+            line_spacing: var_lineSpacing,
+            max_lines: var_maxLines,
+            percent: var_percent,
+            direction: var_direction,
+            show_percentage: var_showPercentage,
+            icon_name: var_iconName,
+            plot_values: var_plotValues,
+            plot_style: var_plotStyle,
+            show_grid: var_showGrid,
+        };
+    }
+}
+
+impl SseDecode for crate::odl_preview::OdlPreviewRequest {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_width = <u16>::sse_decode(deserializer);
+        let mut var_height = <u16>::sse_decode(deserializer);
+        let mut var_colorSchemeWire = <u8>::sse_decode(deserializer);
+        let mut var_background = <String>::sse_decode(deserializer);
+        let mut var_elements =
+            <Vec<crate::odl_preview::OdlPreviewElement>>::sse_decode(deserializer);
+        return crate::odl_preview::OdlPreviewRequest {
+            width: var_width,
+            height: var_height,
+            color_scheme_wire: var_colorSchemeWire,
+            background: var_background,
+            elements: var_elements,
+        };
+    }
+}
+
+impl SseDecode for crate::odl_preview::OdlPreviewResponse {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_width = <u16>::sse_decode(deserializer);
+        let mut var_height = <u16>::sse_decode(deserializer);
+        let mut var_rgba = <Vec<u8>>::sse_decode(deserializer);
+        let mut var_renderedElements = <u32>::sse_decode(deserializer);
+        return crate::odl_preview::OdlPreviewResponse {
+            width: var_width,
+            height: var_height,
+            rgba: var_rgba,
+            rendered_elements: var_renderedElements,
+        };
     }
 }
 
@@ -4048,6 +4205,17 @@ impl SseDecode for Option<i16> {
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
         if (<bool>::sse_decode(deserializer)) {
             return Some(<i16>::sse_decode(deserializer));
+        } else {
+            return None;
+        }
+    }
+}
+
+impl SseDecode for Option<i32> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        if (<bool>::sse_decode(deserializer)) {
+            return Some(<i32>::sse_decode(deserializer));
         } else {
             return None;
         }
@@ -4138,6 +4306,17 @@ impl SseDecode for Option<u8> {
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
         if (<bool>::sse_decode(deserializer)) {
             return Some(<u8>::sse_decode(deserializer));
+        } else {
+            return None;
+        }
+    }
+}
+
+impl SseDecode for Option<Vec<i32>> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        if (<bool>::sse_decode(deserializer)) {
+            return Some(<Vec<i32>>::sse_decode(deserializer));
         } else {
             return None;
         }
@@ -4905,13 +5084,6 @@ impl SseDecode for usize {
     }
 }
 
-impl SseDecode for i32 {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
-        deserializer.cursor.read_i32::<NativeEndian>().unwrap()
-    }
-}
-
 fn pde_ffi_dispatcher_primary_impl(
     func_id: i32,
     port: flutter_rust_bridge::for_generated::MessagePort,
@@ -4965,39 +5137,40 @@ fn pde_ffi_dispatcher_primary_impl(
         62 => {
             wire__crate__api__register_preview_source_rgba_impl(port, ptr, rust_vec_len, data_len)
         }
-        64 => wire__crate__api__render_preview_encoded_impl(port, ptr, rust_vec_len, data_len),
-        65 => wire__crate__api__render_preview_rgba_impl(port, ptr, rust_vec_len, data_len),
-        66 => wire__crate__api__run_scripted_upload_impl(port, ptr, rust_vec_len, data_len),
-        67 => wire__crate__api__run_scripted_upload_once_impl(port, ptr, rust_vec_len, data_len),
-        68 => wire__crate__api__save_last_sent_preview_impl(port, ptr, rust_vec_len, data_len),
-        69 => wire__crate__api__set_app_prefs_impl(port, ptr, rust_vec_len, data_len),
-        70 => wire__crate__api__smart_crop_analyze_saliency_handle_impl(
+        64 => wire__crate__api__render_odl_preview_rgba_impl(port, ptr, rust_vec_len, data_len),
+        65 => wire__crate__api__render_preview_encoded_impl(port, ptr, rust_vec_len, data_len),
+        66 => wire__crate__api__render_preview_rgba_impl(port, ptr, rust_vec_len, data_len),
+        67 => wire__crate__api__run_scripted_upload_impl(port, ptr, rust_vec_len, data_len),
+        68 => wire__crate__api__run_scripted_upload_once_impl(port, ptr, rust_vec_len, data_len),
+        69 => wire__crate__api__save_last_sent_preview_impl(port, ptr, rust_vec_len, data_len),
+        70 => wire__crate__api__set_app_prefs_impl(port, ptr, rust_vec_len, data_len),
+        71 => wire__crate__api__smart_crop_analyze_saliency_handle_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        71 => wire__crate__api__smart_crop_analyze_saliency_rgba_impl(
+        72 => wire__crate__api__smart_crop_analyze_saliency_rgba_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        74 => wire__crate__api__smart_crop_prepare_oriented_and_register_impl(
+        75 => wire__crate__api__smart_crop_prepare_oriented_and_register_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        75 => wire__crate__api__smart_crop_prepare_oriented_rgba_impl(
+        76 => wire__crate__api__smart_crop_prepare_oriented_rgba_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        76 => wire__crate__api__smart_crop_render_encoded_impl(port, ptr, rust_vec_len, data_len),
-        77 => wire__crate__api__smart_crop_rgba_impl(port, ptr, rust_vec_len, data_len),
-        79 => wire__crate__api__tone_overrides_default_impl(port, ptr, rust_vec_len, data_len),
+        77 => wire__crate__api__smart_crop_render_encoded_impl(port, ptr, rust_vec_len, data_len),
+        78 => wire__crate__api__smart_crop_rgba_impl(port, ptr, rust_vec_len, data_len),
+        80 => wire__crate__api__tone_overrides_default_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -5041,15 +5214,15 @@ fn pde_ffi_dispatcher_sync_impl(
         54 => wire__crate__api__list_tone_presets_impl(ptr, rust_vec_len, data_len),
         59 => wire__crate__api__notify_transport_route_fallback_impl(ptr, rust_vec_len, data_len),
         63 => wire__crate__api__release_job_id_impl(ptr, rust_vec_len, data_len),
-        72 => wire__crate__api__smart_crop_clamp_rect_impl(ptr, rust_vec_len, data_len),
-        73 => wire__crate__api__smart_crop_cover_fraction_impl(ptr, rust_vec_len, data_len),
-        78 => wire__crate__api__toggle_transport_route_override_impl(ptr, rust_vec_len, data_len),
-        80 => wire__crate__api__transport_active_lease_count_impl(ptr, rust_vec_len, data_len),
-        81 => wire__crate__api__transport_is_target_leased_impl(ptr, rust_vec_len, data_len),
-        82 => wire__crate__api__transport_mark_lease_retiring_impl(ptr, rust_vec_len, data_len),
-        83 => wire__crate__api__transport_release_target_lease_impl(ptr, rust_vec_len, data_len),
-        84 => wire__crate__api__transport_retire_owner_leases_impl(ptr, rust_vec_len, data_len),
-        85 => {
+        73 => wire__crate__api__smart_crop_clamp_rect_impl(ptr, rust_vec_len, data_len),
+        74 => wire__crate__api__smart_crop_cover_fraction_impl(ptr, rust_vec_len, data_len),
+        79 => wire__crate__api__toggle_transport_route_override_impl(ptr, rust_vec_len, data_len),
+        81 => wire__crate__api__transport_active_lease_count_impl(ptr, rust_vec_len, data_len),
+        82 => wire__crate__api__transport_is_target_leased_impl(ptr, rust_vec_len, data_len),
+        83 => wire__crate__api__transport_mark_lease_retiring_impl(ptr, rust_vec_len, data_len),
+        84 => wire__crate__api__transport_release_target_lease_impl(ptr, rust_vec_len, data_len),
+        85 => wire__crate__api__transport_retire_owner_leases_impl(ptr, rust_vec_len, data_len),
+        86 => {
             wire__crate__api__transport_try_acquire_target_lease_impl(ptr, rust_vec_len, data_len)
         }
         _ => unreachable!(),
@@ -5604,6 +5777,96 @@ impl flutter_rust_bridge::IntoIntoDart<crate::preview_store::LastSentPreviewReco
     for crate::preview_store::LastSentPreviewRecord
 {
     fn into_into_dart(self) -> crate::preview_store::LastSentPreviewRecord {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::odl_preview::OdlPreviewElement {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.kind.into_into_dart().into_dart(),
+            self.x.into_into_dart().into_dart(),
+            self.y.into_into_dart().into_dart(),
+            self.x_end.into_into_dart().into_dart(),
+            self.y_end.into_into_dart().into_dart(),
+            self.text.into_into_dart().into_dart(),
+            self.size.into_into_dart().into_dart(),
+            self.color.into_into_dart().into_dart(),
+            self.fill.into_into_dart().into_dart(),
+            self.outline.into_into_dart().into_dart(),
+            self.background.into_into_dart().into_dart(),
+            self.anchor.into_into_dart().into_dart(),
+            self.stroke_width.into_into_dart().into_dart(),
+            self.radius.into_into_dart().into_dart(),
+            self.max_width.into_into_dart().into_dart(),
+            self.line_spacing.into_into_dart().into_dart(),
+            self.max_lines.into_into_dart().into_dart(),
+            self.percent.into_into_dart().into_dart(),
+            self.direction.into_into_dart().into_dart(),
+            self.show_percentage.into_into_dart().into_dart(),
+            self.icon_name.into_into_dart().into_dart(),
+            self.plot_values.into_into_dart().into_dart(),
+            self.plot_style.into_into_dart().into_dart(),
+            self.show_grid.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::odl_preview::OdlPreviewElement
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::odl_preview::OdlPreviewElement>
+    for crate::odl_preview::OdlPreviewElement
+{
+    fn into_into_dart(self) -> crate::odl_preview::OdlPreviewElement {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::odl_preview::OdlPreviewRequest {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.width.into_into_dart().into_dart(),
+            self.height.into_into_dart().into_dart(),
+            self.color_scheme_wire.into_into_dart().into_dart(),
+            self.background.into_into_dart().into_dart(),
+            self.elements.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::odl_preview::OdlPreviewRequest
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::odl_preview::OdlPreviewRequest>
+    for crate::odl_preview::OdlPreviewRequest
+{
+    fn into_into_dart(self) -> crate::odl_preview::OdlPreviewRequest {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::odl_preview::OdlPreviewResponse {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.width.into_into_dart().into_dart(),
+            self.height.into_into_dart().into_dart(),
+            self.rgba.into_into_dart().into_dart(),
+            self.rendered_elements.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::odl_preview::OdlPreviewResponse
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::odl_preview::OdlPreviewResponse>
+    for crate::odl_preview::OdlPreviewResponse
+{
+    fn into_into_dart(self) -> crate::odl_preview::OdlPreviewResponse {
         self
     }
 }
@@ -6634,6 +6897,13 @@ impl SseEncode for i16 {
     }
 }
 
+impl SseEncode for i32 {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        serializer.cursor.write_i32::<NativeEndian>(self).unwrap();
+    }
+}
+
 impl SseEncode for i64 {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -6821,6 +7091,26 @@ impl SseEncode for Vec<crate::preview_store::LastSentPreviewMeta> {
     }
 }
 
+impl SseEncode for Vec<crate::odl_preview::OdlPreviewElement> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(self.len() as _, serializer);
+        for item in self {
+            <crate::odl_preview::OdlPreviewElement>::sse_encode(item, serializer);
+        }
+    }
+}
+
+impl SseEncode for Vec<i32> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(self.len() as _, serializer);
+        for item in self {
+            <i32>::sse_encode(item, serializer);
+        }
+    }
+}
+
 impl SseEncode for Vec<u16> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -6858,6 +7148,57 @@ impl SseEncode for Vec<crate::fleet::TelemetrySample> {
         for item in self {
             <crate::fleet::TelemetrySample>::sse_encode(item, serializer);
         }
+    }
+}
+
+impl SseEncode for crate::odl_preview::OdlPreviewElement {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <String>::sse_encode(self.kind, serializer);
+        <i32>::sse_encode(self.x, serializer);
+        <i32>::sse_encode(self.y, serializer);
+        <Option<i32>>::sse_encode(self.x_end, serializer);
+        <Option<i32>>::sse_encode(self.y_end, serializer);
+        <Option<String>>::sse_encode(self.text, serializer);
+        <Option<u16>>::sse_encode(self.size, serializer);
+        <Option<String>>::sse_encode(self.color, serializer);
+        <Option<String>>::sse_encode(self.fill, serializer);
+        <Option<String>>::sse_encode(self.outline, serializer);
+        <Option<String>>::sse_encode(self.background, serializer);
+        <Option<String>>::sse_encode(self.anchor, serializer);
+        <Option<u16>>::sse_encode(self.stroke_width, serializer);
+        <Option<u16>>::sse_encode(self.radius, serializer);
+        <Option<u16>>::sse_encode(self.max_width, serializer);
+        <Option<u8>>::sse_encode(self.line_spacing, serializer);
+        <Option<u16>>::sse_encode(self.max_lines, serializer);
+        <Option<u8>>::sse_encode(self.percent, serializer);
+        <Option<String>>::sse_encode(self.direction, serializer);
+        <Option<bool>>::sse_encode(self.show_percentage, serializer);
+        <Option<String>>::sse_encode(self.icon_name, serializer);
+        <Option<Vec<i32>>>::sse_encode(self.plot_values, serializer);
+        <Option<String>>::sse_encode(self.plot_style, serializer);
+        <Option<bool>>::sse_encode(self.show_grid, serializer);
+    }
+}
+
+impl SseEncode for crate::odl_preview::OdlPreviewRequest {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <u16>::sse_encode(self.width, serializer);
+        <u16>::sse_encode(self.height, serializer);
+        <u8>::sse_encode(self.color_scheme_wire, serializer);
+        <String>::sse_encode(self.background, serializer);
+        <Vec<crate::odl_preview::OdlPreviewElement>>::sse_encode(self.elements, serializer);
+    }
+}
+
+impl SseEncode for crate::odl_preview::OdlPreviewResponse {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <u16>::sse_encode(self.width, serializer);
+        <u16>::sse_encode(self.height, serializer);
+        <Vec<u8>>::sse_encode(self.rgba, serializer);
+        <u32>::sse_encode(self.rendered_elements, serializer);
     }
 }
 
@@ -6917,6 +7258,16 @@ impl SseEncode for Option<i16> {
         <bool>::sse_encode(self.is_some(), serializer);
         if let Some(value) = self {
             <i16>::sse_encode(value, serializer);
+        }
+    }
+}
+
+impl SseEncode for Option<i32> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.is_some(), serializer);
+        if let Some(value) = self {
+            <i32>::sse_encode(value, serializer);
         }
     }
 }
@@ -6997,6 +7348,16 @@ impl SseEncode for Option<u8> {
         <bool>::sse_encode(self.is_some(), serializer);
         if let Some(value) = self {
             <u8>::sse_encode(value, serializer);
+        }
+    }
+}
+
+impl SseEncode for Option<Vec<i32>> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.is_some(), serializer);
+        if let Some(value) = self {
+            <Vec<i32>>::sse_encode(value, serializer);
         }
     }
 }
@@ -7456,13 +7817,6 @@ impl SseEncode for usize {
             .cursor
             .write_u64::<NativeEndian>(self as _)
             .unwrap();
-    }
-}
-
-impl SseEncode for i32 {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
-        serializer.cursor.write_i32::<NativeEndian>(self).unwrap();
     }
 }
 

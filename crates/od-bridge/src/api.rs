@@ -2204,5 +2204,13 @@ pub fn encode_rgba_to_png(width: u16, height: u16, rgba: Vec<u8>) -> Result<Vec<
     Ok(out)
 }
 
+pub use crate::odl_preview::{OdlPreviewElement, OdlPreviewRequest, OdlPreviewResponse};
+
+/// Renders a Home Assistant / Studio ODL scene into pixel-exact panel-quantized
+/// `RGBA8888` pixels via `od-imaging::odl::OdlScene::render_to_rgba8888` (`FE-3`).
+pub fn render_odl_preview_rgba(req: OdlPreviewRequest) -> Result<OdlPreviewResponse, String> {
+    crate::odl_preview::render_odl_preview_rgba(req)
+}
+
 #[cfg(test)]
 mod tests;

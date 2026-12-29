@@ -7,11 +7,14 @@ import '../android/android_mirror_feature.dart';
 import '../android/android_mirror_screens.dart';
 import '../gallery/playlist_runtime.dart';
 import '../gallery/playlist_schedule_screen.dart';
+import '../ha/ha_dashboard_controller.dart';
+import '../ha/ha_dashboard_studio_screen.dart';
 import '../theme/studio_theme.dart';
 
-/// Tab 3: `Automate` — combines real Android Notification Mirroring rules
-/// (e.g., Dexcom G7 -> X4, pause/resume, test send) with durable file-backed
-/// Playlists & Schedules.
+/// Tab 3: `Automate` — combines real Android Notification/Widget Mirroring
+/// rules, durable file-backed Playlists & Schedules, and the cross-platform
+/// Home Assistant ODL Dashboard Studio (`FE-3`, available on Web, Desktop &
+/// Mobile).
 class AutomateScreen extends StatelessWidget {
   const AutomateScreen({
     super.key,
@@ -20,6 +23,7 @@ class AutomateScreen extends StatelessWidget {
     this.androidMirror,
     this.onOpenPreviewInStudio,
     this.onAddPlaylistPhoto,
+    this.haController,
   });
 
   final PlaylistRuntime playlistRuntime;
@@ -27,44 +31,43 @@ class AutomateScreen extends StatelessWidget {
   final AndroidMirrorFeature? androidMirror;
   final Future<void> Function(Uint8List png, String id)? onOpenPreviewInStudio;
   final Future<void> Function()? onAddPlaylistPhoto;
+  final HaDashboardController? haController;
 
   @override
   Widget build(BuildContext context) {
     final mirror = androidMirror;
-    if (mirror == null) {
-      return Column(
-        key: const ValueKey('automate_view'),
-        children: [
-          Expanded(
-            child: PlaylistScheduleScreen(
-              runtime: playlistRuntime,
-              playlistId: playlistId,
-              onAddPhoto: onAddPlaylistPhoto,
-            ),
-          ),
-        ],
-      );
-    }
+    final hasNotif =
+        mirror != null &&
+        (mirror.capabilities.hasBothMirrorSources ||
+            mirror.capabilities.notificationMirror);
+    final hasWidgets =
+        mirror != null &&
+        (mirror.capabilities.hasBothMirrorSources ||
+            mirror.capabilities.widgetMirror);
 
-    final hasBoth = mirror.capabilities.hasBothMirrorSources;
     final tabs = <Tab>[
-      if (hasBoth || mirror.capabilities.notificationMirror)
+      if (hasNotif)
         const Tab(
           key: ValueKey('automate_tab_notifications'),
           text: 'Notifications',
         ),
-      if (hasBoth || mirror.capabilities.widgetMirror)
+      if (hasWidgets)
         const Tab(key: ValueKey('automate_tab_widgets'), text: 'Widgets'),
       const Tab(key: ValueKey('automate_tab_playlists'), text: 'Playlists'),
+      const Tab(
+        key: ValueKey('automate_tab_home_assistant'),
+        text: 'Home Assistant',
+      ),
     ];
+
     final views = <Widget>[
-      if (hasBoth || mirror.capabilities.notificationMirror)
+      if (hasNotif)
         AndroidMirrorScreenHost(
           feature: mirror,
           mode: AndroidMirrorScreenMode.notificationsOnly,
           onOpenPreviewInStudio: onOpenPreviewInStudio ?? (_, _) async {},
         ),
-      if (hasBoth || mirror.capabilities.widgetMirror)
+      if (hasWidgets)
         AndroidMirrorScreenHost(
           feature: mirror,
           mode: AndroidMirrorScreenMode.widgetsOnly,
@@ -75,6 +78,7 @@ class AutomateScreen extends StatelessWidget {
         playlistId: playlistId,
         onAddPhoto: onAddPlaylistPhoto,
       ),
+      HaDashboardStudioScreen(controller: haController),
     ];
 
     return DefaultTabController(

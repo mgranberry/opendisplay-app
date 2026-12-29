@@ -38,6 +38,7 @@ dependencies:
   file_selector: ^1.0.3
   flutter_riverpod: ^2.6.1
   flutter_rust_bridge: 2.13.0
+  http: ^1.2.2
   universal_ble: ^3.4.2
 
 dev_dependencies:

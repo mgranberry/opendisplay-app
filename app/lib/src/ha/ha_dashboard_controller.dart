@@ -1,0 +1,673 @@
+import 'dart:async';
+import 'dart:ui' as ui;
+
+import 'package:flutter/foundation.dart';
+
+import '../bridge/studio_bridge.dart';
+import '../rust/api.dart' as frb;
+import '../rust/odl_preview.dart' as frb_odl;
+import 'ha_connection_config.dart';
+import 'ha_odl_composer_models.dart';
+import 'ha_rest_client.dart';
+import 'ha_yaml_generator.dart';
+
+/// Function signature for rendering an ODL scene via `od-bridge` Rust FFI/WASM.
+typedef OdlPreviewRendererFn = Future<frb_odl.OdlPreviewResponse> Function(
+  frb_odl.OdlPreviewRequest req,
+);
+
+/// Mutually exclusive Home Assistant connection lifecycle state.
+sealed class HaConnectionStatus {
+  const HaConnectionStatus();
+}
+
+final class HaDisconnected extends HaConnectionStatus {
+  const HaDisconnected();
+}
+
+final class HaConnecting extends HaConnectionStatus {
+  const HaConnecting();
+}
+
+final class HaConnected extends HaConnectionStatus {
+  const HaConnected({
+    required this.host,
+    required this.entityCount,
+    required this.deviceCount,
+    required this.apiMessage,
+  });
+
+  final String host;
+  final int entityCount;
+  final int deviceCount;
+  final String apiMessage;
+}
+
+final class HaConnectionFailed extends HaConnectionStatus {
+  const HaConnectionFailed({required this.message, this.corsConfigSnippet});
+
+  final String message;
+  final String? corsConfigSnippet;
+}
+
+/// Mutually exclusive state for 1-tap `opendisplay.drawcustom` send attempts.
+sealed class HaSendStatus {
+  const HaSendStatus();
+}
+
+final class HaSendIdle extends HaSendStatus {
+  const HaSendIdle();
+}
+
+final class HaSending extends HaSendStatus {
+  const HaSending();
+}
+
+final class HaSendSucceeded extends HaSendStatus {
+  const HaSendSucceeded(this.receipt);
+
+  final HaDrawcustomReceipt receipt;
+}
+
+final class HaSendFailed extends HaSendStatus {
+  const HaSendFailed({required this.message, this.corsConfigSnippet});
+
+  final String message;
+  final String? corsConfigSnippet;
+}
+
+Future<frb_odl.OdlPreviewResponse> _defaultRustOdlPreviewRenderer(
+  frb_odl.OdlPreviewRequest req,
+) async {
+  await ensureRustLibInitialized();
+  return frb.renderOdlPreviewRgba(req: req);
+}
+
+/// Single authoritative controller for the Home Assistant Live Connection,
+/// Visual ODL Dashboard Composer, Rust pixel-exact preview, and 1-tap
+/// `opendisplay.drawcustom` send / YAML export (`FE-3`).
+class HaDashboardController extends ChangeNotifier {
+  HaDashboardController({
+    HaConnectionStore? store,
+    HaRestClient? client,
+    OdlPreviewRendererFn? renderPreview,
+    HaPanelPreset? initialPreset,
+    bool autoLoad = true,
+  }) : _store = store ?? StudioHaConnectionStore(),
+       _client = client ?? HaRestClient(),
+       _ownsClient = client == null,
+       _renderPreview = renderPreview ?? _defaultRustOdlPreviewRenderer,
+       _preset = initialPreset ?? HaPanelPreset.defaults[1] {
+    _elements = HaDashboardTemplate.presets.first.buildElements(
+      _preset.width,
+      _preset.height,
+    );
+    _selectedIndex = _elements.isEmpty ? null : 0;
+    if (autoLoad) {
+      unawaited(initialize());
+    }
+  }
+
+  final HaConnectionStore _store;
+  final HaRestClient _client;
+  final bool _ownsClient;
+  final OdlPreviewRendererFn _renderPreview;
+
+  bool _disposed = false;
+  int _nextElementSeq = 1;
+  int _previewGeneration = 0;
+
+  HaConnectionConfig? _config;
+  HaConnectionStatus _connectionStatus = const HaDisconnected();
+  HaSendStatus _sendStatus = const HaSendIdle();
+
+  List<HaEntityState> _entities = const [];
+  Map<String, HaEntityState> _entityById = const {};
+  List<HaOpenDisplayDevice> _discoveredDevices = const [];
+  String _selectedDeviceId = '';
+
+  HaPanelPreset _preset;
+  String _background = 'white';
+  int _rotate = 0;
+  String _dither = 'burkes';
+  String _refreshType = 'full';
+  final bool _measuredPalette = true;
+  bool _dryRun = false;
+  HaYamlMode _yamlMode = HaYamlMode.actionCall;
+
+  late List<HaOdlElement> _elements;
+  int? _selectedIndex;
+
+  ui.Image? _previewImage;
+  bool _isRenderingPreview = false;
+  String? _previewError;
+  Uint8List? _lastPreviewRgba;
+
+  HaConnectionConfig? get config => _config;
+  HaConnectionStatus get connectionStatus => _connectionStatus;
+  HaSendStatus get sendStatus => _sendStatus;
+  bool get isConnected => _connectionStatus is HaConnected;
+
+  List<HaEntityState> get entities => _entities;
+  Map<String, HaEntityState> get entityById => _entityById;
+  List<HaOpenDisplayDevice> get discoveredDevices => _discoveredDevices;
+  String get selectedDeviceId => _selectedDeviceId;
+
+  HaPanelPreset get preset => _preset;
+  int get panelWidth => _preset.width;
+  int get panelHeight => _preset.height;
+  int get colorSchemeWire => _preset.colorSchemeWire;
+
+  String get background => _background;
+  int get rotate => _rotate;
+  String get dither => _dither;
+  String get refreshType => _refreshType;
+  bool get measuredPalette => _measuredPalette;
+  bool get dryRun => _dryRun;
+  HaYamlMode get yamlMode => _yamlMode;
+
+  List<HaOdlElement> get elements => List.unmodifiable(_elements);
+  int? get selectedIndex => _selectedIndex;
+  HaOdlElement? get selectedElement {
+    final idx = _selectedIndex;
+    if (idx == null || idx < 0 || idx >= _elements.length) return null;
+    return _elements[idx];
+  }
+
+  ui.Image? get previewImage => _previewImage;
+  bool get isRenderingPreview => _isRenderingPreview;
+  String? get previewError => _previewError;
+  Uint8List? get lastPreviewRgba => _lastPreviewRgba;
+
+  /// Loads any persisted connection config and renders the initial Rust ODL
+  /// preview (offline-ready even without a Home Assistant connection).
+  Future<void> initialize() async {
+    final loaded = await _store.load();
+    if (_disposed) return;
+    if (loaded != null) {
+      _config = loaded;
+      _selectedDeviceId = loaded.defaultHaDeviceId ?? '';
+      _safeNotify();
+      if (loaded.isComplete) {
+        await connectAndRefresh(loaded, persist: false);
+        return;
+      }
+    }
+    await refreshPreview();
+  }
+
+  /// Connects to Home Assistant, verifies `/api/`, loads `/api/states`, and
+  /// auto-discovers OpenDisplay `device_id`s via `/api/template`.
+  Future<bool> connectAndRefresh(
+    HaConnectionConfig nextConfig, {
+    bool persist = true,
+  }) async {
+    if (_disposed) return false;
+    final validation = validateHaBaseUrl(nextConfig.baseUrl);
+    if (!validation.isValid) {
+      _connectionStatus = HaConnectionFailed(
+        message: validation.error ?? 'Invalid Home Assistant URL.',
+      );
+      _safeNotify();
+      return false;
+    }
+    if (nextConfig.token.isEmpty) {
+      _connectionStatus = const HaConnectionFailed(
+        message: 'Enter a Home Assistant Long-Lived Access Token.',
+      );
+      _safeNotify();
+      return false;
+    }
+
+    final normalized = nextConfig.copyWith(baseUrl: validation.normalizedUrl);
+    _config = normalized;
+    _connectionStatus = const HaConnecting();
+    _safeNotify();
+
+    try {
+      final apiMsg = await _client.verifyConnection(normalized);
+      if (_disposed) return false;
+      final states = await _client.fetchStates(normalized);
+      if (_disposed) return false;
+      List<HaOpenDisplayDevice> devices = const [];
+      try {
+        devices = await _client.discoverOpenDisplayDevices(normalized);
+      } catch (_) {
+        // Template discovery is best-effort; manual device_id remains usable.
+      }
+      if (_disposed) return false;
+
+      _entities = states;
+      _entityById = {for (final s in states) s.entityId: s};
+      _discoveredDevices = devices;
+      if (_selectedDeviceId.trim().isEmpty && devices.isNotEmpty) {
+        _selectedDeviceId = devices.first.deviceId;
+      }
+      final updatedConfig = normalized.copyWith(
+        defaultHaDeviceId: _selectedDeviceId.trim().isEmpty
+            ? normalized.defaultHaDeviceId
+            : _selectedDeviceId.trim(),
+      );
+      _config = updatedConfig;
+      if (persist) {
+        await _store.save(updatedConfig);
+      }
+      if (_disposed) return false;
+
+      _connectionStatus = HaConnected(
+        host: updatedConfig.displayHost,
+        entityCount: states.length,
+        deviceCount: devices.length,
+        apiMessage: apiMsg,
+      );
+      _safeNotify();
+      await refreshPreview();
+      return true;
+    } on HaClientException catch (err) {
+      if (_disposed) return false;
+      _connectionStatus = HaConnectionFailed(
+        message: err.message,
+        corsConfigSnippet: err.corsConfigSnippet,
+      );
+      _safeNotify();
+      return false;
+    } catch (err) {
+      if (_disposed) return false;
+      _connectionStatus = HaConnectionFailed(message: err.toString());
+      _safeNotify();
+      return false;
+    }
+  }
+
+  /// Refreshes live entity states & discovered devices using the saved config.
+  Future<void> refreshFromHomeAssistant() async {
+    final cfg = _config;
+    if (cfg == null || !cfg.isComplete) return;
+    await connectAndRefresh(cfg, persist: false);
+  }
+
+  /// Clears stored credentials and returns to offline authoring mode.
+  Future<void> disconnectAndForget() async {
+    await _store.clear();
+    if (_disposed) return;
+    _config = null;
+    _entities = const [];
+    _entityById = const {};
+    _discoveredDevices = const [];
+    _connectionStatus = const HaDisconnected();
+    _sendStatus = const HaSendIdle();
+    _safeNotify();
+    await refreshPreview();
+  }
+
+  void setSelectedDeviceId(String deviceId) {
+    final trimmed = deviceId.trim();
+    if (_selectedDeviceId == trimmed) return;
+    _selectedDeviceId = trimmed;
+    final cfg = _config;
+    if (cfg != null && cfg.isComplete) {
+      final updated = cfg.copyWith(
+        defaultHaDeviceId: trimmed.isEmpty ? null : trimmed,
+        clearDefaultDeviceId: trimmed.isEmpty,
+      );
+      _config = updated;
+      unawaited(_store.save(updated));
+    }
+    _safeNotify();
+  }
+
+  void selectPanelPreset(HaPanelPreset next) {
+    if (_preset.id == next.id &&
+        _preset.width == next.width &&
+        _preset.height == next.height &&
+        _preset.colorSchemeWire == next.colorSchemeWire) {
+      return;
+    }
+    _preset = next;
+    _safeNotify();
+    unawaited(refreshPreview());
+  }
+
+  void applyTemplate(HaDashboardTemplate template) {
+    _elements = template.buildElements(_preset.width, _preset.height);
+    _selectedIndex = _elements.isEmpty ? null : 0;
+    _safeNotify();
+    unawaited(refreshPreview());
+  }
+
+  void setBackground(String value) {
+    if (_background == value) return;
+    _background = value;
+    _safeNotify();
+    unawaited(refreshPreview());
+  }
+
+  void setRotate(int deg) {
+    if (_rotate == deg) return;
+    _rotate = deg;
+    _safeNotify();
+  }
+
+  void setDither(String value) {
+    if (_dither == value) return;
+    _dither = value;
+    _safeNotify();
+  }
+
+  void setRefreshType(String value) {
+    if (_refreshType == value) return;
+    _refreshType = value;
+    _safeNotify();
+  }
+
+  void setDryRun(bool value) {
+    if (_dryRun == value) return;
+    _dryRun = value;
+    _safeNotify();
+  }
+
+  void setYamlMode(HaYamlMode mode) {
+    if (_yamlMode == mode) return;
+    _yamlMode = mode;
+    _safeNotify();
+  }
+
+  void selectElement(int? index) {
+    if (index != null && (index < 0 || index >= _elements.length)) return;
+    if (_selectedIndex == index) return;
+    _selectedIndex = index;
+    _safeNotify();
+  }
+
+  void addElement(HaOdlElementType type) {
+    final seq = _nextElementSeq++;
+    final cx = (_preset.width * 0.1).round().clamp(8, _preset.width - 24);
+    final cy = ((_elements.length * 26) + 16).clamp(
+      8,
+      (_preset.height - 32).clamp(8, _preset.height),
+    );
+    final el = switch (type) {
+      HaOdlElementType.text => HaOdlElement(
+        id: 'el_$seq',
+        type: type,
+        x: cx,
+        y: cy,
+        text: 'Living Room',
+        size: 24,
+        color: 'black',
+      ),
+      HaOdlElementType.multiline => HaOdlElement(
+        id: 'el_$seq',
+        type: type,
+        x: cx,
+        y: cy,
+        text: 'Line 1\nLine 2',
+        size: 16,
+        color: 'black',
+      ),
+      HaOdlElementType.icon => HaOdlElement(
+        id: 'el_$seq',
+        type: type,
+        x: cx,
+        y: cy,
+        iconName: 'mdi:weather-sunny',
+        size: 32,
+        color: 'accent',
+      ),
+      HaOdlElementType.progressBar => HaOdlElement(
+        id: 'el_$seq',
+        type: type,
+        x: cx,
+        y: cy,
+        xEnd: (cx + 160).clamp(cx + 40, _preset.width - 8),
+        yEnd: (cy + 20).clamp(cy + 12, _preset.height - 8),
+        percent: 68,
+        fill: 'accent',
+        outline: 'black',
+      ),
+      HaOdlElementType.plot => HaOdlElement(
+        id: 'el_$seq',
+        type: type,
+        x: cx,
+        y: cy,
+        xEnd: (_preset.width - 16).clamp(cx + 80, _preset.width),
+        yEnd: (_preset.height - 16).clamp(cy + 50, _preset.height),
+        entityId: 'sensor.indoor_temperature',
+        color: '#C82829',
+      ),
+      HaOdlElementType.rectangle => HaOdlElement(
+        id: 'el_$seq',
+        type: type,
+        x: cx,
+        y: cy,
+        xEnd: (cx + 96).clamp(cx + 24, _preset.width - 8),
+        yEnd: (cy + 40).clamp(cy + 20, _preset.height - 8),
+        fill: 'white',
+        outline: 'black',
+      ),
+      HaOdlElementType.circle => HaOdlElement(
+        id: 'el_$seq',
+        type: type,
+        x: cx + 24,
+        y: cy + 24,
+        radius: 18,
+        fill: 'accent',
+        outline: 'black',
+      ),
+      HaOdlElementType.line => HaOdlElement(
+        id: 'el_$seq',
+        type: type,
+        x: 16,
+        y: cy,
+        xEnd: (_preset.width - 16).clamp(40, _preset.width),
+        yEnd: cy,
+        color: 'black',
+      ),
+      HaOdlElementType.qrcode => HaOdlElement(
+        id: 'el_$seq',
+        type: type,
+        x: cx,
+        y: cy,
+        size: 64,
+        qrData: 'https://opendisplay.org',
+      ),
+    };
+    _elements = [..._elements, el];
+    _selectedIndex = _elements.length - 1;
+    _safeNotify();
+    unawaited(refreshPreview());
+  }
+
+  void updateSelectedElement(HaOdlElement updated) {
+    final idx = _selectedIndex;
+    if (idx == null || idx < 0 || idx >= _elements.length) return;
+    final next = List<HaOdlElement>.from(_elements);
+    next[idx] = updated;
+    _elements = next;
+    _safeNotify();
+    unawaited(refreshPreview());
+  }
+
+  void removeSelectedElement() {
+    final idx = _selectedIndex;
+    if (idx == null || idx < 0 || idx >= _elements.length) return;
+    final next = List<HaOdlElement>.from(_elements)..removeAt(idx);
+    _elements = next;
+    if (next.isEmpty) {
+      _selectedIndex = null;
+    } else {
+      _selectedIndex = idx.clamp(0, next.length - 1);
+    }
+    _safeNotify();
+    unawaited(refreshPreview());
+  }
+
+  /// Binds a live Home Assistant entity to the currently selected element,
+  /// automatically populating suffix/unit when appropriate.
+  void bindEntityToSelected(HaEntityState entity) {
+    final current = selectedElement;
+    if (current == null) return;
+    final unit = entity.unitOfMeasurement;
+    final updated = current.copyWith(
+      entityId: entity.entityId,
+      clearEntityAttribute: true,
+      suffix:
+          (current.type == HaOdlElementType.text ||
+                  current.type == HaOdlElementType.multiline) &&
+              unit != null
+          ? unit
+          : current.suffix,
+      fallbackPreviewValue: entity.state,
+    );
+    updateSelectedElement(updated);
+  }
+
+  /// Renders the current ODL scene with live HA entity values substituted via
+  /// Rust `od-bridge::render_odl_preview_rgba` (`od-imaging::odl::OdlScene`).
+  Future<void> refreshPreview() async {
+    if (_disposed) return;
+    final gen = ++_previewGeneration;
+    _isRenderingPreview = true;
+    _previewError = null;
+    _safeNotify();
+
+    try {
+      final request = frb_odl.OdlPreviewRequest(
+        width: _preset.width,
+        height: _preset.height,
+        colorSchemeWire: _preset.colorSchemeWire,
+        background: _background,
+        elements: [
+          for (final el in _elements) el.toRustPreviewElement(_entityById),
+        ],
+      );
+      final resp = await _renderPreview(request);
+      if (_disposed || gen != _previewGeneration) return;
+
+      _lastPreviewRgba = resp.rgba;
+      final decoded = await _decodeRgbaImage(
+        resp.rgba,
+        resp.width,
+        resp.height,
+      );
+      if (_disposed || gen != _previewGeneration) {
+        decoded.dispose();
+        return;
+      }
+      final previous = _previewImage;
+      _previewImage = decoded;
+      previous?.dispose();
+      _isRenderingPreview = false;
+      _previewError = null;
+      _safeNotify();
+    } catch (err) {
+      if (_disposed || gen != _previewGeneration) return;
+      _isRenderingPreview = false;
+      _previewError = err.toString();
+      _safeNotify();
+    }
+  }
+
+  static Future<ui.Image> _decodeRgbaImage(
+    Uint8List rgba,
+    int width,
+    int height,
+  ) {
+    final completer = Completer<ui.Image>();
+    ui.decodeImageFromPixels(
+      rgba,
+      width,
+      height,
+      ui.PixelFormat.rgba8888,
+      completer.complete,
+    );
+    return completer.future;
+  }
+
+  /// Generates clean, properly quoted Home Assistant `opendisplay.drawcustom`
+  /// YAML for the current dashboard.
+  String generateYaml({HaYamlMode? mode}) {
+    return HaDrawcustomYamlGenerator.generate(
+      elements: _elements,
+      deviceId: _selectedDeviceId,
+      mode: mode ?? _yamlMode,
+      background: _background,
+      rotate: _rotate,
+      dither: _dither,
+      refreshType: _refreshType,
+      measuredPalette: _measuredPalette,
+    );
+  }
+
+  /// 1-tap `POST /api/services/opendisplay/drawcustom?return_response`.
+  Future<HaDrawcustomReceipt?> sendViaHomeAssistant() async {
+    final cfg = _config;
+    if (cfg == null || !cfg.isComplete) {
+      _sendStatus = const HaSendFailed(
+        message: 'Connect Home Assistant first to send directly.',
+      );
+      _safeNotify();
+      return null;
+    }
+    final targetId = _selectedDeviceId.trim();
+    if (targetId.isEmpty) {
+      _sendStatus = const HaSendFailed(
+        message: 'Select or enter a Home Assistant device_id first.',
+      );
+      _safeNotify();
+      return null;
+    }
+
+    _sendStatus = const HaSending();
+    _safeNotify();
+
+    try {
+      final payload = [for (final el in _elements) el.toHaDrawcustomMap()];
+      final receipt = await _client.callDrawcustom(
+        cfg,
+        deviceIds: [targetId],
+        payload: payload,
+        background: _background,
+        rotate: _rotate,
+        dither: _dither,
+        refreshType: _refreshType,
+        measuredPalette: _measuredPalette,
+        dryRun: _dryRun,
+      );
+      if (_disposed) return null;
+      _sendStatus = HaSendSucceeded(receipt);
+      _safeNotify();
+      return receipt;
+    } on HaClientException catch (err) {
+      if (_disposed) return null;
+      _sendStatus = HaSendFailed(
+        message: err.message,
+        corsConfigSnippet: err.corsConfigSnippet,
+      );
+      _safeNotify();
+      return null;
+    } catch (err) {
+      if (_disposed) return null;
+      _sendStatus = HaSendFailed(message: err.toString());
+      _safeNotify();
+      return null;
+    }
+  }
+
+  void _safeNotify() {
+    if (!_disposed) {
+      notifyListeners();
+    }
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _previewImage?.dispose();
+    _previewImage = null;
+    if (_ownsClient) {
+      _client.close();
+    }
+    super.dispose();
+  }
+}

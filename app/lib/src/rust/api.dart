@@ -8,6 +8,7 @@ import 'fleet.dart';
 import 'frb_generated.dart';
 import 'lan.dart';
 import 'lease.dart';
+import 'odl_preview.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
@@ -652,6 +653,12 @@ Future<Uint8List> encodeRgbaToPng({
   height: height,
   rgba: rgba,
 );
+
+/// Renders a Home Assistant / Studio ODL scene into pixel-exact panel-quantized
+/// `RGBA8888` pixels via `od-imaging::odl::OdlScene::render_to_rgba8888` (`FE-3`).
+Future<OdlPreviewResponse> renderOdlPreviewRgba({
+  required OdlPreviewRequest req,
+}) => RustLib.instance.api.crateApiRenderOdlPreviewRgba(req: req);
 
 // Rust type: RustOpaqueMoi<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<BleLink>>
 abstract class BleLink implements RustOpaqueInterface {

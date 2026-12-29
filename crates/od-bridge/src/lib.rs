@@ -21,6 +21,7 @@ mod frb_generated;
 pub mod lan;
 pub mod lease;
 pub mod mirror_store;
+pub mod odl_preview;
 pub mod prefs;
 pub(crate) mod prepare;
 pub mod preview_store;
