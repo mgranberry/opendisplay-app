@@ -1,6 +1,7 @@
 //! Hardware-agnostic board power, telemetry, dormancy, sleep-lock, and button policies
 //! (`OD-194`: unpacked into single-responsibility submodules with stable re-exports).
 
+pub mod auto_cal;
 pub mod battery;
 pub mod buttons;
 pub mod clocks;
@@ -10,6 +11,10 @@ pub mod sleep_lock;
 pub mod sleep_plan;
 pub mod telemetry;
 
+pub use auto_cal::{
+    nordic_factor_to_standard_scale, standard_scale_to_nordic_factor, BatteryAutoCalibrator,
+    ScalingUnit,
+};
 pub use battery::{
     is_battery_safe_for_write, is_battery_safe_for_write_for, telemetry_sample_interval_ms,
     BatterySamplerPolicy, DEFAULT_BATTERY_SETTLE_HOLDOFF_MS, LOW_BATTERY_GUARD_MV,

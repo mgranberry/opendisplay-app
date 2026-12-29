@@ -47,6 +47,7 @@ pub struct BoardTelemetry {
     epd_refresh_active: AtomicBool,
     heavy_load_seq: AtomicU16,
     reboot_flag: AtomicBool,
+    adc_ceiling_clip_warning: AtomicBool,
 }
 
 impl Default for BoardTelemetry {
@@ -79,6 +80,7 @@ impl BoardTelemetry {
             epd_refresh_active: AtomicBool::new(false),
             heavy_load_seq: AtomicU16::new(0),
             reboot_flag: AtomicBool::new(true),
+            adc_ceiling_clip_warning: AtomicBool::new(false),
         }
     }
 
@@ -104,6 +106,23 @@ impl BoardTelemetry {
 
     pub fn capacity_estimator(&self) -> CapacityEstimator {
         capacity_estimator_or_default(self.capacity_estimator.load(Ordering::Relaxed))
+    }
+
+    pub fn voltage_scaling_factor(&self) -> u16 {
+        self.voltage_scaling_factor.load(Ordering::Relaxed)
+    }
+
+    pub fn set_voltage_scaling_factor(&self, factor: u16) {
+        self.voltage_scaling_factor.store(factor, Ordering::Relaxed);
+    }
+
+    pub fn adc_ceiling_clip_warning(&self) -> bool {
+        self.adc_ceiling_clip_warning.load(Ordering::Relaxed)
+    }
+
+    pub fn set_adc_ceiling_clip_warning(&self, warning: bool) {
+        self.adc_ceiling_clip_warning
+            .store(warning, Ordering::Relaxed);
     }
 
     pub fn sleep_timeout_ms(&self) -> u16 {

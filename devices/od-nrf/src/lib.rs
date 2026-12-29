@@ -8,6 +8,7 @@ pub mod hfclk;
 #[cfg(feature = "ota")]
 pub mod ota;
 pub mod qspi;
+pub mod radio_silent_adc;
 pub mod timeslot_flash;
 
 pub use hypnos_nrf::{hypnos, miser};

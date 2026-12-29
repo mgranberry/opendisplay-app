@@ -153,7 +153,8 @@ pub(crate) fn init_mpsl(
     mpsl::Error,
 > {
     let lfclk = od_nrf::power::mpsl_lfclk_config(active_clock_plan, true);
-    static MPSL_SESSION_MEM: StaticCell<mpsl::SessionMem<1>> = StaticCell::new();
+    // 2 MPSL timeslot sessions: 1 for `TimeslotFlash`, 1 for radio-silent SAADC (`OD-187`).
+    static MPSL_SESSION_MEM: StaticCell<mpsl::SessionMem<2>> = StaticCell::new();
     let session_mem = MPSL_SESSION_MEM.init(mpsl::SessionMem::new());
     static MPSL: StaticCell<mpsl::MultiprotocolServiceLayer> = StaticCell::new();
     let mpsl = MPSL.init(mpsl::MultiprotocolServiceLayer::with_timeslots(

@@ -12,7 +12,9 @@ use embassy_sync::watch::Watch;
 use embassy_time::{Duration, Instant, Timer};
 use nrf_sdc::mpsl;
 use od_device::config::ChargerConfig;
-use od_device::power::{telemetry_sample_interval_ms, SleepPinPlan};
+use od_device::power::{
+    telemetry_sample_interval_ms, BatteryAutoCalibrator, ScalingUnit, SleepPinPlan,
+};
 use od_nrf::hfclk::SharedHfclk;
 use od_nrf::power::{WakeAccess, NRF52840_MAX_PIN};
 
@@ -269,6 +271,8 @@ pub(crate) async fn run_board_monitor(hw: BoardMonitorHw, access: &WakeAccess<'_
         2,
     );
     app::TELEMETRY.seed_battery_policy(&mut battery_policy);
+    let mut auto_cal =
+        BatteryAutoCalibrator::new(&app::TELEMETRY, ScalingUnit::NordicRaw10, internal_vdd);
 
     loop {
         let interval_ms = telemetry_sample_interval_ms(od_nrf::power::usb_vbus_present());
@@ -291,11 +295,13 @@ pub(crate) async fn run_board_monitor(hw: BoardMonitorHw, access: &WakeAccess<'_
         }
 
         let usb_vbus = od_nrf::power::usb_vbus_present();
-        if let Some(charging) = od_nrf::power::read_charge_state(charger_cfg, usb_vbus) {
+        let charging = od_nrf::power::read_charge_state(charger_cfg, usb_vbus).unwrap_or(false);
+        if od_nrf::power::read_charge_state(charger_cfg, usb_vbus).is_some() {
             app::TELEMETRY.update_charging(charging);
         }
         let prev_msd = od_device::control::build_msd_payload_from(app::current_msd_telemetry());
 
+        let mut raw_sample: Option<od_nrf::radio_silent_adc::RadioSilentSample> = None;
         match od_nrf::hypnos::runner::run_battery_ocv_guarded(
             access,
             &mut battery_policy,
@@ -308,11 +314,14 @@ pub(crate) async fn run_board_monitor(hw: BoardMonitorHw, access: &WakeAccess<'_
             settle_delay,
             |enable| set_divider_enabled(&mut batt_en, batt_inverted, enable),
             async {
-                let measured_mv = od_nrf::adc::read_pin_mv(&mut saadc).await;
+                let sample =
+                    od_nrf::radio_silent_adc::read_pin_mv_prefer_radio_silent(mpsl, &mut saadc)
+                        .await;
+                raw_sample = Some(sample);
                 let scaled_mv = if internal_vdd {
-                    measured_mv
+                    sample.pin_mv
                 } else {
-                    app::TELEMETRY.scale_nordic_adc_mv(measured_mv)
+                    app::TELEMETRY.scale_nordic_adc_mv(sample.pin_mv)
                 };
                 Some(scaled_mv)
             },
@@ -320,6 +329,17 @@ pub(crate) async fn run_board_monitor(hw: BoardMonitorHw, access: &WakeAccess<'_
         .await
         {
             Ok(Some(settled_mv)) => {
+                if let Some(sample) = raw_sample {
+                    let now_secs = u32::try_from(Instant::now().as_secs()).unwrap_or(u32::MAX);
+                    let _ = auto_cal.observe(
+                        &app::TELEMETRY,
+                        now_secs,
+                        sample.pin_mv,
+                        charging,
+                        true,
+                        sample.radio_silent,
+                    );
+                }
                 app::TELEMETRY.update_power_direct_mv(settled_mv, usb_vbus);
             }
             Ok(None) | Err(_) => {

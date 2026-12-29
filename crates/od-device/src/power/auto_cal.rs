@@ -1,0 +1,417 @@
+//! Shared idle-OCV battery voltage-divider auto-calibration owner (`OD-187`).
+//!
+//! Wraps [`od_proto::battery_cal::CalibrationState`] behind a single authoritative owner
+//! integrated with [`BoardTelemetry`], handling:
+//! - Conversion between standard `1000..=6000` divider ratios and legacy Nordic 10-bit
+//!   scaling factors (e.g. EN04 `706` <-> `2008`),
+//! - Strict bypass when `internal_vdd == true` (direct `VDD` rail has no external divider)
+//!   or `PowerMode::Usb`,
+//! - Gating settled idle-OCV observations on `idle_ocv && radio_silent`,
+//! - Atomic live updates to [`BoardTelemetry`] (`voltage_scaling_factor` and
+//!   `adc_ceiling_clip_warning`) without flash wear on periodic ticks.
+
+use od_proto::battery_cal::{
+    step, CalibrationConfig, CalibrationOutcome, CalibrationPhase, CalibrationState,
+    MAX_VOLTAGE_SCALING_FACTOR, MIN_VOLTAGE_SCALING_FACTOR,
+};
+use od_proto::generated::wire_constants::PowerMode;
+
+use super::telemetry::BoardTelemetry;
+
+/// Unit convention of `PowerOption.voltage_scaling_factor` on a given board family.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScalingUnit {
+    /// Standard divider ratio in milli-units: `batt_mv = adc_mv * factor / 1000` (`1000..=6000`).
+    StandardMilli,
+    /// Legacy Nordic 10-bit scaling factor: `raw10 = pin_mv * 1024 / 3600`,
+    /// `batt_mv = raw10 * factor / 100` (e.g. EN04 `706` -> `k = 2.008`).
+    NordicRaw10,
+}
+
+/// Convert a legacy Nordic 10-bit `voltage_scaling_factor` (e.g. `706`) into the equivalent
+/// standard `1000..=6000` physical divider ratio (`k * 1000`).
+pub const fn nordic_factor_to_standard_scale(nordic_factor: u16) -> u16 {
+    if nordic_factor == 0 {
+        return MIN_VOLTAGE_SCALING_FACTOR;
+    }
+    let scaled = (nordic_factor as u32 * 1024 + 180) / 360;
+    if scaled < MIN_VOLTAGE_SCALING_FACTOR as u32 {
+        MIN_VOLTAGE_SCALING_FACTOR
+    } else if scaled > MAX_VOLTAGE_SCALING_FACTOR as u32 {
+        MAX_VOLTAGE_SCALING_FACTOR
+    } else {
+        scaled as u16
+    }
+}
+
+/// Convert a standard `1000..=6000` physical divider ratio (`k * 1000`) into the equivalent
+/// legacy Nordic 10-bit `voltage_scaling_factor`.
+pub const fn standard_scale_to_nordic_factor(standard_scale: u16) -> u16 {
+    let clamped = if standard_scale < MIN_VOLTAGE_SCALING_FACTOR {
+        MIN_VOLTAGE_SCALING_FACTOR
+    } else if standard_scale > MAX_VOLTAGE_SCALING_FACTOR {
+        MAX_VOLTAGE_SCALING_FACTOR
+    } else {
+        standard_scale
+    };
+    ((clamped as u32 * 360 + 512) / 1024) as u16
+}
+
+/// Single authoritative owner for bounded 1-DOF battery voltage-divider auto-calibration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatteryAutoCalibrator {
+    state: CalibrationState,
+    scaling_unit: ScalingUnit,
+    internal_vdd: bool,
+}
+
+impl BatteryAutoCalibrator {
+    /// Construct a calibrator seeded from `telemetry`'s active `voltage_scaling_factor`.
+    pub fn new(telemetry: &BoardTelemetry, scaling_unit: ScalingUnit, internal_vdd: bool) -> Self {
+        Self::from_raw(
+            telemetry.voltage_scaling_factor(),
+            scaling_unit,
+            internal_vdd,
+            CalibrationConfig::default(),
+        )
+    }
+
+    /// Construct a calibrator with explicit initial factor and [`CalibrationConfig`].
+    pub const fn from_raw(
+        initial_config_factor: u16,
+        scaling_unit: ScalingUnit,
+        internal_vdd: bool,
+        config: CalibrationConfig,
+    ) -> Self {
+        let initial_standard = match scaling_unit {
+            ScalingUnit::StandardMilli => initial_config_factor,
+            ScalingUnit::NordicRaw10 => nordic_factor_to_standard_scale(initial_config_factor),
+        };
+        Self {
+            state: CalibrationState::with_config(initial_standard, config),
+            scaling_unit,
+            internal_vdd,
+        }
+    }
+
+    /// Current state-machine phase.
+    pub const fn phase(&self) -> CalibrationPhase {
+        self.state.phase()
+    }
+
+    /// Active standard `1000..=6000` divider ratio.
+    pub const fn active_standard_scale(&self) -> u16 {
+        self.state.active_scale()
+    }
+
+    /// Active scaling factor in this board's configured [`ScalingUnit`].
+    pub const fn active_config_factor(&self) -> u16 {
+        match self.scaling_unit {
+            ScalingUnit::StandardMilli => self.state.active_scale(),
+            ScalingUnit::NordicRaw10 => standard_scale_to_nordic_factor(self.state.active_scale()),
+        }
+    }
+
+    /// True if auto-calibration is permanently bypassed because the board measures `VDD` directly.
+    pub const fn is_internal_vdd(&self) -> bool {
+        self.internal_vdd
+    }
+
+    /// Feed a battery ADC observation into the calibrator and atomically apply any
+    /// resulting scale commit or ceiling-clip warning to `telemetry`.
+    ///
+    /// - Strictly bypassed when `internal_vdd == true` or `telemetry.power_mode() == PowerMode::Usb`.
+    /// - Settled idle-OCV samples are only admitted when both `idle_ocv` and `radio_silent` are true.
+    /// - Charging plateau observations (`charging == true`) are still fed to track charge-end
+    ///   transitions and detect ADC ceiling clipping.
+    pub fn observe(
+        &mut self,
+        telemetry: &BoardTelemetry,
+        now_secs: u32,
+        adc_mv: u16,
+        charging: bool,
+        idle_ocv: bool,
+        radio_silent: bool,
+    ) -> CalibrationOutcome {
+        if self.internal_vdd || telemetry.power_mode() == PowerMode::Usb {
+            return CalibrationOutcome::None;
+        }
+
+        let admitted_idle_ocv = idle_ocv && radio_silent;
+        let obs = od_proto::battery_cal::CalibrationObservation {
+            now_secs,
+            adc_mv,
+            chemistry: telemetry.capacity_estimator(),
+            charging,
+            idle_ocv: admitted_idle_ocv,
+        };
+        let outcome = step(&mut self.state, obs);
+        match outcome {
+            CalibrationOutcome::CommitScale {
+                voltage_scaling_factor,
+                ..
+            } => {
+                let config_factor = match self.scaling_unit {
+                    ScalingUnit::StandardMilli => voltage_scaling_factor,
+                    ScalingUnit::NordicRaw10 => {
+                        standard_scale_to_nordic_factor(voltage_scaling_factor)
+                    }
+                };
+                telemetry.set_voltage_scaling_factor(config_factor);
+                telemetry.set_adc_ceiling_clip_warning(false);
+            }
+            CalibrationOutcome::CeilingClipWarning => {
+                telemetry.set_adc_ceiling_clip_warning(true);
+            }
+            CalibrationOutcome::None => {}
+        }
+        outcome
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::DevicePowerConfig;
+    use od_proto::battery_cal::CalibrationConfidence;
+    use od_proto::generated::wire_constants::CapacityEstimator;
+
+    #[test]
+    fn nordic_706_and_standard_2008_round_trip_equivalently() {
+        let std_scale = nordic_factor_to_standard_scale(706);
+        assert_eq!(std_scale, 2008);
+        assert_eq!(standard_scale_to_nordic_factor(std_scale), 706);
+
+        let tel_nordic = BoardTelemetry::new();
+        tel_nordic.apply_config(&DevicePowerConfig {
+            voltage_scaling_factor: 706,
+            ..Default::default()
+        });
+        let tel_std = BoardTelemetry::new();
+        tel_std.apply_config(&DevicePowerConfig {
+            voltage_scaling_factor: std_scale,
+            ..Default::default()
+        });
+
+        assert_eq!(
+            tel_nordic.scale_nordic_adc_mv(1800),
+            tel_std.scale_adc_mv(1800)
+        );
+    }
+
+    #[test]
+    fn internal_vdd_strictly_bypasses_auto_calibration() {
+        let tel = BoardTelemetry::new();
+        tel.apply_config(&DevicePowerConfig {
+            voltage_scaling_factor: 706,
+            capacity_estimator: CapacityEstimator::LiIon as u8,
+            power_mode: PowerMode::Battery as u8,
+            ..Default::default()
+        });
+        let mut cal = BatteryAutoCalibrator::new(&tel, ScalingUnit::NordicRaw10, true);
+
+        // Even a complete charge -> unplug -> settled OCV cycle must never mutate factor.
+        assert_eq!(
+            cal.observe(&tel, 0, 2100, true, false, false),
+            CalibrationOutcome::None
+        );
+        assert_eq!(
+            cal.observe(&tel, 60, 2100, true, false, false),
+            CalibrationOutcome::None
+        );
+        assert_eq!(
+            cal.observe(&tel, 120, 2075, false, true, true),
+            CalibrationOutcome::None
+        );
+        assert_eq!(
+            cal.observe(&tel, 500, 2075, false, true, true),
+            CalibrationOutcome::None
+        );
+        assert_eq!(
+            cal.observe(&tel, 600, 2075, false, true, true),
+            CalibrationOutcome::None
+        );
+        assert_eq!(
+            cal.observe(&tel, 700, 2075, false, true, true),
+            CalibrationOutcome::None
+        );
+        assert_eq!(tel.voltage_scaling_factor(), 706);
+        assert!(!tel.adc_ceiling_clip_warning());
+    }
+
+    #[test]
+    fn non_silent_or_droop_samples_never_commit_scale() {
+        let tel = BoardTelemetry::new();
+        tel.apply_config(&DevicePowerConfig {
+            voltage_scaling_factor: 2000,
+            capacity_estimator: CapacityEstimator::LiIon as u8,
+            power_mode: PowerMode::Battery as u8,
+            ..Default::default()
+        });
+        let mut cal = BatteryAutoCalibrator::new(&tel, ScalingUnit::StandardMilli, false);
+
+        assert_eq!(
+            cal.observe(&tel, 0, 2050, true, false, false),
+            CalibrationOutcome::None
+        );
+        assert_eq!(
+            cal.observe(&tel, 60, 2050, true, false, false),
+            CalibrationOutcome::None
+        );
+        // Unplug arms PostChargeSettling.
+        assert_eq!(
+            cal.observe(&tel, 120, 1900, false, false, false),
+            CalibrationOutcome::None
+        );
+        assert_eq!(cal.phase(), CalibrationPhase::PostChargeSettling);
+
+        // Non-radio-silent samples after settling delay must be rejected.
+        for t in [500, 600, 700, 800] {
+            assert_eq!(
+                cal.observe(&tel, t, 1500, false, true, false),
+                CalibrationOutcome::None
+            );
+        }
+        // Droop samples (idle_ocv = false) must also be rejected.
+        for t in [900, 1000, 1100] {
+            assert_eq!(
+                cal.observe(&tel, t, 1500, false, false, true),
+                CalibrationOutcome::None
+            );
+        }
+        assert_eq!(tel.voltage_scaling_factor(), 2000);
+
+        // Three settled radio-silent samples at 2000 mV -> anchors k = 4150 / 2000 = 2075.
+        assert_eq!(
+            cal.observe(&tel, 1200, 2000, false, true, true),
+            CalibrationOutcome::None
+        );
+        assert_eq!(
+            cal.observe(&tel, 1300, 2000, false, true, true),
+            CalibrationOutcome::None
+        );
+        assert_eq!(
+            cal.observe(&tel, 1400, 2000, false, true, true),
+            CalibrationOutcome::CommitScale {
+                voltage_scaling_factor: 2075,
+                confidence: CalibrationConfidence::ChargeEndAnchor,
+            }
+        );
+        assert_eq!(tel.voltage_scaling_factor(), 2075);
+    }
+
+    #[test]
+    fn nordic_commit_converts_back_to_nordic_factor() {
+        let tel = BoardTelemetry::new();
+        tel.apply_config(&DevicePowerConfig {
+            voltage_scaling_factor: 706,
+            capacity_estimator: CapacityEstimator::LiIon as u8,
+            power_mode: PowerMode::Battery as u8,
+            ..Default::default()
+        });
+        let mut cal = BatteryAutoCalibrator::new(&tel, ScalingUnit::NordicRaw10, false);
+
+        assert_eq!(
+            cal.observe(&tel, 0, 2067, true, false, false),
+            CalibrationOutcome::None
+        );
+        assert_eq!(
+            cal.observe(&tel, 60, 2067, true, false, false),
+            CalibrationOutcome::None
+        );
+        assert_eq!(
+            cal.observe(&tel, 120, 2067, false, true, true),
+            CalibrationOutcome::None
+        );
+        assert_eq!(
+            cal.observe(&tel, 500, 2067, false, true, true),
+            CalibrationOutcome::None
+        );
+        assert_eq!(
+            cal.observe(&tel, 600, 2067, false, true, true),
+            CalibrationOutcome::None
+        );
+        let out = cal.observe(&tel, 700, 2067, false, true, true);
+        assert_eq!(
+            out,
+            CalibrationOutcome::CommitScale {
+                voltage_scaling_factor: 2008,
+                confidence: CalibrationConfidence::ChargeEndAnchor,
+            }
+        );
+        // Live Nordic factor stays 706 (no corruption of EN04 preset).
+        assert_eq!(tel.voltage_scaling_factor(), 706);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+    use crate::config::DevicePowerConfig;
+    use od_proto::generated::wire_constants::CapacityEstimator;
+
+    /// Prove `internal_vdd` bypass, droop/non-silent sample rejection, and Nordic `706`
+    /// vs standard `2008` scaling equivalence.
+    #[kani::proof]
+    fn proof_battery_auto_cal_bypass_gating_and_nordic_equivalence() {
+        // 1. Nordic 706 <-> standard 2008 exact round-trip & scaling equivalence.
+        let std_from_706 = nordic_factor_to_standard_scale(706);
+        assert!(std_from_706 == 2008);
+        assert!(standard_scale_to_nordic_factor(std_from_706) == 706);
+
+        // Symbolic Nordic factor conversion always lands in [1000, 6000].
+        let sym_nordic: u16 = kani::any();
+        let sym_std = nordic_factor_to_standard_scale(sym_nordic);
+        assert!(sym_std >= MIN_VOLTAGE_SCALING_FACTOR && sym_std <= MAX_VOLTAGE_SCALING_FACTOR);
+
+        // 2. internal_vdd strictly bypasses calibration for any observation.
+        let tel_vdd = BoardTelemetry::new();
+        tel_vdd.apply_config(&DevicePowerConfig {
+            voltage_scaling_factor: 706,
+            capacity_estimator: CapacityEstimator::LiIon as u8,
+            power_mode: PowerMode::Battery as u8,
+            ..Default::default()
+        });
+        let mut cal_vdd = BatteryAutoCalibrator::new(&tel_vdd, ScalingUnit::NordicRaw10, true);
+        let t: u32 = kani::any();
+        let mv: u16 = kani::any();
+        let chg: bool = kani::any();
+        let idle: bool = kani::any();
+        let silent: bool = kani::any();
+        let out_vdd = cal_vdd.observe(&tel_vdd, t, mv, chg, idle, silent);
+        assert!(out_vdd == CalibrationOutcome::None);
+        assert!(tel_vdd.voltage_scaling_factor() == 706);
+        assert!(!tel_vdd.adc_ceiling_clip_warning());
+
+        // 3. Non-silent or droop (idle_ocv=false) samples never commit scale after unplug.
+        let tel_ext = BoardTelemetry::new();
+        tel_ext.apply_config(&DevicePowerConfig {
+            voltage_scaling_factor: 2000,
+            capacity_estimator: CapacityEstimator::LiIon as u8,
+            power_mode: PowerMode::Battery as u8,
+            ..Default::default()
+        });
+        let mut cal_ext = BatteryAutoCalibrator::new(&tel_ext, ScalingUnit::StandardMilli, false);
+        let _ = cal_ext.observe(&tel_ext, 0, 2050, true, false, false);
+        let _ = cal_ext.observe(&tel_ext, 60, 2050, true, false, false);
+        let _ = cal_ext.observe(&tel_ext, 120, 2000, false, false, false);
+        assert!(cal_ext.phase() == CalibrationPhase::PostChargeSettling);
+
+        let sample_mv: u16 = kani::any();
+        kani::assume(sample_mv >= 1000 && sample_mv <= 2500);
+        let is_idle: bool = kani::any();
+        let is_silent: bool = kani::any();
+        kani::assume(!(is_idle && is_silent));
+        let out1 = cal_ext.observe(&tel_ext, 500, sample_mv, false, is_idle, is_silent);
+        let out2 = cal_ext.observe(&tel_ext, 600, sample_mv, false, is_idle, is_silent);
+        let out3 = cal_ext.observe(&tel_ext, 700, sample_mv, false, is_idle, is_silent);
+        assert!(out1 == CalibrationOutcome::None);
+        assert!(out2 == CalibrationOutcome::None);
+        assert!(out3 == CalibrationOutcome::None);
+        assert!(tel_ext.voltage_scaling_factor() == 2000);
+
+        kani::cover!(sym_nordic == 0, "zero nordic factor clamps to min scale");
+        kani::cover!(!is_idle && is_silent, "droop sample rejected");
+        kani::cover!(is_idle && !is_silent, "non-silent sample rejected");
+    }
+}

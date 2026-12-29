@@ -13,8 +13,8 @@ use esp_rtos::sleep::DeepSleep;
 use od_device::config::MAX_DIGITAL_INPUTS;
 use od_device::power::{
     encode_msd_button_byte, AdaptivePollCadence, AdcLadderBand, AdcLadderDebouncer,
-    BoardInputPoller, IdleSleepTracker, PowerButtonAction, PowerLatchButton, SleepPinPlan,
-    MSD_BUTTON_PRESS_COUNT_MASK,
+    BatteryAutoCalibrator, BoardInputPoller, IdleSleepTracker, PowerButtonAction, PowerLatchButton,
+    ScalingUnit, SleepPinPlan, MSD_BUTTON_PRESS_COUNT_MASK,
 };
 use od_esp32::hypnos::runner::{
     run_adc_guarded, run_battery_ocv_guarded, wait_for_wake_or_opportunity, WakeTrigger,
@@ -268,6 +268,7 @@ struct MonitorState {
     poller: BoardInputPoller<2>,
     idle_sleep: IdleSleepTracker,
     battery_policy: BatterySamplerPolicy,
+    auto_cal: BatteryAutoCalibrator,
     cadence: AdaptivePollCadence,
     hooks: WakeScheduler<8>,
     poll_ms: u32,
@@ -360,6 +361,7 @@ fn build_monitor_state(
     // `min_interval_ms = 0` lets opportunistic wakes sample without being blocked.
     let mut battery_policy = BatterySamplerPolicy::new(DEFAULT_POST_LOAD_HOLDOFF_MS, 0, 2);
     app::TELEMETRY.seed_battery_policy(&mut battery_policy);
+    let auto_cal = BatteryAutoCalibrator::new(&app::TELEMETRY, ScalingUnit::StandardMilli, false);
     let hooks = register_hooks(
         #[cfg(feature = "calibrated-guard")]
         &sleep_clock,
@@ -380,6 +382,7 @@ fn build_monitor_state(
         ),
         idle_sleep: IdleSleepTracker::new(),
         battery_policy,
+        auto_cal,
         cadence: AdaptivePollCadence::new(
             BUTTON_FAST_POLL_MS,
             BUTTON_SLOW_POLL_MS,
@@ -748,6 +751,7 @@ async fn sample_battery_hook(
     };
     // Revalidates live `(load_active, load_seq)` before enabling the divider, after
     // settling, and after ADC read, while holding `NoLightSleep` strictly across the sample.
+    let mut raw_adc_mv: Option<u16> = None;
     let sampled = run_battery_ocv_guarded(
         access,
         &mut state.battery_policy,
@@ -764,16 +768,31 @@ async fn sample_battery_hook(
             }
         },
         async {
-            pin.read_raw_mv(adc)
-                .await
-                .map(|mv| app::TELEMETRY.scale_adc_mv(mv))
+            pin.read_raw_mv(adc).await.map(|mv| {
+                raw_adc_mv = Some(mv);
+                app::TELEMETRY.scale_adc_mv(mv)
+            })
         },
     )
     .await;
+    app::TELEMETRY.update_charging(usb_high);
     let Ok(Some(mv)) = sampled else {
         app::TELEMETRY.update_usb_powered(usb_high);
         return true;
     };
+    if let Some(adc_mv) = raw_adc_mv {
+        let radio_silent = live_ble_headroom_us().is_none_or(|us| us >= HOOK_HEADROOM_US)
+            && !app::TELEMETRY.is_heavy_load_active();
+        let now_secs = u32::try_from(Instant::now().as_secs()).unwrap_or(u32::MAX);
+        let _ = state.auto_cal.observe(
+            &app::TELEMETRY,
+            now_secs,
+            adc_mv,
+            usb_high,
+            true,
+            radio_silent,
+        );
+    }
     app::TELEMETRY.update_power_direct_mv(mv, usb_high);
     #[cfg(feature = "sleep-diagnostics")]
     {
