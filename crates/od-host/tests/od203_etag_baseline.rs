@@ -26,8 +26,9 @@ use od_host::coordinator::identity::{DiscoveryObservation, DiscoveryPayload, Har
 use od_host::coordinator::ports::{FakeAuthenticator, MemoryStorage};
 use od_host::coordinator::types::{
     CallerId, CallerPermissions, ConnectionHandle, CoordinatorConfig, CoordinatorEffect,
-    CoordinatorEvent, DeviceId, DeviceSnapshot, DriveModeSummary, JobSpec, RouteCapabilities,
-    RouteId, RouteKind, RouteSelection, UploadImageSpec, UploadRefreshMode,
+    CoordinatorEvent, DeviceId, DeviceSnapshot, DriveModeSummary, FailureReason, JobSpec,
+    ResultLookup, RouteCapabilities, RouteId, RouteKind, RouteSelection, TerminalOutcome,
+    UploadImageSpec, UploadRefreshMode,
 };
 use od_host::coordinator::Coordinator;
 use od_host::update::{
@@ -39,7 +40,7 @@ use od_proto::direct::{DirectSecurity, TransferCapabilities};
 use od_proto::direct_receiver::{
     DirectReceiveEvent, DirectReceiver, DirectReceiverConfig, NoInflater as DirectNoInflater,
 };
-use od_proto::drive_modes::DriveModeCapabilities;
+use od_proto::drive_modes::{DriveModeCapabilities, PartialRect};
 use od_proto::generated::wire_constants as wire;
 use od_proto::pipe_receiver::{
     PipeReceiveEvent, PipeReceivePhase, PipeReceiver, PipeReceiverConfig,
@@ -894,7 +895,22 @@ fn confirmed_baseline_invalidated_on_start_and_updated_atomically_on_confirm() {
 #[test]
 fn r12_configured_drive_defaults_to_direct_unless_positively_confirmed() {
     let mut auth = FakeAuthenticator::always_succeed(None);
-    let (mut coord, dev, route) = make_mono_coord(16, 8, true, configured_mono_modes());
+    let mut modes = configured_mono_modes();
+    modes.push(DriveModeSummary {
+        mode_index: 2,
+        name: "mono_hold".into(),
+        color_scheme: wire::ColorScheme::Mono as u8,
+        passes: 1,
+        requires_old_and_new_planes: false,
+        supports_rectangle: false,
+        rectangle_requires_full_frame: true,
+        rectangle_alignment: 8,
+        hold_code_mask: Some(0x02),
+        held_k_code: None,
+        single_pass_hold_code: Some(1),
+        single_pass_held_k_code: None,
+    });
+    let (mut coord, dev, route) = make_mono_coord(16, 8, true, modes);
     let caller = CallerId::new("r12-test");
     let perms = CallerPermissions {
         allow_ble: true,
@@ -1024,4 +1040,254 @@ fn r12_configured_drive_defaults_to_direct_unless_positively_confirmed() {
         0,
         "positively confirmed peer may emit pipelined 0x0085 (PIPELINED=1)"
     );
+}
+
+/// Sibling `DrivePipe` (`0x0085` + `PIPELINED`) NACK `FF 85 09 <mode>`
+/// (`OD_ERR_DRIVE_ETAG_MISMATCH`) must classify as `FailureReason::StaleEtag`
+/// (matching the Direct `0x0085` path), and `DrivePipe -> OD_ERR_DRIVE_UNSUPPORTED
+/// -> FallbackToDirect` must preserve a pre-seeded `Full` `displayed_etag` (`E1`)
+/// on the fallback Direct `0x0085` `START` (`DRIVE_WRITE_FLAG_ETAG` + `E1`).
+#[test]
+fn drive_pipe_etag_mismatch_classifies_stale_and_fallback_preserves_prior_etag() {
+    let mut auth = FakeAuthenticator::always_succeed(None);
+    let mut modes = configured_mono_modes();
+    modes.push(DriveModeSummary {
+        mode_index: 2,
+        name: "mono_hold".into(),
+        color_scheme: wire::ColorScheme::Mono as u8,
+        passes: 1,
+        requires_old_and_new_planes: false,
+        supports_rectangle: false,
+        rectangle_requires_full_frame: true,
+        rectangle_alignment: 8,
+        hold_code_mask: Some(0x02),
+        held_k_code: None,
+        single_pass_hold_code: Some(1),
+        single_pass_held_k_code: None,
+    });
+    let (mut coord, dev, route) = make_mono_coord(16, 8, true, modes);
+    let caller = CallerId::new("drive-pipe-arch-checks");
+    let perms = CallerPermissions {
+        allow_ble: true,
+        allow_lan: true,
+        allow_mutate: true,
+        require_auth: false,
+    };
+
+    let make_spec = || {
+        JobSpec::UploadImage(UploadImageSpec {
+            frame_bytes: vec![0x55; 16],
+            width: 16,
+            height: 8,
+            want_partial: true,
+            partial_rect: Some(PartialRect {
+                x: 0,
+                y: 0,
+                w: 16,
+                h: 8,
+            }),
+            new_etag: Some(0x2222_3333),
+            refresh_mode: UploadRefreshMode::Partial,
+            prefer_compression: false,
+            require_auth: false,
+            security: DirectSecurity::Plaintext,
+            drive_mode: Some(2),
+        })
+    };
+
+    // --- Part A: DrivePipe -> OD_ERR_DRIVE_UNSUPPORTED -> FallbackToDirect preserves prior ETag ---
+    let seeded_etag: u32 = 0xCAFE_1234;
+    coord.seed_verified_etag(dev, seeded_etag);
+    coord.set_drive_pipe_confirmed(dev, true);
+
+    let _job_fb = coord
+        .submit_job(
+            0,
+            caller.clone(),
+            perms,
+            dev,
+            RouteSelection::Automatic,
+            make_spec(),
+        )
+        .expect("submit drive-pipe fallback job");
+    let eff0 = coord.step_turn(0, None, &mut auth).effects.into_vec();
+    let gen0 = eff0
+        .iter()
+        .find_map(|e| match e {
+            CoordinatorEffect::Connect { generation, .. } => Some(*generation),
+            _ => None,
+        })
+        .expect("Connect effect");
+    let handle0 = ConnectionHandle(20);
+    let turn_conn = coord.step_turn(
+        10,
+        Some(CoordinatorEvent::Connected {
+            device_id: dev,
+            route_id: route,
+            handle: handle0,
+            generation: gen0,
+        }),
+        &mut auth,
+    );
+    let tx0: Vec<_> = turn_conn
+        .effects
+        .into_vec()
+        .into_iter()
+        .filter_map(|e| match e {
+            CoordinatorEffect::Transmit {
+                write_id, frame, ..
+            } => Some((write_id, frame)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(tx0.len(), 1);
+    assert_eq!(&tx0[0].1[..2], &[0x00, 0x85]);
+    assert_ne!(tx0[0].1[4] & 0x02, 0, "initial START must be pipelined");
+    assert_ne!(tx0[0].1[4] & 0x08, 0, "initial START must carry ETAG flag");
+    assert_eq!(
+        &tx0[0].1[7..11],
+        &seeded_etag.to_be_bytes(),
+        "initial START must carry seeded ETag"
+    );
+    // Coordinator invalidated partial_state when START transmitted.
+    assert_eq!(
+        coord.partial_state(dev).and_then(|p| p.displayed_etag()),
+        None
+    );
+
+    let _ = coord.step_turn(
+        15,
+        Some(CoordinatorEvent::WriteCompleted {
+            device_id: dev,
+            handle: handle0,
+            generation: gen0,
+            write_id: tx0[0].0,
+        }),
+        &mut auth,
+    );
+
+    // Peer replies side-effect-free FF 85 05 00 (OD_ERR_DRIVE_UNSUPPORTED).
+    let turn_fb = coord.step_turn(
+        20,
+        Some(CoordinatorEvent::Notification {
+            device_id: dev,
+            handle: handle0,
+            generation: gen0,
+            frame: vec![0xFF, 0x85, 0x05, 0x02],
+        }),
+        &mut auth,
+    );
+    let fb_txs: Vec<Vec<u8>> = turn_fb
+        .effects
+        .into_vec()
+        .into_iter()
+        .filter_map(|e| match e {
+            CoordinatorEffect::Transmit { frame, .. } => Some(frame),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(fb_txs.len(), 1, "fallback must emit Direct 0x0085 START");
+    assert_eq!(&fb_txs[0][..2], &[0x00, 0x85]);
+    assert_eq!(fb_txs[0][4] & 0x02, 0, "fallback START must be Direct");
+    assert_ne!(
+        fb_txs[0][4] & 0x08,
+        0,
+        "fallback Direct 0x0085 START must preserve DRIVE_WRITE_FLAG_ETAG"
+    );
+    assert_eq!(
+        &fb_txs[0][7..11],
+        &seeded_etag.to_be_bytes(),
+        "fallback Direct 0x0085 START must preserve prior displayed ETag"
+    );
+
+    let _ = coord.step_turn(
+        25,
+        Some(CoordinatorEvent::Disconnected {
+            device_id: dev,
+            handle: handle0,
+            generation: gen0,
+        }),
+        &mut auth,
+    );
+
+    // --- Part B: DrivePipe FF 85 09 00 (OD_ERR_DRIVE_ETAG_MISMATCH) -> FailureReason::StaleEtag ---
+    coord.seed_verified_etag(dev, seeded_etag);
+    coord.set_drive_pipe_confirmed(dev, true);
+    let job_stale = coord
+        .submit_job(
+            30,
+            caller.clone(),
+            perms,
+            dev,
+            RouteSelection::Automatic,
+            make_spec(),
+        )
+        .expect("submit drive-pipe stale job");
+    let eff1 = coord.step_turn(30, None, &mut auth).effects.into_vec();
+    let gen1 = eff1
+        .iter()
+        .find_map(|e| match e {
+            CoordinatorEffect::Connect { generation, .. } => Some(*generation),
+            _ => None,
+        })
+        .expect("Connect effect 1");
+    let handle1 = ConnectionHandle(21);
+    let turn_conn1 = coord.step_turn(
+        40,
+        Some(CoordinatorEvent::Connected {
+            device_id: dev,
+            route_id: route,
+            handle: handle1,
+            generation: gen1,
+        }),
+        &mut auth,
+    );
+    let tx1_id = turn_conn1
+        .effects
+        .into_vec()
+        .into_iter()
+        .find_map(|e| match e {
+            CoordinatorEffect::Transmit { write_id, .. } => Some(write_id),
+            _ => None,
+        })
+        .expect("DrivePipe START write");
+    let _ = coord.step_turn(
+        45,
+        Some(CoordinatorEvent::WriteCompleted {
+            device_id: dev,
+            handle: handle1,
+            generation: gen1,
+            write_id: tx1_id,
+        }),
+        &mut auth,
+    );
+    let _ = coord.step_turn(
+        50,
+        Some(CoordinatorEvent::Notification {
+            device_id: dev,
+            handle: handle1,
+            generation: gen1,
+            frame: vec![0xFF, 0x85, 0x09, 0x02],
+        }),
+        &mut auth,
+    );
+    let _ = coord.step_turn(
+        55,
+        Some(CoordinatorEvent::Disconnected {
+            device_id: dev,
+            handle: handle1,
+            generation: gen1,
+        }),
+        &mut auth,
+    );
+    match coord.lookup_result(60, &caller, job_stale) {
+        ResultLookup::Completed(TerminalOutcome::Failed { reason, .. }) => {
+            assert_eq!(
+                reason,
+                FailureReason::StaleEtag,
+                "DrivePipe FF 85 09 00 must classify as FailureReason::StaleEtag"
+            );
+        }
+        other => panic!("expected Failed(StaleEtag), got {other:?}"),
+    }
 }

@@ -341,6 +341,7 @@ pub struct FallbackPermit {
     inactivity_timeout_ms: u64,
     refresh_timeout_ms: u64,
     refresh_intent: UploadRefreshIntent,
+    prior_displayed_etag: Option<core::num::NonZeroU32>,
     max_payload: usize,
 }
 
@@ -353,6 +354,7 @@ pub struct FallbackReceipt {
     inactivity_timeout_ms: u64,
     refresh_timeout_ms: u64,
     refresh_intent: UploadRefreshIntent,
+    prior_displayed_etag: Option<core::num::NonZeroU32>,
     max_payload: usize,
 }
 
@@ -377,6 +379,7 @@ impl FallbackPermit {
             inactivity_timeout_ms: self.inactivity_timeout_ms,
             refresh_timeout_ms: self.refresh_timeout_ms,
             refresh_intent: self.refresh_intent,
+            prior_displayed_etag: self.prior_displayed_etag,
             max_payload: self.max_payload,
         })
     }
@@ -406,6 +409,7 @@ impl FallbackPermit {
             inactivity_timeout_ms: 5_000,
             refresh_timeout_ms: 10_000,
             refresh_intent: UploadRefreshIntent::Full,
+            prior_displayed_etag: None,
             max_payload: 244,
         }
     }
@@ -606,6 +610,10 @@ pub fn plan_upload_attempt(input: &UploadPlanInput) -> Result<ResolvedUploadPlan
                     inactivity_timeout_ms: input.inactivity_timeout_ms,
                     refresh_timeout_ms: input.refresh_timeout_ms,
                     refresh_intent,
+                    prior_displayed_etag: input
+                        .partial_state
+                        .displayed_etag()
+                        .and_then(core::num::NonZeroU32::new),
                     max_payload: input.max_payload,
                 };
                 (PlannedUploadPath::DrivePipe(mode), Some(permit))
@@ -665,10 +673,20 @@ pub fn plan_fallback_upload(
         UploadRefreshIntent::Full => {
             fallback_input.want_partial = false;
             fallback_input.refresh_mode = UploadRefreshMode::Full;
+            if let Some(etag) = receipt.prior_displayed_etag {
+                fallback_input
+                    .partial_state
+                    .record_full_refresh(Some(etag.get()));
+            }
         }
         UploadRefreshIntent::Fast => {
             fallback_input.want_partial = false;
             fallback_input.refresh_mode = UploadRefreshMode::Fast;
+            if let Some(etag) = receipt.prior_displayed_etag {
+                fallback_input
+                    .partial_state
+                    .record_full_refresh(Some(etag.get()));
+            }
         }
         UploadRefreshIntent::Partial { baseline } => {
             fallback_input.want_partial = true;

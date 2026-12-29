@@ -58,6 +58,7 @@ fn classify_upload_error<E: core::fmt::Debug>(err: ImageUploadError<E>) -> Failu
             UploadPolicyError::MissingBaseline,
         )) => FailureReason::StaleEtag,
         ImageUploadError::Direct(DirectError::DriveRejected { err, .. })
+        | ImageUploadError::Pipe(PipeError::StartRejected(PipeStartNack::Other(err), _))
             if u32::from(err) == wire::OD_ERR_DRIVE_ETAG_MISMATCH =>
         {
             FailureReason::StaleEtag

@@ -22,6 +22,7 @@
 
 pub mod async_adapter;
 mod cache;
+mod config_meta;
 mod discovery;
 mod driver;
 pub mod events;
@@ -42,11 +43,11 @@ pub mod types;
 use std::collections::BTreeMap;
 
 use cache::{CacheLookup, ProgressBroker, ResultCache};
+#[cfg(test)]
+pub(crate) use config_meta::parse_config_device_metadata;
 use identity::IdentityRegistry;
 use od_proto::direct::TransferCapabilities;
 use ports::Storage;
-#[cfg(test)]
-pub(crate) use recovery::parse_config_device_metadata;
 use state::{ActivePhase, AuthSlot, DeviceState, LinkState};
 pub use turn::{
     classify_wake_plan, min_live_deadline, resolve_deadline_tie, DeadlineTieOutcome, EffectBatch,
