@@ -6,8 +6,13 @@ use embassy_time::Duration;
 /// Timeout policy for [`crate::central::CentralSession`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CentralTimeouts {
-    /// Per-chunk notification deadline while reading device configuration (`0x0040`).
+    /// Per-progress notification deadline while reading device configuration (`0x0040`).
+    ///
+    /// Renewed only when a notification advances reassembly (`ReadProgress::Pending`),
+    /// never on duplicate chunks.
     pub config_read: Duration,
+    /// Overall wall-clock deadline for an entire `CMD_READ_CONFIG` (`0x0040`) exchange.
+    pub config_read_total: Duration,
     /// Pipe/Direct ACK retry (PTO) deadline.
     pub ack: Duration,
     /// Pipe short-tail flush probe deadline.
@@ -24,6 +29,7 @@ impl Default for CentralTimeouts {
     fn default() -> Self {
         Self {
             config_read: Duration::from_secs(5),
+            config_read_total: Duration::from_secs(15),
             ack: Duration::from_millis(1500),
             tail_probe: Duration::from_millis(250),
             inactivity: Duration::from_secs(15),
@@ -31,6 +37,17 @@ impl Default for CentralTimeouts {
             write: Duration::from_secs(5),
         }
     }
+}
+
+/// Non-blocking notification poll outcome returned by [`CentralLink::try_next_notification`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TryNotification {
+    /// No notification is currently queued.
+    Empty,
+    /// A notification of `len` bytes was copied into the caller's buffer.
+    Message(usize),
+    /// The peer disconnected cleanly.
+    Disconnected,
 }
 
 /// Narrow async transport seam for a connected OpenDisplay `0x2446` GATT characteristic.
@@ -60,4 +77,10 @@ pub trait CentralLink {
     ///
     /// Returns `Ok(None)` when the peer disconnects cleanly.
     async fn next_notification(&mut self, out: &mut [u8]) -> Result<Option<usize>, Self::Error>;
+
+    /// Non-blocking poll for an already-queued notification from the `0x2446`
+    /// characteristic. Used between writes to drain burst replies promptly.
+    fn try_next_notification(&mut self, _out: &mut [u8]) -> Result<TryNotification, Self::Error> {
+        Ok(TryNotification::Empty)
+    }
 }

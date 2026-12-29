@@ -4,7 +4,7 @@
 //! over any [`CentralLink`] with bounded TX/RX buffers, explicit write-credit gating,
 //! phase/ACK/refresh deadlines, and fail-closed disconnect cleanup.
 
-use crate::central::link::{CentralLink, CentralTimeouts};
+use crate::central::link::{CentralLink, CentralTimeouts, TryNotification};
 use crate::CHARACTERISTIC_CAPACITY;
 use embassy_time::{with_timeout, Duration, Instant};
 use od_proto::config_read::{ConfigReaderStorage, ReadError, ReadProgress};
@@ -16,12 +16,19 @@ use od_proto::image_upload::{
 };
 use od_proto::pipe_sender::AckTimerEffect;
 
+/// Maximum duplicate `CMD_READ_CONFIG` chunks tolerated before aborting the read.
+pub const MAX_CONFIG_READ_DUPLICATES: usize = 32;
+
+/// Maximum already-queued notifications drained between consecutive upload writes.
+const MAX_DRAIN_PER_WRITE: usize = 32;
+
 /// Error returned by control/config operations on [`CentralSession`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CentralError<E> {
     Link(E),
     Disconnected,
     Timeout,
+    DuplicateLimitExceeded,
     ConfigRead(ReadError),
     PayloadTooLarge { len: usize, cap: usize },
 }
@@ -75,13 +82,13 @@ impl<L: CentralLink> CentralSession<L> {
     /// Read the tag's full configuration via `CMD_READ_CONFIG` (`0x0040`) into
     /// caller-owned [`ConfigReaderStorage`].
     ///
-    /// Returns `Ok(Some(len))` when a config was received (readable via
-    /// `storage.reader()` / `completed()`), or `Ok(None)` when the tag reports
-    /// no persisted config (`ReadProgress::NoConfig`).
-    pub async fn read_config<const CAP: usize, const SLOTS: usize>(
+    /// Returns `Ok(Some(bytes))` borrowing the validated, in-order configuration
+    /// payload directly from `storage`, or `Ok(None)` when the tag reports no
+    /// persisted config (`ReadProgress::NoConfig`).
+    pub async fn read_config<'a, const CAP: usize, const SLOTS: usize>(
         &mut self,
-        storage: &mut ConfigReaderStorage<CAP, SLOTS>,
-    ) -> Result<Option<usize>, CentralError<L::Error>> {
+        storage: &'a mut ConfigReaderStorage<CAP, SLOTS>,
+    ) -> Result<Option<&'a [u8]>, CentralError<L::Error>> {
         let read_config_frame = (CMD_CONFIG_READ as u16).to_be_bytes();
         let cap = self.link.max_payload();
         if read_config_frame.len() > cap {
@@ -101,15 +108,22 @@ impl<L: CentralLink> CentralSession<L> {
 
         let mut reader = storage.reader();
         let mut rx_buf = [0u8; CHARACTERISTIC_CAPACITY];
+        let start = Instant::now();
+        let overall_deadline = start + self.timeouts.config_read_total;
+        let mut progress_deadline = start + self.timeouts.config_read;
+        let mut duplicate_chunks = 0usize;
 
         loop {
-            let Some(len) = with_timeout(
-                self.timeouts.config_read,
-                self.link.next_notification(&mut rx_buf),
-            )
-            .await
-            .map_err(|_| CentralError::Timeout)?
-            .map_err(CentralError::Link)?
+            let now = Instant::now();
+            let deadline = progress_deadline.min(overall_deadline);
+            if now >= deadline {
+                return Err(CentralError::Timeout);
+            }
+            let wait = deadline.saturating_duration_since(now);
+            let Some(len) = with_timeout(wait, self.link.next_notification(&mut rx_buf))
+                .await
+                .map_err(|_| CentralError::Timeout)?
+                .map_err(CentralError::Link)?
             else {
                 return Err(CentralError::Disconnected);
             };
@@ -118,11 +132,21 @@ impl<L: CentralLink> CentralSession<L> {
                 .push(&rx_buf[..len])
                 .map_err(CentralError::ConfigRead)?
             {
-                ReadProgress::Pending | ReadProgress::Duplicate => {}
+                ReadProgress::Pending => {
+                    progress_deadline = Instant::now() + self.timeouts.config_read;
+                }
+                ReadProgress::Duplicate => {
+                    duplicate_chunks += 1;
+                    if duplicate_chunks > MAX_CONFIG_READ_DUPLICATES {
+                        return Err(CentralError::DuplicateLimitExceeded);
+                    }
+                }
                 ReadProgress::NoConfig => return Ok(None),
                 ReadProgress::Complete => {
-                    let total_len = reader.completed().map_or(0, |b| b.len());
-                    return Ok(Some(total_len));
+                    let bytes = reader
+                        .into_completed()
+                        .ok_or(CentralError::ConfigRead(ReadError::InvalidChunk))?;
+                    return Ok(Some(bytes));
                 }
             }
         }
@@ -173,6 +197,40 @@ impl<L: CentralLink> CentralSession<L> {
                                 .on_write_completed_buffered(token, source, &mut early_buf)
                                 .map_err(CentralUploadError::Upload)?;
                             deadlines.apply(outcome.timers, Instant::now(), &self.timeouts);
+                            if let Some(completion) = outcome.completed {
+                                return Ok(completion);
+                            }
+                            for _ in 0..MAX_DRAIN_PER_WRITE {
+                                match self.link.try_next_notification(&mut rx_buf) {
+                                    Ok(TryNotification::Message(nlen)) => {
+                                        let drained = engine
+                                            .on_notification_buffered(
+                                                &rx_buf[..nlen],
+                                                source,
+                                                &mut early_buf,
+                                            )
+                                            .map_err(CentralUploadError::Upload)?;
+                                        deadlines.apply(
+                                            drained.timers,
+                                            Instant::now(),
+                                            &self.timeouts,
+                                        );
+                                        if let Some(completion) = drained.completed {
+                                            return Ok(completion);
+                                        }
+                                    }
+                                    Ok(TryNotification::Empty) => break,
+                                    Ok(TryNotification::Disconnected) => {
+                                        let err = engine.on_transport_failure();
+                                        return Err(CentralUploadError::Upload(err));
+                                    }
+                                    Err(err) => {
+                                        let _: ImageUploadFailure<S::Error> =
+                                            engine.on_transport_failure();
+                                        return Err(CentralUploadError::Link(err));
+                                    }
+                                }
+                            }
                         }
                         Ok(Err(err)) => {
                             let _: ImageUploadFailure<S::Error> = engine.on_transport_failure();

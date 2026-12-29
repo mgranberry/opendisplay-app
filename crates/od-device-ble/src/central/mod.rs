@@ -19,6 +19,6 @@ pub mod session;
 pub mod trouble_adapter;
 
 pub use discovery::{parse_opendisplay_advertisement, DiscoveredTag, MAX_TAG_NAME_LEN};
-pub use link::{CentralLink, CentralTimeouts};
+pub use link::{CentralLink, CentralTimeouts, TryNotification};
 pub use session::{CentralError, CentralSession, CentralUploadError};
 pub use trouble_adapter::{TroubleCentralError, TroubleCentralLink};

@@ -1202,15 +1202,16 @@ pub enum RefreshOutcome {
 /// Transfer-scoped linear completion permit minted when a transfer enters physical
 /// refresh (`OD-203` `R14`, `G21`).
 ///
-/// Private fields prevent callers from forging a ticket or confusing connection and
-/// transfer generations:
+/// Private fields prevent callers from forging a ticket or confusing receiver instances,
+/// connection generations, and transfer generations:
 ///
 /// ```compile_fail
-/// use core::num::NonZeroU32;
+/// use core::num::{NonZeroU16, NonZeroU32};
 /// use od_device::RefreshTicket;
 /// use od_proto::obligations::TransferGen;
 ///
 /// let _forged = RefreshTicket {
+///     instance_id: NonZeroU16::new(1).unwrap(),
 ///     conn_gen: NonZeroU32::new(1).unwrap(),
 ///     transfer_gen: TransferGen::new(1),
 /// };
@@ -1244,6 +1245,7 @@ pub enum RefreshOutcome {
 #[must_use = "RefreshTicket must be passed to SharedDevice::complete_refresh_with_ticket or explicitly retired"]
 #[derive(Debug, PartialEq, Eq)]
 pub struct RefreshTicket {
+    instance_id: core::num::NonZeroU16,
     conn_gen: NonZeroU32,
     transfer_gen: TransferGen,
     #[cfg(any(test, debug_assertions, kani))]
@@ -1251,8 +1253,13 @@ pub struct RefreshTicket {
 }
 
 impl RefreshTicket {
-    const fn new(conn_gen: NonZeroU32, transfer_gen: TransferGen) -> Self {
+    const fn new(
+        instance_id: core::num::NonZeroU16,
+        conn_gen: NonZeroU32,
+        transfer_gen: TransferGen,
+    ) -> Self {
         Self {
+            instance_id,
             conn_gen,
             transfer_gen,
             #[cfg(any(test, debug_assertions, kani))]
@@ -1317,9 +1324,39 @@ impl ActiveTransferLease {
     }
 }
 
+fn next_shared_device_id() -> core::num::NonZeroU16 {
+    static NEXT_SHARED_DEVICE_ID: core::sync::atomic::AtomicU16 =
+        core::sync::atomic::AtomicU16::new(1);
+
+    #[cfg(target_has_atomic = "16")]
+    let raw = NEXT_SHARED_DEVICE_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(target_has_atomic = "16"))]
+    let raw = {
+        let id = NEXT_SHARED_DEVICE_ID.load(core::sync::atomic::Ordering::Relaxed);
+        NEXT_SHARED_DEVICE_ID.store(id.wrapping_add(1), core::sync::atomic::Ordering::Relaxed);
+        id
+    };
+    match core::num::NonZeroU16::new(raw) {
+        Some(nz) => nz,
+        None => {
+            #[cfg(target_has_atomic = "16")]
+            let retry = NEXT_SHARED_DEVICE_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            #[cfg(not(target_has_atomic = "16"))]
+            let retry = {
+                let id = NEXT_SHARED_DEVICE_ID.load(core::sync::atomic::Ordering::Relaxed);
+                NEXT_SHARED_DEVICE_ID
+                    .store(id.wrapping_add(1), core::sync::atomic::Ordering::Relaxed);
+                id
+            };
+            core::num::NonZeroU16::new(retry).unwrap_or(core::num::NonZeroU16::MIN)
+        }
+    }
+}
+
 pub struct SharedDevice<const CAPACITY: usize> {
     core: DeviceCore<CAPACITY>,
     owner_lease: LeaseSlot<ActiveTransferLease>,
+    instance_id: core::num::NonZeroU16,
     next_generation: TransferGen,
     next_transfer_gen: TransferGen,
     connections: [Option<NonZeroU32>; 4],
@@ -1346,6 +1383,7 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
         Self {
             core: DeviceCore::from_validated(validated),
             owner_lease: LeaseSlot::empty(),
+            instance_id: next_shared_device_id(),
             next_generation: TransferGen::new(0),
             next_transfer_gen: TransferGen::new(0),
             connections: [None; 4],
@@ -1880,22 +1918,34 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
             return None;
         }
         self.refresh_ticket_issued = true;
-        Some(RefreshTicket::new(lease.conn_gen, lease.transfer_gen))
+        Some(RefreshTicket::new(
+            self.instance_id,
+            lease.conn_gen,
+            lease.transfer_gen,
+        ))
     }
 
     /// Complete the transfer identified by `ticket` with a typed [`RefreshOutcome`],
-    /// fencing delayed completions across same-connection transfer replacements (`OD-203` `R14`, `G21`).
+    /// fencing delayed completions across same-connection transfer replacements and
+    /// independent [`SharedDevice`] instances (`OD-203` `R14`, `G21`).
     pub fn complete_refresh_with_ticket(
         &mut self,
         mut ticket: RefreshTicket,
         outcome: RefreshOutcome,
     ) -> Result<DeviceReply, DeviceError> {
+        let instance_id = ticket.instance_id;
         let conn_gen = ticket.conn_gen;
         let transfer_gen = ticket.transfer_gen;
         ticket.disarm();
 
+        if instance_id != self.instance_id {
+            return Err(DeviceError::InvalidRequest);
+        }
         if !self.is_connected(conn_gen.get()) {
             return Err(DeviceError::RetiredConnection);
+        }
+        if !self.refresh_ticket_issued {
+            return Err(DeviceError::InvalidRequest);
         }
         let matches_active = self
             .owner_lease
@@ -1986,6 +2036,103 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod refresh_ticket_tests {
+    use super::*;
+
+    fn test_display() -> DisplayConfiguration {
+        DisplayConfiguration {
+            width: 16,
+            height: 8,
+            color_scheme: 0,
+            supports_partial: false,
+        }
+    }
+
+    fn advance_to_refreshing(dev: &mut SharedDevice<16>, conn: u32, etag: [u8; 4]) {
+        let start = dev.on_request(conn, &[0x00, 0x70]).unwrap();
+        assert!(start.begin_frame_pending);
+        let mut data = [0u8; 18];
+        data[1] = 0x71;
+        dev.on_request(conn, &data).unwrap();
+        let end_frame = [0x00, 0x72, 0x00, etag[0], etag[1], etag[2], etag[3]];
+        let end = dev.on_request(conn, &end_frame).unwrap();
+        assert!(end.refresh_pending);
+    }
+
+    #[test]
+    fn cross_instance_refresh_ticket_is_rejected_without_corrupting_receiver_b() {
+        let mut dev_a = SharedDevice::<16>::new(test_display()).unwrap();
+        let mut dev_b = SharedDevice::<16>::new(test_display()).unwrap();
+
+        let conn_a = dev_a.connect().unwrap();
+        let conn_b = dev_b.connect().unwrap();
+        assert_eq!(conn_a, 1);
+        assert_eq!(conn_b, 1);
+
+        advance_to_refreshing(&mut dev_a, conn_a, [0xAA, 0xAA, 0xAA, 0xAA]);
+        advance_to_refreshing(&mut dev_b, conn_b, [0xBB, 0xBB, 0xBB, 0xBB]);
+        assert_eq!(dev_b.baseline_state(), DisplayedBaselineState::Updating);
+
+        // Mint ticket from A at (conn_gen=1, transfer_gen=1) and pass it to B at (1, 1).
+        let ticket_a = dev_a.take_refresh_ticket(conn_a).unwrap();
+        assert_eq!(ticket_a.connection_gen(), 1);
+        assert_eq!(ticket_a.transfer_gen(), TransferGen::new(1));
+
+        let err = dev_b
+            .complete_refresh_with_ticket(ticket_a, RefreshOutcome::Completed)
+            .unwrap_err();
+        assert_eq!(err, DeviceError::InvalidRequest);
+
+        // B's ownership, refreshing state, and Updating baseline must remain intact!
+        assert!(dev_b.is_upload_active());
+        assert_eq!(dev_b.baseline_state(), DisplayedBaselineState::Updating);
+
+        // B can still mint and complete its own ticket cleanly.
+        let ticket_b = dev_b.take_refresh_ticket(conn_b).unwrap();
+        let done_b = dev_b
+            .complete_refresh_with_ticket(ticket_b, RefreshOutcome::Completed)
+            .unwrap();
+        assert!(done_b.image_complete);
+        assert!(!dev_b.is_upload_active());
+        assert_eq!(
+            dev_b.baseline_state(),
+            DisplayedBaselineState::Known(NonZeroU32::new(0xBBBB_BBBB).unwrap())
+        );
+    }
+
+    #[test]
+    fn ticket_from_destroyed_receiver_is_rejected_by_reconstructed_receiver() {
+        let ticket_old = {
+            let mut old_dev = SharedDevice::<16>::new(test_display()).unwrap();
+            let conn = old_dev.connect().unwrap();
+            advance_to_refreshing(&mut old_dev, conn, [0x11, 0x22, 0x33, 0x44]);
+            old_dev.take_refresh_ticket(conn).unwrap()
+        };
+
+        let mut new_dev = SharedDevice::<16>::new(test_display()).unwrap();
+        let conn = new_dev.connect().unwrap();
+        advance_to_refreshing(&mut new_dev, conn, [0x55, 0x66, 0x77, 0x88]);
+
+        let err = new_dev
+            .complete_refresh_with_ticket(ticket_old, RefreshOutcome::Completed)
+            .unwrap_err();
+        assert_eq!(err, DeviceError::InvalidRequest);
+        assert!(new_dev.is_upload_active());
+        assert_eq!(new_dev.baseline_state(), DisplayedBaselineState::Updating);
+
+        let ticket_new = new_dev.take_refresh_ticket(conn).unwrap();
+        let done = new_dev
+            .complete_refresh_with_ticket(ticket_new, RefreshOutcome::Completed)
+            .unwrap();
+        assert!(done.image_complete);
+        assert_eq!(
+            new_dev.baseline_state(),
+            DisplayedBaselineState::Known(NonZeroU32::new(0x5566_7788).unwrap())
+        );
+    }
+}
 
 #[cfg(kani)]
 mod kani_proofs;

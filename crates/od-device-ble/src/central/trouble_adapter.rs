@@ -1,11 +1,16 @@
 //! `trouble-host 0.8.0` GATT central adapter implementing [`CentralLink`] (`OD-105`).
 
-use crate::central::link::CentralLink;
+use crate::central::link::{CentralLink, TryNotification};
 use crate::OPENDISPLAY_BLE_SERVICE_UUID_16;
+use embassy_futures::poll_once;
 use embassy_futures::select::{select, Either};
-use trouble_host::config::GATT_CLIENT_NOTIFICATION_MTU;
+use trouble_host::config::{GATT_CLIENT_NOTIFICATION_MTU, GATT_CLIENT_NOTIFICATION_QUEUE_SIZE};
 use trouble_host::gatt::{GattClient, NotificationListener};
 use trouble_host::prelude::*;
+
+/// Compile-time guard ensuring TrouBLE's GATT notification queue has burst capacity
+/// (default is 1, which silently evicts back-to-back config chunks and upload replies).
+const _: () = assert!(GATT_CLIENT_NOTIFICATION_QUEUE_SIZE >= 16);
 
 /// Errors returned while discovering, subscribing, or exchanging frames via `trouble-host`.
 #[derive(Debug)]
@@ -133,6 +138,26 @@ where
                 Ok(Some(bytes.len()))
             }
             Either::Second(()) => Ok(None),
+        }
+    }
+
+    fn try_next_notification(&mut self, out: &mut [u8]) -> Result<TryNotification, Self::Error> {
+        if !self.conn.is_connected() {
+            return Ok(TryNotification::Disconnected);
+        }
+        match poll_once(self.listener.next()) {
+            core::task::Poll::Ready(notif) => {
+                let bytes = notif.as_ref();
+                if bytes.len() > out.len() {
+                    return Err(TroubleCentralError::NotificationTooLarge {
+                        len: bytes.len(),
+                        cap: out.len(),
+                    });
+                }
+                out[..bytes.len()].copy_from_slice(bytes);
+                Ok(TryNotification::Message(bytes.len()))
+            }
+            core::task::Poll::Pending => Ok(TryNotification::Empty),
         }
     }
 }

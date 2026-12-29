@@ -11,7 +11,7 @@ ota-smp = ["od-ota/ota-smp", "od-device/ota-smp"]
 sleep-trace = ["bonding"]
 bonding = ["trouble-host/security"]
 sec2-ecdh = ["od-device/sec2-ecdh"]
-central = ["trouble-host/central", "trouble-host/scan"]
+central = ["trouble-host/central", "trouble-host/scan", "trouble-host/gatt-client-notification-queue-size-32"]
 
 [dependencies]
 bt-hci = "0.10.1"

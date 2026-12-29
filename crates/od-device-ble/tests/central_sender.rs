@@ -6,7 +6,7 @@ use embassy_futures::block_on;
 use embassy_time::Duration;
 use od_device_ble::central::{
     parse_opendisplay_advertisement, CentralError, CentralLink, CentralSession, CentralTimeouts,
-    CentralUploadError,
+    CentralUploadError, TryNotification,
 };
 use od_proto::config::encode_config;
 use od_proto::config_read::ConfigReaderStorage;
@@ -86,6 +86,7 @@ impl CentralLink for MockCentralLink {
 fn fast_timeouts() -> CentralTimeouts {
     CentralTimeouts {
         config_read: Duration::from_millis(50),
+        config_read_total: Duration::from_millis(250),
         ack: Duration::from_millis(50),
         tail_probe: Duration::from_millis(20),
         inactivity: Duration::from_millis(100),
@@ -121,23 +122,42 @@ fn discovery_parses_service_name_and_msd_and_rejects_unrelated() {
 
 #[test]
 fn read_config_reassembles_multi_chunk_and_handles_no_config_and_disconnect() {
-    // 1) Valid config read via encode_config
+    // 1) Multi-chunk, out-of-order config read returns exact assembled payload bytes
+    // Unknown extended record (instance 0, id 0x80, 16-byte recognizable payload)
+    let packet: [u8; 20] = [
+        0x00, 0x80, 16, 0, b'O', b'p', b'e', b'n', b'D', b'i', b's', b'p', b'l', b'a', b'y', b'-',
+        b'1', b'2', b'3', b'4',
+    ];
     let mut cfg_buf = [0u8; 64];
-    let cfg_len = encode_config(&[], &mut cfg_buf).expect("valid empty config");
+    let cfg_len = encode_config(&packet, &mut cfg_buf).expect("valid config with extended TLV");
     let payload = &cfg_buf[..cfg_len];
+    assert!(payload.len() >= 15, "payload must span multiple chunks");
     let total_len = payload.len() as u16;
+
+    // Split payload into 3 chunks and deliver out of order (chunk 1, chunk 2, chunk 0)
+    let split1 = payload.len() / 3;
+    let split2 = (payload.len() * 2) / 3;
 
     let mut chunk0 = vec![0x00, 0x40, 0x00, 0x00];
     chunk0.extend_from_slice(&total_len.to_le_bytes());
-    chunk0.extend_from_slice(payload);
+    chunk0.extend_from_slice(&payload[..split1]);
+
+    let mut chunk1 = vec![0x00, 0x40, 0x01, 0x00];
+    chunk1.extend_from_slice(&payload[split1..split2]);
+
+    let mut chunk2 = vec![0x00, 0x40, 0x02, 0x00];
+    chunk2.extend_from_slice(&payload[split2..]);
 
     let mut link = MockCentralLink::new(247);
+    link.push_notification(chunk1);
+    link.push_notification(chunk2);
     link.push_notification(chunk0);
 
     let mut session = CentralSession::new(link, fast_timeouts(), 4);
     let mut storage = ConfigReaderStorage::<512, 8>::new();
-    let len = block_on(session.read_config(&mut storage)).expect("config read should succeed");
-    assert_eq!(len, Some(payload.len()));
+    let read_bytes =
+        block_on(session.read_config(&mut storage)).expect("config read should succeed");
+    assert_eq!(read_bytes, Some(payload));
     assert_eq!(session.link().writes.len(), 1);
     assert_eq!(session.link().writes[0], (vec![0x00, 0x40], true));
 
@@ -157,6 +177,70 @@ fn read_config_reassembles_multi_chunk_and_handles_no_config_and_disconnect() {
     let mut storage_disc = ConfigReaderStorage::<512, 8>::new();
     let err = block_on(session_disc.read_config(&mut storage_disc)).unwrap_err();
     assert_eq!(err, CentralError::Disconnected);
+}
+
+struct RepeatingDuplicateLink {
+    chunk0: Vec<u8>,
+    delay: Option<Duration>,
+    delivered: usize,
+}
+
+impl CentralLink for RepeatingDuplicateLink {
+    type Error = MockLinkError;
+
+    fn att_mtu(&self) -> u16 {
+        247
+    }
+
+    async fn write(&mut self, _data: &[u8], _with_response: bool) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    async fn next_notification(&mut self, out: &mut [u8]) -> Result<Option<usize>, Self::Error> {
+        if let Some(d) = self.delay {
+            embassy_time::Timer::after(d).await;
+        }
+        self.delivered += 1;
+        out[..self.chunk0.len()].copy_from_slice(&self.chunk0);
+        Ok(Some(self.chunk0.len()))
+    }
+}
+
+#[test]
+fn read_config_terminates_on_repeated_duplicate_chunks() {
+    let mut cfg_buf = [0u8; 64];
+    let cfg_len = encode_config(&[], &mut cfg_buf).expect("valid empty config");
+    let payload = &cfg_buf[..cfg_len];
+    let total_len = payload.len() as u16;
+
+    // Incomplete chunk 0 (only first 2 bytes of payload), repeated forever
+    let mut chunk0 = vec![0x00, 0x40, 0x00, 0x00];
+    chunk0.extend_from_slice(&total_len.to_le_bytes());
+    chunk0.extend_from_slice(&payload[..2]);
+
+    // 1) Fast duplicate flood must terminate immediately via DuplicateLimitExceeded
+    let link_fast = RepeatingDuplicateLink {
+        chunk0: chunk0.clone(),
+        delay: None,
+        delivered: 0,
+    };
+    let mut session_fast = CentralSession::new(link_fast, fast_timeouts(), 4);
+    let mut storage = ConfigReaderStorage::<512, 8>::new();
+    let err = block_on(session_fast.read_config(&mut storage)).unwrap_err();
+    assert_eq!(err, CentralError::DuplicateLimitExceeded);
+    assert!(session_fast.link().delivered <= 64);
+
+    // 2) Slow duplicate trickle (each faster than per-chunk timeout) must NOT reset
+    // progress deadline and must terminate with Timeout
+    let link_slow = RepeatingDuplicateLink {
+        chunk0,
+        delay: Some(Duration::from_millis(20)),
+        delivered: 0,
+    };
+    let mut session_slow = CentralSession::new(link_slow, fast_timeouts(), 4);
+    let mut storage_slow = ConfigReaderStorage::<512, 8>::new();
+    let err_slow = block_on(session_slow.read_config(&mut storage_slow)).unwrap_err();
+    assert_eq!(err_slow, CentralError::Timeout);
 }
 
 struct DirectReceiverLink {
@@ -454,6 +538,18 @@ impl CentralLink for PipeReceiverLink {
                 embassy_time::Timer::after(Duration::from_secs(5)).await;
                 Ok(None)
             }
+        }
+    }
+
+    fn try_next_notification(&mut self, out: &mut [u8]) -> Result<TryNotification, Self::Error> {
+        match self.notifications.pop_front() {
+            Some(Some(frame)) => {
+                assert!(frame.len() <= out.len());
+                out[..frame.len()].copy_from_slice(&frame);
+                Ok(TryNotification::Message(frame.len()))
+            }
+            Some(None) => Ok(TryNotification::Disconnected),
+            None => Ok(TryNotification::Empty),
         }
     }
 }

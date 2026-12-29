@@ -217,6 +217,16 @@ impl<'a> ConfigReader<'a> {
         Some(&self.staging[..self.total?])
     }
 
+    /// Consume the reader and return the validated configuration slice directly
+    /// from the caller's staging buffer (`'a`) once reassembly is complete.
+    pub fn into_completed(self) -> Option<&'a [u8]> {
+        if self.state != State::Complete {
+            return None;
+        }
+        let total = self.total?;
+        Some(&self.staging[..total])
+    }
+
     fn accept(
         &mut self,
         frame: &[u8],
