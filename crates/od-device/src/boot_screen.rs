@@ -1404,7 +1404,29 @@ fn pack_semantic_row(
     })
 }
 
+/// Renders and packs a single row using a fixed stack buffer sized to `CAP` (`<= MAX_WIDTH`).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn render_packed_row_cap<const CAP: usize>(
+    out: &mut [u8],
+    y: u16,
+    w: u16,
+    h: u16,
+    lines: &FormattedLines,
+    phase: u8,
+    show_card: bool,
+    scheme: ColorScheme,
+    plane: usize,
+) -> usize {
+    let mut px = [Color::White; CAP];
+    let w_usize = usize::from(w).min(CAP);
+    let tier = PaletteTier::from_scheme(scheme);
+    render_semantic_row(&mut px[..w_usize], y, w, h, lines, phase, show_card, tier);
+    pack_semantic_row(scheme, plane, y, &px[..w_usize], out)
+}
+
 /// Synchronous leaf helper so the temporary `Color` scanline buffer never lives across `.await`.
+/// Dispatches to the smallest stack tier (`256`, `512`, or `MAX_WIDTH`) covering `w`.
 #[allow(clippy::too_many_arguments)]
 fn render_packed_row(
     out: &mut [u8],
@@ -1417,11 +1439,13 @@ fn render_packed_row(
     scheme: ColorScheme,
     plane: usize,
 ) -> usize {
-    let mut px = [Color::White; MAX_WIDTH];
-    let w_usize = usize::from(w).min(MAX_WIDTH);
-    let tier = PaletteTier::from_scheme(scheme);
-    render_semantic_row(&mut px[..w_usize], y, w, h, lines, phase, show_card, tier);
-    pack_semantic_row(scheme, plane, y, &px[..w_usize], out)
+    if usize::from(w) <= 256 {
+        render_packed_row_cap::<256>(out, y, w, h, lines, phase, show_card, scheme, plane)
+    } else if usize::from(w) <= 512 {
+        render_packed_row_cap::<512>(out, y, w, h, lines, phase, show_card, scheme, plane)
+    } else {
+        render_packed_row_cap::<MAX_WIDTH>(out, y, w, h, lines, phase, show_card, scheme, plane)
+    }
 }
 
 /// Evaluate one pixel of the mono demoscene boot screen (`true` = black ink, `false` = white paper).
