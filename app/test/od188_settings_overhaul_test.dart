@@ -13,7 +13,26 @@ import 'package:opendisplay_studio/src/rust/prefs.dart' as frb_prefs;
 import 'package:opendisplay_studio/src/screens/settings_screen.dart';
 import 'package:opendisplay_studio/src/shell/studio_capabilities.dart';
 
+class _ObservedFleet extends FleetController {
+  bool get observed => hasListeners;
+}
+
 void main() {
+  test('disposing a scope detaches a borrowed fleet without disposing it', () {
+    final fleet = _ObservedFleet();
+    final scope = ProviderContainer(
+      overrides: buildStudioProviderOverrides(fleetController: fleet),
+    );
+    expect(scope.read(fleetControllerProvider), same(fleet));
+    expect(fleet.observed, isTrue);
+    scope.dispose();
+    expect(fleet.observed, isFalse);
+    void listener() {}
+    fleet.addListener(listener);
+    fleet.removeListener(listener);
+    fleet.dispose();
+  });
+
   group('OD-188 Settings Overhaul & Telemetry Gating', () {
     testWidgets(
       'persists clock_format, fit_mode, tone_preset, and hides Android Mirror on desktop',

@@ -20,13 +20,14 @@ final bleBridgeControllerProvider = Provider<BleBridgeController>((ref) {
 /// `_ownedFleet` instances and manual `didUpdateWidget` listener rebinding.
 /// Uses `.select((b) => b)` so `ble.notifyListeners()` scan/telemetry ticks do
 /// not tear down and recreate [FleetController].
-final fleetControllerProvider = ChangeNotifierProvider<FleetController>((ref) {
+final fleetControllerProvider = Provider<FleetController>((ref) {
   final ble = ref.watch(bleBridgeControllerProvider.select((b) => b));
   final controller = FleetController(
     bridge: RustFleetVaultBridge(liveClaim: ble.claimDeviceSec2),
   );
+  ref.onDispose(controller.dispose);
   unawaited(controller.refresh());
-  return controller;
+  return watchExternalChangeNotifier(ref, controller);
 }, dependencies: [bleBridgeControllerProvider]);
 
 /// Single Riverpod SSOT for [ImageIntakeController].

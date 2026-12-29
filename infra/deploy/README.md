@@ -13,7 +13,7 @@ Hardened, `amsorta`-style Docker Compose deployment for OpenDisplay Studio Web (
   - `application/wasm` for `.wasm` modules.
   - `Cache-Control: no-store` on `/health`.
   - `Cache-Control: no-cache, must-revalidate` on `index.html`, `flutter_bootstrap.js`, `flutter_service_worker.js`, `version.json`, and `manifest.json` so deployments roll out immediately without stale ServiceWorker traps.
-  - `Cache-Control: public, max-age=31536000, immutable` on `/canvaskit/`, `/assets/`, `/icons/`, `/pkg/`, and `.wasm`/media assets.
+  - `Cache-Control: no-cache, must-revalidate` on `/canvaskit/`, `/assets/`, `/icons/`, `/pkg/`, and `.wasm`/media assets.
 
 ## Quick Start
 

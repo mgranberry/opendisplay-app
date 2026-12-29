@@ -168,14 +168,16 @@ jobs:
 
       - name: Build nRF52 firmware variants
         run: |
-          cargo build --release --locked --manifest-path devices/nrf52/Cargo.toml
-          cargo build --release --locked --manifest-path devices/nrf52/Cargo.toml --features thread
-          cargo build --release --locked --manifest-path devices/nrf52-boot/Cargo.toml
+          export BINDGEN_EXTRA_CLANG_ARGS="-ffreestanding -isystem $(clang -print-resource-dir)/include -include stdint.h"
+          (cd devices/nrf52 && cargo +stable build --release --locked)
+          (cd devices/nrf52 && cargo +stable build --release --locked --features thread)
+          (cd devices/nrf52-boot && cargo +stable build --release --locked)
 
       - name: Build XIAO nRF52 firmware variants
         run: |
-          cargo build --release --locked --manifest-path devices/xiao-nrf52/Cargo.toml
-          cargo build --release --locked --manifest-path devices/xiao-nrf52-boot/Cargo.toml
+          export BINDGEN_EXTRA_CLANG_ARGS="-ffreestanding -isystem $(clang -print-resource-dir)/include -include stdint.h"
+          (cd devices/xiao-nrf52 && cargo +stable build --release --locked)
+          (cd devices/xiao-nrf52-boot && cargo +stable build --release --locked)
 
       - name: Build Xteink X4 firmware variants
         working-directory: devices/xteink-x4

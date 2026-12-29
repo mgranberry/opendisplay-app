@@ -46,7 +46,9 @@ List<Override> buildStudioProviderOverrides({
         (ref) => watchExternalChangeNotifier(ref, effectiveBle),
       ),
     if (fleetController != null)
-      fleetControllerProvider.overrideWith((ref) => fleetController),
+      fleetControllerProvider.overrideWith(
+        (ref) => watchExternalChangeNotifier(ref, fleetController),
+      ),
     if (effectiveIntake != null)
       imageIntakeControllerProvider.overrideWith(
         (ref) => watchExternalChangeNotifier(ref, effectiveIntake),
