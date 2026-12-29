@@ -701,7 +701,8 @@ pub enum LedPatternDecision {
     Off,
     /// Supported flash mode (`mode == 1`) with at least one non-empty stage.
     Flash(LedFlashStepper),
-    /// Unsupported mode (`mode > 1`, e.g. PWM/breathing) — reject without touching GPIO.
+    /// Unsupported mode (`mode > 1`, e.g. PWM/breathing) or dimmed brightness
+    /// (`brightness != 0x0F`) on binary GPIO LEDs — reject without touching GPIO.
     Unsupported,
 }
 
@@ -730,8 +731,14 @@ enum LedStagePhase {
 
 impl LedFlashStepper {
     /// Classifies `pattern` into [`LedPatternDecision`] per `opendisplay_structs.h:1848-1870`.
+    ///
+    /// Binary GPIO LEDs cannot honor dimmed PWM brightness levels (`0x00..=0x0E`,
+    /// encoding 1/16..=15/16 duty cycle), so non-empty flash programs require full
+    /// brightness (`brightness == 0x0F`) and return [`LedPatternDecision::Unsupported`]
+    /// otherwise.
     pub const fn classify(pattern: LedFlashPattern) -> LedPatternDecision {
         let mode = pattern.mode_brightness & 0x0F;
+        let brightness = (pattern.mode_brightness >> 4) & 0x0F;
         match mode {
             0 => LedPatternDecision::Off,
             1 => {
@@ -757,6 +764,9 @@ impl LedFlashStepper {
                 ];
                 if stages[0].2 == 0 && stages[1].2 == 0 && stages[2].2 == 0 {
                     return LedPatternDecision::Off;
+                }
+                if brightness != 0x0F {
+                    return LedPatternDecision::Unsupported;
                 }
                 LedPatternDecision::Flash(Self {
                     stages,
@@ -1945,9 +1955,27 @@ mod tests {
             LedPatternDecision::Off
         );
 
-        // Finite 2-stage program with group_repeats = 1 (2 groups total) terminates cleanly.
+        // Dimmed PWM brightness levels (0x00..=0x0E => 1/16..=15/16) MUST be rejected
+        // on binary GPIO LEDs instead of silently driving full current.
+        for brightness in 0x00u8..=0x0Eu8 {
+            let dimmed = LedFlashPattern {
+                mode_brightness: (brightness << 4) | 0x01,
+                color1: 0x01,
+                loop1_delay_count: 0x11,
+                group_repeats: 255,
+                ..LedFlashPattern::default()
+            };
+            assert_eq!(
+                LedFlashStepper::classify(dimmed),
+                LedPatternDecision::Unsupported,
+                "dimmed brightness nibble {brightness:#x} must be rejected on binary GPIO"
+            );
+        }
+
+        // Finite 2-stage program with full brightness (0xF1) and group_repeats = 1
+        // (2 groups total) terminates cleanly.
         let finite = LedFlashPattern {
-            mode_brightness: 0x01,
+            mode_brightness: 0xF1,
             color1: 0x01,
             loop1_delay_count: 0x22, // delay = 200ms, count = 2
             inter_loop_delay1: 3,    // 300ms inter-stage pause
@@ -2001,9 +2029,9 @@ mod tests {
         assert_eq!(steps, expected);
         assert_eq!(stepper.next_step(), None);
 
-        // group_repeats == 255 repeats continuously without terminating.
+        // group_repeats == 255 with full brightness (0xF1) repeats continuously without terminating.
         let forever = LedFlashPattern {
-            mode_brightness: 0x01,
+            mode_brightness: 0xF1,
             color1: 0x02,
             loop1_delay_count: 0x11,
             group_repeats: 255,

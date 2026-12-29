@@ -124,6 +124,12 @@ impl BoardTelemetry {
         power_mode_or_default(self.power_mode.load(Ordering::Relaxed))
     }
 
+    /// Returns the raw configured [`PowerMode`] without defaulting `0` or unknown
+    /// wire values to [`PowerMode::Battery`].
+    pub fn raw_power_mode(&self) -> Option<PowerMode> {
+        PowerMode::from_wire(u32::from(self.power_mode.load(Ordering::Relaxed)))
+    }
+
     pub fn capacity_estimator(&self) -> CapacityEstimator {
         capacity_estimator_or_default(self.capacity_estimator.load(Ordering::Relaxed))
     }
@@ -219,7 +225,8 @@ impl BoardTelemetry {
 
     /// Returns the recurring deep-sleep cycle currently in force: `0` when deep sleep
     /// is disabled in config (`deep_sleep_time_seconds == 0`), otherwise the active
-    /// RTC-retained cycle if set, or the configured `deep_sleep_time_seconds`.
+    /// RTC-retained cycle if set, or the configured `deep_sleep_time_seconds`, clamped
+    /// to `OD_DEEP_SLEEP_MIN_SECONDS..=OD_DEEP_SLEEP_MAX_SECONDS` (`60..=604_800`).
     pub fn effective_deep_sleep_cycle_seconds(&self) -> u32 {
         let configured = u32::from(self.deep_sleep_time_seconds());
         if configured == 0 {
@@ -227,6 +234,10 @@ impl BoardTelemetry {
         }
         self.rtc_deep_sleep_cycle_seconds()
             .map_or(configured, NonZeroU32::get)
+            .clamp(
+                wire::OD_DEEP_SLEEP_MIN_SECONDS,
+                wire::OD_DEEP_SLEEP_MAX_SECONDS,
+            )
     }
 
     /// Evaluates and latches a `CMD_DEEP_SLEEP` request for timed-RTC targets
@@ -243,19 +254,18 @@ impl BoardTelemetry {
         if configured_cycle == 0 {
             return Err(DeepSleepError::Disabled);
         }
-        if self.power_mode() != PowerMode::Battery || self.snapshot().usb_powered {
+        if self.raw_power_mode() != Some(PowerMode::Battery) || self.snapshot().usb_powered {
             return Err(DeepSleepError::NotBattery);
         }
         match req {
             DeepSleepRequest::Short { wake_seconds } => {
-                let wake = wake_seconds
-                    .map(|s| {
-                        u32::from(s.get()).clamp(
-                            wire::OD_DEEP_SLEEP_MIN_SECONDS,
-                            wire::OD_DEEP_SLEEP_MAX_SECONDS,
-                        )
-                    })
+                let raw = wake_seconds
+                    .map(|s| u32::from(s.get()))
                     .unwrap_or_else(|| self.effective_deep_sleep_cycle_seconds());
+                let wake = raw.clamp(
+                    wire::OD_DEEP_SLEEP_MIN_SECONDS,
+                    wire::OD_DEEP_SLEEP_MAX_SECONDS,
+                );
                 self.request_deep_sleep(NonZeroU32::new(wake));
                 Ok((DeepSleepAck::Short, None))
             }

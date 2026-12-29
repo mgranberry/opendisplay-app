@@ -814,22 +814,23 @@ mod tests {
         );
         assert!(!telemetry.is_deep_sleep_requested());
 
-        // P1-3: non-Battery power_mode must reject with NotBattery even when USB is absent.
+        // P1-3: non-Battery power_mode (including unset 0 and unknown wire values)
+        // must reject with NotBattery even when USB is absent.
         cfg.deep_sleep_time_seconds = 300;
-        cfg.power_mode = PowerMode::Usb as u8;
-        telemetry.apply_config(&cfg);
-        assert_eq!(
-            telemetry.evaluate_deep_sleep(DeepSleepRequest::Short {
-                wake_seconds: NonZeroU16::new(120),
-            }),
-            Err(DeepSleepError::NotBattery)
-        );
-        cfg.power_mode = PowerMode::Solar as u8;
-        telemetry.apply_config(&cfg);
-        assert_eq!(
-            telemetry.evaluate_deep_sleep(DeepSleepRequest::Short { wake_seconds: None }),
-            Err(DeepSleepError::NotBattery)
-        );
+        for raw_mode in [0u8, PowerMode::Usb as u8, PowerMode::Solar as u8, 99u8] {
+            cfg.power_mode = raw_mode;
+            telemetry.apply_config(&cfg);
+            assert_eq!(
+                telemetry.evaluate_deep_sleep(DeepSleepRequest::Short {
+                    wake_seconds: NonZeroU16::new(120),
+                }),
+                Err(DeepSleepError::NotBattery)
+            );
+            assert_eq!(
+                telemetry.evaluate_deep_sleep(DeepSleepRequest::Short { wake_seconds: None }),
+                Err(DeepSleepError::NotBattery)
+            );
+        }
 
         // P1-3: Battery mode with USB present rejects with NotBattery.
         cfg.power_mode = PowerMode::Battery as u8;
@@ -842,6 +843,43 @@ mod tests {
             Err(DeepSleepError::NotBattery)
         );
         telemetry.update_usb_powered(false);
+
+        // P1-2 (R2): Configured deep_sleep_time_seconds < 60 is also clamped to the 60 s floor
+        // for short-form default sleep (`00 53` / `00 53 00 00`), extended default sleep, and
+        // idle deep-sleep fallback (`effective_deep_sleep_cycle_seconds`).
+        cfg.deep_sleep_time_seconds = 1;
+        telemetry.apply_config(&cfg);
+        assert_eq!(telemetry.effective_deep_sleep_cycle_seconds(), 60);
+        assert_eq!(
+            telemetry.evaluate_deep_sleep(DeepSleepRequest::Short { wake_seconds: None }),
+            Ok((DeepSleepAck::Short, None))
+        );
+        assert_eq!(
+            telemetry.take_deep_sleep_requested(),
+            Some(NonZeroU32::new(60))
+        );
+        assert_eq!(
+            telemetry.evaluate_deep_sleep(DeepSleepRequest::Extended {
+                first_seconds: None,
+                cycle_seconds: None,
+                persist: false,
+            }),
+            Ok((
+                DeepSleepAck::Extended {
+                    status: DeepSleepCycleStatus::Rtc,
+                    cycle_seconds: 60,
+                },
+                None,
+            ))
+        );
+        assert_eq!(
+            telemetry.take_deep_sleep_requested(),
+            Some(NonZeroU32::new(60))
+        );
+
+        // Restore 300 s configured cycle for remaining tests.
+        cfg.deep_sleep_time_seconds = 300;
+        telemetry.apply_config(&cfg);
 
         // P1-3: Short-form wake_seconds < 60 is clamped to the 60 s floor.
         assert_eq!(

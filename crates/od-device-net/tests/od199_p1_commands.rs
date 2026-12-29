@@ -603,4 +603,157 @@ fn unsupported_deep_sleep_and_led_modes_return_exact_nack_frames() {
             0x00,
         ]]
     );
+
+    // P1-3 (R2): Dimmed repeating LED program on binary GPIO (`mode_brightness = 0x01` =>
+    // 1/16 brightness, infinite repeats) MUST return Unsupported `[0xFF, 0x73, 0x00]`,
+    // while full brightness (`0xF1`) succeeds with `[0x00, 0x73]`.
+    let dimmed_wire: [u8; 15] = [
+        0x00, 0x73, 0x00, 0x01, 0x01, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0x00,
+    ];
+    let (out, rep) = run(&dimmed_wire, &mut device, &mut ctrl, &mut sec);
+    assert_eq!(out, FrameOutcome::Continue);
+    assert_eq!(
+        rep,
+        vec![vec![
+            wire::RESP_NACK as u8,
+            wire::CMD_LED_ACTIVATE as u8,
+            0x00,
+        ]]
+    );
+
+    let mut full_wire = dimmed_wire;
+    full_wire[3] = 0xF1;
+    let (out, rep) = run(&full_wire, &mut device, &mut ctrl, &mut sec);
+    assert_eq!(out, FrameOutcome::Continue);
+    assert_eq!(
+        rep,
+        vec![vec![wire::RESP_ACK as u8, wire::CMD_LED_ACTIVATE as u8]]
+    );
+}
+
+#[test]
+fn x4_deep_sleep_rejects_zero_power_mode_and_clamps_configured_cycle() {
+    use od_device::config::DevicePowerConfig;
+    use od_device::power::BoardTelemetry;
+
+    struct TelemetryControl {
+        telemetry: BoardTelemetry,
+        crypto: NoopBoardCrypto,
+    }
+
+    impl DeviceControl for TelemetryControl {
+        type Crypto = NoopBoardCrypto;
+        fn board_crypto(&self) -> &Self::Crypto {
+            &self.crypto
+        }
+        fn board_crypto_mut(&mut self) -> &mut Self::Crypto {
+            &mut self.crypto
+        }
+        fn ident(&self) -> DeviceIdentConfig {
+            DeviceIdentConfig {
+                display: TEST_DISPLAY,
+                target: FirmwareTarget::Esp32,
+                panel_ic_type: 1,
+                board: Some("x4-test"),
+            }
+        }
+        fn current_config(&self) -> &[u8] {
+            &[]
+        }
+        async fn commit_config(&mut self, _blob: &[u8]) -> Result<(), ControlCommitError> {
+            Ok(())
+        }
+        fn deep_sleep(&mut self, req: DeepSleepRequest) -> Result<DeepSleepAck, DeepSleepError> {
+            self.telemetry.evaluate_deep_sleep(req).map(|(ack, _)| ack)
+        }
+        fn reboot(&mut self) -> ! {
+            unreachable!("reboot")
+        }
+    }
+
+    let mut device = SharedDevice::<256>::new(TEST_DISPLAY).expect("device");
+    let gen = device.connect().expect("connect");
+    let mut sec = ConnectionSecurity::new(DeviceSecurityConfig::default());
+    let mut ctrl = TelemetryControl {
+        telemetry: BoardTelemetry::new(),
+        crypto: NoopBoardCrypto,
+    };
+
+    let run = |frame: &[u8],
+               device: &mut SharedDevice<256>,
+               ctrl: &mut TelemetryControl,
+               sec: &mut ConnectionSecurity| {
+        let mut sink = NoopSink;
+        let mut ota_sink = NoopOtaSink;
+        let mut config_writer = ConfigWriteReassembler::new();
+        let mut ota_rx = OtaReceiver::default();
+        let mut cadence = RadioCadence::new(RadioCadenceConfig::default());
+        let mut tracker = NetTransferTracker::new(od_device::control::TransferTransport::Tcp);
+        let mut chunk_buf = [0u8; 64];
+        let mut config_scratch = [0u8; 256];
+        let mut replies = Vec::new();
+        let outcome = block_on(dispatch_frame(
+            gen,
+            frame,
+            1_000,
+            device,
+            &mut sink,
+            ctrl,
+            &mut ota_sink,
+            &mut config_writer,
+            &mut ota_rx,
+            sec,
+            &mut cadence,
+            &mut tracker,
+            &mut chunk_buf,
+            &mut config_scratch,
+            || 1_000,
+            async |reply| -> Result<(), StreamFrameError<()>> {
+                replies.push(reply.to_vec());
+                Ok(())
+            },
+        ))
+        .expect("dispatch_frame");
+        (outcome, replies)
+    };
+
+    // P1-1 (R2): power_mode = 0 with usb_powered = false MUST reject with NOT_BATTERY (0x02).
+    ctrl.telemetry.apply_config(&DevicePowerConfig {
+        power_mode: 0,
+        deep_sleep_time_seconds: 300,
+        ..DevicePowerConfig::default()
+    });
+    ctrl.telemetry.update_usb_powered(false);
+    let (out, rep) = run(&[0x00, 0x53, 0x00, 0x78], &mut device, &mut ctrl, &mut sec);
+    assert_eq!(out, FrameOutcome::Continue);
+    assert_eq!(
+        rep,
+        vec![vec![
+            wire::RESP_NACK as u8,
+            wire::CMD_DEEP_SLEEP as u8,
+            wire::OD_ERR_DEEP_SLEEP_NOT_BATTERY as u8,
+            0x00,
+        ]]
+    );
+
+    // P1-2 (R2): configured deep_sleep_time_seconds = 1 with power_mode = Battery (1) MUST
+    // clamp both `00 53` and `00 53 00 00` to 60 seconds (never 1 s).
+    ctrl.telemetry.apply_config(&DevicePowerConfig {
+        power_mode: wire::PowerMode::Battery as u8,
+        deep_sleep_time_seconds: 1,
+        ..DevicePowerConfig::default()
+    });
+    ctrl.telemetry.update_usb_powered(false);
+    for frame in [&[0x00u8, 0x53][..], &[0x00u8, 0x53, 0x00, 0x00][..]] {
+        let (out, rep) = run(frame, &mut device, &mut ctrl, &mut sec);
+        assert_eq!(out, FrameOutcome::Close);
+        assert_eq!(
+            rep,
+            vec![vec![wire::RESP_ACK as u8, wire::CMD_DEEP_SLEEP as u8]]
+        );
+        assert_eq!(
+            ctrl.telemetry.take_deep_sleep_requested(),
+            Some(NonZeroU32::new(60))
+        );
+    }
 }
