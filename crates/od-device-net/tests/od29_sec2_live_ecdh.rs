@@ -2574,3 +2574,360 @@ fn a4_live_tcp_locked_board_validation() {
     );
     eprintln!("A4 [5] original unlocked config restored and verified byte-for-byte!");
 }
+
+#[test]
+fn g22_tcp_sec2_disconnect_retires_pending_auth_and_rotate() {
+    use od_crypto_rust::handshake::{
+        decode_sec2_key_empty_ack, decode_sec2_key_rotate_reply, encode_sec2_fragments,
+        encode_sec2_key_rotate_confirm_req, encode_sec2_key_rotate_req, HandshakeError,
+        Sec2AuthClient, Sec2Reassembler, D2H_KEY_SLOT,
+    };
+    use od_crypto_rust::sec2::ecdh::EphemeralKeyPair;
+    use od_crypto_rust::{ccm_seal_in_place, RustCryptoBackend, SoftwareAes128};
+    use od_device::control::TransferTransport;
+    use od_device::ota::NoopOtaSink;
+    use od_device::security::ConnectionSecurity;
+    use od_device::storage::ConfigWriteReassembler;
+    use od_device::{DisplaySink, PartialRect, RefreshMode, SharedDevice, PIPE_BLE_LIMITS};
+    use od_device_net::cadence::{RadioCadence, RadioCadenceConfig};
+    use od_device_net::session::{dispatch_frame, FrameOutcome, NetTransferTracker};
+    use od_proto::config::FlexBuilder;
+    use od_proto::crypto::{open_sec2_record, seal_sec2_h2d_with};
+    use od_proto::generated::tlv_schema::SecurityConfig;
+
+    struct NoopSink;
+    impl DisplaySink for NoopSink {
+        type Error = ();
+        async fn begin_frame(
+            &mut self,
+            _: DisplayConfiguration,
+            _: Option<PartialRect>,
+        ) -> Result<(), ()> {
+            Ok(())
+        }
+        async fn write_chunk(&mut self, _: usize, _: &[u8]) -> Result<(), ()> {
+            Ok(())
+        }
+        async fn refresh(&mut self, _: RefreshMode) -> Result<(), ()> {
+            Ok(())
+        }
+        async fn abort(&mut self) {}
+    }
+
+    let uid = [0u8; 8];
+    let master_key = [0x6Bu8; 16];
+    let frag_max = 100usize;
+
+    let mut cfg_buf = [0u8; 128];
+    let cfg_len = {
+        let mut sec_tlv = SecurityConfig::zeroed();
+        sec_tlv.set_encryption_enabled(1);
+        sec_tlv.set_encryption_key(&master_key);
+        sec_tlv.set_session_timeout_seconds(300);
+        let mut b = FlexBuilder::new(&mut cfg_buf).unwrap();
+        b.push(&sec_tlv).unwrap();
+        b.finish().unwrap().len()
+    };
+
+    let display = DisplayConfiguration {
+        width: 16,
+        height: 8,
+        color_scheme: wire::ColorScheme::Mono as u8,
+        supports_partial: false,
+    };
+    let mut control = FakePersistentControl {
+        display,
+        stored: cfg_buf[..cfg_len].to_vec(),
+        rng: DeterministicRng(19),
+        fail_commit: false,
+        claim_mode: false,
+    };
+
+    let mut device = SharedDevice::<256>::new(display).unwrap();
+    let _ = device.set_pipe_limits(PIPE_BLE_LIMITS);
+    let mut gen_id = device.connect().unwrap();
+    let mut sink = NoopSink;
+    let mut ota_sink = NoopOtaSink;
+    let mut cfg_writer = ConfigWriteReassembler::new();
+    let mut ota_rx = od_device::ota::OtaReceiver::new(256);
+    let mut cadence = RadioCadence::new(RadioCadenceConfig::default());
+    let mut tracker = NetTransferTracker::new(TransferTransport::Tcp);
+    let mut chunk_buf = [0u8; 256];
+    let mut scratch = [0u8; 512];
+
+    // Retained per-slot ConnectionSecurity exercised across TCP dispatch_frame + on_disconnect.
+    let mut sec = ConnectionSecurity::new_from_control(&control, frag_max);
+
+    macro_rules! tcp_send {
+        ($frame:expr, $t_ms:expr) => {{
+            let mut replies: Vec<Vec<u8>> = Vec::new();
+            let outcome = futures::executor::block_on(dispatch_frame(
+                gen_id,
+                $frame,
+                $t_ms,
+                &mut device,
+                &mut sink,
+                &mut control,
+                &mut ota_sink,
+                &mut cfg_writer,
+                &mut ota_rx,
+                &mut sec,
+                &mut cadence,
+                &mut tracker,
+                &mut chunk_buf,
+                &mut scratch,
+                || $t_ms,
+                async |r| -> Result<(), od_device_net::framing::StreamFrameError<()>> {
+                    replies.push(r.to_vec());
+                    Ok(())
+                },
+            ))
+            .expect("dispatch_frame");
+            assert_eq!(outcome, FrameOutcome::Continue);
+            replies
+        }};
+    }
+
+    let mut cli_rng = DeterministicRng(0x41);
+    let kp1 = EphemeralKeyPair::generate(&mut cli_rng).unwrap();
+    let mut nc1 = [0u8; 16];
+    cli_rng.fill_random(&mut nc1).unwrap();
+    let mut cli1 = Sec2AuthClient::new(uid, &master_key, kp1.public_xy(), nc1);
+    let mut buf = [0u8; 128];
+
+    // 1. Send AUTH_HELLO over TCP dispatch_frame.
+    let hello1_len = cli1.encode_hello_body(frag_max as u8, &mut buf).unwrap();
+    let mut hello1_frags = Vec::new();
+    encode_sec2_fragments(
+        wire::CMD_SEC_AUTH as u8,
+        wire::OD_SEC2_AUTH_HELLO as u8,
+        &buf[..hello1_len],
+        frag_max,
+        |f| {
+            hello1_frags.push(f.to_vec());
+            Ok::<(), ()>(())
+        },
+    )
+    .unwrap();
+    let mut rx1 = Sec2Reassembler::new();
+    let mut hello1_body = Vec::new();
+    for f in &hello1_frags {
+        for r in tcp_send!(f, 1000) {
+            if let Some(m) = rx1.push(&r).unwrap() {
+                hello1_body = m.body.to_vec();
+            }
+        }
+    }
+    assert!(!hello1_body.is_empty());
+    assert!(sec.has_pending_sec2_auth());
+    assert!(sec.is_session_busy(1000));
+
+    let finish1_len = cli1
+        .handle_hello_reply(&hello1_body, |peer| kp1.agree(peer), &mut buf)
+        .unwrap();
+    let mut finish1_frags = Vec::new();
+    encode_sec2_fragments(
+        wire::CMD_SEC_AUTH as u8,
+        wire::OD_SEC2_AUTH_FINISH as u8,
+        &buf[..finish1_len],
+        frag_max,
+        |f| {
+            finish1_frags.push(f.to_vec());
+            Ok::<(), ()>(())
+        },
+    )
+    .unwrap();
+
+    // 2. TCP disconnects mid-handshake, then reconnects with a new SharedDevice generation.
+    sec.on_disconnect();
+    let _ = device.disconnect(gen_id);
+    gen_id = device.connect().unwrap();
+    assert!(!sec.has_pending_sec2_auth());
+    assert!(!sec.is_sec2_active());
+    assert!(!sec.is_authenticated(1010));
+    assert!(!sec.is_session_busy(1010));
+
+    // 3. Replaying the stale AUTH_FINISH after reconnect must fail with exact
+    // wire NACK [0xFF, 0x56, 0x02] (RESP_NACK, CMD_SEC_AUTH, OD_SEC_ERR_BAD_STATE).
+    let mut stale_replies = Vec::new();
+    for f in &finish1_frags {
+        stale_replies.extend(tcp_send!(f, 1020));
+    }
+    assert_eq!(stale_replies, vec![vec![0xFF, 0x56, 0x02]]);
+    assert!(!sec.is_sec2_active());
+    assert!(!sec.has_pending_sec2_auth());
+
+    // 4. Fresh AUTH_HELLO + AUTH_FINISH succeeds on reconnect.
+    let kp2 = EphemeralKeyPair::generate(&mut cli_rng).unwrap();
+    let mut nc2 = [0u8; 16];
+    cli_rng.fill_random(&mut nc2).unwrap();
+    let mut cli2 = Sec2AuthClient::new(uid, &master_key, kp2.public_xy(), nc2);
+    let hello2_len = cli2.encode_hello_body(frag_max as u8, &mut buf).unwrap();
+    let mut hello2_frags = Vec::new();
+    encode_sec2_fragments(
+        wire::CMD_SEC_AUTH as u8,
+        wire::OD_SEC2_AUTH_HELLO as u8,
+        &buf[..hello2_len],
+        frag_max,
+        |f| {
+            hello2_frags.push(f.to_vec());
+            Ok::<(), ()>(())
+        },
+    )
+    .unwrap();
+    let mut rx2 = Sec2Reassembler::new();
+    let mut hello2_body = Vec::new();
+    for f in &hello2_frags {
+        for r in tcp_send!(f, 1030) {
+            if let Some(m) = rx2.push(&r).unwrap() {
+                hello2_body = m.body.to_vec();
+            }
+        }
+    }
+    let finish2_len = cli2
+        .handle_hello_reply(&hello2_body, |peer| kp2.agree(peer), &mut buf)
+        .unwrap();
+    let mut finish2_frags = Vec::new();
+    encode_sec2_fragments(
+        wire::CMD_SEC_AUTH as u8,
+        wire::OD_SEC2_AUTH_FINISH as u8,
+        &buf[..finish2_len],
+        frag_max,
+        |f| {
+            finish2_frags.push(f.to_vec());
+            Ok::<(), ()>(())
+        },
+    )
+    .unwrap();
+    let mut rx2f = Sec2Reassembler::new();
+    let mut finish2_body = Vec::new();
+    for f in &finish2_frags {
+        for r in tcp_send!(f, 1040) {
+            if let Some(m) = rx2f.push(&r).unwrap() {
+                finish2_body = m.body.to_vec();
+            }
+        }
+    }
+    let auth2 = cli2.handle_finish_reply::<()>(&finish2_body).unwrap();
+    assert!(sec.is_sec2_active());
+    assert!(sec.is_authenticated(1040));
+
+    // 5. Stage a KEY_ROTATE candidate, disconnect mid-rotation, reconnect, and verify stale
+    // KEY_ROTATE_CONFIRM is rejected with OD_SEC_ERR_BAD_STATE (0x02).
+    let mut cli_backend: RustCryptoBackend<DeterministicRng, 4> =
+        RustCryptoBackend::new(DeterministicRng(0x77));
+    cli_backend
+        .set_key::<()>(D2H_KEY_SLOT, auth2.session_keys.k_d2h)
+        .unwrap();
+    let mut tx_ctr = 0u32;
+    let mut rx_ctr = 0u32;
+    let rotate_req = encode_sec2_key_rotate_req();
+    let mut sealed_req = [0u8; 64];
+    let sealed_len = seal_sec2_h2d_with(&rotate_req, &mut sealed_req, &mut tx_ctr, |n, a, b, t| {
+        ccm_seal_in_place(&SoftwareAes128, &auth2.session_keys.k_h2d, n, a, b, t)
+    })
+    .unwrap();
+    let rot_replies = tcp_send!(&sealed_req[..sealed_len], 1050);
+    assert_eq!(rot_replies.len(), 1);
+    let mut rot_plain = [0u8; 64];
+    let rot_len = open_sec2_record(
+        &mut cli_backend,
+        D2H_KEY_SLOT,
+        &rot_replies[0],
+        &mut rot_plain,
+        &mut rx_ctr,
+    )
+    .unwrap();
+    let k_new = decode_sec2_key_rotate_reply(&rot_plain[..rot_len]).unwrap();
+    assert!(sec.has_pending_sec2_rotate());
+
+    sec.on_disconnect();
+    let _ = device.disconnect(gen_id);
+    gen_id = device.connect().unwrap();
+    assert!(!sec.has_pending_sec2_rotate());
+    assert!(!sec.is_sec2_active());
+
+    let kp3 = EphemeralKeyPair::generate(&mut cli_rng).unwrap();
+    let mut nc3 = [0u8; 16];
+    cli_rng.fill_random(&mut nc3).unwrap();
+    let mut cli3 = Sec2AuthClient::new(uid, &master_key, kp3.public_xy(), nc3);
+    let hello3_len = cli3.encode_hello_body(frag_max as u8, &mut buf).unwrap();
+    let mut hello3_frags = Vec::new();
+    encode_sec2_fragments(
+        wire::CMD_SEC_AUTH as u8,
+        wire::OD_SEC2_AUTH_HELLO as u8,
+        &buf[..hello3_len],
+        frag_max,
+        |f| {
+            hello3_frags.push(f.to_vec());
+            Ok::<(), ()>(())
+        },
+    )
+    .unwrap();
+    let mut rx3 = Sec2Reassembler::new();
+    let mut hello3_body = Vec::new();
+    for f in &hello3_frags {
+        for r in tcp_send!(f, 1060) {
+            if let Some(m) = rx3.push(&r).unwrap() {
+                hello3_body = m.body.to_vec();
+            }
+        }
+    }
+    let finish3_len = cli3
+        .handle_hello_reply(&hello3_body, |peer| kp3.agree(peer), &mut buf)
+        .unwrap();
+    let mut finish3_frags = Vec::new();
+    encode_sec2_fragments(
+        wire::CMD_SEC_AUTH as u8,
+        wire::OD_SEC2_AUTH_FINISH as u8,
+        &buf[..finish3_len],
+        frag_max,
+        |f| {
+            finish3_frags.push(f.to_vec());
+            Ok::<(), ()>(())
+        },
+    )
+    .unwrap();
+    let mut rx3f = Sec2Reassembler::new();
+    let mut finish3_body = Vec::new();
+    for f in &finish3_frags {
+        for r in tcp_send!(f, 1070) {
+            if let Some(m) = rx3f.push(&r).unwrap() {
+                finish3_body = m.body.to_vec();
+            }
+        }
+    }
+    let auth3 = cli3.handle_finish_reply::<()>(&finish3_body).unwrap();
+    cli_backend
+        .set_key::<()>(D2H_KEY_SLOT, auth3.session_keys.k_d2h)
+        .unwrap();
+    tx_ctr = 0;
+    rx_ctr = 0;
+
+    let stale_confirm = encode_sec2_key_rotate_confirm_req(&k_new, &uid, &auth3.session_keys.sid);
+    let sealed_len = seal_sec2_h2d_with(
+        &stale_confirm,
+        &mut sealed_req,
+        &mut tx_ctr,
+        |n, a, b, t| ccm_seal_in_place(&SoftwareAes128, &auth3.session_keys.k_h2d, n, a, b, t),
+    )
+    .unwrap();
+    let confirm_replies = tcp_send!(&sealed_req[..sealed_len], 1080);
+    assert_eq!(confirm_replies.len(), 1);
+    let mut conf_plain = [0u8; 64];
+    let conf_len = open_sec2_record(
+        &mut cli_backend,
+        D2H_KEY_SLOT,
+        &confirm_replies[0],
+        &mut conf_plain,
+        &mut rx_ctr,
+    )
+    .unwrap();
+    assert_eq!(
+        decode_sec2_key_empty_ack(
+            wire::OD_SEC2_KEY_ROTATE_CONFIRM as u8,
+            &conf_plain[..conf_len]
+        ),
+        Err(HandshakeError::Rejected(wire::OD_SEC_ERR_BAD_STATE as u8))
+    );
+}

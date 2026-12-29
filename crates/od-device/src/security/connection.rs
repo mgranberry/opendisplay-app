@@ -306,6 +306,32 @@ impl ConnectionSecurity {
         }
     }
 
+    /// Returns `true` when an `AUTH_HELLO` (`0x0056`) handshake is awaiting `AUTH_FINISH`.
+    #[inline]
+    pub fn has_pending_sec2_auth(&self) -> bool {
+        #[cfg(feature = "sec2-ecdh")]
+        {
+            self.sec2.has_pending_auth()
+        }
+        #[cfg(not(feature = "sec2-ecdh"))]
+        {
+            false
+        }
+    }
+
+    /// Returns `true` when a `KEY_ROTATE` (`0x0057`) candidate is staged awaiting confirmation.
+    #[inline]
+    pub fn has_pending_sec2_rotate(&self) -> bool {
+        #[cfg(feature = "sec2-ecdh")]
+        {
+            self.sec2.has_pending_rotate()
+        }
+        #[cfg(not(feature = "sec2-ecdh"))]
+        {
+            false
+        }
+    }
+
     /// Returns `true` if `opcode` is permitted to execute at `now_ms` (either unlocked,
     /// on the plaintext allow-list, or authenticated within TTL).
     #[inline]

@@ -353,10 +353,22 @@ impl LiveSec2Session {
         self.session_keys
     }
 
-    /// Clears all in-flight fragments, claim state, and session keys on disconnect.
+    /// Returns `true` when an `AUTH_HELLO` (`0x0056`) handshake is in flight awaiting `AUTH_FINISH`.
+    pub fn has_pending_auth(&self) -> bool {
+        self.dispatcher.has_pending_auth()
+    }
+
+    /// Returns `true` when a `KEY_ROTATE` (`0x0057`) candidate is staged awaiting `KEY_ROTATE_CONFIRM`.
+    pub const fn has_pending_rotate(&self) -> bool {
+        self.key_dev.has_pending_rotate()
+    }
+
+    /// Clears all in-flight fragments, claim state, pending auth handshake state,
+    /// staged key-rotation candidates, and session keys on disconnect.
     pub fn on_disconnect(&mut self) {
         self.dispatcher.on_disconnect();
         self.pending_claim_gen = None;
+        self.key_dev.clear();
         self.clear_session_keys();
     }
 
@@ -1049,5 +1061,77 @@ mod kani_proofs {
         });
         assert!(r_after == Sec2UnwrapOutcome::Plaintext);
         kani::cover!(true, "sec2_mismatched_tags_zero_keys");
+    }
+
+    /// Proves `G22` (`R05`): `LiveSec2Session::on_disconnect()` retires and zeroizes both
+    /// pending `0x0056` `AUTH_HELLO` handshake state and staged `0x0057` `KEY_ROTATE`
+    /// candidates so a delayed `AUTH_FINISH` (even carrying the exact pre-disconnect `tag_c`)
+    /// is rejected with `OD_SEC_ERR_BAD_STATE` (`0x02`) while persistent `k_ext` remains
+    /// installed for a subsequent reconnect.
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn proof_sec2_disconnect_retires_pending_auth_and_rotate() {
+        struct UnreachableAes;
+        impl BlockCipher128 for UnreachableAes {
+            fn encrypt_block(&self, _key: &[u8; CRYPTO_KEY_LEN], _block: &mut [u8; 16]) {
+                panic!("stale AUTH_FINISH after disconnect must fail before invoking AES");
+            }
+        }
+
+        let uid: [u8; UID_LEN] = kani::any();
+        let k_ext: [u8; CRYPTO_KEY_LEN] = kani::any();
+        let k_h2d: [u8; CRYPTO_KEY_LEN] = kani::any();
+        let k_d2h: [u8; CRYPTO_KEY_LEN] = kani::any();
+        let sid: [u8; CRYPTO_KEY_LEN] = kani::any();
+        let tag_c: [u8; 16] = kani::any();
+        let tag_d: [u8; 16] = kani::any();
+        let k_new: [u8; CRYPTO_KEY_LEN] = kani::any();
+
+        let mut sess = LiveSec2Session::new_unclaimed(uid, 0, 60, 100);
+        let mut auth_dev =
+            od_crypto_rust::handshake::Sec2AuthDevice::kani_new_with_k_ext(uid, 0, k_ext, 60);
+        auth_dev.kani_seed_pending(
+            od_crypto_rust::sec2::SessionKeys { k_h2d, k_d2h, sid },
+            tag_c,
+            tag_d,
+        );
+        sess.dispatcher.kani_set_auth_device(auth_dev);
+        assert!(sess.has_pending_auth());
+
+        // Also stage a 0x0057 KEY_ROTATE candidate.
+        let mut rotate_reply = [0u8; SEC2_KEY_REPLY_MAX_LEN];
+        let _ = sess.key_dev.stage_rotate(k_new, &mut rotate_reply);
+        assert!(sess.has_pending_rotate());
+
+        // Disconnect must retire BOTH pending auth and staged rotation state.
+        sess.on_disconnect();
+        assert!(!sess.has_pending_auth());
+        assert!(!sess.has_pending_rotate());
+        assert!(!sess.is_active());
+        assert!(sess.session_keys().is_none());
+
+        // Delayed AUTH_FINISH carrying the EXACT pre-disconnect tag_c must be rejected with
+        // exact OD_SEC_ERR_BAD_STATE (0x02) (NOT OD_SEC_ERR_NOT_CLAIMED = 0x06) before AES.
+        let mut finish_frame = [0u8; 4 + 16];
+        finish_frame[0] = 0x00;
+        finish_frame[1] = 0x56;
+        finish_frame[2] = 0x02;
+        finish_frame[3] = 0x80;
+        finish_frame[4..20].copy_from_slice(&tag_c);
+        let qd = [0u8; POINT_LEN];
+        let nd = [0u8; 16];
+        let stale = sess.dispatcher.handle_fragment_with_engine(
+            &UnreachableAes,
+            &finish_frame,
+            &qd,
+            &nd,
+            &k_new,
+            &mut |_| Ok([0u8; 32]),
+            &mut |_| Ok(()),
+        );
+        assert!(matches!(stale, Sec2DispatchOutcome::Error(0x02)));
+        assert!(!sess.has_pending_auth());
+        assert!(!sess.is_active());
+        kani::cover!(true, "delayed_auth_finish_rejected_bad_state");
     }
 }

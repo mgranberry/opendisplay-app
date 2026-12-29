@@ -497,6 +497,12 @@ enum ClaimDevState {
     },
 }
 
+impl Drop for Sec2ClaimDevice {
+    fn drop(&mut self) {
+        self.abort();
+    }
+}
+
 impl Sec2ClaimDevice {
     pub const fn new(uid: [u8; UID_LEN], dflags: u8, session_timeout_s: u16) -> Self {
         Self {
@@ -518,10 +524,15 @@ impl Sec2ClaimDevice {
         self.dflags
     }
 
+    /// Returns `true` when a `0x0055` claim handshake is currently in progress.
+    pub const fn has_pending(&self) -> bool {
+        !matches!(self.state, ClaimDevState::Idle)
+    }
+
     pub fn set_claim_mode(&mut self, active: bool) {
         self.claim_mode = active;
         if !active {
-            self.state = ClaimDevState::Idle;
+            self.abort();
         }
     }
 
@@ -686,6 +697,28 @@ impl Sec2ClaimDevice {
     }
 
     pub fn abort(&mut self) {
+        match &mut self.state {
+            ClaimDevState::Idle => {}
+            ClaimDevState::AwaitNonce { nd, z, k_new, .. } => {
+                zeroize::Zeroize::zeroize(nd);
+                zeroize::Zeroize::zeroize(z);
+                zeroize::Zeroize::zeroize(k_new);
+            }
+            ClaimDevState::AwaitConfirm {
+                k_new,
+                tag_c,
+                tag_d,
+                session_keys,
+                ..
+            } => {
+                zeroize::Zeroize::zeroize(k_new);
+                zeroize::Zeroize::zeroize(tag_c);
+                zeroize::Zeroize::zeroize(tag_d);
+                zeroize::Zeroize::zeroize(&mut session_keys.k_h2d);
+                zeroize::Zeroize::zeroize(&mut session_keys.k_d2h);
+                zeroize::Zeroize::zeroize(&mut session_keys.sid);
+            }
+        }
         self.state = ClaimDevState::Idle;
     }
 }
@@ -855,6 +888,13 @@ pub struct Sec2AuthDevice {
     pending: Option<(SessionKeys, [u8; 16], [u8; 16])>,
 }
 
+impl Drop for Sec2AuthDevice {
+    fn drop(&mut self) {
+        self.abort();
+        zeroize::Zeroize::zeroize(&mut self.k_ext);
+    }
+}
+
 impl Sec2AuthDevice {
     pub fn new_with_engine(
         engine: &dyn BlockCipher128,
@@ -883,6 +923,50 @@ impl Sec2AuthDevice {
         Self::new_with_engine(&SoftwareAes128, uid, dflags, k_dev, session_timeout_s)
     }
 
+    /// Returns `true` when an `AUTH_HELLO` handshake is in progress awaiting `AUTH_FINISH`.
+    pub const fn has_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// Constructs a `Sec2AuthDevice` with a symbolic `k_ext` directly for bounded
+    /// Kani proofs without unwinding CMAC key-hierarchy derivation.
+    #[cfg(kani)]
+    pub const fn kani_new_with_k_ext(
+        uid: [u8; UID_LEN],
+        dflags: u8,
+        k_ext: [u8; CRYPTO_KEY_LEN],
+        session_timeout_s: u16,
+    ) -> Self {
+        Self {
+            uid,
+            dflags,
+            k_ext,
+            session_timeout_s,
+            pending: None,
+        }
+    }
+
+    /// Installs symbolic pending auth state directly for bounded Kani proofs of
+    /// disconnect/abort/finish transitions without unwinding CMAC internals.
+    #[cfg(kani)]
+    pub fn kani_seed_pending(&mut self, keys: SessionKeys, tag_c: [u8; 16], tag_d: [u8; 16]) {
+        self.pending = Some((keys, tag_c, tag_d));
+    }
+
+    /// Zeroizes and discards any pending `AUTH_HELLO` handshake state while retaining
+    /// the persistent `k_ext` credential so a subsequent reconnect can initiate a fresh
+    /// `AUTH_HELLO`.
+    pub fn abort(&mut self) {
+        if let Some((ref mut keys, ref mut tag_c, ref mut tag_d)) = self.pending {
+            zeroize::Zeroize::zeroize(&mut keys.k_h2d);
+            zeroize::Zeroize::zeroize(&mut keys.k_d2h);
+            zeroize::Zeroize::zeroize(&mut keys.sid);
+            zeroize::Zeroize::zeroize(tag_c);
+            zeroize::Zeroize::zeroize(tag_d);
+        }
+        self.pending = None;
+    }
+
     /// Handles `AUTH_HELLO` (`sub_op = 0x01`) using the supplied [`BlockCipher128`].
     #[allow(clippy::too_many_arguments)]
     pub fn handle_hello_with_engine<E>(
@@ -894,8 +978,8 @@ impl Sec2AuthDevice {
         ecdh_z: impl FnOnce(&[u8; POINT_LEN]) -> Result<[u8; 32], E>,
         out: &mut [u8],
     ) -> Result<usize, HandshakeError<E>> {
+        self.abort();
         if body.len() != 2 + POINT_LEN + 16 || body[0] != sec2::SEC2_VERSION {
-            self.pending = None;
             return Err(HandshakeError::MalformedFrame);
         }
         if out.len() < 1 + POINT_LEN + 16 {
@@ -905,15 +989,17 @@ impl Sec2AuthDevice {
             crate::take_array(body, 2).ok_or(HandshakeError::MalformedFrame)?;
         let nc: [u8; 16] =
             crate::take_array(body, 2 + POINT_LEN).ok_or(HandshakeError::MalformedFrame)?;
-        let z = ecdh_z(&qc).map_err(HandshakeError::Backend)?;
+        let mut z = ecdh_z(&qc).map_err(HandshakeError::Backend)?;
         let ta = sec2::auth_transcript(self.dflags, &self.uid, &qc, &qd, &nc, &nd);
-        let prk = sec2::extract_with_engine(engine, Some(&self.k_ext), &z);
-        let tag_c = sec2::kdf_with_engine(engine, &prk, "OD2/auth-c", &ta)
-            .map_err(|_| HandshakeError::MalformedFrame)?;
-        let tag_d = sec2::kdf_with_engine(engine, &prk, "OD2/auth-d", &ta)
-            .map_err(|_| HandshakeError::MalformedFrame)?;
-        let keys = sec2::session_keys_with_engine(engine, &prk, &ta)
-            .map_err(|_| HandshakeError::MalformedFrame)?;
+        let mut prk = sec2::extract_with_engine(engine, Some(&self.k_ext), &z);
+        zeroize::Zeroize::zeroize(&mut z);
+        let tag_c = sec2::kdf_with_engine(engine, &prk, "OD2/auth-c", &ta);
+        let tag_d = sec2::kdf_with_engine(engine, &prk, "OD2/auth-d", &ta);
+        let keys = sec2::session_keys_with_engine(engine, &prk, &ta);
+        zeroize::Zeroize::zeroize(&mut prk);
+        let tag_c = tag_c.map_err(|_| HandshakeError::MalformedFrame)?;
+        let tag_d = tag_d.map_err(|_| HandshakeError::MalformedFrame)?;
+        let keys = keys.map_err(|_| HandshakeError::MalformedFrame)?;
         self.pending = Some((keys, tag_c, tag_d));
 
         out[0] = self.dflags;
@@ -944,17 +1030,22 @@ impl Sec2AuthDevice {
         out: &mut [u8],
     ) -> Result<(usize, Sec2AuthOutcome), HandshakeError<E>> {
         if body.len() != 16 {
-            self.pending = None;
+            self.abort();
             return Err(HandshakeError::MalformedFrame);
         }
         if out.len() < 18 {
             return Err(HandshakeError::BufferTooSmall);
         }
-        let (keys, tag_c, tag_d) = self.pending.take().ok_or(HandshakeError::InvalidState)?;
-        if !ct_eq(body, &tag_c) {
+        let (keys, mut tag_c, mut tag_d) =
+            self.pending.take().ok_or(HandshakeError::InvalidState)?;
+        let ok = ct_eq(body, &tag_c);
+        zeroize::Zeroize::zeroize(&mut tag_c);
+        if !ok {
+            zeroize::Zeroize::zeroize(&mut tag_d);
             return Err(HandshakeError::ProofMismatch);
         }
         out[..16].copy_from_slice(&tag_d);
+        zeroize::Zeroize::zeroize(&mut tag_d);
         out[16..18].copy_from_slice(&self.session_timeout_s.to_le_bytes());
         Ok((
             18,
@@ -975,7 +1066,25 @@ pub struct Sec2AuthClient {
     pending: Option<(SessionKeys, [u8; 16])>,
 }
 
+impl Drop for Sec2AuthClient {
+    fn drop(&mut self) {
+        self.abort();
+        zeroize::Zeroize::zeroize(&mut self.k_ext);
+        zeroize::Zeroize::zeroize(&mut self.nc);
+    }
+}
+
 impl Sec2AuthClient {
+    /// Zeroizes and discards any pending `AUTH_HELLO` reply state.
+    pub fn abort(&mut self) {
+        if let Some((ref mut keys, ref mut tag_d)) = self.pending {
+            zeroize::Zeroize::zeroize(&mut keys.k_h2d);
+            zeroize::Zeroize::zeroize(&mut keys.k_d2h);
+            zeroize::Zeroize::zeroize(&mut keys.sid);
+            zeroize::Zeroize::zeroize(tag_d);
+        }
+        self.pending = None;
+    }
     pub fn new_with_engine(
         engine: &dyn BlockCipher128,
         uid: [u8; UID_LEN],

@@ -432,10 +432,25 @@ impl Sec2SessionDispatcher {
         self.claim.abort();
     }
 
-    /// Clears all in-flight fragment and handshake state on transport disconnect.
+    /// Returns `true` when an `AUTH_HELLO` (`0x0056`) handshake is in flight awaiting `AUTH_FINISH`.
+    pub fn has_pending_auth(&self) -> bool {
+        self.auth.as_ref().is_some_and(Sec2AuthDevice::has_pending)
+    }
+
+    /// Installs a pre-seeded `Sec2AuthDevice` for bounded Kani proofs without unwinding CMAC.
+    #[cfg(kani)]
+    pub(crate) fn kani_set_auth_device(&mut self, auth: Sec2AuthDevice) {
+        self.auth = Some(auth);
+    }
+
+    /// Clears all in-flight fragment, claim, and pending auth handshake state on transport
+    /// disconnect while retaining persistent claimed credentials for subsequent reconnects.
     pub fn on_disconnect(&mut self) {
         self.reassembler.reset();
         self.claim.abort();
+        if let Some(auth) = self.auth.as_mut() {
+            auth.abort();
+        }
     }
 
     /// Handles one incoming wire fragment without allocating a [`RustCryptoBackend`] or
@@ -1071,5 +1086,94 @@ mod tests {
             let mut fut = core::pin::pin!(fut);
             assert!(matches!(poll_once(fut.as_mut()), Poll::Ready(Ok(()))));
         }
+    }
+
+    #[test]
+    fn r05_sec2_dispatcher_disconnect_retires_pending_auth_and_allows_reconnect() {
+        struct StubAes;
+        impl BlockCipher128 for StubAes {
+            fn encrypt_block(&self, key: &[u8; CRYPTO_KEY_LEN], block: &mut [u8; 16]) {
+                for (b, k) in block.iter_mut().zip(key.iter()) {
+                    *b ^= *k ^ 0x5A;
+                }
+            }
+        }
+
+        let uid = [0x11u8; UID_LEN];
+        let k_dev = [0x42u8; CRYPTO_KEY_LEN];
+        let mut disp =
+            Sec2SessionDispatcher::new_with_engine(&StubAes, uid, 0, 60, Some(&k_dev), 100);
+        assert!(!disp.has_pending_auth());
+
+        // Construct valid 82 B AUTH_HELLO body: [version=2][frag_max=100][Qc:64][Nc:16]
+        // wrapped in a single-fragment frame [0x00, 0x56, 0x01, 0x80, body...].
+        let mut hello_frame = [0u8; 4 + 82];
+        hello_frame[0] = 0x00;
+        hello_frame[1] = wire::CMD_SEC_AUTH as u8;
+        hello_frame[2] = wire::OD_SEC2_AUTH_HELLO as u8;
+        hello_frame[3] = wire::OD_SEC2_FRAG_LAST as u8;
+        hello_frame[4] = 0x02; // SEC2_VERSION
+        hello_frame[5] = 100;
+        hello_frame[6..70].fill(0xAA);
+        hello_frame[70..86].fill(0xBB);
+
+        let qd = [0xCCu8; POINT_LEN];
+        let nd = [0xDDu8; 16];
+        let k_new = [0u8; CRYPTO_KEY_LEN];
+        let mut emitted = 0usize;
+        let out = disp.handle_fragment_with_engine(
+            &StubAes,
+            &hello_frame,
+            &qd,
+            &nd,
+            &k_new,
+            &mut |_| Ok([0x77u8; 32]),
+            &mut |_| {
+                emitted += 1;
+                Ok(())
+            },
+        );
+        assert!(matches!(out, Sec2DispatchOutcome::Replied));
+        assert_eq!(emitted, 1);
+        assert!(disp.has_pending_auth());
+
+        // Disconnect mid-handshake: pending auth state must be retired immediately.
+        disp.on_disconnect();
+        assert!(!disp.has_pending_auth());
+
+        // Delayed AUTH_FINISH [0x00, 0x56, 0x02, 0x80, tag_c:16] must fail with BAD_STATE (0x02).
+        let mut finish_frame = [0u8; 4 + 16];
+        finish_frame[0] = 0x00;
+        finish_frame[1] = wire::CMD_SEC_AUTH as u8;
+        finish_frame[2] = wire::OD_SEC2_AUTH_FINISH as u8;
+        finish_frame[3] = wire::OD_SEC2_FRAG_LAST as u8;
+        finish_frame[4..20].fill(0x33);
+        let stale = disp.handle_fragment_with_engine(
+            &StubAes,
+            &finish_frame,
+            &qd,
+            &nd,
+            &k_new,
+            &mut |_| Ok([0x77u8; 32]),
+            &mut |_| Ok(()),
+        );
+        assert!(matches!(
+            stale,
+            Sec2DispatchOutcome::Error(code) if code == wire::OD_SEC_ERR_BAD_STATE as u8
+        ));
+        assert!(!disp.has_pending_auth());
+
+        // Reconnect: a fresh AUTH_HELLO still works because persistent k_ext was retained.
+        let reconnect = disp.handle_fragment_with_engine(
+            &StubAes,
+            &hello_frame,
+            &qd,
+            &nd,
+            &k_new,
+            &mut |_| Ok([0x88u8; 32]),
+            &mut |_| Ok(()),
+        );
+        assert!(matches!(reconnect, Sec2DispatchOutcome::Replied));
+        assert!(disp.has_pending_auth());
     }
 }

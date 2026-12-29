@@ -384,3 +384,384 @@ fn od178_v1_protected_pipelined_begin_frame_parks_and_replays_through_security()
         ]
     );
 }
+
+#[cfg(feature = "sec2-ecdh")]
+#[test]
+fn g22_ble_sec2_disconnect_retires_pending_auth_and_rotate() {
+    use od_crypto_rust::ccm_seal_in_place;
+    use od_crypto_rust::handshake::{
+        decode_sec2_key_empty_ack, decode_sec2_key_rotate_reply, encode_sec2_fragments,
+        encode_sec2_key_rotate_confirm_req, encode_sec2_key_rotate_req, HandshakeError,
+        Sec2AuthClient, Sec2Reassembler, D2H_KEY_SLOT,
+    };
+    use od_crypto_rust::sec2::ecdh::EphemeralKeyPair;
+    use od_proto::config::FlexBuilder;
+    use od_proto::crypto::{open_sec2_record, seal_sec2_h2d_with};
+    use od_proto::generated::tlv_schema::SecurityConfig;
+
+    let master_key = [0x5Au8; 16];
+    let uid = [0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0];
+    let frag_max = 100usize;
+
+    // Build a valid claimed Flex config blob so `handle_key_command` recognizes the locked device.
+    let mut cfg_buf = [0u8; 128];
+    let cfg_len = {
+        let mut sec_tlv = SecurityConfig::zeroed();
+        sec_tlv.set_encryption_enabled(1);
+        sec_tlv.set_encryption_key(&master_key);
+        sec_tlv.set_session_timeout_seconds(300);
+        let mut b = FlexBuilder::new(&mut cfg_buf).unwrap();
+        b.push(&sec_tlv).unwrap();
+        b.finish().unwrap().len()
+    };
+
+    struct Sec2BleCrypto {
+        rng: u8,
+        uid: [u8; 8],
+    }
+    impl BoardCrypto for Sec2BleCrypto {
+        fn fill_auth_random(&mut self, dest: &mut [u8]) -> bool {
+            for b in dest.iter_mut() {
+                self.rng = self.rng.wrapping_add(13);
+                *b = self.rng;
+            }
+            true
+        }
+        fn sec2_uid(&self) -> [u8; 8] {
+            self.uid
+        }
+        fn aes_engine(&self) -> &dyn od_device::control::BlockCipher128 {
+            &od_crypto_rust::SoftwareAes128
+        }
+        fn p256_engine(&self) -> &dyn od_device::control::P256Provider {
+            &od_crypto_rust::sec2::ecdh::SoftwareP256
+        }
+    }
+
+    struct Sec2BleControl {
+        crypto: Sec2BleCrypto,
+        ident: DeviceIdentConfig,
+        cfg: [u8; 128],
+        cfg_len: usize,
+    }
+    impl DeviceControl for Sec2BleControl {
+        type Crypto = Sec2BleCrypto;
+        fn board_crypto(&self) -> &Self::Crypto {
+            &self.crypto
+        }
+        fn board_crypto_mut(&mut self) -> &mut Self::Crypto {
+            &mut self.crypto
+        }
+        fn ident(&self) -> DeviceIdentConfig {
+            self.ident
+        }
+        fn current_config(&self) -> &[u8] {
+            &self.cfg[..self.cfg_len]
+        }
+        async fn commit_config(
+            &mut self,
+            blob: &[u8],
+        ) -> Result<(), od_device::control::ControlCommitError> {
+            self.cfg[..blob.len()].copy_from_slice(blob);
+            self.cfg_len = blob.len();
+            Ok(())
+        }
+        fn reboot(&mut self) -> ! {
+            unreachable!("test does not reboot")
+        }
+    }
+
+    let display = DisplayConfiguration {
+        width: 16,
+        height: 8,
+        color_scheme: wire::ColorScheme::Mono as u8,
+        supports_partial: false,
+    };
+    let mut ctrl = Sec2BleControl {
+        crypto: Sec2BleCrypto { rng: 11, uid },
+        ident: DeviceIdentConfig {
+            display,
+            target: FirmwareTarget::Nrf52840,
+            panel_ic_type: 0x0027,
+            board: Some("xiao-nrf52"),
+        },
+        cfg: cfg_buf,
+        cfg_len,
+    };
+    let mut sec = ConnectionSecurity::new_from_control(&ctrl, frag_max);
+    let mut scratch = [0u8; 256];
+    let mut plain_out = [0u8; 256];
+
+    // Helper: send a SEC2 handshake message (fragmented) through BLE's ConnectionSecurity::handle_ingress.
+    let send_sec2 = |sec: &mut ConnectionSecurity,
+                     ctrl: &mut Sec2BleControl,
+                     scratch: &mut [u8; 256],
+                     plain_out: &mut [u8; 256],
+                     sub_op: u8,
+                     body: &[u8],
+                     t_ms: u64|
+     -> Vec<Vec<u8>> {
+        let mut frags: Vec<Vec<u8>> = Vec::new();
+        encode_sec2_fragments(wire::CMD_SEC_AUTH as u8, sub_op, body, frag_max, |f| {
+            frags.push(f.to_vec());
+            Ok::<(), ()>(())
+        })
+        .unwrap();
+        let mut replies: Vec<Vec<u8>> = Vec::new();
+        for f in frags {
+            let res = block_on(sec.handle_ingress(
+                &f,
+                t_ms,
+                false,
+                ctrl,
+                scratch,
+                plain_out,
+                async |r| -> Result<(), ()> {
+                    replies.push(r.to_vec());
+                    Ok(())
+                },
+            ))
+            .unwrap();
+            assert!(matches!(res, ConnectionIngress::Consumed));
+        }
+        replies
+    };
+
+    // 1. Begin a real P-256 SEC2 AUTH_HELLO handshake on the BLE session.
+    let mut cli_rng = SeqRng(0x31);
+    let kp1 = EphemeralKeyPair::generate(&mut cli_rng).unwrap();
+    let mut nc1 = [0u8; 16];
+    cli_rng.fill_random(&mut nc1).unwrap();
+    let mut cli1 = Sec2AuthClient::new(uid, &master_key, kp1.public_xy(), nc1);
+    let mut buf = [0u8; 128];
+    let hello1_len = cli1.encode_hello_body(frag_max as u8, &mut buf).unwrap();
+    let hello1_replies = send_sec2(
+        &mut sec,
+        &mut ctrl,
+        &mut scratch,
+        &mut plain_out,
+        wire::OD_SEC2_AUTH_HELLO as u8,
+        &buf[..hello1_len],
+        1000,
+    );
+    let mut rx1 = Sec2Reassembler::new();
+    let mut hello1_body = Vec::new();
+    for r in &hello1_replies {
+        if let Some(m) = rx1.push(r).unwrap() {
+            hello1_body = m.body.to_vec();
+        }
+    }
+    assert!(!hello1_body.is_empty());
+    assert!(sec.has_pending_sec2_auth());
+    assert!(sec.is_session_busy(1000));
+
+    // Client computes the valid AUTH_FINISH tag_c for handshake 1.
+    let finish1_len = cli1
+        .handle_hello_reply(&hello1_body, |peer| kp1.agree(peer), &mut buf)
+        .unwrap();
+    let finish1_body = buf[..finish1_len].to_vec();
+
+    // 2. BLE disconnects mid-handshake!
+    sec.on_disconnect();
+    assert!(!sec.has_pending_sec2_auth());
+    assert!(!sec.is_sec2_active());
+    assert!(!sec.is_authenticated(1010));
+    assert!(!sec.is_session_busy(1010));
+
+    // 3. Reconnect: attempting to replay/finish the stale AUTH_FINISH must be rejected with
+    // exact wire NACK [0xFF, 0x56, 0x02] (RESP_NACK, CMD_SEC_AUTH, OD_SEC_ERR_BAD_STATE).
+    let stale_replies = send_sec2(
+        &mut sec,
+        &mut ctrl,
+        &mut scratch,
+        &mut plain_out,
+        wire::OD_SEC2_AUTH_FINISH as u8,
+        &finish1_body,
+        1020,
+    );
+    assert_eq!(stale_replies, vec![vec![0xFF, 0x56, 0x02]]);
+    assert!(!sec.is_sec2_active());
+    assert!(!sec.is_authenticated(1020));
+    assert!(!sec.has_pending_sec2_auth());
+
+    // 4. Fresh AUTH_HELLO + AUTH_FINISH on the retained BLE ConnectionSecurity succeeds.
+    let kp2 = EphemeralKeyPair::generate(&mut cli_rng).unwrap();
+    let mut nc2 = [0u8; 16];
+    cli_rng.fill_random(&mut nc2).unwrap();
+    let mut cli2 = Sec2AuthClient::new(uid, &master_key, kp2.public_xy(), nc2);
+    let hello2_len = cli2.encode_hello_body(frag_max as u8, &mut buf).unwrap();
+    let hello2_replies = send_sec2(
+        &mut sec,
+        &mut ctrl,
+        &mut scratch,
+        &mut plain_out,
+        wire::OD_SEC2_AUTH_HELLO as u8,
+        &buf[..hello2_len],
+        1030,
+    );
+    let mut rx2 = Sec2Reassembler::new();
+    let mut hello2_body = Vec::new();
+    for r in &hello2_replies {
+        if let Some(m) = rx2.push(r).unwrap() {
+            hello2_body = m.body.to_vec();
+        }
+    }
+    let finish2_len = cli2
+        .handle_hello_reply(&hello2_body, |peer| kp2.agree(peer), &mut buf)
+        .unwrap();
+    let finish2_replies = send_sec2(
+        &mut sec,
+        &mut ctrl,
+        &mut scratch,
+        &mut plain_out,
+        wire::OD_SEC2_AUTH_FINISH as u8,
+        &buf[..finish2_len],
+        1040,
+    );
+    let mut rx2f = Sec2Reassembler::new();
+    let mut finish2_body = Vec::new();
+    for r in &finish2_replies {
+        if let Some(m) = rx2f.push(r).unwrap() {
+            finish2_body = m.body.to_vec();
+        }
+    }
+    let auth2 = cli2.handle_finish_reply::<()>(&finish2_body).unwrap();
+    assert!(sec.is_sec2_active());
+    assert!(sec.is_authenticated(1040));
+
+    // 5. Stage a KEY_ROTATE candidate inside the active session, then disconnect mid-rotation.
+    let mut cli_backend: RustCryptoBackend<SeqRng, 4> = RustCryptoBackend::new(SeqRng(0x99));
+    cli_backend
+        .set_key::<()>(D2H_KEY_SLOT, auth2.session_keys.k_d2h)
+        .unwrap();
+    let mut tx_ctr = 0u32;
+    let mut rx_ctr = 0u32;
+    let rotate_req = encode_sec2_key_rotate_req();
+    let mut sealed_req = [0u8; 64];
+    let sealed_len = seal_sec2_h2d_with(&rotate_req, &mut sealed_req, &mut tx_ctr, |n, a, b, t| {
+        ccm_seal_in_place(&SoftwareAes128, &auth2.session_keys.k_h2d, n, a, b, t)
+    })
+    .unwrap();
+    let mut rotate_replies: Vec<Vec<u8>> = Vec::new();
+    let res = block_on(sec.handle_ingress(
+        &sealed_req[..sealed_len],
+        1050,
+        false,
+        &mut ctrl,
+        &mut scratch,
+        &mut plain_out,
+        async |r| -> Result<(), ()> {
+            rotate_replies.push(r.to_vec());
+            Ok(())
+        },
+    ))
+    .unwrap();
+    assert!(matches!(res, ConnectionIngress::Consumed));
+    assert_eq!(rotate_replies.len(), 1);
+    let mut rot_plain = [0u8; 64];
+    let rot_len = open_sec2_record(
+        &mut cli_backend,
+        D2H_KEY_SLOT,
+        &rotate_replies[0],
+        &mut rot_plain,
+        &mut rx_ctr,
+    )
+    .unwrap();
+    let k_new = decode_sec2_key_rotate_reply(&rot_plain[..rot_len]).unwrap();
+    assert!(sec.has_pending_sec2_rotate());
+
+    // Disconnect mid-rotation: staged k_new must be cleared and zeroized.
+    sec.on_disconnect();
+    assert!(!sec.has_pending_sec2_rotate());
+    assert!(!sec.is_sec2_active());
+
+    // Re-authenticate on a third session and prove the stale KEY_ROTATE_CONFIRM is rejected
+    // with OD_SEC_ERR_BAD_STATE (0x02).
+    let kp3 = EphemeralKeyPair::generate(&mut cli_rng).unwrap();
+    let mut nc3 = [0u8; 16];
+    cli_rng.fill_random(&mut nc3).unwrap();
+    let mut cli3 = Sec2AuthClient::new(uid, &master_key, kp3.public_xy(), nc3);
+    let hello3_len = cli3.encode_hello_body(frag_max as u8, &mut buf).unwrap();
+    let hello3_replies = send_sec2(
+        &mut sec,
+        &mut ctrl,
+        &mut scratch,
+        &mut plain_out,
+        wire::OD_SEC2_AUTH_HELLO as u8,
+        &buf[..hello3_len],
+        1060,
+    );
+    let mut rx3 = Sec2Reassembler::new();
+    let mut hello3_body = Vec::new();
+    for r in &hello3_replies {
+        if let Some(m) = rx3.push(r).unwrap() {
+            hello3_body = m.body.to_vec();
+        }
+    }
+    let finish3_len = cli3
+        .handle_hello_reply(&hello3_body, |peer| kp3.agree(peer), &mut buf)
+        .unwrap();
+    let finish3_replies = send_sec2(
+        &mut sec,
+        &mut ctrl,
+        &mut scratch,
+        &mut plain_out,
+        wire::OD_SEC2_AUTH_FINISH as u8,
+        &buf[..finish3_len],
+        1070,
+    );
+    let mut rx3f = Sec2Reassembler::new();
+    let mut finish3_body = Vec::new();
+    for r in &finish3_replies {
+        if let Some(m) = rx3f.push(r).unwrap() {
+            finish3_body = m.body.to_vec();
+        }
+    }
+    let auth3 = cli3.handle_finish_reply::<()>(&finish3_body).unwrap();
+    cli_backend
+        .set_key::<()>(D2H_KEY_SLOT, auth3.session_keys.k_d2h)
+        .unwrap();
+    tx_ctr = 0;
+    rx_ctr = 0;
+
+    let stale_confirm = encode_sec2_key_rotate_confirm_req(&k_new, &uid, &auth3.session_keys.sid);
+    let sealed_len = seal_sec2_h2d_with(
+        &stale_confirm,
+        &mut sealed_req,
+        &mut tx_ctr,
+        |n, a, b, t| ccm_seal_in_place(&SoftwareAes128, &auth3.session_keys.k_h2d, n, a, b, t),
+    )
+    .unwrap();
+    let mut confirm_replies: Vec<Vec<u8>> = Vec::new();
+    let res = block_on(sec.handle_ingress(
+        &sealed_req[..sealed_len],
+        1080,
+        false,
+        &mut ctrl,
+        &mut scratch,
+        &mut plain_out,
+        async |r| -> Result<(), ()> {
+            confirm_replies.push(r.to_vec());
+            Ok(())
+        },
+    ))
+    .unwrap();
+    assert!(matches!(res, ConnectionIngress::Consumed));
+    assert_eq!(confirm_replies.len(), 1);
+    let mut conf_plain = [0u8; 64];
+    let conf_len = open_sec2_record(
+        &mut cli_backend,
+        D2H_KEY_SLOT,
+        &confirm_replies[0],
+        &mut conf_plain,
+        &mut rx_ctr,
+    )
+    .unwrap();
+    assert_eq!(
+        decode_sec2_key_empty_ack(
+            wire::OD_SEC2_KEY_ROTATE_CONFIRM as u8,
+            &conf_plain[..conf_len]
+        ),
+        Err(HandshakeError::Rejected(wire::OD_SEC_ERR_BAD_STATE as u8))
+    );
+}
