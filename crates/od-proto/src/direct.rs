@@ -805,9 +805,11 @@ mod kani_proofs {
         let flags: u8 = kani::any();
         let reserved: u16 = kani::any();
         let expect_pipelined: bool = kani::any();
-        let has_etag = (flags & 0x01) != 0;
-        let has_rect = (flags & 0x02) != 0;
-        let has_comp = (flags & 0x10) != 0;
+        let has_comp = (flags & 0x01) != 0;
+        let pipelined = (flags & 0x02) != 0;
+        let inline_lut = (flags & 0x04) != 0;
+        let has_etag = (flags & 0x08) != 0;
+        let has_rect = (flags & 0x10) != 0;
 
         let cfg = DriveStartConfig {
             mode: 1,
@@ -826,31 +828,29 @@ mod kani_proofs {
 
         let res = cfg.preflight_wire_flags(expect_pipelined);
         let reserved_bits = (flags & 0xE0) != 0;
-        let inline_lut = (flags & 0x04) != 0;
-        let pipelined = (flags & 0x08) != 0;
 
         let expected: Result<(), u8> = if reserved_bits {
-            Err(0x05) // OD_ERR_DRIVE_BAD_ARGS
+            Err(0x01) // OD_ERR_DRIVE_BAD_ARGS
         } else if inline_lut && reserved == 0 {
-            Err(0x05) // OD_ERR_DRIVE_BAD_ARGS
+            Err(0x01) // OD_ERR_DRIVE_BAD_ARGS
         } else if inline_lut && reserved != 0 {
-            Err(0x06) // OD_ERR_DRIVE_UNSUPPORTED
+            Err(0x05) // OD_ERR_DRIVE_UNSUPPORTED
         } else if !inline_lut && reserved != 0 {
-            Err(0x05) // OD_ERR_DRIVE_BAD_ARGS
+            Err(0x01) // OD_ERR_DRIVE_BAD_ARGS
         } else if expect_pipelined && !pipelined {
-            Err(0x05) // OD_ERR_DRIVE_BAD_ARGS
+            Err(0x01) // OD_ERR_DRIVE_BAD_ARGS
         } else if !expect_pipelined && pipelined {
-            Err(0x06) // OD_ERR_DRIVE_UNSUPPORTED
+            Err(0x05) // OD_ERR_DRIVE_UNSUPPORTED
         } else {
             Ok(())
         };
 
         assert!(res == expected);
         kani::cover!(res.is_ok());
+        kani::cover!(res == Err(0x01));
         kani::cover!(res == Err(0x05));
-        kani::cover!(res == Err(0x06));
-        kani::cover!(inline_lut && reserved == 0 && res == Err(0x05));
-        kani::cover!(inline_lut && reserved != 0 && res == Err(0x06));
-        kani::cover!(!inline_lut && reserved != 0 && res == Err(0x05));
+        kani::cover!(inline_lut && reserved == 0 && res == Err(0x01));
+        kani::cover!(inline_lut && reserved != 0 && res == Err(0x05));
+        kani::cover!(!inline_lut && reserved != 0 && res == Err(0x01));
     }
 }
