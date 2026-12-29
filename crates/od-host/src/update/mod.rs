@@ -28,8 +28,14 @@
 //! }
 //! ```
 
+pub mod cost_plan;
 pub mod driver;
 
+pub use cost_plan::{
+    dry_run_compress_len, plan_partial_update_cost, CandidateSummary, CostPlan, CostPlanPolicy,
+    FullFrameFallbackPolicy, MultiRefreshPolicy, PacketCostModel, PlannedStep, StepRepresentation,
+    StrategyKind, TransferPacketCost,
+};
 pub use driver::{AsyncClock, AsyncTransport, Display, DisplayDriver};
 
 use od_imaging::{
@@ -543,7 +549,7 @@ pub(crate) fn pack_two_plane_partial(
     pack_two_plane_partial_aligned(old, new, rect, 8)
 }
 
-fn pack_two_plane_partial_aligned(
+pub(crate) fn pack_two_plane_partial_aligned(
     old: &IndexedFrame,
     new: &IndexedFrame,
     rect: PartialRect,
