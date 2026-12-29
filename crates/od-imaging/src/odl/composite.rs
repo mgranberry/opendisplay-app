@@ -511,7 +511,11 @@ impl<'a> OdlPostDitherOverlay<'a> {
         if alignment == 0 {
             return Err(UpdatePlanError::InvalidAlignment);
         }
-        if self.width != next.width || self.height != next.height || self.options != next.options {
+        if self.width != next.width
+            || self.height != next.height
+            || self.options != next.options
+            || self.limits != next.limits
+        {
             let full = DisplayRect {
                 x: 0,
                 y: 0,

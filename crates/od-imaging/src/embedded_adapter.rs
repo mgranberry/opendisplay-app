@@ -222,7 +222,7 @@ where
     }
 
     pub fn poll_next_frame(&mut self) -> Result<AdapterPoll, AdapterFailure<S, E>> {
-        if self.in_flight_writes >= self.max_write_credits {
+        if !self.engine.is_terminal() && self.in_flight_writes >= self.max_write_credits {
             return Ok(AdapterPoll::WaitingCredits);
         }
         match self
@@ -250,8 +250,11 @@ where
     }
 
     pub fn on_write_completed(&mut self, token: UploadWriteToken) -> UploadEventOutcome {
-        self.in_flight_writes = self.in_flight_writes.saturating_sub(1);
-        self.engine.on_write_completed(token, &mut self.source)
+        let outcome = self.engine.on_write_completed(token, &mut self.source);
+        if outcome.matched {
+            self.in_flight_writes -= 1;
+        }
+        outcome
     }
 
     pub fn on_notification(

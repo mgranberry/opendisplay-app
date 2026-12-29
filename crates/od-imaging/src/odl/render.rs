@@ -170,7 +170,7 @@ pub(crate) fn resolve_element(
             let y0 = l.y_start.resolve(canvas_h, auto_y);
             let x1 = l.x_end.resolve(canvas_w, 0);
             let y1 = l.y_end.resolve(canvas_h, auto_y);
-            let pad = (l.width.clamp(1, limits.max_stroke_width) as i32) / 2 + 1;
+            let pad = (l.width.max(1).min(limits.max_stroke_width) as i32) / 2 + 1;
             let min_x = x0.min(x1).saturating_sub(pad);
             let min_y = y0.min(y1).saturating_sub(pad);
             let max_x = x0.max(x1).saturating_add(pad).saturating_add(1);
@@ -208,7 +208,31 @@ pub(crate) fn resolve_element(
             let y0 = p.y_start.resolve(canvas_h, auto_y);
             let x1 = p.x_end.resolve(canvas_w, 0);
             let y1 = p.y_end.resolve(canvas_h, auto_y);
-            let bounds = clip_rect(x0, y0, x1, y1, canvas_w, canvas_h);
+            if x1 <= x0 || y1 <= y0 {
+                return ResolvedElement {
+                    bounds: None,
+                    origin_y: y0,
+                    next_cursor_y: y1.max(y0).saturating_add(p.y_padding),
+                };
+            }
+            // A centered percentage can extend past a narrow or short bar.
+            let (pad_x, pad_y) = if p.show_percentage {
+                let (w, h) = measure_text_line("100%", 1, None, 4);
+                (
+                    (w - x1.saturating_sub(x0) + 1).max(0) / 2,
+                    (h - y1.saturating_sub(y0) + 1).max(0) / 2,
+                )
+            } else {
+                (0, 0)
+            };
+            let bounds = clip_rect(
+                x0.saturating_sub(pad_x),
+                y0.saturating_sub(pad_y),
+                x1.saturating_add(pad_x),
+                y1.saturating_add(pad_y),
+                canvas_w,
+                canvas_h,
+            );
             ResolvedElement {
                 bounds,
                 origin_y: y0,
@@ -265,7 +289,27 @@ pub(crate) fn resolve_element(
             let y0 = pl.y_start.resolve(canvas_h, auto_y);
             let x1 = pl.x_end.resolve(canvas_w, 0);
             let y1 = pl.y_end.resolve(canvas_h, auto_y);
-            let bounds = clip_rect(x0, y0, x1, y1, canvas_w, canvas_h);
+            if x1 <= x0 || y1 <= y0 {
+                return ResolvedElement {
+                    bounds: None,
+                    origin_y: y0,
+                    next_cursor_y: y1.max(y0).saturating_add(pl.y_padding),
+                };
+            }
+            let pad = match pl.style {
+                crate::odl::OdlPlotStyle::Line => {
+                    i32::from(pl.line_width.max(1).min(limits.max_stroke_width)) / 2
+                }
+                crate::odl::OdlPlotStyle::Bar => 0,
+            };
+            let bounds = clip_rect(
+                x0.saturating_sub(pad),
+                y0.saturating_sub(pad),
+                x1.saturating_add(pad),
+                y1.saturating_add(pad),
+                canvas_w,
+                canvas_h,
+            );
             ResolvedElement {
                 bounds,
                 origin_y: y0,

@@ -193,6 +193,7 @@ impl<'a> OdlScene<'a> {
         if self.width != next.width
             || self.height != next.height
             || self.background != next.background
+            || self.limits != next.limits
         {
             let full = DisplayRect {
                 x: 0,

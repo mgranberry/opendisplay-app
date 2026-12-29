@@ -574,3 +574,84 @@ fn hardening_limits_and_malformed_elements_never_panic() {
     );
     assert_eq!(OdlColor::parse("orange"), Some(OdlColor::Rgb(224, 108, 31)));
 }
+
+#[test]
+fn stripes_and_dirty_bounds_cover_overhanging_ink() {
+    let mut elements = rich_scene_elements(&[100, 0], &[]);
+    let OdlElement::Plot(plot) = &mut elements[7] else {
+        unreachable!()
+    };
+    plot.line_width = 5;
+    let OdlElement::ProgressBar(bar) = &mut elements[4] else {
+        unreachable!()
+    };
+    bar.x_end = OdlCoord::Px(10);
+    bar.y_end = OdlCoord::Px(34);
+    bar.fill = OdlColor::White;
+    let scheme = ColorScheme::Mono1Bpp;
+    let empty = OdlScene::new(64, 64, OdlColor::White, &[]).unwrap();
+    for element in [elements[7], elements[4]] {
+        let single = [element];
+        let scene = OdlScene::new(64, 64, OdlColor::White, &single).unwrap();
+        let mut bytes = [0; 512];
+        let mut fb = Framebuffer::new(&mut bytes, 64, 64, scheme).unwrap();
+        scene.render_to_framebuffer(&mut fb).unwrap();
+        let (stream, _, _) = stream_pack_scene(
+            &scene,
+            scheme,
+            FrameLayout::default(),
+            ScanlineShape {
+                rows: 1,
+                byte_columns: 1,
+            },
+        );
+        let dirty = empty.dirty_regions(&scene, 1).unwrap().unwrap();
+        for (i, &byte) in bytes.iter().enumerate() {
+            assert_eq!(stream[i], byte, "byte {i}");
+            for bit in 0..8 {
+                if byte & (128 >> bit) == 0 {
+                    assert!(dirty.contains((i % 8 * 8 + bit) as u16, (i / 8) as u16));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn extreme_shape_coordinates_and_zero_stroke_limit() {
+    let mut elements = rich_scene_elements(&[100, 0], &[]);
+    let OdlElement::ProgressBar(bar) = &mut elements[4] else {
+        unreachable!()
+    };
+    bar.x_start = OdlCoord::Px(0);
+    bar.x_end = OdlCoord::Px(i32::MAX);
+    bar.show_percentage = false;
+    bar.fill = OdlColor::Black;
+    let OdlElement::Rectangle(rect) = &mut elements[0] else {
+        unreachable!()
+    };
+    rect.x_start = OdlCoord::Px(0);
+    rect.y_start = OdlCoord::Px(0);
+    rect.x_end = OdlCoord::Px(i32::MAX);
+    rect.y_end = OdlCoord::Px(i32::MAX);
+    rect.radius = u16::MAX;
+    rect.fill = OdlColor::Black;
+    let shapes = [elements[0], elements[4], elements[6], elements[7]];
+    let scene = OdlScene::with_limits(
+        64,
+        64,
+        OdlColor::White,
+        &shapes,
+        OdlRenderLimits {
+            max_stroke_width: 0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut bytes = [0; 512];
+    let mut fb = Framebuffer::new(&mut bytes, 64, 64, ColorScheme::Mono1Bpp).unwrap();
+    scene.render_to_framebuffer(&mut fb).unwrap();
+    assert_eq!(bytes[0], 0xff);
+    assert_eq!(bytes[32 * 8], 0);
+    assert_eq!(bytes[42 * 8], 0xff);
+}

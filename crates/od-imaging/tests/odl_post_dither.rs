@@ -530,3 +530,33 @@ fn post_dither_validation_and_error_boundaries_fail_closed() {
         })
     );
 }
+
+#[test]
+fn stroke_limit_changes_invalidate_scene_and_overlay() {
+    use od_imaging::odl::OdlScene;
+    let elements = clock_weather_overlay("12:45", OdlBuiltinIcon::Sun);
+    let scene = |limits| OdlScene::with_limits(96, 32, OdlColor::White, &elements, limits).unwrap();
+    let overlay = |limits| {
+        OdlPostDitherOverlay::with_limits_and_options(
+            96,
+            32,
+            &elements,
+            limits,
+            OdlOverlayOptions::default(),
+        )
+        .unwrap()
+    };
+    let normal = OdlRenderLimits::default();
+    let thin = OdlRenderLimits {
+        max_stroke_width: 0,
+        ..normal
+    };
+    let full = Ok(Some(od_imaging::DisplayRect {
+        x: 0,
+        y: 0,
+        w: 96,
+        h: 32,
+    }));
+    assert_eq!(scene(normal).dirty_regions(&scene(thin), 8), full);
+    assert_eq!(overlay(normal).dirty_regions(&overlay(thin), 8), full);
+}

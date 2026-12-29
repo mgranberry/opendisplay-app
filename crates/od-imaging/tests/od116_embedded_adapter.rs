@@ -119,11 +119,17 @@ fn drive_pipe_upload<const SLOTS: usize, const MAX_PAYLOAD: usize, const TX_CAP:
     let mut data_tx_index = 0usize;
     let mut reply_buf = [0u8; 64];
     let mut completion = None;
+    let mut previous = None;
 
     for _step in 0..8000 {
         match adapter.poll_next_frame().unwrap() {
             AdapterPoll::Transmit(tx) => {
-                assert!(adapter.in_flight_writes() <= max_credits);
+                assert_eq!(adapter.in_flight_writes(), 1);
+                if let Some(stale) = previous.replace(tx.token) {
+                    assert!(!adapter.on_write_completed(stale).matched);
+                    assert_eq!(adapter.in_flight_writes(), 1);
+                    assert_eq!(adapter.available_credits(), max_credits - 1);
+                }
                 let frame = adapter.tx_frame(tx.len).to_vec();
                 let is_pipe_data = frame.len() >= 2 && frame[0] == 0x00 && frame[1] == 0x81;
                 let drop_this = if is_pipe_data {
@@ -478,6 +484,15 @@ fn fault_injection_failed_read_missing_caps_cancel_and_disconnect_uncertainty() 
     let _ = pre_commit.poll_next_frame().unwrap();
     let (cancel_uncertain, _timers) = pre_commit.cancel();
     assert!(!cancel_uncertain, "pre-commit cancel must not be uncertain");
+
+    assert!(matches!(
+        pre_commit.poll_next_frame(),
+        Err(od_proto::image_upload::ImageUploadFailure {
+            error: ImageUploadError::Cancelled,
+            outcome_uncertain: false,
+            ..
+        })
+    ));
 
     // Pre-commit disconnect -> outcome_uncertain == false.
     let packer = ScanlinePacker::new(16, 8, ColorScheme::Mono1Bpp, FrameLayout::default()).unwrap();

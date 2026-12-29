@@ -26,7 +26,7 @@ fn inside_rounded_rect(x: i32, y: i32, x0: i32, y0: i32, x1: i32, y1: i32, r: i3
     } else {
         return true;
     };
-    rx * rx + ry * ry <= r * r
+    i64::from(rx).pow(2) + i64::from(ry).pow(2) <= i64::from(r).pow(2)
 }
 
 pub(crate) fn draw_rect<S: OdlPixelSink>(
@@ -151,7 +151,7 @@ pub(crate) fn draw_line<S: OdlPixelSink>(
     let y0 = l.y_start.resolve(canvas_h, auto_y);
     let x1 = l.x_end.resolve(canvas_w, 0);
     let y1 = l.y_end.resolve(canvas_h, auto_y);
-    let width = l.width.clamp(1, limits.max_stroke_width) as i32;
+    let width = l.width.max(1).min(limits.max_stroke_width) as i32;
     draw_line_coords(sink, x0, y0, x1, y1, width, l.fill);
 }
 
@@ -220,7 +220,7 @@ pub(crate) fn draw_progress_bar<S: OdlPixelSink>(
     if x1 <= x0 || y1 <= y0 {
         return;
     }
-    let pct = p.percent.min(100) as i32;
+    let filled = |span: i32| ((i64::from(span) * i64::from(p.percent.min(100))) / 100) as i32;
     let bg_rect = OdlRect {
         x_start: p.x_start,
         y_start: p.y_start,
@@ -237,10 +237,10 @@ pub(crate) fn draw_progress_bar<S: OdlPixelSink>(
     let w = x1.saturating_sub(x0);
     let h = y1.saturating_sub(y0);
     let (fx0, fy0, fx1, fy1) = match p.direction {
-        OdlProgressDirection::Right => (x0, y0, x0.saturating_add((w * pct) / 100), y1),
-        OdlProgressDirection::Left => (x1.saturating_sub((w * pct) / 100), y0, x1, y1),
-        OdlProgressDirection::Down => (x0, y0, x1, y0.saturating_add((h * pct) / 100)),
-        OdlProgressDirection::Up => (x0, y1.saturating_sub((h * pct) / 100), x1, y1),
+        OdlProgressDirection::Right => (x0, y0, x0.saturating_add(filled(w)), y1),
+        OdlProgressDirection::Left => (x1.saturating_sub(filled(w)), y0, x1, y1),
+        OdlProgressDirection::Down => (x0, y0, x1, y0.saturating_add(filled(h))),
+        OdlProgressDirection::Up => (x0, y1.saturating_sub(filled(h)), x1, y1),
     };
     if fx1 > fx0 && fy1 > fy0 && p.fill != OdlColor::Transparent {
         let clip = sink.clip_bounds();
@@ -361,7 +361,7 @@ pub(crate) fn draw_plot<S: OdlPixelSink>(
     let lo = pl.min_val.unwrap_or(min_v);
     let hi = pl.max_val.unwrap_or(max_v);
     let span = (hi as i64 - lo as i64).max(1);
-    let line_w = pl.line_width.clamp(1, limits.max_stroke_width) as i32;
+    let line_w = pl.line_width.max(1).min(limits.max_stroke_width) as i32;
 
     match pl.style {
         OdlPlotStyle::Line => {
