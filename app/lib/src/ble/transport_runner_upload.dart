@@ -375,8 +375,9 @@ extension _TransportRunnerUpload on TransportRunner {
       }
       return report;
     } catch (err) {
+      final rawErr = err.toString();
       final msg = formatStudioError(err, context: 'transport.upload');
-      if (msg.contains('UncertainOutcome')) {
+      if (rawErr.contains('UncertainOutcome')) {
         final report = syntheticReport(
           jobId: attempt.jobId ?? BigInt.zero,
           deviceKey: deviceKey,

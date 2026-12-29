@@ -118,7 +118,9 @@ class MirrorPreviewCache {
 
   void invalidateRemovedWidget(int appWidgetId) {
     _layoutCacheGeneration++;
-    _layoutItemPreviews.removeWhere((key, _) => key.startsWith('w-$appWidgetId-'));
+    _layoutItemPreviews.removeWhere(
+      (key, _) => key.startsWith('w-$appWidgetId-'),
+    );
     if (_lastMirrorPreviewId == 'widget-$appWidgetId') {
       clearMirrorPreview();
     } else {
@@ -335,9 +337,8 @@ class MirrorPreviewCache {
         item.privacyFilter,
       );
       NotificationAssets? assets;
-      if ((effectivePrivacy == MirrorPrivacyFilter.full &&
-              (match.hasVisuals || match.hasLargeIcon)) ||
-          (item.pieceKind == NotificationPieceKind.icon && match.hasLargeIcon)) {
+      if (effectivePrivacy == MirrorPrivacyFilter.full &&
+          (match.hasVisuals || match.hasLargeIcon)) {
         assets = await notif.getAssets(match.key);
         if (_disposed ||
             cacheGen != _layoutCacheGeneration ||
@@ -407,10 +408,8 @@ class MirrorPreviewCache {
           item.privacyFilter,
         );
         NotificationAssets? assets;
-        if ((effectivePrivacy == MirrorPrivacyFilter.full &&
-                (match.hasVisuals || match.hasLargeIcon)) ||
-            (item.pieceKind == NotificationPieceKind.icon &&
-                match.hasLargeIcon)) {
+        if (effectivePrivacy == MirrorPrivacyFilter.full &&
+            (match.hasVisuals || match.hasLargeIcon)) {
           assets = await notif.getAssets(match.key);
         }
         snap = await renderNotificationPiecePng(
@@ -432,7 +431,9 @@ class MirrorPreviewCache {
         itemPngs[item.id] = snap;
       }
     }
-    if (updatePreviewCache && !_disposed && cacheGen == _layoutCacheGeneration) {
+    if (updatePreviewCache &&
+        !_disposed &&
+        cacheGen == _layoutCacheGeneration) {
       _layoutItemPreviews
         ..clear()
         ..addAll(itemPngs);

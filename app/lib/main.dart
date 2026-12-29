@@ -186,61 +186,65 @@ class _StudioShellPageState extends State<StudioShellPage>
 
   @override
   Widget build(BuildContext context) {
-    final content = ListenableBuilder(
-      listenable: _shell,
-      builder: (context, _) {
-        final cardCallbacks = DisplayCardViewCallbacks(
-          ble: _shell.ble,
-          intake: _shell.intake,
-          allowGalleryInput: _shell.capabilities.galleryInput,
-          colorModeWire: _shell.colorModeWire,
-          selectedDriveMode: _shell.selectedDriveMode,
-          decodedBlePreview: _shell.blePreviewSlot.image,
-          dismissedReportJobIds: _shell.dismissedReportJobIds,
-          lastSentPreviews: _shell.lastSentStore.previews,
-          onDriveModeChanged: _shell.onDriveModeChanged,
-          onSendToSelectedTag: () => unawaited(_shell.sendToSelectedTag()),
-          onDismissReport: _shell.onDismissReport,
-          onOpenLoupe: () => unawaited(openStudioSplitLoupe(context, _shell)),
-          onOpenEditor: (tag, {bool autoPickOnEmpty = false}) => unawaited(
-            openStudioPhotoEditor(
-              context,
-              _shell,
-              tag,
-              autoPickOnEmpty: autoPickOnEmpty,
-            ),
-          ),
-          onOpenOfflineEditor: () =>
-              unawaited(openStudioPhotoEditor(context, _shell, null)),
-        );
-
-        return StudioShell(
-          destination: _shell.destination,
-          capabilities: _shell.capabilities,
-          onDestinationChanged: (next) =>
-              _shell.setDestination(next, notifyMirror: true),
-          activeTagLabel: _shell.activeTagLabel,
-          activeTagConnected: _shell.activeTagConnected,
-          quickPresetTitle: _shell.quickPresetTitle,
-          quickPresetSubtitle: _shell.quickPresetSubtitle,
-          connectedFleetCount: _shell.ble.visibleTags.length,
-          searchQuery: _shell.mocks.searchQuery,
-          onSearchChanged: _shell.mocks.setSearchQuery,
-          isScanning: _shell.ble.isScanning,
-          onOpenSettings: () => unawaited(
-            openStudioSettingsPage(context, _shell, onShowSnack: _showSnack),
-          ),
-          onScanPressed: _shell.toggleScan,
-          onAddClaimTag: _shell.openAddClaimTag,
-          onActiveTagTap: () => _shell.setDestination(StudioDestination.tags),
-          bodyBuilder: (context, nav) =>
-              _buildDestinationBody(context, nav, cardCallbacks),
-        );
-      },
-    );
     return ProviderScope(
       overrides: buildStudioProviderOverrides(shell: _shell),
-      child: content,
+      child: ListenableBuilder(
+        listenable: _shell,
+        builder: (innerContext, _) {
+          final cardCallbacks = DisplayCardViewCallbacks(
+            ble: _shell.ble,
+            intake: _shell.intake,
+            allowGalleryInput: _shell.capabilities.galleryInput,
+            colorModeWire: _shell.colorModeWire,
+            selectedDriveMode: _shell.selectedDriveMode,
+            decodedBlePreview: _shell.blePreviewSlot.image,
+            dismissedReportJobIds: _shell.dismissedReportJobIds,
+            lastSentPreviews: _shell.lastSentStore.previews,
+            onDriveModeChanged: _shell.onDriveModeChanged,
+            onSendToSelectedTag: () => unawaited(_shell.sendToSelectedTag()),
+            onDismissReport: _shell.onDismissReport,
+            onOpenLoupe: () =>
+                unawaited(openStudioSplitLoupe(innerContext, _shell)),
+            onOpenEditor: (tag, {bool autoPickOnEmpty = false}) => unawaited(
+              openStudioPhotoEditor(
+                innerContext,
+                _shell,
+                tag,
+                autoPickOnEmpty: autoPickOnEmpty,
+              ),
+            ),
+            onOpenOfflineEditor: () =>
+                unawaited(openStudioPhotoEditor(innerContext, _shell, null)),
+          );
+
+          return StudioShell(
+            destination: _shell.destination,
+            capabilities: _shell.capabilities,
+            onDestinationChanged: (next) =>
+                _shell.setDestination(next, notifyMirror: true),
+            activeTagLabel: _shell.activeTagLabel,
+            activeTagConnected: _shell.activeTagConnected,
+            quickPresetTitle: _shell.quickPresetTitle,
+            quickPresetSubtitle: _shell.quickPresetSubtitle,
+            connectedFleetCount: _shell.ble.visibleTags.length,
+            searchQuery: _shell.mocks.searchQuery,
+            onSearchChanged: _shell.mocks.setSearchQuery,
+            isScanning: _shell.ble.isScanning,
+            onOpenSettings: () => unawaited(
+              openStudioSettingsPage(
+                innerContext,
+                _shell,
+                onShowSnack: _showSnack,
+              ),
+            ),
+            onScanPressed: _shell.toggleScan,
+            onAddClaimTag: _shell.openAddClaimTag,
+            onActiveTagTap: () => _shell.setDestination(StudioDestination.tags),
+            bodyBuilder: (context, nav) =>
+                _buildDestinationBody(context, nav, cardCallbacks),
+          );
+        },
+      ),
     );
   }
 

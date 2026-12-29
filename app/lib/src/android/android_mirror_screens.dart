@@ -282,12 +282,12 @@ class AndroidMirrorScreenHost extends StatelessWidget {
     return SavedMirrorRulesCard(
       rules: rules,
       backgroundStatus: feature.bgMirrorStatus,
-      onConfigureRule: (rule) => unawaited(_openMirrorRuleConfig(context, rule)),
+      onConfigureRule: (rule) =>
+          unawaited(_openMirrorRuleConfig(context, rule)),
       onToggleRule: (id, enabled) =>
           unawaited(feature.ruleStore.setEnabled(id, enabled)),
       onDeleteRule: (id) => unawaited(feature.ruleStore.remove(id)),
-      onRunBackgroundNow: () =>
-          unawaited(feature.triggerBackgroundMirrorNow()),
+      onRunBackgroundNow: () => unawaited(feature.triggerBackgroundMirrorNow()),
     );
   }
 
@@ -417,11 +417,7 @@ class _TargetDisplaySwitcherBar extends StatelessWidget {
                         PopupMenuItem(
                           value: tag.deviceKey,
                           child: Text(
-                            feature.ble
-                                    .cachedConfigFor(tag.deviceKey)
-                                    ?.friendlyName ??
-                                tag.localName ??
-                                tag.deviceKey,
+                            feature.ble.displayNameForKey(tag.deviceKey),
                           ),
                         ),
                   ],
@@ -454,11 +450,7 @@ class _TargetDisplaySwitcherBar extends StatelessWidget {
                 Builder(
                   builder: (context) {
                     final cfg = feature.ble.cachedConfigFor(tag.deviceKey);
-                    final name =
-                        cfg?.friendlyName ??
-                        ((tag.localName ?? '').isNotEmpty
-                            ? tag.localName!
-                            : tag.deviceKey);
+                    final name = feature.ble.displayNameForKey(tag.deviceKey);
                     final metrics = feature.resolveMetricsForDevice(
                       tag.deviceKey,
                     );

@@ -520,7 +520,13 @@ pub(crate) fn render_scene_to_rgba8888(
             }
         }
         fn put_indexed(&mut self, x: u16, y: u16, palette_index: u8) {
-            let rgba = OdlColor::palette_index_to_rgba(self.scheme, palette_index);
+            let max = self.scheme.palette_len();
+            let clamped = if palette_index < max {
+                palette_index
+            } else {
+                0
+            };
+            let rgba = OdlColor::palette_index_to_rgba(self.scheme, clamped);
             let off = ((y as usize) * self.width + (x as usize)) * 4;
             if off + 4 <= self.out.len() {
                 self.out[off..off + 4].copy_from_slice(&rgba);
@@ -642,8 +648,8 @@ impl ScanlineSource for OdlScanlineSource<'_> {
         let block_bounds = DisplayRect {
             x: min_x,
             y: min_y,
-            w: max_x - min_x + 1,
-            h: max_y - min_y + 1,
+            w: (max_x - min_x).saturating_add(1),
+            h: (max_y - min_y).saturating_add(1),
         };
 
         struct BlockSink<'p, 'pl> {
@@ -763,6 +769,7 @@ where
                 3 => OdlColor::Red,
                 4 => OdlColor::Blue,
                 5 => OdlColor::Green,
+                6 => OdlColor::Rgb(224, 108, 31),
                 _ => OdlColor::Black,
             };
             self.put_pixel(x, y, color);

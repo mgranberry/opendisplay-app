@@ -161,7 +161,6 @@ pub(crate) struct WiredBoard {
     pub(crate) panel: WiredPanel,
     pub(crate) display_bus: ResolvedDisplayBus,
     pub(crate) charger_cfg: ChargerConfig,
-    pub(crate) internal_vdd: bool,
     pub(crate) adc1_cfg: AdcConfig<ADC1<'static>>,
     pub(crate) batt_pin: Option<Esp32c3BattAdcPin>,
     pub(crate) batt_en: Option<Output<'static>>,
@@ -209,7 +208,9 @@ pub(crate) fn resolve_power_and_latch(
     (
         resolved.rail_cfg,
         resolved.charger_cfg,
-        resolved.hold_latch_pin.and_then(miser::pins::PinNumber::new),
+        resolved
+            .hold_latch_pin
+            .and_then(miser::pins::PinNumber::new),
         resolved
             .hold_button_pin
             .and_then(miser::pins::PinNumber::new),
@@ -483,11 +484,6 @@ pub(crate) fn wire_board_hardware(
     let (rail_cfg, charger_cfg, pwr_latch_pin_num, pwr_btn_pin_num) =
         resolve_power_and_latch(power_cfg, &mut reserved_pins);
 
-    let internal_vdd = matches!(
-        power_cfg.battery_sense_source(reserved_pins.as_slice(), ESP32C3_MAX_PIN),
-        BatterySenseSource::InternalVdd
-    );
-
     let mut gpio0 = Some(gpios.gpio0);
     let mut gpio1 = Some(gpios.gpio1);
     let mut gpio2 = Some(gpios.gpio2);
@@ -583,7 +579,6 @@ pub(crate) fn wire_board_hardware(
         panel,
         display_bus,
         charger_cfg,
-        internal_vdd,
         adc1_cfg,
         batt_pin,
         batt_en,
@@ -616,7 +611,6 @@ pub(crate) async fn sample_initial_telemetry(
     l2_pin: &mut Option<AdcPin<GPIO2<'static>, ADC1<'static>>>,
     usb_sense: Option<&Input<'static>>,
     charger_cfg: ChargerConfig,
-    internal_vdd: bool,
     tsens: &mut TSENS<'static>,
 ) -> InitialTelemetry {
     let usb = usb_sense.is_some_and(Input::is_high);
@@ -628,12 +622,7 @@ pub(crate) async fn sample_initial_telemetry(
                     .read_mv(&mut adc1, batt_en.as_mut(), batt_inverted)
                     .await
                     .unwrap_or(0);
-                if internal_vdd {
-                    app::TELEMETRY.update_power_direct_mv(adc_mv, usb);
-                    adc_mv
-                } else {
-                    app::TELEMETRY.update_power_from_adc_mv(adc_mv, usb)
-                }
+                app::TELEMETRY.update_power_from_adc_mv(adc_mv, usb)
             } else {
                 app::TELEMETRY.update_usb_powered(usb);
                 0

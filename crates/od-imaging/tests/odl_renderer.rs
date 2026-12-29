@@ -526,4 +526,51 @@ fn hardening_limits_and_malformed_elements_never_panic() {
     assert_eq!(OdlAnchor::parse("mm"), Some(OdlAnchor::Mm));
     assert_eq!(OdlAnchor::parse("la"), Some(OdlAnchor::La));
     assert_eq!(OdlAnchor::parse("zz"), None);
+
+    // Out-of-range indexed image pixels clamp to palette index 0 across both
+    // Framebuffer and RGBA8888 WYSIWYG preview backends.
+    let oob_elems = [OdlElement::Image(OdlImage {
+        x: OdlCoord::Px(0),
+        y: OdlCoord::Px(0),
+        width: 2,
+        height: 1,
+        format: OdlImageFormat::Indexed,
+        data: &[99, 1],
+        anchor: OdlAnchor::Lt,
+        y_padding: 0,
+    })];
+    let ref_elems = [OdlElement::Image(OdlImage {
+        x: OdlCoord::Px(0),
+        y: OdlCoord::Px(0),
+        width: 2,
+        height: 1,
+        format: OdlImageFormat::Indexed,
+        data: &[0, 1],
+        anchor: OdlAnchor::Lt,
+        y_padding: 0,
+    })];
+    let oob_scene = OdlScene::new(2, 1, OdlColor::White, &oob_elems).unwrap();
+    let ref_scene = OdlScene::new(2, 1, OdlColor::White, &ref_elems).unwrap();
+    let req = ColorScheme::Mono1Bpp.required_len(2, 1).unwrap();
+    let mut oob_fb_buf = vec![0u8; req];
+    let mut ref_fb_buf = vec![0u8; req];
+    let mut oob_fb = Framebuffer::new(&mut oob_fb_buf, 2, 1, ColorScheme::Mono1Bpp).unwrap();
+    let mut ref_fb = Framebuffer::new(&mut ref_fb_buf, 2, 1, ColorScheme::Mono1Bpp).unwrap();
+    oob_scene.render_to_framebuffer(&mut oob_fb).unwrap();
+    ref_scene.render_to_framebuffer(&mut ref_fb).unwrap();
+    assert_eq!(oob_fb_buf, ref_fb_buf);
+
+    let mut oob_rgba = [0u8; 8];
+    oob_scene
+        .render_to_rgba8888(ColorScheme::Mono1Bpp, &mut oob_rgba)
+        .unwrap();
+    assert_eq!(
+        &oob_rgba[0..4],
+        &OdlColor::palette_index_to_rgba(ColorScheme::Mono1Bpp, 0)
+    );
+    assert_eq!(
+        &oob_rgba[4..8],
+        &OdlColor::palette_index_to_rgba(ColorScheme::Mono1Bpp, 1)
+    );
+    assert_eq!(OdlColor::parse("orange"), Some(OdlColor::Rgb(224, 108, 31)));
 }

@@ -87,9 +87,9 @@ class StudioUnitsFormatter {
 
 /// Subscribes [ref] to an externally owned [ChangeNotifier] so widgets
 /// watching this provider rebuild on notifications without taking ownership
-/// of [ChangeNotifier.dispose].
+/// of [ChangeNotifier.dispose] or self-disposing via `invalidateSelf()`.
 T watchExternalChangeNotifier<T extends ChangeNotifier>(Ref ref, T notifier) {
-  void listener() => ref.invalidateSelf();
+  void listener() => ref.notifyListeners();
   notifier.addListener(listener);
   ref.onDispose(() => notifier.removeListener(listener));
   return notifier;
@@ -112,11 +112,7 @@ final studioPrefsControllerProvider = Provider<StudioPrefsController>((ref) {
 
 /// Reactive view of the current [frb_prefs.StudioAppPrefs] snapshot.
 final studioAppPrefsProvider = Provider<frb_prefs.StudioAppPrefs>((ref) {
-  final controller = ref.watch(studioPrefsControllerProvider);
-  void listener() => ref.invalidateSelf();
-  controller.addListener(listener);
-  ref.onDispose(() => controller.removeListener(listener));
-  return controller.prefs;
+  return ref.watch(studioPrefsControllerProvider.select((c) => c.prefs));
 }, dependencies: [studioPrefsControllerProvider]);
 
 /// Reactive [StudioUnitsFormatter] derived from [studioAppPrefsProvider] and

@@ -37,6 +37,12 @@ void main() {
         formatStudioError('SocketException: Connection refused'),
         'Could not reach the display over the network.',
       );
+      expect(
+        formatStudioError(
+          'AnyhowException(UncertainOutcome("disconnected during commit"))',
+        ),
+        'Display state is uncertain — check the screen before resending.',
+      );
     });
   });
 }

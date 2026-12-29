@@ -75,6 +75,33 @@ void main() {
       expect(units.formatTime(DateTime(2026, 7, 19, 9, 7)), '09:07');
     });
 
+    test('provider-owned watchExternalChangeNotifier survives mutations without self-disposing', () async {
+      final container = ProviderContainer(
+        overrides: [
+          studioPrefsControllerProvider.overrideWith((ref) {
+            final c = StudioPrefsController(
+              loadPrefs: () async => kDefaultStudioAppPrefs,
+              savePrefs: (p) async => p,
+            );
+            ref.onDispose(c.dispose);
+            return watchExternalChangeNotifier(ref, c);
+          }),
+        ],
+      );
+      addTearDown(container.dispose);
+
+      final firstInstance = container.read(studioPrefsControllerProvider);
+      await firstInstance.setClockFormat('24h');
+      await firstInstance.setTemperatureUnit('c');
+
+      expect(
+        identical(container.read(studioPrefsControllerProvider), firstInstance),
+        isTrue,
+      );
+      expect(container.read(studioAppPrefsProvider).clockFormat, '24h');
+      expect(container.read(studioAppPrefsProvider).temperatureUnit, 'c');
+    });
+
     test('dismissedReportJobIdsProvider tracks and clears dismissals', () {
       final container = ProviderContainer();
       addTearDown(container.dispose);
@@ -83,10 +110,9 @@ void main() {
       expect(container.read(dismissedReportJobIdsProvider), isEmpty);
 
       notifier.dismiss('aa:bb:cc:dd:ee:01', 42);
-      expect(
-        container.read(dismissedReportJobIdsProvider),
-        {'aa:bb:cc:dd:ee:01': 42},
-      );
+      expect(container.read(dismissedReportJobIdsProvider), {
+        'aa:bb:cc:dd:ee:01': 42,
+      });
 
       notifier.clear('aa:bb:cc:dd:ee:01');
       expect(container.read(dismissedReportJobIdsProvider), isEmpty);

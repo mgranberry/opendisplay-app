@@ -13,6 +13,29 @@ import '../widgets/dither_loupe_controller.dart';
 import 'split_loupe_route.dart';
 import 'studio_shell_controller.dart';
 
+/// Forwards the caller's existing [ProviderContainer] across pushed
+/// [Navigator] routes (so SSOT providers like [fleetControllerProvider] are
+/// never duplicated), falling back to a fresh [ProviderScope] only in bare
+/// widget tests without an ancestor scope.
+Widget _wrapWithInheritedProviderScope(
+  BuildContext callerContext,
+  StudioShellController shell, {
+  required Widget child,
+}) {
+  final hasAncestorScope =
+      callerContext
+          .findAncestorWidgetOfExactType<UncontrolledProviderScope>() !=
+      null;
+  if (hasAncestorScope) {
+    final container = ProviderScope.containerOf(callerContext, listen: false);
+    return UncontrolledProviderScope(container: container, child: child);
+  }
+  return ProviderScope(
+    overrides: buildStudioProviderOverrides(shell: shell),
+    child: child,
+  );
+}
+
 /// Pushes the full-screen [SplitLoupeRoute] bound to [shell]'s active intake
 /// image and display target.
 Future<void> openStudioSplitLoupe(
@@ -30,40 +53,44 @@ Future<void> openStudioSplitLoupe(
 
   await Navigator.of(context).push(
     MaterialPageRoute<void>(
-      builder: (_) => ListenableBuilder(
-        listenable: shell,
-        builder: (_, _) => SplitLoupeRoute(
-          encodedBytes: bytes,
-          panelWidth: width,
-          panelHeight: height,
-          colorSchemeWire: scheme,
-          initialParams: DitherLoupeParams(
-            exposure: shell.intake.exposure,
-            contrast: shell.intake.contrast,
-            saturation: shell.intake.saturation,
-            toneMapKnee: shell.intake.toneMapKnee,
-            algorithm: shell.intake.algorithm,
-            autoContrast: shell.intake.autoContrast,
-            rotationDeg: shell.intake.rotationDeg,
-            fitMode: shell.intake.fitMode,
-          ),
-          onParamsChanged: (p) => unawaited(
-            shell.intake.setToneAdjustments(
-              exposure: p.exposure,
-              contrast: p.contrast,
-              saturation: p.saturation,
-              toneMapKnee: p.toneMapKnee,
-              algorithm: p.algorithm,
-              autoContrast: p.autoContrast,
+      builder: (_) => _wrapWithInheritedProviderScope(
+        context,
+        shell,
+        child: ListenableBuilder(
+          listenable: shell,
+          builder: (_, _) => SplitLoupeRoute(
+            encodedBytes: bytes,
+            panelWidth: width,
+            panelHeight: height,
+            colorSchemeWire: scheme,
+            initialParams: DitherLoupeParams(
+              exposure: shell.intake.exposure,
+              contrast: shell.intake.contrast,
+              saturation: shell.intake.saturation,
+              toneMapKnee: shell.intake.toneMapKnee,
+              algorithm: shell.intake.algorithm,
+              autoContrast: shell.intake.autoContrast,
+              rotationDeg: shell.intake.rotationDeg,
+              fitMode: shell.intake.fitMode,
             ),
+            onParamsChanged: (p) => unawaited(
+              shell.intake.setToneAdjustments(
+                exposure: p.exposure,
+                contrast: p.contrast,
+                saturation: p.saturation,
+                toneMapKnee: p.toneMapKnee,
+                algorithm: p.algorithm,
+                autoContrast: p.autoContrast,
+              ),
+            ),
+            canSend: shell.ble.selectedTag != null,
+            onSend: () => shell.sendToSelectedTag(),
+            ble: shell.ble,
+            deviceKey: shell.ble.selectedTag?.deviceKey,
+            displayName: shell.ble.selectedTag != null
+                ? shell.ble.displayNameForKey(shell.ble.selectedTag!.deviceKey)
+                : null,
           ),
-          canSend: shell.ble.selectedTag != null,
-          onSend: () => shell.sendToSelectedTag(),
-          ble: shell.ble,
-          deviceKey: shell.ble.selectedTag?.deviceKey,
-          displayName:
-              shell.ble.selectedTagConfig?.friendlyName ??
-              shell.ble.selectedTag?.localName,
         ),
       ),
     ),
@@ -81,32 +108,36 @@ Future<void> openStudioPhotoEditor(
   if (!context.mounted) return;
   await Navigator.of(context).push(
     MaterialPageRoute<void>(
-      builder: (_) => PhotoEditorScreen(
-        ble: shell.ble,
-        intake: shell.intake,
-        initialDeviceKey: tag?.deviceKey,
-        initialPrefs: shell.prefs.prefs,
-        autoPickOnEmpty: autoPickOnEmpty,
-        onSendCompleted:
-            ({
-              required String deviceKey,
-              required int width,
-              required int height,
-              required int colorSchemeWire,
-              required String algorithm,
-              required String paletteId,
-              required String fingerprintHex,
-              required Uint8List? previewRgba,
-            }) => shell.lastSentStore.recordSent(
-              deviceKey: deviceKey,
-              width: width,
-              height: height,
-              colorSchemeWire: colorSchemeWire,
-              algorithm: algorithm,
-              paletteId: paletteId,
-              fingerprintHex: fingerprintHex,
-              previewRgba: previewRgba,
-            ),
+      builder: (_) => _wrapWithInheritedProviderScope(
+        context,
+        shell,
+        child: PhotoEditorScreen(
+          ble: shell.ble,
+          intake: shell.intake,
+          initialDeviceKey: tag?.deviceKey,
+          initialPrefs: shell.prefs.prefs,
+          autoPickOnEmpty: autoPickOnEmpty,
+          onSendCompleted:
+              ({
+                required String deviceKey,
+                required int width,
+                required int height,
+                required int colorSchemeWire,
+                required String algorithm,
+                required String paletteId,
+                required String fingerprintHex,
+                required Uint8List? previewRgba,
+              }) => shell.lastSentStore.recordSent(
+                deviceKey: deviceKey,
+                width: width,
+                height: height,
+                colorSchemeWire: colorSchemeWire,
+                algorithm: algorithm,
+                paletteId: paletteId,
+                fingerprintHex: fingerprintHex,
+                previewRgba: previewRgba,
+              ),
+        ),
       ),
     ),
   );
@@ -121,8 +152,9 @@ Future<void> openStudioSettingsPage(
   if (!context.mounted) return;
   await Navigator.of(context).push(
     MaterialPageRoute<void>(
-      builder: (routeContext) => ProviderScope(
-        overrides: buildStudioProviderOverrides(shell: shell),
+      builder: (routeContext) => _wrapWithInheritedProviderScope(
+        context,
+        shell,
         child: Scaffold(
           appBar: AppBar(title: const Text('Settings')),
           body: ListenableBuilder(

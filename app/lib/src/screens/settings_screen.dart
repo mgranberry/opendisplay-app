@@ -58,7 +58,12 @@ class SettingsScreen extends ConsumerWidget {
         playlistRuntime ?? ref.watch(playlistRuntimeProvider);
 
     return ListenableBuilder(
-      listenable: Listenable.merge([prefsController, ble, activeFleet]),
+      listenable: Listenable.merge([
+        prefsController,
+        ble,
+        activeFleet,
+        ?activePlaylistRuntime,
+      ]),
       builder: (context, _) {
         return ListView(
           key: const ValueKey('settings_view'),

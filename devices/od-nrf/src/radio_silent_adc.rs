@@ -253,21 +253,27 @@ pub async fn try_read_pin_mv_radio_silent(
     });
 
     let _close_guard = OnDrop::new(move || {
-        // Clear `active_session` first so any racing P0 `SIGNAL_START` aborts immediately.
+        // Clear `active_session` and pre-increment `closing_sessions` *before* calling
+        // `mpsl_timeslot_session_close`: when the session is idle or requested (`state` 1 or 2),
+        // `libmpsl` invokes `timeslot_adc_callback(..., MPSL_TIMESLOT_SIGNAL_SESSION_CLOSED)`
+        // synchronously inside `mpsl_timeslot_session_close` before returning `0`.
         STATE.with_inner(|state| {
             if state.active_session == Some(session_id) {
                 state.active_session = None;
             }
+            state.closing_sessions = state.closing_sessions.saturating_add(1);
         });
-        // SAFETY: `session_id` was opened above and is closed at most once.
+        // SAFETY: `session_id` was opened above and is closed at most once; called outside
+        // `STATE.with_inner` so synchronous `SIGNAL_SESSION_CLOSED` never re-borrows `RefCell`.
         let close_ret = unsafe { raw::mpsl_timeslot_session_close(session_id) };
-        STATE.with_inner(|state| {
-            if close_ret == 0 {
-                state.closing_sessions = state.closing_sessions.saturating_add(1);
-            } else if state.closing_sessions == 0 {
-                state.in_use = false;
-            }
-        });
+        if close_ret != 0 {
+            STATE.with_inner(|state| {
+                state.closing_sessions = state.closing_sessions.saturating_sub(1);
+                if state.closing_sessions == 0 && state.active_session.is_none() {
+                    state.in_use = false;
+                }
+            });
+        }
     });
 
     let req_ptr = STATE.with_inner(|state| core::ptr::from_ref(&state.timeslot_request));

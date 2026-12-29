@@ -38,6 +38,7 @@ impl OdlColor {
             "yellow" | "y" | "YELLOW" | "Y" => Some(Self::Yellow),
             "blue" | "bl" | "BLUE" | "BL" => Some(Self::Blue),
             "green" | "gr" | "g" | "GREEN" | "GR" | "G" => Some(Self::Green),
+            "orange" | "o" | "ORANGE" | "O" => Some(Self::Rgb(224, 108, 31)),
             "gray" | "grey" | "GRAY" | "GREY" => Some(Self::Gray),
             "accent" | "a" | "ACCENT" | "A" => Some(Self::Accent),
             "half_black" | "hb" | "HALF_BLACK" | "HB" => Some(Self::HalfBlack),

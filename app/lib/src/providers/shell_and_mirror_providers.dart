@@ -15,22 +15,27 @@ final studioShellControllerProvider = Provider<StudioShellController?>((ref) {
 
 /// Active platform capabilities snapshot.
 final studioCapabilitiesProvider = Provider<StudioCapabilities>((ref) {
-  final shell = ref.watch(studioShellControllerProvider);
-  if (shell != null) return shell.capabilities;
-  return StudioPlatformConfig.forCurrentPlatform().capabilities;
+  final caps = ref.watch(
+    studioShellControllerProvider.select((s) => s?.capabilities),
+  );
+  return caps ?? StudioPlatformConfig.forCurrentPlatform().capabilities;
 }, dependencies: [studioShellControllerProvider]);
 
 /// Active [PlaylistRuntime] when mounted inside [StudioShellPage].
 final playlistRuntimeProvider = Provider<PlaylistRuntime?>((ref) {
-  return ref.watch(studioShellControllerProvider)?.playlistHost.activeRuntime;
+  return ref.watch(
+    studioShellControllerProvider.select((s) => s?.playlistHost.activeRuntime),
+  );
 }, dependencies: [studioShellControllerProvider]);
 
 /// Active [AndroidMirrorFeature] when mounted inside [StudioShellPage].
 final androidMirrorFeatureProvider = Provider<AndroidMirrorFeature?>((ref) {
-  return ref.watch(studioShellControllerProvider)?.androidMirror;
+  return ref.watch(
+    studioShellControllerProvider.select((s) => s?.androidMirror),
+  );
 }, dependencies: [studioShellControllerProvider]);
 
 /// Active [StudioUploadController] when mounted inside [StudioShellPage].
 final studioUploadControllerProvider = Provider<StudioUploadController?>((ref) {
-  return ref.watch(studioShellControllerProvider)?.controller;
+  return ref.watch(studioShellControllerProvider.select((s) => s?.controller));
 }, dependencies: [studioShellControllerProvider]);

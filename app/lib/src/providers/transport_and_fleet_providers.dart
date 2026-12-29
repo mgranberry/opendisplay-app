@@ -18,8 +18,10 @@ final bleBridgeControllerProvider = Provider<BleBridgeController>((ref) {
 
 /// Single Riverpod SSOT for [FleetController] — eliminates per-screen shadow
 /// `_ownedFleet` instances and manual `didUpdateWidget` listener rebinding.
+/// Uses `.select((b) => b)` so `ble.notifyListeners()` scan/telemetry ticks do
+/// not tear down and recreate [FleetController].
 final fleetControllerProvider = ChangeNotifierProvider<FleetController>((ref) {
-  final ble = ref.watch(bleBridgeControllerProvider);
+  final ble = ref.watch(bleBridgeControllerProvider.select((b) => b));
   final controller = FleetController(
     bridge: RustFleetVaultBridge(liveClaim: ble.claimDeviceSec2),
   );

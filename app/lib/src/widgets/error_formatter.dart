@@ -29,9 +29,8 @@ String _extractCoreMessage(String raw) {
   var msg = raw.trim();
 
   // Unwrap FRB AnyhowException(...) or FrbException wrappers.
-  final anyhowMatch = RegExp(
-    r'^AnyhowException\(([\s\S]*?)\)$',
-  ).firstMatch(msg);
+  final anyhowMatch = RegExp(r'^AnyhowException\(([\s\S]*?)\)$')
+      .firstMatch(msg);
   if (anyhowMatch != null) {
     msg = anyhowMatch.group(1)!.trim();
   }
@@ -81,6 +80,10 @@ String? _mapKnownError(String cleaned) {
   final lower = cleaned.toLowerCase();
   if (lower.isEmpty) return null;
 
+  if (lower.contains('uncertainoutcome') ||
+      lower.contains('uncertain_outcome')) {
+    return 'Display state is uncertain — check the screen before resending.';
+  }
   if (lower.contains('cancelled') ||
       lower.contains('canceled') ||
       lower.contains('user_cancelled')) {

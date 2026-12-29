@@ -14,10 +14,15 @@ import 'widget_layout_composer.dart';
 bool isBackgroundOrOngoingNotification(CapturedNotification item) {
   if (item.isOngoing) return true;
   final cat = (item.category ?? '').toLowerCase();
-  if (cat == 'service' || cat == 'sys' || cat == 'progress' || cat == 'status') {
+  if (cat == 'service' ||
+      cat == 'sys' ||
+      cat == 'progress' ||
+      cat == 'status') {
     return true;
   }
-  if (!item.hasVisuals && item.text.trim().isEmpty && item.subText.trim().isEmpty) {
+  if (!item.hasVisuals &&
+      item.text.trim().isEmpty &&
+      item.subText.trim().isEmpty) {
     final lowerTitle = item.title.toLowerCase();
     if (lowerTitle.contains('running') ||
         lowerTitle.contains('connected') ||
@@ -97,11 +102,13 @@ class CapturedNotification {
   final bool isOngoing;
   final bool hasPicture;
   final bool hasRemoteView;
+
   /// True when Android reports a custom `bigContentView` or `contentView`.
   /// If `expectsRemoteView && !hasRemoteView`, view inflation failed (e.g.,
   /// transient early connect) and callers should skip instead of falling back
   /// to a mismatched `picturePng`-only frame.
   final bool expectsRemoteView;
+
   /// True once bounded native recapture attempts for a missing custom
   /// RemoteViews have been exhausted without a healthy repost (`M3`).
   final bool remoteViewRecaptureExhausted;
@@ -336,15 +343,12 @@ class NotificationMirrorController extends ChangeNotifier {
     if (_disposed) return;
     _sub?.cancel();
     try {
-      _sub = driver.notificationEvents.listen(
-        (items) {
-          if (_disposed) return;
-          _generation++;
-          _notifications = items;
-          _safeNotify();
-        },
-        onError: (_) {},
-      );
+      _sub = driver.notificationEvents.listen((items) {
+        if (_disposed) return;
+        _generation++;
+        _notifications = items;
+        _safeNotify();
+      }, onError: (_) {});
     } on MissingPluginException {
       // Non-Android host.
     }
@@ -522,12 +526,7 @@ Future<Uint8List> renderNotificationCardPng(
         _drawContain(
           canvas,
           iconImage,
-          Rect.fromLTWH(
-            pad,
-            (headerHeight - iconSize) / 2,
-            iconSize,
-            iconSize,
-          ),
+          Rect.fromLTWH(pad, (headerHeight - iconSize) / 2, iconSize, iconSize),
         );
         headerTextLeft += iconSize + 8.0;
       }
@@ -612,7 +611,9 @@ Future<Uint8List> renderNotificationCardPng(
 
     recorded = recorder.endRecording();
     renderedImage = await recorded.toImage(w, h);
-    final bytes = await renderedImage.toByteData(format: ui.ImageByteFormat.png);
+    final bytes = await renderedImage.toByteData(
+      format: ui.ImageByteFormat.png,
+    );
     if (bytes == null) {
       throw StateError('Failed to encode notification card PNG');
     }
@@ -629,7 +630,6 @@ Future<Uint8List> renderNotificationCardPng(
   }
 }
 
-
 /// Renders one composable notification piece (`fullCard`, `image`, `text`, or
 /// `icon`) for a Widget Dashboard tile while strictly enforcing
 /// [MirrorPrivacyFilter] (`OD-189`).
@@ -642,17 +642,18 @@ Future<Uint8List> renderNotificationPiecePng(
   MirrorPrivacyFilter privacyFilter = MirrorPrivacyFilter.full,
   NotificationAssets? assets,
 }) async {
-  // Privacy invariant: `icon` mode always redacts to icon + app label only.
+  // Privacy invariant: `icon` mode always redacts to generic app badge + app label
+  // only (never decoding `largeIconPng` sender avatars or MMS thumbnails).
   if (privacyFilter == MirrorPrivacyFilter.icon) {
     return _renderIconPiecePng(
       item,
       width: width,
       height: height,
-      assets: assets,
+      assets: null,
     );
   }
 
-  // Privacy invariant: `sender` mode never renders private picture/body pixels.
+  // Privacy invariant: `sender` mode never renders private picture/body/avatar pixels.
   if (privacyFilter == MirrorPrivacyFilter.sender) {
     if (pieceKind == NotificationPieceKind.image ||
         pieceKind == NotificationPieceKind.text) {
@@ -671,7 +672,7 @@ Future<Uint8List> renderNotificationPiecePng(
         item,
         width: width,
         height: height,
-        assets: assets,
+        assets: null,
       );
     }
     return renderNotificationCardPng(
@@ -739,7 +740,10 @@ Future<Uint8List> _renderImagePiecePng(
   final w = width.clamp(32, 1600);
   final h = height.clamp(32, 1600);
   final recorder = ui.PictureRecorder();
-  final canvas = Canvas(recorder, Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble()));
+  final canvas = Canvas(
+    recorder,
+    Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble()),
+  );
   canvas.drawRect(
     Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble()),
     Paint()..color = Colors.white,
@@ -802,7 +806,10 @@ Future<Uint8List> _renderTextPiecePng(
   final w = width.clamp(32, 1600);
   final h = height.clamp(32, 1600);
   final recorder = ui.PictureRecorder();
-  final canvas = Canvas(recorder, Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble()));
+  final canvas = Canvas(
+    recorder,
+    Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble()),
+  );
   canvas.drawRect(
     Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble()),
     Paint()..color = Colors.white,
@@ -871,7 +878,10 @@ Future<Uint8List> _renderIconPiecePng(
   final w = width.clamp(32, 1600);
   final h = height.clamp(32, 1600);
   final recorder = ui.PictureRecorder();
-  final canvas = Canvas(recorder, Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble()));
+  final canvas = Canvas(
+    recorder,
+    Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble()),
+  );
   canvas.drawRect(
     Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble()),
     Paint()..color = Colors.white,
@@ -897,7 +907,11 @@ Future<Uint8List> _renderIconPiecePng(
           : '!';
       final radius = (iconBoxH * 0.42).clamp(10.0, 32.0);
       final center = Offset(w / 2, 4 + iconBoxH / 2);
-      canvas.drawCircle(center, radius, Paint()..color = StudioColors.primaryInk);
+      canvas.drawCircle(
+        center,
+        radius,
+        Paint()..color = StudioColors.primaryInk,
+      );
       glyphPainter = TextPainter(
         text: TextSpan(
           text: initial,

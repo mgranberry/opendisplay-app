@@ -222,7 +222,6 @@ pub(crate) fn sample_temperature(tsens: TSENS<'_>) {
 pub(crate) struct BoardMonitorInputs {
     pub(crate) adc1: Option<Adc<'static, ADC1<'static>, esp_hal::Async>>,
     pub(crate) charger_cfg: od_device::config::ChargerConfig,
-    pub(crate) internal_vdd: bool,
     pub(crate) batt_pin: Option<Esp32c3BattAdcPin>,
     pub(crate) batt_en: Option<Output<'static>>,
     pub(crate) batt_inverted: bool,
@@ -356,7 +355,6 @@ fn register_hooks(
 fn build_monitor_state(
     pwr_btn: Option<&Input<'static>>,
     prev_usb: bool,
-    internal_vdd: bool,
     #[cfg(feature = "calibrated-guard")] sleep_clock: od_device::power::SleepClockState,
 ) -> MonitorState {
     let pwr_inverted_boot = app::TELEMETRY.input_inverted(0);
@@ -365,8 +363,9 @@ fn build_monitor_state(
     // `min_interval_ms = 0` lets opportunistic wakes sample without being blocked.
     let mut battery_policy = BatterySamplerPolicy::new(DEFAULT_POST_LOAD_HOLDOFF_MS, 0, 2);
     app::TELEMETRY.seed_battery_policy(&mut battery_policy);
-    let auto_cal =
-        BatteryAutoCalibrator::new(&app::TELEMETRY, ScalingUnit::StandardMilli, internal_vdd);
+    // ESP32-C3 ADC1 has no internal silicon VDD channel; `resolve_batt_adc` binds only
+    // external GPIO0..=GPIO4 (falling back to X4's external 2:1 divider on GPIO0).
+    let auto_cal = BatteryAutoCalibrator::new(&app::TELEMETRY, ScalingUnit::StandardMilli, false);
     let hooks = register_hooks(
         #[cfg(feature = "calibrated-guard")]
         &sleep_clock,
@@ -736,6 +735,25 @@ fn enter_deep_sleep(
     }
 }
 
+#[inline]
+fn is_ble_silent_across_sample(pre_headroom: Option<u32>, post_headroom: Option<u32>) -> bool {
+    #[cfg(feature = "sleep-diagnostics")]
+    {
+        // `od_until_guard_us()` returns `None` while the BLE modem is awake (`CHIP_WAKE_AT_US == 0`)
+        // and `Some(us)` while asleep in modem-sleep. Requiring `post <= pre` proves the modem
+        // remained continuously asleep in the same sleep window across the entire ADC burst.
+        matches!(
+            (pre_headroom, post_headroom),
+            (Some(pre), Some(post)) if pre >= HOOK_HEADROOM_US && post > 0 && post <= pre
+        )
+    }
+    #[cfg(not(feature = "sleep-diagnostics"))]
+    {
+        let _ = (pre_headroom, post_headroom);
+        !app::TELEMETRY.is_ble_connected()
+    }
+}
+
 async fn sample_battery_hook(
     access: &WakeAccess<'_>,
     sensors: &mut MonitorSensors,
@@ -757,6 +775,7 @@ async fn sample_battery_hook(
     // Revalidates live `(load_active, load_seq)` before enabling the divider, after
     // settling, and after ADC read, while holding `NoLightSleep` strictly across the sample.
     let mut raw_adc_mv: Option<u16> = None;
+    let mut radio_silent = false;
     let sampled = run_battery_ocv_guarded(
         access,
         &mut state.battery_policy,
@@ -773,16 +792,23 @@ async fn sample_battery_hook(
             }
         },
         async {
+            let pre_headroom = live_ble_headroom_us();
+            let pre_quiet = !app::TELEMETRY.is_ble_connected()
+                && !app::TELEMETRY.is_heavy_load_active();
             pin.read_raw_mv(adc).await.map(|mv| {
+                let post_headroom = live_ble_headroom_us();
+                let post_quiet = !app::TELEMETRY.is_ble_connected()
+                    && !app::TELEMETRY.is_heavy_load_active();
                 raw_adc_mv = Some(mv);
+                radio_silent = pre_quiet
+                    && post_quiet
+                    && is_ble_silent_across_sample(pre_headroom, post_headroom);
                 state.auto_cal.scale_pin_mv(&app::TELEMETRY, mv)
             })
         },
     )
     .await;
     let charge_state = od_esp32::power::read_charge_state(sensors.charger_cfg, usb_high);
-    let radio_silent = live_ble_headroom_us().is_none_or(|us| us >= HOOK_HEADROOM_US)
-        && !app::TELEMETRY.is_heavy_load_active();
     let now_secs = u32::try_from(Instant::now().as_secs()).unwrap_or(u32::MAX);
     let Some(final_mv) = state.auto_cal.commit_ocv_sample(
         &app::TELEMETRY,
@@ -915,7 +941,6 @@ pub(crate) async fn board_monitor_task(inputs: BoardMonitorInputs) {
     let BoardMonitorInputs {
         adc1,
         charger_cfg,
-        internal_vdd,
         batt_pin,
         batt_en,
         batt_inverted,
@@ -956,7 +981,6 @@ pub(crate) async fn board_monitor_task(inputs: BoardMonitorInputs) {
     let mut state = build_monitor_state(
         pwr_btn.as_ref(),
         sensors.usb_high(),
-        internal_vdd,
         #[cfg(feature = "calibrated-guard")]
         sleep_clock,
     );

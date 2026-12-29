@@ -27,41 +27,44 @@ class _InMemoryLayoutPersistence implements WidgetLayoutPersistence {
 }
 
 void main() {
-  test('OD-189: ongoing/background notification classifier separates noise', () {
-    const actionable = CapturedNotification(
-      key: 'k1',
-      packageName: 'com.chat.app',
-      appLabel: 'Messages',
-      title: 'Alice',
-      text: 'See you at 6pm!',
-      subText: '',
-      postTimeMs: 1000,
-    );
-    const ongoing = CapturedNotification(
-      key: 'k2',
-      packageName: 'com.dexcom.g7',
-      appLabel: 'Dexcom G7',
-      title: 'Dexcom app is running',
-      text: '',
-      subText: '',
-      postTimeMs: 2000,
-      isOngoing: true,
-    );
-    const bgSync = CapturedNotification(
-      key: 'k3',
-      packageName: 'com.android.systemui',
-      appLabel: 'System',
-      title: 'Background sync running',
-      text: '',
-      subText: '',
-      postTimeMs: 3000,
-      category: 'service',
-    );
+  test(
+    'OD-189: ongoing/background notification classifier separates noise',
+    () {
+      const actionable = CapturedNotification(
+        key: 'k1',
+        packageName: 'com.chat.app',
+        appLabel: 'Messages',
+        title: 'Alice',
+        text: 'See you at 6pm!',
+        subText: '',
+        postTimeMs: 1000,
+      );
+      const ongoing = CapturedNotification(
+        key: 'k2',
+        packageName: 'com.dexcom.g7',
+        appLabel: 'Dexcom G7',
+        title: 'Dexcom app is running',
+        text: '',
+        subText: '',
+        postTimeMs: 2000,
+        isOngoing: true,
+      );
+      const bgSync = CapturedNotification(
+        key: 'k3',
+        packageName: 'com.android.systemui',
+        appLabel: 'System',
+        title: 'Background sync running',
+        text: '',
+        subText: '',
+        postTimeMs: 3000,
+        category: 'service',
+      );
 
-    expect(isBackgroundOrOngoingNotification(actionable), isFalse);
-    expect(isBackgroundOrOngoingNotification(ongoing), isTrue);
-    expect(isBackgroundOrOngoingNotification(bgSync), isTrue);
-  });
+      expect(isBackgroundOrOngoingNotification(actionable), isFalse);
+      expect(isBackgroundOrOngoingNotification(ongoing), isTrue);
+      expect(isBackgroundOrOngoingNotification(bgSync), isTrue);
+    },
+  );
 
   test('OD-189: WidgetLayoutItem v1 JSON backwards compatibility + pieceKind round-trip', () {
     // Legacy v1 JSON without pieceKind/textSlice defaults cleanly to fullCard.
@@ -139,7 +142,10 @@ void main() {
       height: 480,
       colorScheme: 4,
     );
-    expect(kitchenBoard.id, WidgetLayoutBoard.boardIdForDevice('ble:kitchen-73'));
+    expect(
+      kitchenBoard.id,
+      WidgetLayoutBoard.boardIdForDevice('ble:kitchen-73'),
+    );
     expect(kitchenBoard.items, isEmpty);
 
     // Proportional remap copies items onto the 800x480 target display.
@@ -170,84 +176,100 @@ void main() {
     );
   });
 
-  test('OD-189: renderLayoutRuleSource enforces MirrorPrivacyFilter across pieces', () async {
-    const notif = CapturedNotification(
-      key: 'k-priv',
-      packageName: 'com.dexcom.g7',
-      appLabel: 'Dexcom G7',
-      sender: 'Dexcom',
-      title: '112 mg/dL',
-      text: 'Private glucose reading',
-      subText: '',
-      postTimeMs: 5000,
-      hasPicture: true,
-    );
-    final board = WidgetLayoutBoard(
-      id: WidgetLayoutBoard.boardIdForDevice('ble:desk'),
-      name: 'Desk',
-      items: const [
-        WidgetLayoutItem(
-          id: 'p-img',
-          kind: LayoutItemKind.notification,
-          sourceId: 'com.dexcom.g7',
-          label: 'Dexcom · Image',
-          x: 0.0,
-          y: 0.0,
-          w: 0.5,
-          h: 0.5,
-          pieceKind: NotificationPieceKind.image,
-          privacyFilter: MirrorPrivacyFilter.sender,
-        ),
-        WidgetLayoutItem(
-          id: 'p-txt',
-          kind: LayoutItemKind.notification,
-          sourceId: 'com.dexcom.g7',
-          label: 'Dexcom · Text',
-          x: 0.5,
-          y: 0.0,
-          w: 0.5,
-          h: 0.5,
-          pieceKind: NotificationPieceKind.text,
-          textSlice: NotificationTextSlice.bodyOnly,
-          privacyFilter: MirrorPrivacyFilter.icon,
-        ),
-      ],
-    );
+  test(
+    'OD-189: renderLayoutRuleSource enforces MirrorPrivacyFilter across pieces',
+    () async {
+      const notif = CapturedNotification(
+        key: 'k-priv',
+        packageName: 'com.dexcom.g7',
+        appLabel: 'Dexcom G7',
+        sender: 'Dexcom',
+        title: '112 mg/dL',
+        text: 'Private glucose reading',
+        subText: '',
+        postTimeMs: 5000,
+        hasPicture: true,
+        hasLargeIcon: true,
+      );
+      final board = WidgetLayoutBoard(
+        id: WidgetLayoutBoard.boardIdForDevice('ble:desk'),
+        name: 'Desk',
+        items: const [
+          WidgetLayoutItem(
+            id: 'p-img',
+            kind: LayoutItemKind.notification,
+            sourceId: 'com.dexcom.g7',
+            label: 'Dexcom · Image',
+            x: 0.0,
+            y: 0.0,
+            w: 0.5,
+            h: 0.5,
+            pieceKind: NotificationPieceKind.image,
+            privacyFilter: MirrorPrivacyFilter.sender,
+          ),
+          WidgetLayoutItem(
+            id: 'p-txt',
+            kind: LayoutItemKind.notification,
+            sourceId: 'com.dexcom.g7',
+            label: 'Dexcom · Text',
+            x: 0.5,
+            y: 0.0,
+            w: 0.5,
+            h: 0.5,
+            pieceKind: NotificationPieceKind.text,
+            textSlice: NotificationTextSlice.bodyOnly,
+            privacyFilter: MirrorPrivacyFilter.icon,
+          ),
+          WidgetLayoutItem(
+            id: 'p-ico',
+            kind: LayoutItemKind.notification,
+            sourceId: 'com.dexcom.g7',
+            label: 'Dexcom · Icon',
+            x: 0.0,
+            y: 0.5,
+            w: 0.5,
+            h: 0.5,
+            pieceKind: NotificationPieceKind.icon,
+            privacyFilter: MirrorPrivacyFilter.icon,
+          ),
+        ],
+      );
 
-    var assetFetches = 0;
-    final outcome = await renderLayoutRuleSource(
-      board: board,
-      policyAtStart: const MirrorPolicy(
-        notificationsEnabled: true,
-        widgetsEnabled: true,
-        privacyFilter: MirrorPrivacyFilter.full,
-      ),
-      capturedNotifs: const [notif],
-      width: 200,
-      height: 120,
-      targetDensity: 1.2,
-      combinePrivacy: (global, item) =>
-          item.index > global.index ? item : global,
-      getNotificationAssets: (_) async {
-        assetFetches++;
-        return null;
-      },
-      captureWidgetSnapshot: ({
-        required int appWidgetId,
-        required int width,
-        required int height,
-        required double scaleFactor,
-        required double targetDensity,
-      }) async => null,
-    );
+      var assetFetches = 0;
+      final outcome = await renderLayoutRuleSource(
+        board: board,
+        policyAtStart: const MirrorPolicy(
+          notificationsEnabled: true,
+          widgetsEnabled: true,
+          privacyFilter: MirrorPrivacyFilter.full,
+        ),
+        capturedNotifs: const [notif],
+        width: 200,
+        height: 120,
+        targetDensity: 1.2,
+        combinePrivacy: (global, item) =>
+            item.index > global.index ? item : global,
+        getNotificationAssets: (_) async {
+          assetFetches++;
+          return null;
+        },
+        captureWidgetSnapshot: ({
+          required int appWidgetId,
+          required int width,
+          required int height,
+          required double scaleFactor,
+          required double targetDensity,
+        }) async => null,
+      );
 
-    expect(outcome, isA<SourceRenderReady>());
-    // Under sender & icon privacy filters, private picture assets are never fetched!
-    expect(assetFetches, 0);
-    final ready = outcome as SourceRenderReady;
-    expect(ready.png, isNotEmpty);
-    expect(ready.includedNotifications, isTrue);
-  });
+      expect(outcome, isA<SourceRenderReady>());
+      // Under sender & icon privacy filters, private picture assets are never fetched!
+      expect(assetFetches, 0);
+      final ready = outcome as SourceRenderReady;
+      expect(ready.png, isNotEmpty);
+      expect(ready.includedNotifications, isTrue);
+    },
+  );
 
   testWidgets(
     'OD-189: AndroidMirrorScreenHost separates ongoing noise, hides fake calendar mock, and switches per-display boards',
@@ -318,7 +340,10 @@ void main() {
       expect(find.text('Ongoing & Background Services (1)'), findsOneWidget);
 
       // Fake calendar-widget mock is completely gone.
-      expect(find.textContaining('Google Calendar & Clock Widget'), findsNothing);
+      expect(
+        find.textContaining('Google Calendar & Clock Widget'),
+        findsNothing,
+      );
     },
   );
 }

@@ -48,18 +48,18 @@ final class SourceRenderExhausted extends SourceRenderOutcome {
 }
 
 /// Callback type for fetching notification binary assets during rendering.
-typedef NotificationAssetLoader =
-    Future<NotificationAssets?> Function(String key);
+typedef NotificationAssetLoader = Future<NotificationAssets?> Function(
+  String key,
+);
 
 /// Callback type for capturing a single Android AppWidget bitmap snapshot.
-typedef WidgetSnapshotCapturer =
-    Future<Uint8List?> Function({
-      required int appWidgetId,
-      required int width,
-      required int height,
-      required double scaleFactor,
-      required double targetDensity,
-    });
+typedef WidgetSnapshotCapturer = Future<Uint8List?> Function({
+  required int appWidgetId,
+  required int width,
+  required int height,
+  required double scaleFactor,
+  required double targetDensity,
+});
 
 /// Pure notification source renderer (`OD-161` item 3).
 Future<SourceRenderOutcome> renderNotificationRuleSource({
@@ -221,9 +221,6 @@ Future<SourceRenderOutcome> renderLayoutRuleSource({
           transientLayoutTileFailure = true;
           continue;
         }
-      } else if (item.pieceKind == NotificationPieceKind.icon &&
-          match.hasLargeIcon) {
-        assets = await getNotificationAssets(match.key);
       }
       itemPngs[item.id] = await renderNotificationPiecePng(
         match,

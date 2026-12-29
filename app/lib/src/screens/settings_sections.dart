@@ -320,7 +320,7 @@ class SettingsVaultSection extends StatelessWidget {
                   FleetTagEntry(
                     deviceKey: tag.deviceKey,
                     hardwareKey: fleet.canonicalizeTargetId(tag.deviceKey),
-                    displayName: tag.localName ?? tag.deviceKey,
+                    displayName: ble.displayNameForKey(tag.deviceKey),
                     panelSubtitle: tag.deviceKey,
                     connected: true,
                     bleReachable: !tag.deviceKey.startsWith('lan:'),
