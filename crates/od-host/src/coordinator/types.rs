@@ -731,7 +731,7 @@ pub struct RouteSnapshot {
     pub verified: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DriveModeSummary {
     pub mode_index: u8,
     pub name: String,
@@ -742,6 +742,30 @@ pub struct DriveModeSummary {
     pub supports_rectangle: bool,
     #[serde(default)]
     pub rectangle_requires_full_frame: bool,
+    #[serde(default)]
+    pub rectangle_alignment: u8,
+    #[serde(default)]
+    pub hold_code_mask: Option<u8>,
+    #[serde(default)]
+    pub held_k_code: Option<u8>,
+    #[serde(default)]
+    pub single_pass_hold_code: Option<u8>,
+    #[serde(default)]
+    pub single_pass_held_k_code: Option<u8>,
+}
+
+impl DriveModeSummary {
+    /// Returns validated single-pass hold-code substitution parameters when this mode
+    /// is a proven single-pass hold-capable mode.
+    pub const fn hold_spec(&self) -> Option<od_proto::drive_modes::HoldCodeSpec> {
+        let Some(hold_code) = self.single_pass_hold_code else {
+            return None;
+        };
+        Some(od_proto::drive_modes::HoldCodeSpec {
+            hold_code,
+            held_k_code: self.single_pass_held_k_code,
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

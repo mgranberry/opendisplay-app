@@ -540,6 +540,99 @@ pub(crate) fn pack_two_plane_partial(
     Ok(out)
 }
 
+pub(crate) fn pack_hold_code_partial(
+    old: &IndexedFrame,
+    new: &IndexedFrame,
+    rect: PartialRect,
+    spec: od_proto::drive_modes::HoldCodeSpec,
+) -> Result<Vec<u8>, UpdateError> {
+    validate_matching_frame(old, new)?;
+    if old.layout != FrameLayout::default() {
+        return Err(UpdateError::Unsupported(
+            "hold-code partial update requires linear frame layout".into(),
+        ));
+    }
+    let drect = DisplayRect::checked_new(rect.x, rect.y, rect.w, rect.h, old.width, old.height)
+        .map_err(map_plan_error)?;
+    let total_len = ScanlinePacker::new(drect.w, drect.h, old.scheme, old.layout)
+        .map_err(|e| UpdateError::InvalidSource(format!("scanline packer init: {e:?}")))?
+        .total_bytes();
+    let mut old_src = CroppedRaster {
+        full_width: usize::from(old.width),
+        x0: usize::from(drect.x),
+        y0: usize::from(drect.y),
+        pixels: &old.pixels,
+    };
+    let mut new_src = CroppedRaster {
+        full_width: usize::from(new.width),
+        x0: usize::from(drect.x),
+        y0: usize::from(drect.y),
+        pixels: &new.pixels,
+    };
+    let mut prior_row = vec![0u8; usize::from(drect.w)];
+    let mut current_row = vec![0u8; usize::from(drect.w)];
+    let mut out = vec![0u8; total_len];
+    od_imaging::pack_hold_code_rect(
+        &mut old_src,
+        &mut new_src,
+        old.width,
+        old.height,
+        drect,
+        old.scheme,
+        spec,
+        &mut prior_row,
+        &mut current_row,
+        &mut out,
+    )
+    .map_err(|err| UpdateError::InvalidSource(format!("hold-code pack: {err:?}")))?;
+    Ok(out)
+}
+
+pub(crate) fn pack_single_plane_rect(
+    frame: &IndexedFrame,
+    rect: PartialRect,
+    alignment: u16,
+) -> Result<Vec<u8>, UpdateError> {
+    let drect = DisplayRect::checked_aligned(
+        rect.x,
+        rect.y,
+        rect.w,
+        rect.h,
+        alignment.max(1),
+        frame.width,
+        frame.height,
+    )
+    .map_err(map_plan_error)?;
+    let mut packer = ScanlinePacker::new(drect.w, drect.h, frame.scheme, frame.layout)
+        .map_err(|e| UpdateError::InvalidSource(format!("scanline packer init: {e:?}")))?;
+    let mut src = CroppedRaster {
+        full_width: usize::from(frame.width),
+        x0: usize::from(drect.x),
+        y0: usize::from(drect.y),
+        pixels: &frame.pixels,
+    };
+    let total_len = packer.total_bytes();
+    let mut scratch = vec![0u8; usize::from(drect.w).max(8)];
+    let mut out = vec![0u8; total_len];
+    let shape = od_imaging::ScanlineShape {
+        rows: 1,
+        byte_columns: usize::from(drect.w).max(1),
+    };
+    let mut offset = 0usize;
+    while offset < total_len {
+        let written = packer
+            .write_next(&mut src, shape, &mut out[offset..], &mut scratch)
+            .map_err(|e| UpdateError::InvalidSource(format!("single-plane rect pack: {e:?}")))?;
+        if written == 0 {
+            return Err(UpdateError::InvalidSource(
+                "single-plane rect pack made no progress".into(),
+            ));
+        }
+        offset += written;
+    }
+    Ok(out)
+}
+
 /// Computes one 8-pixel-aligned enclosing rectangle covering every differing pixel
 /// between `before` and `after`, or `Ok(None)` when both frames are identical.
 pub fn diff_aligned_rect(

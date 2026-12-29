@@ -165,6 +165,10 @@ pub(super) fn parse_drive_mode_summaries(
                 od_proto::drive_modes::RectangleModeSupport::FullFrameOnly
             )
         });
+        let rectangle_alignment = configured.map_or(8, |m| m.rectangle_alignment());
+        let hold_code_mask = configured.and_then(|m| m.hold_code_mask());
+        let held_k_code = configured.and_then(|m| m.held_k_code());
+        let hold_spec = configured.and_then(|m| m.single_pass_hold_spec());
         modes.push(DriveModeSummary {
             mode_index: mode.mode_index(),
             name,
@@ -173,6 +177,11 @@ pub(super) fn parse_drive_mode_summaries(
             requires_old_and_new_planes,
             supports_rectangle,
             rectangle_requires_full_frame,
+            rectangle_alignment,
+            hold_code_mask,
+            held_k_code,
+            single_pass_hold_code: hold_spec.map(|s| s.hold_code),
+            single_pass_held_k_code: hold_spec.and_then(|s| s.held_k_code),
         });
     }
     modes

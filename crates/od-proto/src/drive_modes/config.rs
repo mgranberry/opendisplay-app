@@ -23,7 +23,8 @@ pub(super) struct DisplayContext<'a> {
 #[derive(Clone, Copy)]
 pub(super) struct ModeExtension {
     pub(super) flags: u8,
-    pub(super) hold_code_mask: u8,
+    pub(super) hold_code_mask: Option<u8>,
+    pub(super) held_k_code: Option<u8>,
     pub(super) rectangle_alignment: u8,
 }
 
@@ -155,8 +156,10 @@ pub(super) fn mode_extension(mode: &DisplayMode<'_>) -> ModeExtension {
         .unwrap_or(0);
     let hold_code_mask = extension
         .get(wire::OD_DRIVE_MODE_EXT_OFF_HOLD as usize)
-        .copied()
-        .unwrap_or(0);
+        .copied();
+    let held_k_code = extension
+        .get(wire::OD_DRIVE_MODE_EXT_OFF_HELD_K as usize)
+        .copied();
     let rectangle_alignment = extension
         .get(wire::OD_DRIVE_MODE_EXT_OFF_ALIGN as usize)
         .copied()
@@ -165,6 +168,7 @@ pub(super) fn mode_extension(mode: &DisplayMode<'_>) -> ModeExtension {
     ModeExtension {
         flags,
         hold_code_mask,
+        held_k_code,
         rectangle_alignment,
     }
 }
@@ -172,7 +176,8 @@ pub(super) fn mode_extension(mode: &DisplayMode<'_>) -> ModeExtension {
 fn default_mode_extension() -> ModeExtension {
     ModeExtension {
         flags: 0,
-        hold_code_mask: 0,
+        hold_code_mask: None,
+        held_k_code: None,
         rectangle_alignment: wire::OD_DRIVE_MODE_RECT_ALIGN_DEFAULT as u8,
     }
 }

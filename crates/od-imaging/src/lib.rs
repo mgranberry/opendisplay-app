@@ -4,6 +4,7 @@
 
 mod embedded_adapter;
 mod framebuffer;
+mod hold;
 mod layout;
 pub mod odl;
 mod profile;
@@ -20,6 +21,7 @@ pub use embedded_adapter::{
 pub use framebuffer::{
     Framebuffer, FramebufferDrawTarget, FramebufferError, FramebufferProfileError,
 };
+pub use hold::{pack_hold_code_rect, substitute_hold_pixel, HoldCodeError, BLACK_PIXEL_CODE};
 pub use layout::{
     pack_plane, resolve_layout, FrameGeometry, FrameLayout, FrameLayoutError, PlanePackOptions,
 };

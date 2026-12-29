@@ -19,9 +19,10 @@ use crate::coordinator::types::{
 use crate::coordinator::{Coordinator, WakePlan};
 
 use super::{
-    pack_multipass_full, pack_two_plane_partial, patch_frame_rect, validate_matching_frame,
-    IndexedFrame, MultipassEncoding, UpdateError, UpdateEvent, UpdateEventKind, UpdateJob,
-    UpdateOptions, UpdateOutcome, UpdateRunId, UpdateSource,
+    pack_hold_code_partial, pack_multipass_full, pack_single_plane_rect, pack_two_plane_partial,
+    patch_frame_rect, validate_matching_frame, IndexedFrame, MultipassEncoding, UpdateError,
+    UpdateEvent, UpdateEventKind, UpdateJob, UpdateOptions, UpdateOutcome, UpdateRunId,
+    UpdateSource,
 };
 
 const MAX_COMMAND_QUEUE: usize = 64;
@@ -377,6 +378,7 @@ impl PreparedSource {
         kind: UpdateKind,
         baseline: Option<&IndexedFrame>,
         partial_requires_full_frame: bool,
+        drive_mode_summary: Option<&crate::coordinator::types::DriveModeSummary>,
     ) -> Result<Vec<u8>, UpdateError> {
         if kind != UpdateKind::Partial {
             if self.before.is_some() {
@@ -404,16 +406,29 @@ impl PreparedSource {
             .or(baseline)
             .ok_or(UpdateError::MissingBaseline)?;
         validate_matching_frame(base, &self.after)?;
-        if let Some(rects) = &self.requested_rects {
+        let composite_owned = if let Some(rects) = &self.requested_rects {
             if rects.len() != 1 || rects[0] != rect {
                 let mut composite = base.clone();
                 for &r in rects {
                     patch_frame_rect(&mut composite, &self.after, r)?;
                 }
-                return pack_two_plane_partial(base, &composite, rect);
+                Some(composite)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let target = composite_owned.as_ref().unwrap_or(&self.after);
+        if let Some(mode) = drive_mode_summary {
+            if let Some(spec) = mode.hold_spec() {
+                return pack_hold_code_partial(base, target, rect, spec);
+            }
+            if !mode.requires_old_and_new_planes && mode.supports_rectangle {
+                return pack_single_plane_rect(target, rect, u16::from(mode.rectangle_alignment));
             }
         }
-        pack_two_plane_partial(base, &self.after, rect)
+        pack_two_plane_partial(base, target, rect)
     }
 }
 
@@ -1156,10 +1171,18 @@ where
             require_auth: options.require_auth,
         };
         let plan = plan_upload(&caps, &policy_req).map_err(map_policy_error)?;
+        let drive_mode_summary = options
+            .drive_mode
+            .and_then(|mode_idx| {
+                self.coordinator
+                    .drive_mode_summary(self.device_id, mode_idx)
+            })
+            .cloned();
         let frame_bytes = source.pack_for_kind(
             kind,
             self.baseline_frame.as_ref(),
             partial_requires_full_frame,
+            drive_mode_summary.as_ref(),
         )?;
         let applied_rects = source.applied_rects(kind, partial_requires_full_frame);
 

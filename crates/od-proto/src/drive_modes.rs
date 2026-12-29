@@ -74,6 +74,16 @@ pub struct DriveModeCapabilities {
     partial_requires_full_frame: bool,
 }
 
+/// Validated single-pass hold-code substitution parameters for one configured drive mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HoldCodeSpec {
+    /// Panel code emitted for unchanged non-black pixels (or all unchanged pixels when
+    /// `held_k_code` is `None`).
+    pub hold_code: u8,
+    /// Optional black-specific hold code emitted for unchanged black (index `0`) pixels.
+    pub held_k_code: Option<u8>,
+}
+
 /// Exact metadata for one config-declared drive mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ConfiguredDriveMode {
@@ -82,6 +92,8 @@ pub struct ConfiguredDriveMode {
     passes: u8,
     fast_stream_requirement: FastStreamRequirement,
     rectangle_alignment: u8,
+    hold_code_mask: Option<u8>,
+    held_k_code: Option<u8>,
     sequence_has_window: bool,
     image_count: u8,
     rectangle_support: RectangleModeSupport,
@@ -130,6 +142,46 @@ impl ConfiguredDriveMode {
     }
     pub const fn rectangle_alignment(&self) -> u8 {
         self.rectangle_alignment
+    }
+    /// Exact raw `hold_code_mask` byte from the v1 drive-mode extension, preserving
+    /// absent fields (`None`) and sentinel values (`Some(0)`, `Some(0xFF)`).
+    pub const fn hold_code_mask(&self) -> Option<u8> {
+        self.hold_code_mask
+    }
+    /// Exact raw `held_k_code` byte from the v1 drive-mode extension, preserving
+    /// absent fields (`None`) and the `0xFF` (`OD_DRIVE_MODE_HELD_K_NONE`) sentinel.
+    pub const fn held_k_code(&self) -> Option<u8> {
+        self.held_k_code
+    }
+    /// Returns validated single-pass hold-code substitution parameters when this mode
+    /// is a proven single-pass, non-differential multi-bit mode with a valid hold mask.
+    pub const fn single_pass_hold_spec(&self) -> Option<HoldCodeSpec> {
+        if self.passes != 1 || self.requires_old_and_new_planes() {
+            return None;
+        }
+        let Some(mask) = self.hold_code_mask else {
+            return None;
+        };
+        if mask == 0 || mask == u8::MAX {
+            return None;
+        }
+        let Some(max_code) = hold_scheme_max_code(self.color_scheme) else {
+            return None;
+        };
+        let hold_code = mask.trailing_zeros() as u8;
+        if hold_code > max_code {
+            return None;
+        }
+        let held_k_code = match self.held_k_code {
+            None => None,
+            Some(k) if k == wire::OD_DRIVE_MODE_HELD_K_NONE as u8 => None,
+            Some(k) if k <= max_code => Some(k),
+            Some(_) => return None,
+        };
+        Some(HoldCodeSpec {
+            hold_code,
+            held_k_code,
+        })
     }
     pub const fn supports_rectangle(&self) -> bool {
         matches!(
@@ -323,8 +375,10 @@ impl DriveModeCapabilities {
                 decoded_sequence: None,
             });
             result.supports_rectangle |= assessment.support == RectangleModeSupport::Supported;
-            result.supports_hold_code |=
-                extension.hold_code_mask != 0 && extension.hold_code_mask != u8::MAX;
+            result.supports_hold_code |= matches!(
+                extension.hold_code_mask,
+                Some(mask) if mask != 0 && mask != u8::MAX
+            );
         }
         Ok(result)
     }
@@ -345,6 +399,28 @@ impl DriveModeCapabilities {
 
 fn is_named_fast_mode(name: &[u8; 12]) -> bool {
     name.starts_with(b"fast\0")
+}
+
+/// Returns the maximum valid panel code for multi-bit schemes that can carry a hold code.
+/// 1-bpp `Mono` has only black (`0`) and white (`1`) and cannot carry a hold code.
+const fn hold_scheme_max_code(color_scheme: u8) -> Option<u8> {
+    match color_scheme as u32 {
+        x if x == wire::ColorScheme::Bwr as u32
+            || x == wire::ColorScheme::Bwy as u32
+            || x == wire::ColorScheme::Gray4 as u32
+            || x == wire::ColorScheme::Bwry as u32 =>
+        {
+            Some(3)
+        }
+        x if x == wire::ColorScheme::Bwgbry as u32
+            || x == wire::ColorScheme::Gray16 as u32
+            || x == wire::ColorScheme::SevenColor as u32
+            || x == wire::ColorScheme::Bwry16 as u32 =>
+        {
+            Some(15)
+        }
+        _ => None,
+    }
 }
 
 #[cfg(kani)]
@@ -388,6 +464,8 @@ mod kani_proofs {
             sequence_has_window: true,
             image_count: 1,
             rectangle_alignment: align,
+            hold_code_mask: None,
+            held_k_code: None,
             rectangle_support,
             width,
             height,
@@ -436,5 +514,70 @@ mod kani_proofs {
         kani::cover!(res == Err(DriveModeError::EmptyRect));
         kani::cover!(res == Err(DriveModeError::RectUnaligned));
         kani::cover!(res == Err(DriveModeError::RectOutOfBounds));
+    }
+
+    /// Prove that [`ConfiguredDriveMode::single_pass_hold_spec`] rejects multi-pass,
+    /// differential two-plane, 1-bpp Mono, absent/sentinel `hold_code_mask` (`None`/`0`/`0xFF`),
+    /// and out-of-range `hold_code`/`held_k_code`, while preserving valid single-pass specs
+    /// and mapping `OD_DRIVE_MODE_HELD_K_NONE` (`0xFF`) to `None`.
+    #[kani::proof]
+    fn prove_single_pass_hold_spec_validation() {
+        let passes: u8 = kani::any();
+        kani::assume(passes <= 3);
+        let color_scheme: u8 = kani::any();
+        kani::assume(color_scheme <= 11);
+        let has_mask: bool = kani::any();
+        let mask_val: u8 = kani::any();
+        let hold_code_mask = has_mask.then_some(mask_val);
+        let has_held_k: bool = kani::any();
+        let held_k_val: u8 = kani::any();
+        let held_k_code = has_held_k.then_some(held_k_val);
+        let fast_diff: bool = kani::any();
+
+        let mode = ConfiguredDriveMode {
+            mode_index: 1,
+            color_scheme,
+            passes,
+            fast_stream_requirement: if fast_diff {
+                FastStreamRequirement::OldAndNewPlanes
+            } else {
+                FastStreamRequirement::NotFast
+            },
+            rectangle_alignment: 8,
+            hold_code_mask,
+            held_k_code,
+            sequence_has_window: false,
+            image_count: 1,
+            rectangle_support: RectangleModeSupport::Supported,
+            width: 64,
+            height: 64,
+            temp_min_c: 0,
+            temp_max_c: 50,
+            temp_policy: 0,
+        };
+
+        let spec = mode.single_pass_hold_spec();
+        if passes != 1 || fast_diff || color_scheme == 0 {
+            assert!(spec.is_none());
+        }
+        if matches!(hold_code_mask, None | Some(0) | Some(0xFF)) {
+            assert!(spec.is_none());
+        }
+        if let Some(s) = spec {
+            assert!(passes == 1);
+            assert!(!fast_diff);
+            assert!(color_scheme != 0);
+            assert!(s.held_k_code != Some(0xFF));
+            let Some(max_code) = hold_scheme_max_code(color_scheme) else {
+                panic!("valid spec must have a multi-bit color scheme");
+            };
+            assert!(s.hold_code <= max_code);
+            if let Some(k) = s.held_k_code {
+                assert!(k <= max_code);
+            }
+        }
+        kani::cover!(spec.is_none());
+        kani::cover!(spec.is_some() && spec.unwrap().held_k_code.is_none());
+        kani::cover!(spec.is_some() && spec.unwrap().held_k_code.is_some());
     }
 }

@@ -668,8 +668,9 @@ impl DeviceState {
         };
         let mode_is_1bpp =
             mode.color_scheme == od_proto::generated::wire_constants::ColorScheme::Mono as u8;
-        let mode_supports_partial =
-            mode.supports_rectangle || (mode_is_1bpp && mode.requires_old_and_new_planes);
+        let mode_supports_partial = mode.supports_rectangle
+            || mode.hold_spec().is_some()
+            || (mode_is_1bpp && mode.requires_old_and_new_planes);
         let mode_requires_full_frame =
             mode.rectangle_requires_full_frame || !mode.supports_rectangle;
         (

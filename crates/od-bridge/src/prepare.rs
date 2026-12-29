@@ -868,6 +868,7 @@ mod tests {
                     requires_old_and_new_planes: true,
                     supports_rectangle: true,
                     rectangle_requires_full_frame: false,
+                    ..Default::default()
                 }]
             } else {
                 Vec::new()

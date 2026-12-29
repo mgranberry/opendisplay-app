@@ -134,6 +134,7 @@ fn plan_bridge_upload_routes_mono_partial_via_verified_baseline_and_invalidates_
             requires_old_and_new_planes: false,
             supports_rectangle: false,
             rectangle_requires_full_frame: false,
+            ..Default::default()
         },
         DriveModeSummary {
             mode_index: 1,
@@ -143,6 +144,7 @@ fn plan_bridge_upload_routes_mono_partial_via_verified_baseline_and_invalidates_
             requires_old_and_new_planes: true,
             supports_rectangle: true,
             rectangle_requires_full_frame: false,
+            ..Default::default()
         },
     ];
 
@@ -228,6 +230,7 @@ fn plan_bridge_upload_routes_mono_partial_via_verified_baseline_and_invalidates_
             requires_old_and_new_planes: false,
             supports_rectangle: false,
             rectangle_requires_full_frame: false,
+            ..Default::default()
         },
         DriveModeSummary {
             mode_index: 1,
@@ -237,6 +240,7 @@ fn plan_bridge_upload_routes_mono_partial_via_verified_baseline_and_invalidates_
             requires_old_and_new_planes: true,
             supports_rectangle: false,
             rectangle_requires_full_frame: false,
+            ..Default::default()
         },
     ];
     device_cache()
@@ -288,6 +292,7 @@ fn plan_bridge_upload_routes_mono_partial_via_verified_baseline_and_invalidates_
         requires_old_and_new_planes: false,
         supports_rectangle: false,
         rectangle_requires_full_frame: false,
+        ..Default::default()
     });
     let bwry_p3 = plan_bridge_upload(
         &bwry_target,

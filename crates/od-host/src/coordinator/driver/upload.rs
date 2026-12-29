@@ -153,9 +153,15 @@ impl ImageUploadDriver {
         ctx.pipe_req_window = pipe_req_window.max(1);
         ctx.pipe_req_ack_every = pipe_req_ack_every.max(1);
 
+        let reject_pipelined_rect = plan.partial_rect.is_some() && plan.drive_mode_supports_rect;
         let engine = if let Some(mode) = plan.drive_mode {
-            ImageUpload::new_with_drive_mode(req, mode, plan.drive_pipe_unsupported, ctx)
-                .map_err(classify_init_error)?
+            ImageUpload::new_with_drive_mode(
+                req,
+                mode,
+                plan.drive_pipe_unsupported || reject_pipelined_rect,
+                ctx,
+            )
+            .map_err(classify_init_error)?
         } else {
             ImageUpload::new(req, ctx).map_err(classify_init_error)?
         };
@@ -291,9 +297,15 @@ impl ImageUploadDriver {
         ctx.pipe_req_window = pipe_req_window.max(1);
         ctx.pipe_req_ack_every = pipe_req_ack_every.max(1);
 
+        let reject_pipelined_rect = spec.partial_rect.is_some() && drive_mode_supports_rect;
         let engine = if let Some(mode) = spec.drive_mode {
-            ImageUpload::new_with_drive_mode(req, mode, drive_pipe_unsupported, ctx)
-                .map_err(classify_init_error)?
+            ImageUpload::new_with_drive_mode(
+                req,
+                mode,
+                drive_pipe_unsupported || reject_pipelined_rect,
+                ctx,
+            )
+            .map_err(classify_init_error)?
         } else {
             ImageUpload::new(req, ctx).map_err(classify_init_error)?
         };

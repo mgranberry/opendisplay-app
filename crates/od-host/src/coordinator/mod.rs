@@ -277,6 +277,18 @@ impl<S: Storage> Coordinator<S> {
             .map(|dev| dev.effective_upload_capabilities(drive_mode))
     }
 
+    pub fn drive_mode_summary(
+        &self,
+        device_id: DeviceId,
+        mode_index: u8,
+    ) -> Option<&types::DriveModeSummary> {
+        self.devices
+            .get(&device_id)?
+            .drive_modes
+            .iter()
+            .find(|m| m.mode_index == mode_index)
+    }
+
     pub fn transfer_capabilities(&self, device_id: DeviceId) -> Option<TransferCapabilities> {
         self.devices.get(&device_id).map(|dev| dev.transfer_caps)
     }

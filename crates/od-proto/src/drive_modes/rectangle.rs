@@ -49,6 +49,8 @@ pub(super) fn configured_mode(
         passes: selected.mode.passes(),
         fast_stream_requirement,
         rectangle_alignment: assessment.alignment,
+        hold_code_mask: extension.hold_code_mask,
+        held_k_code: extension.held_k_code,
         sequence_has_window: assessment.sequence_has_window
             || seq_features.is_some_and(|f| f.has_window),
         image_count: seq_features.map_or(0, |f| f.image_count),
