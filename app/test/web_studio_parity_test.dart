@@ -5,6 +5,7 @@ import 'dart:ui' as ui;
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:opendisplay_studio/src/ble/universal_ble_adapter.dart';
+import 'package:opendisplay_studio/src/bridge/studio_prefs_controller.dart';
 import 'package:opendisplay_studio/src/bridge/web_storage_adapters.dart';
 import 'package:opendisplay_studio/src/gallery/gallery_asset_store.dart';
 import 'package:opendisplay_studio/src/gallery/gallery_settings.dart';
@@ -433,6 +434,78 @@ void main() {
       expect(blob.bytes, equals(const [7, 8, 9]));
     });
 
+    test('ensureRuntime() before warmDurableDataDir() does not clobber persisted IndexedDB playlist and merges pre-hydration assets', () async {
+      final kv = InMemoryWebBlobKvStore();
+      final webCfg = StudioPlatformConfig.forPlatform(
+        StudioRuntimePlatform.web,
+        webBluetoothAvailable: true,
+      );
+      final ble = BleBridgeController(driver: _FakeBleDriver(), simulated: true);
+      final intake = ImageIntakeController(driver: const NoopImageIntakeDriver());
+      addTearDown(ble.dispose);
+      addTearDown(intake.dispose);
+
+      // First visit: ensureRuntime() called BEFORE warmDurableDataDir() on empty IDB.
+      final host1 = StudioPlaylistHost(
+        platformConfig: webCfg,
+        ble: ble,
+        intake: intake,
+        webKvStore: kv,
+      );
+      final rt1 = host1.ensureRuntime();
+      rt1.scheduler.assetStore.retainBytes(
+        assetId: 'first_visit_photo',
+        bytes: Uint8List.fromList([1, 2, 3]),
+        playlistId: StudioPlaylistHost.defaultPlaylistId,
+      );
+      final pl1 = rt1.scheduler.playlistOf(StudioPlaylistHost.defaultPlaylistId)!;
+      rt1.updatePlaylist(
+        pl1.copyWith(
+          assetIds: const ['first_visit_photo'],
+          interval: const Duration(minutes: 45),
+        ),
+      );
+      await host1.warmDurableDataDir();
+      await host1.flushWebStoresForTest();
+      host1.dispose();
+
+      // Second visit (reload): ensureRuntime() runs BEFORE warmDurableDataDir()
+      // and adds a pre-hydration photo; persisted snapshot must NOT be clobbered!
+      final host2 = StudioPlaylistHost(
+        platformConfig: webCfg,
+        ble: ble,
+        intake: intake,
+        webKvStore: kv,
+      );
+      addTearDown(host2.dispose);
+      final rt2 = host2.ensureRuntime();
+      rt2.scheduler.assetStore.retainBytes(
+        assetId: 'pre_hydrate_photo',
+        bytes: Uint8List.fromList([4, 5, 6]),
+        playlistId: StudioPlaylistHost.defaultPlaylistId,
+      );
+      final pl2 = rt2.scheduler.playlistOf(StudioPlaylistHost.defaultPlaylistId)!;
+      rt2.updatePlaylist(pl2.copyWith(assetIds: const ['pre_hydrate_photo']));
+
+      await host2.warmDurableDataDir();
+      await host2.flushWebStoresForTest();
+
+      final restored = rt2.scheduler.playlistOf(StudioPlaylistHost.defaultPlaylistId)!;
+      expect(restored.interval, const Duration(minutes: 45));
+      expect(
+        restored.assetIds,
+        equals(const ['first_visit_photo', 'pre_hydrate_photo']),
+      );
+      expect(
+        (await rt2.scheduler.assetStore.loadAsset('first_visit_photo')).bytes,
+        equals(const [1, 2, 3]),
+      );
+      expect(
+        (await rt2.scheduler.assetStore.loadAsset('pre_hydrate_photo')).bytes,
+        equals(const [4, 5, 6]),
+      );
+    });
+
     test('LastSentPreviewStore.forWeb persists uploaded previews across reload', () async {
       final kv = InMemoryWebBlobKvStore();
       final store1 = LastSentPreviewStore.forWeb(
@@ -501,13 +574,15 @@ void main() {
       expect(loaded.rawJson, rev1Json);
     });
 
-    test('WebStudioPrefsPersistence persists StudioAppPrefs across reload', () async {
+    test('StudioPrefsController.forWeb persists canonical StudioAppPrefs across reload', () async {
       final kv = InMemoryWebBlobKvStore();
-      final prefs1 = WebStudioPrefsPersistence(kvStore: kv);
-      expect((await prefs1.load()).temperatureUnit, 'system');
+      final ctrl1 = StudioPrefsController.forWeb(kvStore: kv);
+      addTearDown(ctrl1.dispose);
+      await ctrl1.load();
+      expect(ctrl1.prefs.temperatureUnit, 'system');
 
       const updated = frb_prefs.StudioAppPrefs(
-        temperatureUnit: 'fahrenheit',
+        temperatureUnit: 'f',
         clockFormat: '12h',
         defaultDitherMethod: 'dizzy',
         defaultDbsPasses: 4,
@@ -515,17 +590,18 @@ void main() {
         defaultFitMode: 'contain',
         showTelemetryCharts: false,
       );
-      await prefs1.save(updated);
+      await ctrl1.update(updated);
 
-      final prefs2 = WebStudioPrefsPersistence(kvStore: kv);
-      final restored = await prefs2.load();
-      expect(restored.temperatureUnit, 'fahrenheit');
-      expect(restored.clockFormat, '12h');
-      expect(restored.defaultDitherMethod, 'dizzy');
-      expect(restored.defaultDbsPasses, 4);
-      expect(restored.defaultTonePreset, 'vivid');
-      expect(restored.defaultFitMode, 'contain');
-      expect(restored.showTelemetryCharts, isFalse);
+      final ctrl2 = StudioPrefsController.forWeb(kvStore: kv);
+      addTearDown(ctrl2.dispose);
+      await ctrl2.load();
+      expect(ctrl2.prefs.temperatureUnit, 'f');
+      expect(ctrl2.prefs.clockFormat, '12h');
+      expect(ctrl2.prefs.defaultDitherMethod, 'dizzy');
+      expect(ctrl2.prefs.defaultDbsPasses, 4);
+      expect(ctrl2.prefs.defaultTonePreset, 'vivid');
+      expect(ctrl2.prefs.defaultFitMode, 'contain');
+      expect(ctrl2.prefs.showTelemetryCharts, isFalse);
     });
   });
 }

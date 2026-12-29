@@ -260,6 +260,7 @@ class IndexedDbPlaylistStateStore implements PlaylistStateStore {
   final String storeName;
   final String snapshotKey;
   String? _cachedJson;
+  String? _pendingPreHydrateJson;
   Future<void> _pendingWrite = Future<void>.value();
   bool _hydrated = false;
 
@@ -267,12 +268,24 @@ class IndexedDbPlaylistStateStore implements PlaylistStateStore {
 
   Future<void> flush() => _pendingWrite;
 
+  void _enqueuePut(String encoded) {
+    _pendingWrite = _pendingWrite.then((_) async {
+      try {
+        await _kv.putString(storeName, snapshotKey, encoded);
+      } catch (_) {}
+    });
+  }
+
   Future<PlaylistSchedulerSnapshot?> hydrate() async {
     try {
       final raw = await _kv.getString(storeName, snapshotKey);
       if (raw != null && raw.trim().isNotEmpty) {
         final decoded = PlaylistSchedulerSnapshot.decodeJson(raw);
-        _cachedJson ??= raw;
+        // Persisted IndexedDB state is authoritative over any empty default
+        // snapshot generated before hydration completed; callers merge any
+        // pre-hydration user edits after reloadFromStore().
+        _cachedJson = raw;
+        _pendingPreHydrateJson = null;
         _hydrated = true;
         return decoded;
       }
@@ -280,6 +293,11 @@ class IndexedDbPlaylistStateStore implements PlaylistStateStore {
       // Ignore corrupt/unreadable snapshot and allow clean start.
     }
     _hydrated = true;
+    final pending = _pendingPreHydrateJson;
+    _pendingPreHydrateJson = null;
+    if (pending != null) {
+      _enqueuePut(pending);
+    }
     return null;
   }
 
@@ -287,11 +305,14 @@ class IndexedDbPlaylistStateStore implements PlaylistStateStore {
   void save(PlaylistSchedulerSnapshot snapshot) {
     final encoded = snapshot.encodeJson();
     _cachedJson = encoded;
-    _pendingWrite = _pendingWrite.then((_) async {
-      try {
-        await _kv.putString(storeName, snapshotKey, encoded);
-      } catch (_) {}
-    });
+    if (!_hydrated) {
+      // Buffer pre-hydration saves so an early ensureRuntime() default
+      // playlist cannot clobber a persisted IndexedDB snapshot before
+      // hydrate() reads it.
+      _pendingPreHydrateJson = encoded;
+      return;
+    }
+    _enqueuePut(encoded);
   }
 
   @override

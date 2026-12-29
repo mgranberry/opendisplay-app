@@ -2,11 +2,13 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 
+import '../platform/web_indexed_db.dart';
 import '../rust/api.dart' as frb;
 import '../rust/prefs.dart' as frb_prefs;
 import '../widgets/display_badges.dart';
 import '../widgets/error_formatter.dart';
 import 'studio_bridge.dart';
+import 'web_storage_adapters.dart';
 
 typedef LoadAppPrefsFn = Future<frb_prefs.StudioAppPrefs> Function();
 typedef SaveAppPrefsFn =
@@ -23,20 +25,46 @@ const frb_prefs.StudioAppPrefs kDefaultStudioAppPrefs =
       showTelemetryCharts: true,
     );
 
-/// Single authoritative Flutter shim over Rust SQLite `app_prefs`
-/// (`getAppPrefs` / `setAppPrefs`).
+/// Single authoritative Flutter shim over Rust SQLite `app_prefs` on native
+/// targets and IndexedDB [WebStudioPrefsPersistence] on Web (`OD-202`).
 class StudioPrefsController extends ChangeNotifier {
   StudioPrefsController({
     LoadAppPrefsFn? loadPrefs,
     SaveAppPrefsFn? savePrefs,
     frb_prefs.StudioAppPrefs initialPrefs = kDefaultStudioAppPrefs,
-  }) : _loadPrefs = loadPrefs ?? _defaultLoadPrefs,
-       _savePrefs = savePrefs ?? _defaultSavePrefs,
+  }) : _loadPrefs =
+           loadPrefs ?? (kIsWeb ? _webDefaultLoadPrefs : _defaultLoadPrefs),
+       _savePrefs =
+           savePrefs ?? (kIsWeb ? _webDefaultSavePrefs : _defaultSavePrefs),
        _prefs = initialPrefs {
     setStudioTemperatureUnit(_prefs.temperatureUnit);
     setStudioClockFormat(_prefs.clockFormat);
     setStudioShowTelemetryCharts(_prefs.showTelemetryCharts);
   }
+
+  /// Creates a [StudioPrefsController] explicitly backed by [WebBlobKvStore]
+  /// (IndexedDB on Web or [InMemoryWebBlobKvStore] in deterministic tests).
+  factory StudioPrefsController.forWeb({
+    WebBlobKvStore? kvStore,
+    frb_prefs.StudioAppPrefs initialPrefs = kDefaultStudioAppPrefs,
+  }) {
+    final persistence = WebStudioPrefsPersistence(kvStore: kvStore);
+    return StudioPrefsController(
+      loadPrefs: persistence.load,
+      savePrefs: persistence.save,
+      initialPrefs: initialPrefs,
+    );
+  }
+
+  static final WebStudioPrefsPersistence _webPersistence =
+      WebStudioPrefsPersistence();
+
+  static Future<frb_prefs.StudioAppPrefs> _webDefaultLoadPrefs() =>
+      _webPersistence.load();
+
+  static Future<frb_prefs.StudioAppPrefs> _webDefaultSavePrefs(
+    frb_prefs.StudioAppPrefs prefs,
+  ) => _webPersistence.save(prefs);
 
   static Future<frb_prefs.StudioAppPrefs> _defaultLoadPrefs() async {
     await ensureRustLibInitialized();

@@ -1,7 +1,9 @@
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/services.dart';
 
+import '../bridge/web_storage_adapters.dart';
 import 'device_registry_models.dart';
 
 /// Legacy persistence contract for remembered displays, Claim/Ignore state,
@@ -418,6 +420,9 @@ DeviceRegistryStore resolveDeviceRegistryStore({
   }
   if (simulated) {
     return SessionOnlyDeviceStore();
+  }
+  if (kIsWeb) {
+    return IndexedDbDeviceRegistryStore();
   }
   return MethodChannelRememberedDeviceStore();
 }

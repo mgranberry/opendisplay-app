@@ -16,6 +16,14 @@ Future<WebPickedFirmwareFile?> pickWebFirmwareFile() async {
   final input = doc.callMethod<JSObject>('createElement'.toJS, 'input'.toJS);
   input.setProperty('type'.toJS, 'file'.toJS);
   input.setProperty('accept'.toJS, '.bin,.zip,application/octet-stream,application/zip'.toJS);
+  final styleRaw = input.getProperty('style'.toJS);
+  if (!styleRaw.isUndefinedOrNull) {
+    (styleRaw as JSObject).setProperty('display'.toJS, 'none'.toJS);
+  }
+  final bodyRaw = doc.getProperty('body'.toJS);
+  if (!bodyRaw.isUndefinedOrNull) {
+    (bodyRaw as JSObject).callMethod<JSAny?>('appendChild'.toJS, input);
+  }
 
   final completer = Completer<WebPickedFirmwareFile?>();
   var settled = false;
@@ -23,6 +31,9 @@ Future<WebPickedFirmwareFile?> pickWebFirmwareFile() async {
   void finish(WebPickedFirmwareFile? file) {
     if (settled) return;
     settled = true;
+    try {
+      input.callMethod<JSAny?>('remove'.toJS);
+    } catch (_) {}
     if (!completer.isCompleted) {
       completer.complete(file);
     }

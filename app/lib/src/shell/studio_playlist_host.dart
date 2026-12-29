@@ -132,6 +132,10 @@ class StudioPlaylistHost {
           liveRuntime.updatePlaylist(restored.copyWith(assetIds: mergedAssets));
         }
       }
+    } else {
+      // First run on Web IndexedDB: flush any pre-hydration edits/photos now
+      // that hydration has confirmed no prior snapshot existed.
+      liveRuntime.persistNow();
     }
     _ensureDefaultPlaylist(liveRuntime);
     _syncTargetProfiles();

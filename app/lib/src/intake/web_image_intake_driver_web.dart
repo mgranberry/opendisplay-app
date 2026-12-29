@@ -92,6 +92,14 @@ class _BrowserWebImagePickerBridge implements WebImagePickerBridge {
     if (allowMultiple) {
       input.setProperty('multiple'.toJS, true.toJS);
     }
+    final styleRaw = input.getProperty('style'.toJS);
+    if (!styleRaw.isUndefinedOrNull) {
+      (styleRaw as JSObject).setProperty('display'.toJS, 'none'.toJS);
+    }
+    final bodyRaw = doc.getProperty('body'.toJS);
+    if (!bodyRaw.isUndefinedOrNull) {
+      (bodyRaw as JSObject).callMethod<JSAny?>('appendChild'.toJS, input);
+    }
 
     final completer = Completer<List<WebPickedImageFile>>();
     var settled = false;
@@ -99,6 +107,9 @@ class _BrowserWebImagePickerBridge implements WebImagePickerBridge {
     void finish(List<WebPickedImageFile> result) {
       if (settled) return;
       settled = true;
+      try {
+        input.callMethod<JSAny?>('remove'.toJS);
+      } catch (_) {}
       if (!completer.isCompleted) {
         completer.complete(result);
       }
