@@ -2,6 +2,7 @@
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
+mod embedded_adapter;
 mod framebuffer;
 mod layout;
 pub mod odl;
@@ -10,6 +11,11 @@ mod scanline;
 mod scheme;
 mod stream;
 mod update;
+
+pub use embedded_adapter::{
+    AdapterPoll, AdapterTxFrame, EmbeddedUploadAdapter, EmbeddedUploadFootprint, FlashReadError,
+    FlashScanlineSource,
+};
 
 pub use framebuffer::{
     Framebuffer, FramebufferDrawTarget, FramebufferError, FramebufferProfileError,
