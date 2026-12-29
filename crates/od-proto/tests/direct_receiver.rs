@@ -229,7 +229,7 @@ fn bare_uncompressed_round_trip_and_refresh_timeout_no_commit() {
     let to = rx.complete_refresh(false, &mut reply).unwrap();
     assert_eq!(to.event, DirectReceiveEvent::RefreshTimeout);
     assert_eq!(rx.phase(), DirectReceivePhase::Failed);
-    assert_eq!(rx.committed_etag(), Some(0xDEAD_BEEF));
+    assert_eq!(rx.committed_etag(), None);
     assert_eq!(
         tx2.handle_frame(&reply[..to.reply_len]),
         Err(DirectError::RefreshTimeout)
@@ -621,7 +621,7 @@ fn phase_arithmetic_and_buffer_contract_rejections() {
         }
     );
     assert_eq!(rx.phase(), DirectReceivePhase::Failed);
-    assert_eq!(rx.committed_etag(), Some(0x1111_2222));
+    assert_eq!(rx.committed_etag(), None);
 
     // Terminal state rejects frames until explicit reset().
     let after = rx
@@ -735,7 +735,7 @@ fn stale_etag_invalidation_and_multi_transfer_sequences() {
     )
     .unwrap();
     rx.complete_refresh(false, &mut reply).unwrap();
-    assert_eq!(rx.committed_etag(), Some(0xCAFE_BABE));
+    assert_eq!(rx.committed_etag(), None);
 
     // 5. Explicit zero ETag in END [00 72 00 00 00 00 00] clears ETag on refresh success.
     rx.reset();
@@ -839,6 +839,8 @@ fn partial_exact_capacity_and_typed_nack_vectors() {
     assert_eq!(&three[..r.reply_len], &[0xFF, 0x76, 0x01]);
 
     // Out-of-panel rect (x=16, w=8, panel_w=16) & zero height -> RectOob (FF 76 03).
+    // Re-establish a known baseline after the earlier admitted-then-reset transfer.
+    rx.set_committed_etag(Some(0x1111_2222));
     let mut bad_oob = valid_empty;
     bad_oob[11..13].copy_from_slice(&16u16.to_be_bytes());
     let r = rx
@@ -901,7 +903,10 @@ fn sink_and_inflater_failure_paths() {
     assert_eq!(rx.phase(), DirectReceivePhase::Failed);
 
     // 2. Sink failure during partial initial_stream -> PartialNack::Stream, stays Idle.
+    // Step 1's sink failure invalidated the baseline (`OD-203` `R02`), so re-seed a known baseline.
     rx.reset();
+    assert_eq!(rx.committed_etag(), None);
+    rx.set_committed_etag(Some(0x1111_2222));
     let pframe: [u8; 20] = [
         0x00, 0x76, 0x00, 0x11, 0x11, 0x22, 0x22, 0x33, 0x33, 0x44, 0x44, 0x00, 0x00, 0x00, 0x00,
         0x00, 0x08, 0x00, 0x02, 0xAA,
@@ -962,5 +967,5 @@ fn sink_and_inflater_failure_paths() {
         }
     );
     assert_eq!(rx.phase(), DirectReceivePhase::Failed);
-    assert_eq!(rx.committed_etag(), Some(0x1111_2222));
+    assert_eq!(rx.committed_etag(), None);
 }

@@ -444,6 +444,9 @@ pub struct ImageUploadContext {
     /// support. When `false`, full-frame `0x0085` partials omit `DRIVE_WRITE_FLAG_RECT` for
     /// compatibility with upstream `Firmware_Unified` (`od_drive_rect.c`).
     pub drive_mode_supports_rect: bool,
+    /// Expected pass count in the firmware `0x0085` `DriveStartAck` (`OD-203` `R04`).
+    /// Defaults to `1`; callers planning multi-pass modes set this to `mode.passes()`.
+    pub drive_expected_passes: u8,
     /// Wire density and plane count used to validate partial-update payload byte lengths.
     /// Defaults to [`PartialWireLayout::LEGACY_TWO_PLANE_1BPP`] (1 bpp, 2 planes).
     pub partial_wire_layout: PartialWireLayout,
@@ -471,6 +474,7 @@ impl ImageUploadContext {
             supports_fast_refresh,
             partial_requires_full_frame: false,
             drive_mode_supports_rect: true,
+            drive_expected_passes: 1,
             partial_wire_layout: PartialWireLayout::LEGACY_TWO_PLANE_1BPP,
             partial_rect_alignment: PARTIAL_PIXEL_ALIGNMENT,
             max_payload,
@@ -671,9 +675,12 @@ impl ImageUpload {
             return Err(ImageUploadInitError::EmptyOperationSequence);
         };
         op.drive_mode = Some(drive_mode);
+        let emits_wire_rect = op.plan.partial_rect.is_some() && context.drive_mode_supports_rect;
+        // `RECT + PIPELINED` is forbidden by the protocol (`OD-203` `R08`).
         op.plan.path = if context.capabilities.supports_pipe
             && context.security == DirectSecurity::Plaintext
             && !drive_pipe_unsupported
+            && !emits_wire_rect
         {
             UploadPath::Pipe
         } else {
@@ -793,25 +800,19 @@ impl ImageUpload {
         if old_etag.is_some() {
             flags |= wire::DRIVE_WRITE_FLAG_ETAG as u8;
         }
-        let wire_rect = if ctx.drive_mode_supports_rect {
-            op.plan.partial_rect
-        } else {
-            None
-        };
-        if wire_rect.is_some() {
-            flags |= wire::DRIVE_WRITE_FLAG_RECT as u8;
-        }
+        // `RECT + PIPELINED` is forbidden by the protocol (`OD-203` `R08`).
         let cfg = DriveStartConfig {
             mode,
             refresh: direct_refresh,
             flags,
             reserved: 0,
             old_etag,
-            rect: wire_rect,
+            rect: None,
             uncompressed_size,
         };
-        Engine::Pipe(PipeSender::new_drive_pipelined(
+        Engine::Pipe(PipeSender::new_drive_pipelined_with_passes(
             cfg,
+            ctx.drive_expected_passes.max(1),
             op.uncompressed_size,
             client_max_frame,
             pipe_refresh,

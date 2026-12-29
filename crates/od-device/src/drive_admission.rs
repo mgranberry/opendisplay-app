@@ -121,6 +121,21 @@ pub(crate) struct AdmittedDriveStart {
     pub(crate) skip_old_plane: bool,
     pub(crate) initial_offset: usize,
     pub(crate) is_pipelined: bool,
+    pub(crate) temperature_c: i8,
+}
+
+/// Decoded `CMD_DRIVE_WRITE_START` (`0x0085`) frame preserving recognized `mode`
+/// across malformed-header / reserved-bit parse failures (`OD-203` `R10`, `G01`/`G02`).
+pub(crate) enum DecodedDriveStart<'a> {
+    Valid {
+        config: DriveStartConfig,
+        initial_data: &'a [u8],
+        initial_offset: usize,
+    },
+    Malformed {
+        mode: u8,
+        code: u8,
+    },
 }
 
 /// Outcome of validating a `CMD_DRIVE_WRITE_START` request while idle.
@@ -146,18 +161,24 @@ pub(crate) fn drive_start_nack(
 /// Decode a `CMD_DRIVE_WRITE_START` frame without touching any mutable transfer state.
 pub(crate) fn decode_drive_write_start(
     request: &[u8],
-) -> Result<(DriveStartConfig, &[u8], usize), DeviceError> {
-    let cmd = od_proto::command::CommandDecoder::decode_direct(request)
-        .map_err(|_| DeviceError::InvalidRequest)?;
-    let od_proto::command::Command::DriveWriteStart {
-        config,
-        initial_data,
-    } = cmd
-    else {
-        return Err(DeviceError::InvalidRequest);
-    };
-    let initial_offset = request.len().saturating_sub(initial_data.len());
-    Ok((config, initial_data, initial_offset))
+) -> Result<DecodedDriveStart<'_>, DeviceError> {
+    match od_proto::command::CommandDecoder::decode_direct(request) {
+        Ok(od_proto::command::Command::DriveWriteStart {
+            config,
+            initial_data,
+        }) => {
+            let initial_offset = request.len().saturating_sub(initial_data.len());
+            Ok(DecodedDriveStart::Valid {
+                config,
+                initial_data,
+                initial_offset,
+            })
+        }
+        Err(od_proto::command::CommandDecodeError::InvalidDriveStart { mode, code }) => {
+            Ok(DecodedDriveStart::Malformed { mode, code })
+        }
+        _ => Err(DeviceError::InvalidRequest),
+    }
 }
 
 fn lookup_configured_mode(
@@ -200,16 +221,11 @@ fn validate_drive_rect(
         return Ok(());
     }
     mode_meta.validate_rectangle(rect).map_err(|err| match err {
-        od_proto::drive_modes::DriveModeError::UnsupportedMode
-            if !mode_meta.supports_rectangle() =>
-        {
-            wire::OD_ERR_DRIVE_BAD_ARGS
-        }
+        od_proto::drive_modes::DriveModeError::UnsupportedMode => wire::OD_ERR_DRIVE_UNSUPPORTED,
         od_proto::drive_modes::DriveModeError::EmptyRect
-        | od_proto::drive_modes::DriveModeError::ColorSchemeMismatch => wire::OD_ERR_DRIVE_BAD_ARGS,
-        od_proto::drive_modes::DriveModeError::UnsupportedMode
+        | od_proto::drive_modes::DriveModeError::ColorSchemeMismatch
         | od_proto::drive_modes::DriveModeError::RectOutOfBounds
-        | od_proto::drive_modes::DriveModeError::RectUnaligned => wire::OD_ERR_DRIVE_BAD_SIZE,
+        | od_proto::drive_modes::DriveModeError::RectUnaligned => wire::OD_ERR_DRIVE_BAD_ARGS,
     })
 }
 
@@ -235,13 +251,12 @@ fn compute_expected_bytes(
     }
     // Stock opendisplay.org web UI sends 1-plane (NEW only) full-frame 0x0085
     // for mode 1 (`partial`) — both compressed (`uncompressed_size == base_bytes`)
-    // and uncompressed (`uncompressed_size == None && rect == None`) — relying on
-    // controller 0x26 OLD RAM; windowed or 2-plane callers send `2 * base_bytes`
-    // (OLD + NEW). Accept both cleanly.
-    let is_single_plane_full = config.uncompressed_size == u32::try_from(base_bytes).ok()
-        || (config.uncompressed_size.is_none()
-            && config.rect.is_none()
-            && config.old_etag.is_none());
+    // and uncompressed (`uncompressed_size == None && old_etag == None`) — relying on
+    // controller 0x26 OLD RAM. Never apply this compatibility exception to `RECT`
+    // (`OD-203` `R07`, `G12`); windowed FAST sequence updates always require OLD + NEW.
+    let is_single_plane_full = config.rect.is_none()
+        && (config.uncompressed_size == u32::try_from(base_bytes).ok()
+            || (config.uncompressed_size.is_none() && config.old_etag.is_none()));
     if is_single_plane_full {
         Some((base_bytes, true))
     } else {
@@ -264,8 +279,9 @@ pub(crate) fn admit_drive_write_start(
     inflater: &mut DeviceInflater,
     mut sequence_scratch: Option<&mut [u8]>,
 ) -> Result<DriveAdmissionOutcome, DeviceError> {
-    if let Some(code) = preflight_drive_start_flags(config.flags, config.reserved) {
-        let (reply, off) = drive_start_nack(code, config.mode, request_len)?;
+    let is_pipelined = config.flags & (wire::DRIVE_WRITE_FLAG_PIPELINED as u8) != 0;
+    if let Err(code) = config.preflight_wire_flags(is_pipelined) {
+        let (reply, off) = drive_start_nack(u32::from(code), config.mode, request_len)?;
         return Ok(DriveAdmissionOutcome::Rejected(reply, off));
     }
 
@@ -398,6 +414,7 @@ pub(crate) fn admit_drive_write_start(
         skip_old_plane,
         initial_offset,
         is_pipelined,
+        temperature_c,
     }))
 }
 

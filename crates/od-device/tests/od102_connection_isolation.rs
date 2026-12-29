@@ -186,7 +186,7 @@ impl DisplayHarness {
         } else if reply.refresh_pending {
             self.refresh_in_progress = true;
             self.deadline_ms = Some(now_ms.wrapping_add(INACTIVITY_TIMEOUT_MS));
-        } else if reply.abort_pending {
+        } else if reply.abort_pending && !reply.begin_frame_pending {
             self.owner = None;
             self.staging = [0u8; 6];
             self.staged_len = 0;
@@ -653,18 +653,20 @@ fn case2_retry_ambiguity_busy_vs_compression_refusal_and_invalid_data() {
         h.send(a, &[0x00, data_op, 1, 2, 3], 1010).unwrap(),
         &[wire::RESP_ACK as u8, data_op]
     );
-    let expected_deadline = Some(1010 + INACTIVITY_TIMEOUT_MS);
 
-    // 1. A repeats bare START mid-upload -> pinned 3-byte busy NACK, staged bytes preserved.
+    // 1. A repeats bare START mid-upload -> same-owner replacement (`OD-203` `R11`):
+    //    aborts prior staged bytes and admits the replacement cleanly.
     let rep_bare = h.send(a, &start, 1500).unwrap();
     assert_eq!(
         rep_bare,
-        &[
-            wire::RESP_NACK as u8,
-            wire::CMD_DIRECT_WRITE_START as u8,
-            wire::OD_ERR_PANEL_BUSY as u8
-        ]
+        &[wire::RESP_ACK as u8, wire::CMD_DIRECT_WRITE_START as u8]
     );
+    // Re-stream [1, 2, 3] under the replacement transfer.
+    assert_eq!(
+        h.send(a, &[0x00, data_op, 1, 2, 3], 1510).unwrap(),
+        &[wire::RESP_ACK as u8, data_op]
+    );
+    let expected_deadline = Some(1510 + INACTIVITY_TIMEOUT_MS);
     h.assert_state(
         INITIAL_COMMITTED,
         Some(a),
@@ -1213,7 +1215,6 @@ fn case5_deadlines_wraparound_foreign_no_renewal_and_upload_scoped_timers() {
     let _ = h
         .send(b, &[0x00, data_op, 11, 12, 13], clock.now_ms)
         .unwrap();
-    let _ = h.send(a, &start, clock.now_ms).unwrap(); // repeated START rejected
     let _ = h
         .send(a, &[0x00, data_op, 4, 5, 6, 7], clock.now_ms)
         .unwrap(); // oversized rejected

@@ -491,9 +491,9 @@ fn temp_policy_substitute_refuses_when_rect_or_mode0_missing_or_mode0_requested(
     let rect_cfg = DriveStartConfig {
         mode: 1,
         refresh: DirectRefreshMode::Partial,
-        flags: wire::DRIVE_WRITE_FLAG_RECT as u8,
+        flags: (wire::DRIVE_WRITE_FLAG_ETAG | wire::DRIVE_WRITE_FLAG_RECT) as u8,
         reserved: 0,
-        old_etag: None,
+        old_etag: Some(0x1122_3344),
         rect: Some(PartialRect {
             x: 0,
             y: 0,

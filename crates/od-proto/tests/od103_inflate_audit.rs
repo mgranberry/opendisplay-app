@@ -666,8 +666,8 @@ fn od103_copy_accounting_ring_wrap_and_cross_connection_isolation_direct_and_pip
     assert_eq!(drx.phase(), DirectReceivePhase::Failed);
     assert_eq!(
         drx.committed_etag(),
-        Some(0x3333_4444),
-        "failed checksum must preserve prior committed ETag"
+        None,
+        "failed checksum after admitted START must invalidate prior baseline (OD-203 R02)"
     );
 
     // --- 3. Pipe Selective-Repeat out-of-order + duplicate deduplication + abort/reset isolation ---
@@ -730,12 +730,12 @@ fn od103_copy_accounting_ring_wrap_and_cross_connection_isolation_direct_and_pip
     .unwrap();
     assert!(pinf.inner.is_active());
 
-    // Disconnect / generation bump resets receiver and inflater cleanly:
+    // Disconnect / generation bump resets receiver and inflater cleanly and invalidates baseline (`OD-203` `R02`):
     prx.reset();
     pinf.reset();
     assert_eq!(prx.phase(), PipeReceivePhase::Idle);
     assert!(!pinf.inner.is_active());
-    assert_eq!(prx.committed_etag(), Some(0x3333_4444));
+    assert_eq!(prx.committed_etag(), None);
 
     // Connection B transfers the full compressed frame with out-of-order + duplicate packets!
     let mut pinf_b = CountingInflater::new();

@@ -987,6 +987,7 @@ enum StartMode {
     Pipe(PipeStartConfig),
     DrivePipelined {
         cfg: DriveStartConfig,
+        planned_passes: u8,
         total_size: u32,
         client_max_frame: u16,
     },
@@ -1099,9 +1100,31 @@ impl PipeSender {
     }
 
     /// Creates a single-transfer sender for pipelined `CMD_DRIVE_WRITE_START` (`0x0085`),
-    /// ending with `CMD_DIRECT_WRITE_END` (`0x0072`).
+    /// ending with `CMD_DIRECT_WRITE_END` (`0x0072`) (defaulting to `1` expected pass).
     pub const fn new_drive_pipelined(
         cfg: DriveStartConfig,
+        total_size: u32,
+        client_max_frame: u16,
+        refresh_mode: PipeRefreshMode,
+        new_etag: Option<u32>,
+        max_in_flight_writes: u8,
+    ) -> Self {
+        Self::new_drive_pipelined_with_passes(
+            cfg,
+            1,
+            total_size,
+            client_max_frame,
+            refresh_mode,
+            new_etag,
+            max_in_flight_writes,
+        )
+    }
+
+    /// Creates a single-transfer sender for pipelined `CMD_DRIVE_WRITE_START` (`0x0085`),
+    /// validating `ack.mode == cfg.mode && ack.passes == planned_passes` (`OD-203` `R04`).
+    pub const fn new_drive_pipelined_with_passes(
+        cfg: DriveStartConfig,
+        planned_passes: u8,
         total_size: u32,
         client_max_frame: u16,
         refresh_mode: PipeRefreshMode,
@@ -1111,6 +1134,7 @@ impl PipeSender {
         Self::base_new(
             Some(StartMode::DrivePipelined {
                 cfg,
+                planned_passes,
                 total_size,
                 client_max_frame,
             }),
@@ -1690,11 +1714,16 @@ impl PipeSender {
             }
             StartMode::DrivePipelined {
                 cfg,
+                planned_passes,
                 total_size,
                 client_max_frame,
-            } => self
-                .transfer
-                .start_drive_pipelined(cfg, total_size, client_max_frame, out)?,
+            } => self.transfer.start_drive_pipelined_with_passes(
+                cfg,
+                planned_passes,
+                total_size,
+                client_max_frame,
+                out,
+            )?,
         };
         self.advance_tx_id(tx_id);
         self.replay_window_cap = replay_cap;

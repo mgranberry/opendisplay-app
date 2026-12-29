@@ -121,7 +121,7 @@ fn conflicting_and_invalid_packets_preserve_upload_progress() {
             .data_offset,
         Some(0)
     );
-    assert!(!device.on_request(a, &start).unwrap().is_ack());
+    assert!(!device.on_request(b, &start).unwrap().is_ack());
     assert!(!device.on_request(b, &[0, data, 9]).unwrap().is_ack());
     assert!(!device
         .on_request(a, &[0, data, 4, 5, 6, 7])
@@ -135,6 +135,8 @@ fn conflicting_and_invalid_packets_preserve_upload_progress() {
         Some(3)
     );
     assert!(device.on_request(a, &end).unwrap().refresh_pending);
+    // While refreshing, even the owning connection's START is rejected as busy (`OD-203` `R11`).
+    assert!(!device.on_request(a, &start).unwrap().is_ack());
     assert!(device.complete_refresh(a, true).unwrap().image_complete);
     assert!(device.on_request(a, &start).is_ok());
     assert!(!device.abort_upload(b));
@@ -334,9 +336,9 @@ fn pipe_upload_idle_sack_mutual_exclusion_and_fallible_sink() {
         Ok(PipeEvent::Negotiated(_))
     ));
 
-    // Direct commands cannot interleave with an active Pipe upload.
+    // Direct DATA cannot interleave with an active Pipe upload.
     assert!(!device
-        .on_request(a, &[0, wire::CMD_DIRECT_WRITE_START as u8])
+        .on_request(a, &[0, wire::CMD_DIRECT_WRITE_DATA as u8, 0xAA])
         .unwrap()
         .is_ack());
     // Other connection B is also rejected.
@@ -993,25 +995,57 @@ fn drive_write_start_validates_rect_and_temp_range_and_echoes_live_temp() {
     core.set_temperature_c(22);
 
     let mut req = [0u8; 300];
-    let mut tx = PipeTransfer::new();
 
-    // 1) Valid pipelined rect on mode 1 succeeds and echoes live temp (22°C).
+    // Establish a known baseline ETag (0x1234_5678) before testing 0x0085 RECT (`OD-203` `R03`).
+    {
+        let mut init_tx = DirectTransfer::new();
+        let init_cfg = DriveStartConfig {
+            mode: 0,
+            refresh: DirectRefreshMode::Full,
+            flags: 0,
+            reserved: 0,
+            old_etag: None,
+            rect: None,
+            uncompressed_size: None,
+        };
+        let n = init_tx.start_drive(init_cfg, &[], &mut req).unwrap();
+        let (r, _) = core
+            .handle_drive_write_start(&req[..n], &blob[..len])
+            .unwrap();
+        assert!(r.begin_frame_pending);
+        init_tx.handle_frame(r.response()).unwrap();
+        let full_payload = vec![0x00u8; 48_000];
+        for chunk in full_payload.chunks(240) {
+            let dn = init_tx.encode_data(chunk, &mut req).unwrap();
+            let dr = core.on_request(&req[..dn]).unwrap();
+            init_tx.handle_frame(dr.response()).unwrap();
+        }
+        let en = init_tx
+            .encode_end(DirectRefreshMode::Full, Some(0x1234_5678), &mut req)
+            .unwrap();
+        let er = core.on_request(&req[..en]).unwrap();
+        assert!(er.refresh_pending);
+        core.complete_refresh(true).unwrap();
+    }
+
+    // 1) Valid Direct rect on mode 1 with matching nonzero ETag succeeds and echoes live temp (22°C).
     let valid_rect = PartialRect {
         x: 8,
         y: 0,
         w: 80,
         h: 40,
     };
+    let mut tx = DirectTransfer::new();
     let cfg = DriveStartConfig {
         mode: 1,
         refresh: DirectRefreshMode::Partial,
-        flags: (wire::DRIVE_WRITE_FLAG_PIPELINED | wire::DRIVE_WRITE_FLAG_RECT) as u8,
+        flags: (wire::DRIVE_WRITE_FLAG_ETAG | wire::DRIVE_WRITE_FLAG_RECT) as u8,
         reserved: 0,
-        old_etag: None,
+        old_etag: Some(0x1234_5678),
         rect: Some(valid_rect),
         uncompressed_size: None,
     };
-    let n = tx.start_drive_pipelined(cfg, 800, 244, &mut req).unwrap();
+    let n = tx.start_drive(cfg, &[], &mut req).unwrap();
     let (reply, _) = core
         .handle_drive_write_start(&req[..n], &blob[..len])
         .unwrap();
@@ -1028,36 +1062,14 @@ fn drive_write_start_validates_rect_and_temp_range_and_echoes_live_temp() {
     );
     assert_eq!(reply.response()[4], 22u8);
     tx.handle_frame(reply.response()).unwrap();
-    let mut sent = 0usize;
     let payload = [0xAAu8; 800];
-    while sent < payload.len() {
-        let chunk = (payload.len() - sent).min(240);
-        let (_idx, frame_len) = tx
-            .next_data_frame(&payload[sent..sent + chunk], &mut req)
-            .unwrap();
+    for chunk in payload.chunks(240) {
+        let frame_len = tx.encode_data(chunk, &mut req).unwrap();
         let r = core.on_request(&req[..frame_len]).unwrap();
-        if !r.response().is_empty() {
-            tx.handle_frame(r.response()).unwrap();
-        }
-        sent += chunk;
+        tx.handle_frame(r.response()).unwrap();
     }
-    if core.has_pending_sack() {
-        let mut sack = [0u8; 64];
-        let s_len = core.encode_idle_sack(&mut sack).unwrap();
-        tx.handle_frame(&sack[..s_len]).unwrap();
-    }
-    assert!(tx
-        .encode_end(od_proto::pipe::PipeRefreshMode::Partial, None, &mut req)
-        .is_err());
-    assert!(tx
-        .encode_end(od_proto::pipe::PipeRefreshMode::Partial, Some(0), &mut req)
-        .is_err());
     let end_len = tx
-        .encode_end(
-            od_proto::pipe::PipeRefreshMode::Partial,
-            Some(0x55AA_1234),
-            &mut req,
-        )
+        .encode_end(DirectRefreshMode::Partial, Some(0x55AA_1234), &mut req)
         .unwrap();
     let r_end = core.on_request(&req[..end_len]).unwrap();
     assert!(r_end.refresh_pending);
@@ -1065,24 +1077,22 @@ fn drive_write_start_validates_rect_and_temp_range_and_echoes_live_temp() {
     let r_done = core.complete_refresh(true).unwrap();
     tx.handle_frame(r_done.response()).unwrap();
 
-    // 2) OOB rect on mode 1 is rejected with OD_ERR_DRIVE_BAD_SIZE.
-    let mut tx_bad = PipeTransfer::new();
+    // 2) OOB rect on mode 1 is rejected with OD_ERR_DRIVE_BAD_ARGS (`OD-203` `R09`, `G09`).
+    let mut tx_bad = DirectTransfer::new();
     let mut bad_cfg = cfg;
+    bad_cfg.old_etag = Some(0x55AA_1234);
     bad_cfg.rect = Some(PartialRect {
         x: 760,
         y: 0,
         w: 80,
         h: 40,
     });
-    let n = tx_bad
-        .start_drive_pipelined(bad_cfg, 800, 244, &mut req)
-        .unwrap();
+    let n = tx_bad.start_drive(bad_cfg, &[], &mut req).unwrap();
     let (reply, _) = core
         .handle_drive_write_start(&req[..n], &blob[..len])
         .unwrap();
     assert!(!reply.begin_frame_pending);
-    assert_eq!(reply.response()[0], wire::RESP_NACK as u8);
-    assert_eq!(reply.response()[2], wire::OD_ERR_DRIVE_BAD_SIZE as u8);
+    assert_eq!(reply.response(), &[0xFF, 0x85, 0x01, 0x01]);
 
     // 3) Out-of-range temperature (10°C < 15°C) on mode 2 with Reject policy returns OD_ERR_DRIVE_TEMP_RANGE.
     core.set_temperature_c(10);
@@ -1149,49 +1159,33 @@ fn drive_write_start_validates_rect_and_temp_range_and_echoes_live_temp() {
         w: 800,
         h: 480,
     };
-    for &(pipelined, flags) in &[
-        (false, wire::DRIVE_WRITE_FLAG_RECT as u8),
-        (
-            true,
-            (wire::DRIVE_WRITE_FLAG_PIPELINED | wire::DRIVE_WRITE_FLAG_RECT) as u8,
-        ),
-    ] {
+    // 4) Mode 0 lacks RECT support: sub-rect returns OD_ERR_DRIVE_UNSUPPORTED (`G10`),
+    //    while full-frame diff rect is accepted over Direct with a matching nonzero ETag.
+    {
+        let flags = (wire::DRIVE_WRITE_FLAG_ETAG | wire::DRIVE_WRITE_FLAG_RECT) as u8;
         let sub_cfg = DriveStartConfig {
             mode: 0,
             refresh: DirectRefreshMode::Full,
             flags,
             reserved: 0,
-            old_etag: None,
+            old_etag: Some(0x55AA_1234),
             rect: Some(sub_rect),
             uncompressed_size: None,
         };
-        let n = if pipelined {
-            let mut tx = PipeTransfer::new();
-            tx.start_drive_pipelined(sub_cfg, 400, 244, &mut req)
-                .unwrap()
-        } else {
-            let mut tx = DirectTransfer::new();
-            tx.start_drive(sub_cfg, &[], &mut req).unwrap()
-        };
+        let mut tx = DirectTransfer::new();
+        let n = tx.start_drive(sub_cfg, &[], &mut req).unwrap();
         let (reply, _) = core
             .handle_drive_write_start(&req[..n], &ff_blob[..ff_len])
             .unwrap();
         assert!(!reply.begin_frame_pending);
-        assert_eq!(reply.response()[0], wire::RESP_NACK as u8);
-        assert_eq!(reply.response()[2], wire::OD_ERR_DRIVE_BAD_SIZE as u8);
+        assert_eq!(reply.response(), &[0xFF, 0x85, 0x05, 0x00]);
 
         let full_cfg = DriveStartConfig {
             rect: Some(full_rect),
             ..sub_cfg
         };
-        let n = if pipelined {
-            let mut tx = PipeTransfer::new();
-            tx.start_drive_pipelined(full_cfg, 48_000, 244, &mut req)
-                .unwrap()
-        } else {
-            let mut tx = DirectTransfer::new();
-            tx.start_drive(full_cfg, &[], &mut req).unwrap()
-        };
+        let mut tx2 = DirectTransfer::new();
+        let n = tx2.start_drive(full_cfg, &[], &mut req).unwrap();
         let (reply, _) = core
             .handle_drive_write_start(&req[..n], &ff_blob[..ff_len])
             .unwrap();
@@ -1223,12 +1217,15 @@ fn pipelined_drive_rect_receiver_rejects_absent_and_zero_etag_sync_and_async() {
 
     let mut req = [0u8; 64];
     let mut resp = [0u8; 64];
-    let cfg = DriveStartConfig {
+    // `RECT + PIPELINED` is forbidden (`OD-203` `R08`, `G11`): verify both PipeTransfer and PipeReceiver reject it.
+    let bad_rect_pipe_cfg = DriveStartConfig {
         mode: 1,
         refresh: DirectRefreshMode::Partial,
-        flags: (wire::DRIVE_WRITE_FLAG_PIPELINED | wire::DRIVE_WRITE_FLAG_RECT) as u8,
+        flags: (wire::DRIVE_WRITE_FLAG_PIPELINED
+            | wire::DRIVE_WRITE_FLAG_ETAG
+            | wire::DRIVE_WRITE_FLAG_RECT) as u8,
         reserved: 0,
-        old_etag: None,
+        old_etag: Some(0x1111_2222),
         rect: Some(PartialRect {
             x: 0,
             y: 0,
@@ -1237,11 +1234,10 @@ fn pipelined_drive_rect_receiver_rejects_absent_and_zero_etag_sync_and_async() {
         }),
         uncompressed_size: None,
     };
-    let mut tx = PipeTransfer::new();
-    let _ = tx.start_drive_pipelined(cfg, 8, 64, &mut req).unwrap();
-
-    let end_absent = [0x00u8, wire::CMD_DIRECT_WRITE_END as u8, 1];
-    let end_zero = [0x00u8, wire::CMD_DIRECT_WRITE_END as u8, 1, 0, 0, 0, 0];
+    let mut tx_bad = PipeTransfer::new();
+    assert!(tx_bad
+        .start_drive_pipelined(bad_rect_pipe_cfg, 8, 64, &mut req)
+        .is_err());
 
     let rx_cfg = PipeReceiverConfig {
         panel_width: 8,
@@ -1254,7 +1250,31 @@ fn pipelined_drive_rect_receiver_rejects_absent_and_zero_etag_sync_and_async() {
         max_frame: 64,
         supports_selective_repeat: true,
         is_1bpp: true,
-        initial_etag: None,
+        initial_etag: Some(0x1111_2222),
+    };
+    let mut rx_rect_pipe = PipeReceiver::new(rx_cfg).unwrap();
+    let mut inf_rect_pipe = NoInflater;
+    let rej_out = rx_rect_pipe
+        .begin_drive_pipelined(bad_rect_pipe_cfg, 1, 8, 25, &mut inf_rect_pipe, &mut resp)
+        .unwrap();
+    assert_eq!(&resp[..rej_out.reply_len], &[0xFF, 0x85, 0x05, 0x01]);
+
+    // Standard `0x0080` Pipe partial session rejects absent/zero ETag on `0x0082 END` in both sync & async.
+    let end_absent = [0x00u8, wire::CMD_PIPE_WRITE_END as u8, 2];
+    let end_zero = [0x00u8, wire::CMD_PIPE_WRITE_END as u8, 2, 0, 0, 0, 0];
+    let partial_cfg = od_proto::pipe::PipeStartConfig {
+        flags: wire::PIPE_FLAG_PARTIAL as u8,
+        req_window: 8,
+        req_ack_every: 1,
+        client_max_frame: 64,
+        total_size: 16,
+        partial: Some(od_proto::pipe::PipePartial {
+            old_etag: 0x1111_2222,
+            x: 0,
+            y: 0,
+            w: 8,
+            h: 8,
+        }),
     };
 
     let mut reorder_buf = [0u8; 512];
@@ -1262,15 +1282,19 @@ fn pipelined_drive_rect_receiver_rejects_absent_and_zero_etag_sync_and_async() {
         let mut rx = PipeReceiver::new(rx_cfg).unwrap();
         let mut inf = NoInflater;
         let mut tx_local = PipeTransfer::new();
-        let _ = tx_local
-            .start_drive_pipelined(cfg, 8, 64, &mut req)
-            .unwrap();
+        let s_len = tx_local.start(partial_cfg, &mut req).unwrap();
+        let mut sink = |_off: u32, _bytes: &[u8]| Ok::<(), ()>(());
         let o = rx
-            .begin_drive_pipelined(cfg, 1, 8, 25, &mut inf, &mut resp)
+            .handle_frame(
+                &req[..s_len],
+                &mut inf,
+                &mut reorder_buf,
+                &mut resp,
+                &mut sink,
+            )
             .unwrap();
         tx_local.handle_frame(&resp[..o.reply_len]).unwrap();
-        let (_idx, d_len) = tx_local.next_data_frame(&[0x55u8; 8], &mut req).unwrap();
-        let mut sink = |_off: u32, _bytes: &[u8]| Ok::<(), ()>(());
+        let (_idx, d_len) = tx_local.next_data_frame(&[0x55u8; 16], &mut req).unwrap();
         rx.handle_frame(
             &req[..d_len],
             &mut inf,
@@ -1295,14 +1319,18 @@ fn pipelined_drive_rect_receiver_rejects_absent_and_zero_etag_sync_and_async() {
         let mut rx = PipeReceiver::new(rx_cfg).unwrap();
         let mut inf = NoInflater;
         let mut tx_local = PipeTransfer::new();
-        let _ = tx_local
-            .start_drive_pipelined(cfg, 8, 64, &mut req)
-            .unwrap();
-        let o = rx
-            .begin_drive_pipelined(cfg, 1, 8, 25, &mut inf, &mut resp)
-            .unwrap();
+        let s_len = tx_local.start(partial_cfg, &mut req).unwrap();
+        let o = poll_ready(rx.handle_frame_async(
+            &req[..s_len],
+            &mut inf,
+            &mut reorder_buf,
+            &mut resp,
+            &mut chunk_buf,
+            async |_off: u32, _bytes: &[u8]| Ok::<(), ()>(()),
+        ))
+        .unwrap();
         tx_local.handle_frame(&resp[..o.reply_len]).unwrap();
-        let (_idx, d_len) = tx_local.next_data_frame(&[0x55u8; 8], &mut req).unwrap();
+        let (_idx, d_len) = tx_local.next_data_frame(&[0x55u8; 16], &mut req).unwrap();
         poll_ready(rx.handle_frame_async(
             &req[..d_len],
             &mut inf,
@@ -1430,15 +1458,17 @@ fn drive_write_start_for_compressed_mode_does_not_clobber_active_compressed_uplo
         color_scheme: 0,
         supports_partial: false,
     };
-    let mut core = DeviceCore::<64>::new(dcfg).unwrap();
+    let mut dev = SharedDevice::<64>::new(dcfg).unwrap();
+    let conn_a = dev.connect().unwrap();
+    let conn_b = dev.connect().unwrap();
     let mut out = [0u8; 8];
     let mut written = 0usize;
     let mut start = Vec::new();
     start.extend_from_slice(&[0x00, wire::CMD_DIRECT_WRITE_START as u8]);
     start.extend_from_slice(&(payload.len() as u32).to_le_bytes());
     start.extend_from_slice(&zlib[..6]);
-    let r0 = core
-        .on_request_with_sink(&start, |off, chunk| {
+    let r0 = dev
+        .on_request_with_sink(conn_a, &start, |off, chunk| {
             out[off as usize..off as usize + chunk.len()].copy_from_slice(chunk);
             written += chunk.len();
         })
@@ -1463,8 +1493,9 @@ fn drive_write_start_for_compressed_mode_does_not_clobber_active_compressed_uplo
         )
         .unwrap();
     let mut scratch = [0u8; 256];
-    let (drive_reply, _) = core
+    let (drive_reply, _) = dev
         .handle_drive_write_start_with_scratch(
+            conn_b,
             &drive_req[..drive_len],
             &cfg_buf[..cfg_len],
             Some(&mut scratch),
@@ -1479,18 +1510,22 @@ fn drive_write_start_for_compressed_mode_does_not_clobber_active_compressed_uplo
     let mut data_pkt = Vec::new();
     data_pkt.extend_from_slice(&[0x00, wire::CMD_DIRECT_WRITE_DATA as u8]);
     data_pkt.extend_from_slice(&zlib[6..]);
-    let r1 = core
-        .on_request_with_sink(&data_pkt, |off, chunk| {
+    let r1 = dev
+        .on_request_with_sink(conn_a, &data_pkt, |off, chunk| {
             out[off as usize..off as usize + chunk.len()].copy_from_slice(chunk);
             written += chunk.len();
         })
         .unwrap();
     assert!(r1.is_ack());
-    let r2 = core
-        .on_request_with_sink(&[0x00, wire::CMD_DIRECT_WRITE_END as u8], |off, chunk| {
-            out[off as usize..off as usize + chunk.len()].copy_from_slice(chunk);
-            written += chunk.len();
-        })
+    let r2 = dev
+        .on_request_with_sink(
+            conn_a,
+            &[0x00, wire::CMD_DIRECT_WRITE_END as u8],
+            |off, chunk| {
+                out[off as usize..off as usize + chunk.len()].copy_from_slice(chunk);
+                written += chunk.len();
+            },
+        )
         .unwrap();
     assert!(r2.is_ack());
     assert_eq!(written, payload.len());

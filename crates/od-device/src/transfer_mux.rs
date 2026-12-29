@@ -72,6 +72,7 @@
 
 use core::num::NonZeroU32;
 
+use od_proto::direct::DisplayedBaselineState;
 use od_proto::direct_receiver::{
     DirectInflater, DirectReceiveError, DirectReceiveEvent, DirectReceiveOutcome,
     DirectReceivePhase, DirectReceiver, DirectReceiverConfig,
@@ -88,7 +89,9 @@ use crate::display_types::{
     DeviceError, DevicePacket, DeviceProtocol, DeviceReply, DisplayConfiguration, DisplaySink,
     RefreshMode, UploadStartOutcome, CURRENT_COMMAND_ENVELOPE_PREFIX, MAX_DEVICE_REPLY_LEN,
 };
-use crate::drive_admission::{self, DriveAdmissionOutcome, UNKNOWN_TEMPERATURE_C};
+use crate::drive_admission::{
+    self, DecodedDriveStart, DriveAdmissionOutcome, UNKNOWN_TEMPERATURE_C,
+};
 use crate::inflater_adapter::DeviceInflater;
 
 /// Matches `trouble-host`'s `default-packet-pool-size-32` (`32 x 251 B` = ~8 KiB).
@@ -128,6 +131,7 @@ pub struct TransferMux {
     pipe_reorder: [u8; PIPE_SR_REORDER_LEN],
     active: ActiveProtocol,
     temperature_c: i8,
+    pre_update_baseline: Option<NonZeroU32>,
     inflater: DeviceInflater,
 }
 
@@ -189,6 +193,7 @@ impl TransferMux {
             pipe_reorder: [0u8; PIPE_SR_REORDER_LEN],
             active: ActiveProtocol::Idle,
             temperature_c: UNKNOWN_TEMPERATURE_C,
+            pre_update_baseline: None,
             inflater: DeviceInflater::new(),
         }
     }
@@ -199,6 +204,14 @@ impl TransferMux {
 
     pub(crate) fn is_active(&self) -> bool {
         self.active != ActiveProtocol::Idle
+    }
+
+    pub(crate) fn is_refreshing(&self) -> bool {
+        match self.active {
+            ActiveProtocol::Direct => self.receiver.phase() == DirectReceivePhase::Refreshing,
+            ActiveProtocol::Pipe => self.pipe_receiver.phase() == PipeReceivePhase::Refreshing,
+            ActiveProtocol::Idle => false,
+        }
     }
 
     pub(crate) fn is_compressed_active(&self) -> bool {
@@ -249,13 +262,26 @@ impl TransferMux {
         Some(&mut self.inflater)
     }
 
-    pub(crate) fn committed_etag(&self) -> Option<u32> {
-        self.receiver.committed_etag()
+    pub(crate) fn baseline_state(&self) -> DisplayedBaselineState {
+        match self.active {
+            ActiveProtocol::Pipe => self.pipe_receiver.baseline_state(),
+            ActiveProtocol::Direct | ActiveProtocol::Idle => self.receiver.baseline_state(),
+        }
     }
 
+    #[cfg(kani)]
+    pub(crate) fn committed_etag(&self) -> Option<u32> {
+        self.baseline_state().known_u32()
+    }
+
+    pub(crate) fn sync_baseline_state(&mut self, state: DisplayedBaselineState) {
+        self.receiver.set_baseline_state(state);
+        self.pipe_receiver.set_baseline_state(state);
+    }
+
+    #[cfg(kani)]
     pub(crate) fn sync_committed_etag(&mut self, etag: Option<u32>) {
-        self.receiver.set_committed_etag(etag);
-        self.pipe_receiver.set_committed_etag(etag);
+        self.sync_baseline_state(DisplayedBaselineState::from_option(etag));
     }
 
     /// Explicitly abort any active transfer and return the multiplexer to `Idle`.
@@ -269,6 +295,15 @@ impl TransferMux {
         self.pipe_receiver.reset();
         self.inflater.reset();
         self.active = ActiveProtocol::Idle;
+        self.pre_update_baseline = None;
+    }
+
+    fn mark_both_updating(&mut self, prior: DisplayedBaselineState) {
+        self.pre_update_baseline = prior.known_etag();
+        self.receiver
+            .set_baseline_state(DisplayedBaselineState::Updating);
+        self.pipe_receiver
+            .set_baseline_state(DisplayedBaselineState::Updating);
     }
 
     fn encode_busy_reply(request: &[u8]) -> Result<DeviceReply, DeviceError> {
@@ -319,12 +354,14 @@ impl TransferMux {
         &mut self,
         outcome: PipeReceiveOutcome,
         reply_buf: &[u8; MAX_DEVICE_REPLY_LEN],
+        prior_baseline: DisplayedBaselineState,
+        replaced_prior: bool,
     ) -> Result<DeviceReply, DeviceError> {
         let mut begin_frame_pending = false;
         let mut refresh_pending = false;
         let mut refresh_mode = RefreshMode::Full;
         let mut partial_rect = None;
-        let mut abort_pending = false;
+        let mut abort_pending = replaced_prior;
         let mut data_offset = None;
         let mut pipe_ooo = false;
         let mut pipe_dup = false;
@@ -332,6 +369,7 @@ impl TransferMux {
         match outcome.event {
             PipeReceiveEvent::Started { .. } => {
                 self.active = ActiveProtocol::Pipe;
+                self.mark_both_updating(prior_baseline);
                 begin_frame_pending = true;
                 partial_rect = self.pipe_receiver.active_partial_rect();
             }
@@ -358,7 +396,7 @@ impl TransferMux {
         }
 
         if self.pipe_receiver.phase() == PipeReceivePhase::Failed {
-            abort_pending = self.active == ActiveProtocol::Pipe;
+            abort_pending = abort_pending || self.active == ActiveProtocol::Pipe;
             self.reset();
         }
 
@@ -381,17 +419,20 @@ impl TransferMux {
         &mut self,
         outcome: DirectReceiveOutcome,
         reply_buf: &[u8; MAX_DEVICE_REPLY_LEN],
+        prior_baseline: DisplayedBaselineState,
+        replaced_prior: bool,
     ) -> Result<DeviceReply, DeviceError> {
         let mut begin_frame_pending = false;
         let mut refresh_pending = false;
         let mut refresh_mode = RefreshMode::Full;
         let mut partial_rect = None;
-        let mut abort_pending = false;
+        let mut abort_pending = replaced_prior;
         let mut data_offset = None;
 
         match outcome.event {
             DirectReceiveEvent::Started { .. } => {
                 self.active = ActiveProtocol::Direct;
+                self.mark_both_updating(prior_baseline);
                 begin_frame_pending = true;
                 partial_rect = self.receiver.active_partial_rect();
             }
@@ -406,7 +447,7 @@ impl TransferMux {
         }
 
         if self.receiver.phase() == DirectReceivePhase::Failed {
-            abort_pending = self.active == ActiveProtocol::Direct;
+            abort_pending = abort_pending || self.active == ActiveProtocol::Direct;
             self.reset();
         }
 
@@ -425,54 +466,85 @@ impl TransferMux {
 
     /// Admit and begin a `CMD_DRIVE_WRITE_START` (`0x0085`) transfer.
     ///
-    /// Rejects immediately with `OD_ERR_DRIVE_PANEL_BUSY` whenever `self.active != Idle`
-    /// without touching `inflater`, `sequence_scratch`, or either receiver.
+    /// - Malformed `0x0085` headers return `FF 85 <code> <mode>` without mutating any
+    ///   active transfer (`R10` / `R11`).
+    /// - While `Refreshing` (physical panel busy), rejects with `OD_ERR_DRIVE_PANEL_BUSY`.
+    /// - While `Receiving` from the same owner (`allow_same_owner_replace == true`),
+    ///   aborts the prior in-flight transfer, resets scratch/inflater, and admits the
+    ///   replacement (`R11`), setting `reply.abort_pending = true`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn start_drive_write(
         &mut self,
         request: &[u8],
         config_blob: &[u8],
+        temperature_c: i8,
         capacity: usize,
         sequence_scratch: Option<&mut [u8]>,
+        allow_same_owner_replace: bool,
     ) -> Result<(DeviceReply, usize), DeviceError> {
         let (config, initial_data, initial_offset) =
-            drive_admission::decode_drive_write_start(request)?;
+            match drive_admission::decode_drive_write_start(request)? {
+                DecodedDriveStart::Valid {
+                    config,
+                    initial_data,
+                    initial_offset,
+                } => (config, initial_data, initial_offset),
+                DecodedDriveStart::Malformed { mode, code } => {
+                    return drive_admission::drive_start_nack(u32::from(code), mode, request.len());
+                }
+            };
 
+        let mut replaced_prior = false;
         if self.active != ActiveProtocol::Idle {
-            return drive_admission::drive_start_nack(
-                wire::OD_ERR_DRIVE_PANEL_BUSY,
-                config.mode,
-                request.len(),
-            );
+            if !allow_same_owner_replace || self.is_refreshing() {
+                return drive_admission::drive_start_nack(
+                    wire::OD_ERR_DRIVE_PANEL_BUSY,
+                    config.mode,
+                    request.len(),
+                );
+            }
+            self.reset();
+            replaced_prior = true;
         }
 
+        let prior_baseline = self.baseline_state();
         let admitted = match drive_admission::admit_drive_write_start(
             config,
             initial_data,
             initial_offset,
             request.len(),
             config_blob,
-            self.temperature_c,
+            temperature_c,
             capacity,
             &mut self.inflater,
             sequence_scratch,
         )? {
-            DriveAdmissionOutcome::Rejected(reply, offset) => return Ok((reply, offset)),
+            DriveAdmissionOutcome::Rejected(mut reply, offset) => {
+                reply.abort_pending = replaced_prior;
+                return Ok((reply, offset));
+            }
             DriveAdmissionOutcome::Admitted(admitted) => admitted,
         };
 
         if admitted.is_pipelined {
-            return self.begin_drive_pipelined(&admitted, request.len());
+            return self.begin_drive_pipelined(
+                &admitted,
+                request.len(),
+                prior_baseline,
+                replaced_prior,
+            );
         }
-        self.begin_drive_direct(&admitted)
+        self.begin_drive_direct(&admitted, prior_baseline, replaced_prior)
     }
 
     fn build_drive_start_reply(
         reply_bytes: &[u8],
         started: bool,
+        abort_pending: bool,
         admitted: &crate::drive_admission::AdmittedDriveStart,
     ) -> Result<DeviceReply, DeviceError> {
         let mut reply =
-            DeviceReply::with_lifecycle(reply_bytes, started, false, false, false, None)?;
+            DeviceReply::with_lifecycle(reply_bytes, started, false, abort_pending, false, None)?;
         reply.partial_rect = admitted.config.rect;
         reply.skip_old_plane = admitted.skip_old_plane;
         if started {
@@ -486,6 +558,8 @@ impl TransferMux {
         &mut self,
         admitted: &crate::drive_admission::AdmittedDriveStart,
         request_len: usize,
+        prior_baseline: DisplayedBaselineState,
+        replaced_prior: bool,
     ) -> Result<(DeviceReply, usize), DeviceError> {
         let mut reply_buf = [0u8; MAX_DEVICE_REPLY_LEN];
         let outcome = self
@@ -494,7 +568,7 @@ impl TransferMux {
                 admitted.config,
                 admitted.passes,
                 admitted.expected_bytes,
-                self.temperature_c,
+                admitted.temperature_c,
                 &mut self.inflater,
                 &mut reply_buf,
             )
@@ -503,18 +577,25 @@ impl TransferMux {
         let started = matches!(outcome.event, PipeReceiveEvent::Started { .. });
         if started {
             self.active = ActiveProtocol::Pipe;
+            self.mark_both_updating(prior_baseline);
         }
         if self.pipe_receiver.phase() == PipeReceivePhase::Failed {
             self.reset();
         }
-        let reply =
-            Self::build_drive_start_reply(&reply_buf[..outcome.reply_len], started, admitted)?;
+        let reply = Self::build_drive_start_reply(
+            &reply_buf[..outcome.reply_len],
+            started,
+            replaced_prior,
+            admitted,
+        )?;
         Ok((reply, request_len))
     }
 
     fn begin_drive_direct(
         &mut self,
         admitted: &crate::drive_admission::AdmittedDriveStart,
+        prior_baseline: DisplayedBaselineState,
+        replaced_prior: bool,
     ) -> Result<(DeviceReply, usize), DeviceError> {
         let mut reply_buf = [0u8; MAX_DEVICE_REPLY_LEN];
         let outcome = self
@@ -523,7 +604,7 @@ impl TransferMux {
                 admitted.config,
                 admitted.passes,
                 admitted.expected_bytes,
-                self.temperature_c,
+                admitted.temperature_c,
                 &mut self.inflater,
                 &mut reply_buf,
             )
@@ -532,24 +613,31 @@ impl TransferMux {
         let started = matches!(outcome.event, DirectReceiveEvent::Started { .. });
         if started {
             self.active = ActiveProtocol::Direct;
+            self.mark_both_updating(prior_baseline);
         } else if matches!(outcome.event, DirectReceiveEvent::Rejected { .. })
             && self.receiver.phase() == DirectReceivePhase::Failed
         {
             self.reset();
         }
-        let reply =
-            Self::build_drive_start_reply(&reply_buf[..outcome.reply_len], started, admitted)?;
+        let reply = Self::build_drive_start_reply(
+            &reply_buf[..outcome.reply_len],
+            started,
+            replaced_prior,
+            admitted,
+        )?;
         Ok((reply, admitted.initial_offset))
     }
 
     /// Begin a `CMD_DIRECT_WRITE_START` (`0x0070`) or `CMD_PARTIAL_WRITE_START` (`0x0076`)
     /// header without streaming inline payload yet.
     ///
-    /// Rejects immediately whenever `self.active != Idle` without touching `inflater`
-    /// or either receiver.
+    /// - While `Refreshing` (or `allow_same_owner_replace == false`), rejects with `Busy`.
+    /// - While `Receiving` with `allow_same_owner_replace == true`, validates the header first;
+    ///   if valid, aborts the prior in-flight transfer and admits the replacement (`R11`).
     pub(crate) fn start_direct_or_partial(
         &mut self,
         request: &[u8],
+        allow_same_owner_replace: bool,
     ) -> Result<(DeviceReply, usize), DeviceError> {
         let (&prefix, rest) = request.split_first().ok_or(DeviceError::InvalidRequest)?;
         let (&_op_byte, _) = rest.split_first().ok_or(DeviceError::InvalidRequest)?;
@@ -557,10 +645,24 @@ impl TransferMux {
             return Err(DeviceError::InvalidRequest);
         }
 
+        let mut replaced_prior = false;
         if self.active != ActiveProtocol::Idle {
-            return Ok((Self::encode_busy_reply(request)?, request.len()));
+            if !allow_same_owner_replace || self.is_refreshing() {
+                return Ok((Self::encode_busy_reply(request)?, request.len()));
+            }
+            // Validate replacement header before disturbing the active transfer (`R11`).
+            if !matches!(
+                od_proto::command::CommandDecoder::decode_direct(request),
+                Ok(od_proto::command::Command::DirectWriteStart(_)
+                    | od_proto::command::Command::PartialWriteStart { .. })
+            ) {
+                return Ok((Self::encode_busy_reply(request)?, request.len()));
+            }
+            self.reset();
+            replaced_prior = true;
         }
 
+        let prior_baseline = self.baseline_state();
         let mut reply_buf = [0u8; MAX_DEVICE_REPLY_LEN];
         let (outcome, initial_offset) = self
             .receiver
@@ -571,6 +673,7 @@ impl TransferMux {
         let mut partial_rect = None;
         if let DirectReceiveEvent::Started { .. } = outcome.event {
             self.active = ActiveProtocol::Direct;
+            self.mark_both_updating(prior_baseline);
             begin_frame_pending = true;
             partial_rect = self.receiver.active_partial_rect();
         }
@@ -582,7 +685,7 @@ impl TransferMux {
             &reply_buf[..outcome.reply_len],
             begin_frame_pending,
             false,
-            false,
+            replaced_prior,
             false,
             None,
         )?;
@@ -612,15 +715,40 @@ impl TransferMux {
         Ok(())
     }
 
+    fn is_valid_replacement_start(request: &[u8], is_pipe: bool) -> bool {
+        if is_pipe {
+            matches!(
+                od_proto::command::CommandDecoder::decode_pipe(request),
+                Ok(od_proto::command::Command::PipeWriteStart(_))
+            )
+        } else {
+            matches!(
+                od_proto::command::CommandDecoder::decode_direct(request),
+                Ok(od_proto::command::Command::DirectWriteStart(_)
+                    | od_proto::command::Command::PartialWriteStart { .. })
+            )
+        }
+    }
+
     pub(crate) fn handle_request_with_fallible_sink(
         &mut self,
         request: &[u8],
+        allow_same_owner_replace: bool,
         sink: impl FnMut(u32, &[u8]) -> Result<(), ()>,
     ) -> Result<DeviceReply, DeviceError> {
         let (_op_byte, is_pipe) = self.classify_request(request)?;
+        let mut replaced_prior = false;
         if self.active != ActiveProtocol::Idle && crate::is_upload_start_frame(request) {
-            return Self::encode_busy_reply(request);
+            if !allow_same_owner_replace
+                || self.is_refreshing()
+                || !Self::is_valid_replacement_start(request, is_pipe)
+            {
+                return Self::encode_busy_reply(request);
+            }
+            self.reset();
+            replaced_prior = true;
         }
+        let prior_baseline = self.baseline_state();
         let mut reply_buf = [0u8; MAX_DEVICE_REPLY_LEN];
 
         if is_pipe {
@@ -635,7 +763,7 @@ impl TransferMux {
                 .pipe_receiver
                 .handle_frame(request, &mut self.inflater, reorder, &mut reply_buf, sink)
                 .map_err(Self::map_pipe_error)?;
-            return self.finish_pipe_outcome(outcome, &reply_buf);
+            return self.finish_pipe_outcome(outcome, &reply_buf, prior_baseline, replaced_prior);
         }
 
         if self.active == ActiveProtocol::Pipe {
@@ -646,12 +774,13 @@ impl TransferMux {
             .receiver
             .handle_frame(request, &mut self.inflater, &mut reply_buf, sink)
             .map_err(Self::map_direct_error)?;
-        self.finish_direct_outcome(outcome, &reply_buf)
+        self.finish_direct_outcome(outcome, &reply_buf, prior_baseline, replaced_prior)
     }
 
     pub(crate) async fn handle_request_with_async_sink<E, F>(
         &mut self,
         request: &[u8],
+        allow_same_owner_replace: bool,
         chunk_buf: &mut [u8],
         sink: F,
     ) -> Result<DeviceReply, DeviceError>
@@ -659,9 +788,18 @@ impl TransferMux {
         F: core::ops::AsyncFnMut(u32, &[u8]) -> Result<(), E>,
     {
         let (_op_byte, is_pipe) = self.classify_request(request)?;
+        let mut replaced_prior = false;
         if self.active != ActiveProtocol::Idle && crate::is_upload_start_frame(request) {
-            return Self::encode_busy_reply(request);
+            if !allow_same_owner_replace
+                || self.is_refreshing()
+                || !Self::is_valid_replacement_start(request, is_pipe)
+            {
+                return Self::encode_busy_reply(request);
+            }
+            self.reset();
+            replaced_prior = true;
         }
+        let prior_baseline = self.baseline_state();
         let mut reply_buf = [0u8; MAX_DEVICE_REPLY_LEN];
 
         if is_pipe {
@@ -684,7 +822,7 @@ impl TransferMux {
                 )
                 .await
                 .map_err(Self::map_pipe_error)?;
-            return self.finish_pipe_outcome(outcome, &reply_buf);
+            return self.finish_pipe_outcome(outcome, &reply_buf, prior_baseline, replaced_prior);
         }
 
         if self.active == ActiveProtocol::Pipe {
@@ -696,38 +834,71 @@ impl TransferMux {
             .handle_frame_async(request, &mut self.inflater, &mut reply_buf, chunk_buf, sink)
             .await
             .map_err(Self::map_direct_error)?;
-        self.finish_direct_outcome(outcome, &reply_buf)
+        self.finish_direct_outcome(outcome, &reply_buf, prior_baseline, replaced_prior)
     }
 
-    pub(crate) fn complete_refresh(&mut self, success: bool) -> Result<DeviceReply, DeviceError> {
+    pub(crate) fn complete_refresh_outcome(
+        &mut self,
+        outcome_kind: RefreshOutcome,
+    ) -> Result<DeviceReply, DeviceError> {
         let mut reply_buf = [0u8; MAX_DEVICE_REPLY_LEN];
+        let prior = match self.pre_update_baseline {
+            Some(nz) => DisplayedBaselineState::Known(nz),
+            None => DisplayedBaselineState::Unknown,
+        };
+        let success = matches!(outcome_kind, RefreshOutcome::Completed);
         match self.active {
             ActiveProtocol::Direct => {
-                let outcome = self
-                    .receiver
-                    .complete_refresh(success, &mut reply_buf)
-                    .map_err(Self::map_direct_error)?;
-                if success {
-                    self.pipe_receiver
-                        .set_committed_etag(self.receiver.committed_etag());
-                }
+                let outcome = match outcome_kind {
+                    RefreshOutcome::Completed => self
+                        .receiver
+                        .complete_refresh(true, &mut reply_buf)
+                        .map_err(Self::map_direct_error)?,
+                    RefreshOutcome::FailedAfterPanelMutation => self
+                        .receiver
+                        .complete_refresh(false, &mut reply_buf)
+                        .map_err(Self::map_direct_error)?,
+                    RefreshOutcome::RejectedBeforePanelMutation => self
+                        .receiver
+                        .complete_refresh_rejected_before_mutation(prior, &mut reply_buf)
+                        .map_err(Self::map_direct_error)?,
+                };
+                self.pipe_receiver
+                    .set_baseline_state(self.receiver.baseline_state());
                 self.reset();
                 DeviceReply::from_slice(&reply_buf[..outcome.reply_len], false, success, None)
             }
             ActiveProtocol::Pipe => {
-                let outcome = self
-                    .pipe_receiver
-                    .complete_refresh(success, &mut reply_buf)
-                    .map_err(Self::map_pipe_error)?;
-                if success {
-                    self.receiver
-                        .set_committed_etag(self.pipe_receiver.committed_etag());
-                }
+                let outcome = match outcome_kind {
+                    RefreshOutcome::Completed => self
+                        .pipe_receiver
+                        .complete_refresh(true, &mut reply_buf)
+                        .map_err(Self::map_pipe_error)?,
+                    RefreshOutcome::FailedAfterPanelMutation => self
+                        .pipe_receiver
+                        .complete_refresh(false, &mut reply_buf)
+                        .map_err(Self::map_pipe_error)?,
+                    RefreshOutcome::RejectedBeforePanelMutation => self
+                        .pipe_receiver
+                        .complete_refresh_rejected_before_mutation(prior, &mut reply_buf)
+                        .map_err(Self::map_pipe_error)?,
+                };
+                self.receiver
+                    .set_baseline_state(self.pipe_receiver.baseline_state());
                 self.reset();
                 DeviceReply::from_slice(&reply_buf[..outcome.reply_len], false, success, None)
             }
             ActiveProtocol::Idle => Err(DeviceError::InvalidRequest),
         }
+    }
+
+    pub(crate) fn complete_refresh(&mut self, success: bool) -> Result<DeviceReply, DeviceError> {
+        let kind = if success {
+            RefreshOutcome::Completed
+        } else {
+            RefreshOutcome::FailedAfterPanelMutation
+        };
+        self.complete_refresh_outcome(kind)
     }
 }
 
@@ -803,8 +974,15 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
         config_blob: &[u8],
         sequence_scratch: Option<&mut [u8]>,
     ) -> Result<(DeviceReply, usize), DeviceError> {
-        self.mux
-            .start_drive_write(request, config_blob, CAPACITY, sequence_scratch)
+        let temp_c = self.mux.temperature_c;
+        self.mux.start_drive_write(
+            request,
+            config_blob,
+            temp_c,
+            CAPACITY,
+            sequence_scratch,
+            true,
+        )
     }
 
     /// Processes `CMD_DIRECT_WRITE_START` (`0x0070`) or `CMD_PARTIAL_WRITE_START` (`0x0076`)
@@ -815,7 +993,7 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
         &mut self,
         request: &[u8],
     ) -> Result<(DeviceReply, usize), DeviceError> {
-        self.mux.start_direct_or_partial(request)
+        self.mux.start_direct_or_partial(request, true)
     }
 
     /// Streams optional inline `initial_data` from `CMD_DRIVE_WRITE_START` (`0x0085`)
@@ -861,7 +1039,8 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
         request: &[u8],
         sink: impl FnMut(u32, &[u8]) -> Result<(), ()>,
     ) -> Result<DeviceReply, DeviceError> {
-        self.mux.handle_request_with_fallible_sink(request, sink)
+        self.mux
+            .handle_request_with_fallible_sink(request, true, sink)
     }
 
     /// Async variant of [`Self::on_request_with_fallible_sink`] streaming
@@ -876,8 +1055,16 @@ impl<const CAPACITY: usize> DeviceCore<CAPACITY> {
         F: core::ops::AsyncFnMut(u32, &[u8]) -> Result<(), E>,
     {
         self.mux
-            .handle_request_with_async_sink(request, chunk_buf, sink)
+            .handle_request_with_async_sink(request, true, chunk_buf, sink)
             .await
+    }
+
+    /// Complete the pending display refresh with a typed [`RefreshOutcome`].
+    pub fn complete_refresh_outcome(
+        &mut self,
+        outcome: RefreshOutcome,
+    ) -> Result<DeviceReply, DeviceError> {
+        self.mux.complete_refresh_outcome(outcome)
     }
 
     /// Complete the pending display refresh and return the receiver to `Idle`.
@@ -917,45 +1104,72 @@ fn encode_upload_start_nack(
     DeviceReply::from_slice(&nack[..len], false, false, None)
 }
 
-/// Cross-transport committed panel ETag cell (`T11`).
+/// Cross-transport displayed panel baseline cell (`T11`, `OD-203` `R02`).
 ///
-/// When two [`SharedDevice`] instances (e.g., concurrent BLE and Thread) drive
-/// one physical panel, sharing a `SharedCommittedEtag` ensures a full or partial
-/// commit on route B immediately updates or invalidates route A's committed ETag
-/// baseline so stale partial updates are always rejected.
+/// Tracks the full [`DisplayedBaselineState`] (`Unknown | Known(NonZeroU32) | Updating`)
+/// so admitting a `START` on route A immediately transitions the shared baseline to
+/// `Updating`, and abort/failure/disconnect transitions it to `Unknown` — preventing
+/// stale ETag resurrection across transports.
 pub struct SharedCommittedEtag {
-    valid: core::sync::atomic::AtomicBool,
+    state: core::sync::atomic::AtomicU8,
     etag: core::sync::atomic::AtomicU32,
 }
+
+const SHARED_BASELINE_UNKNOWN: u8 = 0;
+const SHARED_BASELINE_KNOWN: u8 = 1;
+const SHARED_BASELINE_UPDATING: u8 = 2;
 
 impl SharedCommittedEtag {
     pub const fn new() -> Self {
         Self {
-            valid: core::sync::atomic::AtomicBool::new(false),
+            state: core::sync::atomic::AtomicU8::new(SHARED_BASELINE_UNKNOWN),
             etag: core::sync::atomic::AtomicU32::new(0),
         }
     }
 
-    pub fn load(&self) -> Option<u32> {
-        if self.valid.load(core::sync::atomic::Ordering::Acquire) {
-            Some(self.etag.load(core::sync::atomic::Ordering::Acquire))
-        } else {
-            None
+    pub fn load_state(&self) -> DisplayedBaselineState {
+        match self.state.load(core::sync::atomic::Ordering::Acquire) {
+            SHARED_BASELINE_KNOWN => {
+                let raw = self.etag.load(core::sync::atomic::Ordering::Acquire);
+                match NonZeroU32::new(raw) {
+                    Some(nz) => DisplayedBaselineState::Known(nz),
+                    None => DisplayedBaselineState::Unknown,
+                }
+            }
+            SHARED_BASELINE_UPDATING => DisplayedBaselineState::Updating,
+            _ => DisplayedBaselineState::Unknown,
         }
     }
 
-    pub fn store(&self, etag: Option<u32>) {
-        match etag {
-            Some(v) => {
-                self.etag.store(v, core::sync::atomic::Ordering::Release);
-                self.valid
-                    .store(true, core::sync::atomic::Ordering::Release);
+    pub fn store_state(&self, state: DisplayedBaselineState) {
+        match state {
+            DisplayedBaselineState::Known(nz) => {
+                self.etag
+                    .store(nz.get(), core::sync::atomic::Ordering::Release);
+                self.state
+                    .store(SHARED_BASELINE_KNOWN, core::sync::atomic::Ordering::Release);
             }
-            None => {
-                self.valid
-                    .store(false, core::sync::atomic::Ordering::Release);
+            DisplayedBaselineState::Updating => {
+                self.state.store(
+                    SHARED_BASELINE_UPDATING,
+                    core::sync::atomic::Ordering::Release,
+                );
+            }
+            DisplayedBaselineState::Unknown => {
+                self.state.store(
+                    SHARED_BASELINE_UNKNOWN,
+                    core::sync::atomic::Ordering::Release,
+                );
             }
         }
+    }
+
+    pub fn load(&self) -> Option<u32> {
+        self.load_state().known_u32()
+    }
+
+    pub fn store(&self, etag: Option<u32>) {
+        self.store_state(DisplayedBaselineState::from_option(etag));
     }
 }
 
@@ -965,19 +1179,130 @@ impl Default for SharedCommittedEtag {
     }
 }
 
+/// Typed physical panel refresh outcome (`OD-203` `R14` / `§6.5`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefreshOutcome {
+    /// Physical panel refresh succeeded; commit the transfer's proposed ETag (or `Unknown` if none).
+    Completed,
+    /// Controller rejected the operation **before** modifying the physical panel;
+    /// restores the prior known baseline if one existed before this transfer.
+    RejectedBeforePanelMutation,
+    /// Physical panel refresh failed or timed out after panel mutation may have begun;
+    /// displayed baseline becomes `Unknown`.
+    FailedAfterPanelMutation,
+}
+
+/// Transfer-scoped linear completion permit minted when a transfer enters physical
+/// refresh (`OD-203` `R14`, `G21`).
+///
+/// Private fields prevent callers from forging a ticket or confusing connection and
+/// transfer generations:
+///
+/// ```compile_fail
+/// use core::num::NonZeroU32;
+/// use od_device::RefreshTicket;
+/// use od_proto::obligations::TransferGen;
+///
+/// let _forged = RefreshTicket {
+///     conn_gen: NonZeroU32::new(1).unwrap(),
+///     transfer_gen: TransferGen::new(1),
+/// };
+/// ```
+///
+/// Compiling twin (minted by `SharedDevice::take_refresh_ticket` and consumed by
+/// `SharedDevice::complete_refresh_with_ticket`):
+///
+/// ```
+/// use od_device::{DisplayConfiguration, RefreshOutcome, SharedDevice};
+///
+/// let display = DisplayConfiguration {
+///     width: 16,
+///     height: 8,
+///     color_scheme: 0,
+///     supports_partial: false,
+/// };
+/// let mut dev = SharedDevice::<16>::new(display).unwrap();
+/// let conn = dev.connect().unwrap();
+/// dev.on_request(conn, &[0x00, 0x70]).unwrap();
+/// let mut data = [0u8; 18];
+/// data[1] = 0x71;
+/// dev.on_request(conn, &data).unwrap();
+/// dev.on_request(conn, &[0x00, 0x72, 0x00, 0x11, 0x22, 0x33, 0x44]).unwrap();
+/// let ticket = dev.take_refresh_ticket(conn).expect("refresh ticket");
+/// let reply = dev
+///     .complete_refresh_with_ticket(ticket, RefreshOutcome::Completed)
+///     .unwrap();
+/// assert!(reply.image_complete);
+/// ```
+#[must_use = "RefreshTicket must be passed to SharedDevice::complete_refresh_with_ticket or explicitly retired"]
+#[derive(Debug, PartialEq, Eq)]
+pub struct RefreshTicket {
+    conn_gen: NonZeroU32,
+    transfer_gen: TransferGen,
+    #[cfg(any(test, debug_assertions, kani))]
+    disarmed: bool,
+}
+
+impl RefreshTicket {
+    const fn new(conn_gen: NonZeroU32, transfer_gen: TransferGen) -> Self {
+        Self {
+            conn_gen,
+            transfer_gen,
+            #[cfg(any(test, debug_assertions, kani))]
+            disarmed: false,
+        }
+    }
+
+    pub const fn connection_gen(&self) -> u32 {
+        self.conn_gen.get()
+    }
+
+    pub const fn transfer_gen(&self) -> TransferGen {
+        self.transfer_gen
+    }
+
+    /// Explicitly retire an unused ticket on cancellation/teardown without completing refresh.
+    pub fn retire(mut self) {
+        self.disarm();
+    }
+
+    fn disarm(&mut self) {
+        #[cfg(any(test, debug_assertions, kani))]
+        {
+            self.disarmed = true;
+        }
+    }
+}
+
+#[cfg(any(test, debug_assertions, kani))]
+impl Drop for RefreshTicket {
+    fn drop(&mut self) {
+        assert!(
+            self.disarmed,
+            "RefreshTicket dropped without complete_refresh_with_ticket() or retire()"
+        );
+    }
+}
+
 /// Routes multiple transport connections to one display receiver.
 ///
-/// Each live connection must receive a distinct generation from the transport.
+/// Each live connection must receive a distinct generation from the transport,
+/// and each admitted transfer attempt receives its own monotonic `transfer_gen`.
 /// The owner is released explicitly on disconnect, abort, inactivity expiry, or
 /// after a complete upload.
 struct ActiveTransferLease {
-    generation: TransferGen,
+    conn_gen: NonZeroU32,
+    transfer_gen: TransferGen,
     timer: ArmedTimerGuard,
 }
 
 impl ActiveTransferLease {
-    const fn new(generation: TransferGen, timer: ArmedTimerGuard) -> Self {
-        Self { generation, timer }
+    const fn new(conn_gen: NonZeroU32, transfer_gen: TransferGen, timer: ArmedTimerGuard) -> Self {
+        Self {
+            conn_gen,
+            transfer_gen,
+            timer,
+        }
     }
 
     fn release(self) {
@@ -989,8 +1314,10 @@ pub struct SharedDevice<const CAPACITY: usize> {
     core: DeviceCore<CAPACITY>,
     owner_lease: LeaseSlot<ActiveTransferLease>,
     next_generation: TransferGen,
+    next_transfer_gen: TransferGen,
     connections: [Option<NonZeroU32>; 4],
     shared_etag: Option<&'static SharedCommittedEtag>,
+    refresh_ticket_issued: bool,
 }
 
 impl<const CAPACITY: usize> Drop for SharedDevice<CAPACITY> {
@@ -1013,8 +1340,10 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
             core: DeviceCore::from_validated(validated),
             owner_lease: LeaseSlot::empty(),
             next_generation: TransferGen::new(0),
+            next_transfer_gen: TransferGen::new(0),
             connections: [None; 4],
             shared_etag: None,
+            refresh_ticket_issued: false,
         }
     }
 
@@ -1035,16 +1364,27 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
         self
     }
 
+    pub fn baseline_state(&self) -> DisplayedBaselineState {
+        self.core.mux.baseline_state()
+    }
+
     fn sync_etag_from_shared(&mut self) {
         if let Some(shared) = self.shared_etag {
-            self.core.mux.sync_committed_etag(shared.load());
+            self.core.mux.sync_baseline_state(shared.load_state());
         }
     }
 
-    fn publish_etag_to_shared(&self) {
+    fn publish_baseline_to_shared(&self) {
         if let Some(shared) = self.shared_etag {
-            shared.store(self.core.mux.committed_etag());
+            shared.store_state(self.core.mux.baseline_state());
         }
+    }
+
+    fn next_transfer_generation(&mut self) -> TransferGen {
+        let next = self.next_transfer_gen.get().wrapping_add(1).max(1);
+        let gen = TransferGen::new(next);
+        self.next_transfer_gen = gen;
+        gen
     }
 
     fn is_connected(&self, generation: u32) -> bool {
@@ -1053,24 +1393,26 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
 
     #[cfg(kani)]
     fn owner_generation(&self) -> Option<TransferGen> {
-        self.owner_lease.as_ref().map(|lease| lease.generation)
+        self.owner_lease
+            .as_ref()
+            .map(|lease| TransferGen::new(lease.conn_gen.get()))
     }
 
     fn is_owner(&self, generation: u32) -> bool {
         NonZeroU32::new(generation).is_some_and(|g| {
             self.owner_lease
                 .as_ref()
-                .is_some_and(|lease| lease.generation.get() == g.get())
+                .is_some_and(|lease| lease.conn_gen.get() == g.get())
         })
     }
 
     fn is_other_owner(&self, generation: u32) -> bool {
         self.owner_lease
             .as_ref()
-            .is_some_and(|lease| lease.generation.get() != generation)
+            .is_some_and(|lease| lease.conn_gen.get() != generation)
     }
 
-    fn sync_owner_after_core_step(&mut self, generation: u32) {
+    fn sync_owner_after_core_step(&mut self, generation: u32, replaced_prior: bool) {
         let Some(gen_nz) = NonZeroU32::new(generation) else {
             return;
         };
@@ -1078,11 +1420,20 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
             if let Some(lease) = self.owner_lease.take() {
                 lease.release();
             }
-        } else if !self.owner_lease.is_occupied() && self.core.is_active() {
+            self.refresh_ticket_issued = false;
+            self.publish_baseline_to_shared();
+        } else if self.core.is_active() && (!self.owner_lease.is_occupied() || replaced_prior) {
+            if let Some(old_lease) = self.owner_lease.take() {
+                old_lease.release();
+            }
+            self.refresh_ticket_issued = false;
+            let transfer_gen = self.next_transfer_generation();
             let _ = self.owner_lease.install(ActiveTransferLease::new(
-                TransferGen::new(gen_nz.get()),
+                gen_nz,
+                transfer_gen,
                 ArmedTimerGuard::arm_backstop(0),
             ));
+            self.publish_baseline_to_shared();
         }
     }
 
@@ -1188,7 +1539,7 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
             self.sync_etag_from_shared();
         }
         let result = self.core.on_request_with_fallible_sink(request, sink)?;
-        self.sync_owner_after_core_step(generation);
+        self.sync_owner_after_core_step(generation, result.abort_pending);
         Ok(result)
     }
 
@@ -1235,9 +1586,9 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
         let result = self
             .core
             .mux
-            .handle_request_with_async_sink(request, chunk_buf, sink)
+            .handle_request_with_async_sink(request, true, chunk_buf, sink)
             .await?;
-        self.sync_owner_after_core_step(generation);
+        self.sync_owner_after_core_step(generation, result.abort_pending);
         Ok(result)
     }
 
@@ -1281,14 +1632,12 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
             return Ok(None);
         }
 
-        self.set_temperature_c(temp_c);
-        sink.set_temperature_c(temp_c);
-
         let (reply, initial_offset) = if is_drive {
-            self.handle_drive_write_start_with_scratch(
+            self.handle_drive_write_start_with_scratch_and_temp(
                 generation,
                 request,
                 config_blob,
+                temp_c,
                 Some(sequence_scratch),
             )?
         } else {
@@ -1308,6 +1657,10 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
             return Ok(Some(outcome));
         }
 
+        // Apply temperature & mode to the display sink ONLY after ownership, lease,
+        // and header/mode admission have all succeeded (`OD-203` `R13`, `G20`).
+        self.set_temperature_c(temp_c);
+        sink.set_temperature_c(temp_c);
         let target_display = outcome.reply.active_display.unwrap_or(default_display);
         sink.select_drive_mode(outcome.reply.drive_mode);
         sink.set_skip_old_plane(outcome.reply.skip_old_plane);
@@ -1388,6 +1741,24 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
         config_blob: &[u8],
         sequence_scratch: Option<&mut [u8]>,
     ) -> Result<(DeviceReply, usize), DeviceError> {
+        let temp_c = self.core.mux.temperature_c;
+        self.handle_drive_write_start_with_scratch_and_temp(
+            generation,
+            request,
+            config_blob,
+            temp_c,
+            sequence_scratch,
+        )
+    }
+
+    pub fn handle_drive_write_start_with_scratch_and_temp(
+        &mut self,
+        generation: u32,
+        request: &[u8],
+        config_blob: &[u8],
+        temp_c: i8,
+        sequence_scratch: Option<&mut [u8]>,
+    ) -> Result<(DeviceReply, usize), DeviceError> {
         if !self.is_connected(generation) {
             return Err(DeviceError::RetiredConnection);
         }
@@ -1408,12 +1779,15 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
         if !self.owner_lease.is_occupied() {
             self.sync_etag_from_shared();
         }
-        let (reply, offset) = self.core.handle_drive_write_start_with_scratch(
+        let (reply, offset) = self.core.mux.start_drive_write(
             request,
             config_blob,
+            temp_c,
+            CAPACITY,
             sequence_scratch,
+            true,
         )?;
-        self.sync_owner_after_core_step(generation);
+        self.sync_owner_after_core_step(generation, reply.abort_pending);
         Ok((reply, offset))
     }
 
@@ -1437,7 +1811,7 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
             self.sync_etag_from_shared();
         }
         let (reply, offset) = self.core.handle_direct_or_partial_start(request)?;
-        self.sync_owner_after_core_step(generation);
+        self.sync_owner_after_core_step(generation, reply.abort_pending);
         Ok((reply, offset))
     }
 
@@ -1463,11 +1837,65 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
             if let Some(lease) = self.owner_lease.take() {
                 lease.release();
             }
+            self.publish_baseline_to_shared();
         }
         res
     }
 
+    /// Mint the single transfer-scoped [`RefreshTicket`] for `generation`'s active
+    /// transfer once it has entered the `Refreshing` phase (`OD-203` `R14`).
+    ///
+    /// Returns `None` if `generation` is not the active owner, the transfer is not
+    /// in `Refreshing`, or a ticket was already minted for this transfer attempt.
+    pub fn take_refresh_ticket(&mut self, generation: u32) -> Option<RefreshTicket> {
+        if !self.is_connected(generation)
+            || !self.core.mux.is_refreshing()
+            || self.refresh_ticket_issued
+        {
+            return None;
+        }
+        let lease = self.owner_lease.as_ref()?;
+        if lease.conn_gen.get() != generation {
+            return None;
+        }
+        self.refresh_ticket_issued = true;
+        Some(RefreshTicket::new(lease.conn_gen, lease.transfer_gen))
+    }
+
+    /// Complete the transfer identified by `ticket` with a typed [`RefreshOutcome`],
+    /// fencing delayed completions across same-connection transfer replacements (`OD-203` `R14`, `G21`).
+    pub fn complete_refresh_with_ticket(
+        &mut self,
+        mut ticket: RefreshTicket,
+        outcome: RefreshOutcome,
+    ) -> Result<DeviceReply, DeviceError> {
+        let conn_gen = ticket.conn_gen;
+        let transfer_gen = ticket.transfer_gen;
+        ticket.disarm();
+
+        if !self.is_connected(conn_gen.get()) {
+            return Err(DeviceError::RetiredConnection);
+        }
+        let matches_active = self
+            .owner_lease
+            .as_ref()
+            .is_some_and(|lease| lease.conn_gen == conn_gen && lease.transfer_gen == transfer_gen);
+        if !matches_active {
+            return Err(DeviceError::InvalidRequest);
+        }
+        let reply = self.core.complete_refresh_outcome(outcome)?;
+        self.publish_baseline_to_shared();
+        self.refresh_ticket_issued = false;
+        if let Some(lease) = self.owner_lease.take() {
+            lease.release();
+        }
+        Ok(reply)
+    }
+
     /// Complete the owning connection's pending refresh and release ownership.
+    ///
+    /// Prefer [`Self::take_refresh_ticket`] + [`Self::complete_refresh_with_ticket`]
+    /// for attempt-fenced completions with typed [`RefreshOutcome`].
     pub fn complete_refresh(
         &mut self,
         generation: u32,
@@ -1476,20 +1904,28 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
         if !self.is_connected(generation) {
             return Err(DeviceError::RetiredConnection);
         }
-        if !self.is_owner(generation) {
+        let Some(lease) = self.owner_lease.as_ref() else {
+            return Err(DeviceError::InvalidRequest);
+        };
+        if lease.conn_gen.get() != generation || self.refresh_ticket_issued {
             return Err(DeviceError::InvalidRequest);
         }
-        let reply = self.core.complete_refresh(success)?;
-        if success {
-            self.publish_etag_to_shared();
-        }
+        let outcome = if success {
+            RefreshOutcome::Completed
+        } else {
+            RefreshOutcome::FailedAfterPanelMutation
+        };
+        let reply = self.core.complete_refresh_outcome(outcome)?;
+        self.publish_baseline_to_shared();
+        self.refresh_ticket_issued = false;
         if let Some(lease) = self.owner_lease.take() {
             lease.release();
         }
         Ok(reply)
     }
 
-    /// Discard an owner's incomplete upload state.
+    /// Discard an owner's incomplete upload state and invalidate the displayed
+    /// baseline (`Updating -> Unknown`, `OD-203` `R02`).
     /// Returns whether this connection owned an upload. The caller must also
     /// abort or recover any panel-side staging for that connection.
     pub fn abort_upload(&mut self, generation: u32) -> bool {
@@ -1497,6 +1933,8 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
             return false;
         }
         self.core.abort();
+        self.publish_baseline_to_shared();
+        self.refresh_ticket_issued = false;
         if let Some(lease) = self.owner_lease.take() {
             lease.release();
         }

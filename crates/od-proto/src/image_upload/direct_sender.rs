@@ -4,8 +4,8 @@
 use core::num::NonZeroU32;
 
 use crate::direct::{
-    DirectError, DirectEvent, DirectRefreshMode, DirectSecurity, DirectTransfer, DriveStartConfig,
-    PartialNack, PartialStartConfig, PARTIAL_FLAG_COMPRESSED,
+    validate_drive_acceptance, DirectError, DirectEvent, DirectRefreshMode, DirectSecurity,
+    DirectTransfer, DriveStartConfig, PartialNack, PartialStartConfig, PARTIAL_FLAG_COMPRESSED,
 };
 use crate::drive_modes::PartialRect;
 use crate::generated::wire_constants as wire;
@@ -67,6 +67,7 @@ pub(super) struct DirectSender {
     encoding: UploadEncoding,
     refresh_mode: DirectRefreshMode,
     drive_mode: Option<u8>,
+    drive_expected_passes: u8,
     drive_mode_supports_rect: bool,
     partial_rect: Option<PartialRect>,
     old_etag: Option<u32>,
@@ -107,6 +108,7 @@ impl DirectSender {
             encoding: op.plan.encoding,
             refresh_mode,
             drive_mode: op.drive_mode,
+            drive_expected_passes: ctx.drive_expected_passes.max(1),
             drive_mode_supports_rect: ctx.drive_mode_supports_rect,
             partial_rect: op.plan.partial_rect,
             old_etag: op.plan.old_etag,
@@ -514,7 +516,27 @@ impl DirectSender {
 
         let ev = handle_res.map_err(ImageUploadError::Direct)?;
         match ev {
-            DirectEvent::Started | DirectEvent::DriveStartAccepted(_) => {
+            DirectEvent::Started => {
+                if self.drive_mode.is_some() {
+                    return Err(ImageUploadError::Direct(DirectError::UnexpectedResponse));
+                }
+                self.lifecycle = DirectLifecycle::StreamingData {
+                    awaiting_data_ack: false,
+                };
+                Ok(DirectNotifyResult::Progress {
+                    phase: PhaseTimerEffect::RenewInactivity,
+                    progress: self.progress_snapshot(source),
+                })
+            }
+            DirectEvent::DriveStartAccepted(ack) => {
+                let Some(planned_mode) = self.drive_mode else {
+                    return Err(ImageUploadError::Direct(DirectError::UnexpectedResponse));
+                };
+                let _accepted =
+                    validate_drive_acceptance(planned_mode, self.drive_expected_passes, ack)
+                        .map_err(|mismatch| {
+                            ImageUploadError::Direct(DirectError::DriveAcceptanceMismatch(mismatch))
+                        })?;
                 self.lifecycle = DirectLifecycle::StreamingData {
                     awaiting_data_ack: false,
                 };

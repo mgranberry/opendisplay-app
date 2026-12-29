@@ -39,5 +39,6 @@ pub use display_types::{
 };
 pub use drive_admission::{is_drive_temp_rejected, temp_c_from_half_c, UNKNOWN_TEMPERATURE_C};
 pub use transfer_mux::{
-    DeviceCore, SharedCommittedEtag, SharedDevice, TransferMux, PIPE_BLE_LIMITS,
+    DeviceCore, RefreshOutcome, RefreshTicket, SharedCommittedEtag, SharedDevice, TransferMux,
+    PIPE_BLE_LIMITS,
 };

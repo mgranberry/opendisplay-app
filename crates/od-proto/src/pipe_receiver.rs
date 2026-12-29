@@ -1,7 +1,9 @@
 //! Sans-I/O device-side state machine for Pipe (`0x0080`–`0x0082`) uploads.
 
+use core::num::NonZeroU32;
+
 use crate::command::{Command, CommandDecodeError, CommandDecoder};
-use crate::direct::DriveStartConfig;
+use crate::direct::{DisplayedBaselineState, DriveRegion, DriveStartConfig};
 use crate::direct_receiver::{
     finish_inflated_async, finish_inflated_sync, push_inflated_async, push_inflated_sync,
     DeliveryError, DirectInflater,
@@ -186,7 +188,7 @@ pub struct PipeReceiver {
     expected_bytes: u32,
     written_bytes: u32,
     pending_etag: Option<u32>,
-    committed_etag: Option<u32>,
+    baseline: DisplayedBaselineState,
     slot_lens: [u16; MAX_SACK_WINDOW],
     active_partial_rect: Option<PartialRect>,
     panel_width: u16,
@@ -269,7 +271,7 @@ impl PipeReceiver {
             expected_bytes: 0,
             written_bytes: 0,
             pending_etag: None,
-            committed_etag: config.initial_etag,
+            baseline: DisplayedBaselineState::from_option(config.initial_etag),
         })
     }
 
@@ -345,14 +347,22 @@ impl PipeReceiver {
         }
     }
 
+    pub const fn baseline_state(&self) -> DisplayedBaselineState {
+        self.baseline
+    }
+
+    pub fn set_baseline_state(&mut self, state: DisplayedBaselineState) {
+        self.baseline = state;
+    }
+
     pub const fn committed_etag(&self) -> Option<u32> {
-        self.committed_etag
+        self.baseline.known_u32()
     }
 
     /// Synchronize the committed ETag from a sibling receiver (e.g. Direct)
     /// after a successful refresh so Direct and Pipe partial checks stay coherent.
     pub fn set_committed_etag(&mut self, etag: Option<u32>) {
-        self.committed_etag = etag;
+        self.baseline = DisplayedBaselineState::from_option(etag);
     }
 
     /// Required byte length of the per-call `reorder` slice for the active Selective Repeat
@@ -369,8 +379,13 @@ impl PipeReceiver {
         matches!(self.session_kind, PipeSessionKind::DrivePipelined)
     }
 
-    /// Resets active transfer state to [`PipeReceivePhase::Idle`], preserving `committed_etag`.
+    /// Resets active transfer state to [`PipeReceivePhase::Idle`].
+    ///
+    /// If a transfer was in progress (`DisplayedBaselineState::Updating`), transitions
+    /// the baseline conservatively to `Unknown` (`OD-203` `R02`). Preserves an already
+    /// confirmed `Known(E)` after `Complete`.
     pub fn reset(&mut self) {
+        self.baseline.fail_or_abort();
         self.phase = PipeReceivePhase::Idle;
         self.effective_window = 0;
         self.effective_ack_every = 0;
@@ -389,6 +404,7 @@ impl PipeReceiver {
     }
 
     fn activate_session(&mut self, cfg: SessionActivation) {
+        self.baseline.begin_update();
         self.phase = PipeReceivePhase::Receiving;
         self.effective_window = cfg.window;
         self.effective_ack_every = cfg.ack_every;
@@ -407,6 +423,7 @@ impl PipeReceiver {
     }
 
     fn fail_active_transfer(&mut self) {
+        self.baseline.fail_or_abort();
         self.phase = PipeReceivePhase::Failed;
         self.pending_etag = None;
         self.buffered_mask = 0;
@@ -667,16 +684,18 @@ impl PipeReceiver {
             ResponseEncoder::encode_refresh_timeout(out)?
         };
         if success {
-            self.committed_etag = self.pending_etag;
+            self.baseline
+                .commit_refresh(self.pending_etag.and_then(NonZeroU32::new));
             self.pending_etag = None;
             self.phase = PipeReceivePhase::Complete;
             Ok(PipeReceiveOutcome {
                 reply_len,
                 event: PipeReceiveEvent::Complete {
-                    committed_etag: self.committed_etag,
+                    committed_etag: self.committed_etag(),
                 },
             })
         } else {
+            self.baseline.fail_or_abort();
             self.pending_etag = None;
             self.phase = PipeReceivePhase::Failed;
             Ok(PipeReceiveOutcome {
@@ -684,6 +703,26 @@ impl PipeReceiver {
                 event: PipeReceiveEvent::RefreshTimeout,
             })
         }
+    }
+
+    /// Completes a refresh that was rejected by the panel controller **before**
+    /// any physical panel mutation, restoring the caller-supplied `prior` baseline.
+    pub fn complete_refresh_rejected_before_mutation(
+        &mut self,
+        prior: DisplayedBaselineState,
+        out: &mut [u8],
+    ) -> Result<PipeReceiveOutcome, PipeReceiveError> {
+        if self.phase != PipeReceivePhase::Refreshing {
+            return Err(PipeReceiveError::WrongPhase);
+        }
+        let reply_len = ResponseEncoder::encode_refresh_timeout(out)?;
+        self.baseline = prior;
+        self.pending_etag = None;
+        self.phase = PipeReceivePhase::Failed;
+        Ok(PipeReceiveOutcome {
+            reply_len,
+            event: PipeReceiveEvent::RefreshTimeout,
+        })
     }
 
     fn validate_pipe_start(
@@ -699,7 +738,10 @@ impl PipeReceiver {
             let Some(p) = cfg.partial else {
                 return Err(PipeStartNack::BadHeader);
             };
-            if self.committed_etag != Some(p.old_etag) {
+            let Some(claim) = NonZeroU32::new(p.old_etag) else {
+                return Err(PipeStartNack::EtagMismatch);
+            };
+            if self.baseline.verify_claim(claim).is_none() {
                 return Err(PipeStartNack::EtagMismatch);
             }
             p.validate_for_panel_reason(self.panel_width, self.panel_height, cfg.total_size)?;
@@ -1056,12 +1098,26 @@ impl PipeReceiver {
             };
             return Err((err_code, reject));
         }
-        if let Some(old_etag) = cfg.old_etag {
-            if old_etag != 0 && self.committed_etag != Some(old_etag) {
+        let region = cfg
+            .validated_region()
+            .map_err(|err_code| (err_code, PipeReceiveReject::InvalidCommand))?;
+        match region {
+            DriveRegion::Rectangle { .. } => {
+                // `preflight_wire_flags(true)` already rejects `RECT + PIPELINED` (`R08`).
                 return Err((
-                    wire::OD_ERR_DRIVE_ETAG_MISMATCH as u8,
-                    PipeReceiveReject::Start(PipeStartNack::EtagMismatch),
+                    wire::OD_ERR_DRIVE_UNSUPPORTED as u8,
+                    PipeReceiveReject::UnsupportedCommand,
                 ));
+            }
+            DriveRegion::Full { prior_claim } => {
+                if let Some(claim) = prior_claim {
+                    if self.baseline.verify_claim(claim).is_none() {
+                        return Err((
+                            wire::OD_ERR_DRIVE_ETAG_MISMATCH as u8,
+                            PipeReceiveReject::Start(PipeStartNack::EtagMismatch),
+                        ));
+                    }
+                }
             }
         }
         let compressed = (cfg.flags & (wire::DRIVE_WRITE_FLAG_COMPRESSED as u8)) != 0;

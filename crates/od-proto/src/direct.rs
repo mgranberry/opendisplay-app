@@ -1,5 +1,7 @@
 //! Direct (`0x0070`–`0x0072`) and 1-bpp partial (`0x0076`) fallback transfers.
 
+use core::num::NonZeroU32;
+
 use crate::drive_modes::PartialRect;
 use crate::generated::wire_constants as wire;
 use crate::response::{DecodeError, Response, ResponseDecoder, SessionPhase};
@@ -134,6 +136,128 @@ pub const fn preflight_inline_lut_flags(flags: u8, reserved: u16) -> Option<u32>
     }
 }
 
+/// Unforgeable proof that a peer's nonzero baseline ETag claim matched the
+/// authoritative [`DisplayedBaselineState::Known`] identity (`OD-203` `R03`).
+///
+/// The private field prevents callers outside `od-proto` from forging a witness:
+///
+/// ```compile_fail
+/// use core::num::NonZeroU32;
+/// use od_proto::direct::VerifiedBaselineClaim;
+///
+/// let _forged = VerifiedBaselineClaim {
+///     matched_etag: NonZeroU32::new(1).unwrap(),
+/// };
+/// ```
+///
+/// Compiling twin (minted exclusively via [`DisplayedBaselineState::verify_claim`]):
+///
+/// ```
+/// use core::num::NonZeroU32;
+/// use od_proto::direct::DisplayedBaselineState;
+///
+/// let etag = NonZeroU32::new(0x1234_5678).unwrap();
+/// let state = DisplayedBaselineState::Known(etag);
+/// let verified = state.verify_claim(etag).expect("matching claim");
+/// assert_eq!(verified.etag(), etag);
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VerifiedBaselineClaim {
+    matched_etag: NonZeroU32,
+}
+
+impl VerifiedBaselineClaim {
+    pub const fn etag(self) -> NonZeroU32 {
+        self.matched_etag
+    }
+}
+
+/// Authoritative displayed-image baseline lifecycle (`OD-203` `R02`).
+///
+/// Replaces universal `committed_etag` retention across failures/aborts with
+/// conservative physical-panel invalidation:
+/// - Side-effect-free preflight NACKs keep `Known(E)`.
+/// - Admitting any potentially destructive `START` immediately transitions to `Updating`.
+/// - Confirmed refresh completion transitions `Updating -> Known(E')` (or `Unknown` if `None`).
+/// - Refresh failure, timeout, abort, or disconnect transitions `Updating -> Unknown`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DisplayedBaselineState {
+    #[default]
+    Unknown,
+    Known(NonZeroU32),
+    Updating,
+}
+
+impl DisplayedBaselineState {
+    pub const fn from_option(etag: Option<u32>) -> Self {
+        match etag {
+            Some(v) => match NonZeroU32::new(v) {
+                Some(nz) => Self::Known(nz),
+                None => Self::Unknown,
+            },
+            None => Self::Unknown,
+        }
+    }
+
+    pub const fn known_etag(self) -> Option<NonZeroU32> {
+        match self {
+            Self::Known(e) => Some(e),
+            Self::Unknown | Self::Updating => None,
+        }
+    }
+
+    pub const fn known_u32(self) -> Option<u32> {
+        match self {
+            Self::Known(e) => Some(e.get()),
+            Self::Unknown | Self::Updating => None,
+        }
+    }
+
+    pub const fn verify_claim(self, claim: NonZeroU32) -> Option<VerifiedBaselineClaim> {
+        match self {
+            Self::Known(current) if current.get() == claim.get() => Some(VerifiedBaselineClaim {
+                matched_etag: claim,
+            }),
+            Self::Known(_) | Self::Unknown | Self::Updating => None,
+        }
+    }
+
+    /// Transition to `Updating` when a potentially destructive `START` is admitted.
+    pub fn begin_update(&mut self) {
+        *self = Self::Updating;
+    }
+
+    /// Commit a confirmed refresh outcome (`Updating -> Known(E') | Unknown`).
+    pub fn commit_refresh(&mut self, new_etag: Option<NonZeroU32>) {
+        *self = match new_etag {
+            Some(e) => Self::Known(e),
+            None => Self::Unknown,
+        };
+    }
+
+    /// Invalidate an in-flight update on failure, timeout, abort, or disconnect.
+    /// Leaves an already-confirmed `Known(E)` untouched (e.g., idle `reset()` after `Complete`).
+    pub fn fail_or_abort(&mut self) {
+        if matches!(*self, Self::Updating) {
+            *self = Self::Unknown;
+        }
+    }
+}
+
+/// Validated `0x0085` target region (`OD-203` `R03`).
+///
+/// Makes unclaimed or zero-ETag rectangles unrepresentable after header validation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DriveRegion {
+    Full {
+        prior_claim: Option<NonZeroU32>,
+    },
+    Rectangle {
+        prior_claim: NonZeroU32,
+        rect: PartialRect,
+    },
+}
+
 /// Parameters for `CMD_DRIVE_WRITE_START` (`0x0085`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DriveStartConfig {
@@ -167,7 +291,32 @@ impl DriveStartConfig {
             }
     }
 
-    /// Validates flag-bit consistency and non-zero uncompressed size.
+    /// Validates rectangle baseline claim rules (`OD-203` `R03`):
+    /// - `RECT` without `ETAG` (`G05`) -> `Err(OD_ERR_DRIVE_BAD_ARGS)`
+    /// - `RECT` with `ETAG == 0` (`G06`) -> `Err(OD_ERR_DRIVE_BAD_ARGS)`
+    pub const fn validated_region(&self) -> Result<DriveRegion, u8> {
+        match self.rect {
+            Some(rect) => {
+                let Some(raw_etag) = self.old_etag else {
+                    return Err(wire::OD_ERR_DRIVE_BAD_ARGS as u8);
+                };
+                let Some(prior_claim) = NonZeroU32::new(raw_etag) else {
+                    return Err(wire::OD_ERR_DRIVE_BAD_ARGS as u8);
+                };
+                Ok(DriveRegion::Rectangle { prior_claim, rect })
+            }
+            None => {
+                let prior_claim = match self.old_etag {
+                    Some(v) => NonZeroU32::new(v),
+                    None => None,
+                };
+                Ok(DriveRegion::Full { prior_claim })
+            }
+        }
+    }
+
+    /// Validates flag-bit consistency, nonzero uncompressed size, nonzero RECT claim (`R03`),
+    /// and forbids `RECT + PIPELINED` (`R08`).
     pub fn is_valid(&self) -> bool {
         if (self.flags & (wire::DRIVE_WRITE_FLAG_RESERVED as u8)) != 0 {
             return false;
@@ -178,13 +327,22 @@ impl DriveStartConfig {
         let has_etag = (self.flags & (wire::DRIVE_WRITE_FLAG_ETAG as u8)) != 0;
         let has_rect = (self.flags & (wire::DRIVE_WRITE_FLAG_RECT as u8)) != 0;
         let has_comp = (self.flags & (wire::DRIVE_WRITE_FLAG_COMPRESSED as u8)) != 0;
-        self.old_etag.is_some() == has_etag
-            && self.rect.is_some() == has_rect
-            && self.uncompressed_size.is_some() == has_comp
+        let is_pipelined = (self.flags & (wire::DRIVE_WRITE_FLAG_PIPELINED as u8)) != 0;
+        if self.old_etag.is_some() != has_etag
+            || self.rect.is_some() != has_rect
+            || self.uncompressed_size.is_some() != has_comp
+        {
+            return false;
+        }
+        if has_rect && is_pipelined {
+            return false;
+        }
+        self.validated_region().is_ok()
     }
 
-    /// Single authoritative preflight for `CMD_DRIVE_WRITE_START` (`0x0085`) wire flags
-    /// and `reserved` (`inline_len`) shared by `DirectReceiver`, `PipeReceiver`, and
+    /// Single authoritative preflight for `CMD_DRIVE_WRITE_START` (`0x0085`) wire flags,
+    /// `reserved` (`inline_len`), nonzero `RECT` baseline claim (`R03`), and `RECT + PIPELINED`
+    /// prohibition (`R08`), shared by `DirectReceiver`, `PipeReceiver`, and
     /// `od-device::drive_admission`.
     pub const fn preflight_wire_flags(&self, expect_pipelined: bool) -> Result<(), u8> {
         if (self.flags & (wire::DRIVE_WRITE_FLAG_RESERVED as u8)) != 0 {
@@ -205,7 +363,13 @@ impl DriveStartConfig {
         if let Some(err) = preflight_inline_lut_flags(self.flags, self.reserved) {
             return Err(err as u8);
         }
+        if self.validated_region().is_err() {
+            return Err(wire::OD_ERR_DRIVE_BAD_ARGS as u8);
+        }
         let is_pipelined = (self.flags & (wire::DRIVE_WRITE_FLAG_PIPELINED as u8)) != 0;
+        if has_rect && is_pipelined {
+            return Err(wire::OD_ERR_DRIVE_UNSUPPORTED as u8);
+        }
         if expect_pipelined && !is_pipelined {
             return Err(wire::OD_ERR_DRIVE_BAD_ARGS as u8);
         }
@@ -222,6 +386,97 @@ pub struct DriveStartAck {
     pub mode: u8,
     pub passes: u8,
     pub temp_c: i8,
+}
+
+/// Validated `CMD_DRIVE_WRITE_START` (`0x0085`) acceptance witness (`OD-203` `R04`).
+///
+/// The private field prevents callers from bypassing [`validate_drive_acceptance`]:
+///
+/// ```compile_fail
+/// use od_proto::direct::{AcceptedDriveMode, DriveStartAck};
+///
+/// let _forged = AcceptedDriveMode {
+///     ack: DriveStartAck { mode: 1, passes: 1, temp_c: 20 },
+/// };
+/// ```
+///
+/// Compiling twin:
+///
+/// ```
+/// use od_proto::direct::{validate_drive_acceptance, DriveStartAck};
+///
+/// let ack = DriveStartAck { mode: 1, passes: 1, temp_c: 20 };
+/// let accepted = validate_drive_acceptance(1, 1, ack).expect("matching ack");
+/// assert_eq!(accepted.mode(), 1);
+/// assert_eq!(accepted.passes(), 1);
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AcceptedDriveMode {
+    ack: DriveStartAck,
+}
+
+impl AcceptedDriveMode {
+    pub const fn ack(self) -> DriveStartAck {
+        self.ack
+    }
+
+    pub const fn mode(self) -> u8 {
+        self.ack.mode
+    }
+
+    pub const fn passes(self) -> u8 {
+        self.ack.passes
+    }
+
+    pub const fn temp_c(self) -> i8 {
+        self.ack.temp_c
+    }
+}
+
+/// Failure when firmware's `CMD_DRIVE_WRITE_START` (`0x0085`) ACK disagrees with the
+/// host's planned drive mode or pass count (`OD-203` `R04`, `G15`/`G16`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DriveAcceptanceMismatch {
+    /// Firmware substituted a different drive mode (e.g. `DriveTempPolicy::Substitute`).
+    ModeSubstituted {
+        planned_mode: u8,
+        accepted_mode: u8,
+        accepted_passes: u8,
+        temp_c: i8,
+    },
+    /// Firmware returned a pass count different from the planned payload geometry.
+    PassCountMismatch {
+        mode: u8,
+        planned_passes: u8,
+        accepted_passes: u8,
+        temp_c: i8,
+    },
+}
+
+/// Shared validator gating `AwaitDriveAcceptance -> SendingData` across both
+/// Direct (`0x0085`) and Pipe (`0x0085` + `PIPELINED`) senders (`OD-203` `R04`).
+pub const fn validate_drive_acceptance(
+    planned_mode: u8,
+    planned_passes: u8,
+    ack: DriveStartAck,
+) -> Result<AcceptedDriveMode, DriveAcceptanceMismatch> {
+    if ack.mode != planned_mode {
+        return Err(DriveAcceptanceMismatch::ModeSubstituted {
+            planned_mode,
+            accepted_mode: ack.mode,
+            accepted_passes: ack.passes,
+            temp_c: ack.temp_c,
+        });
+    }
+    if ack.passes != planned_passes {
+        return Err(DriveAcceptanceMismatch::PassCountMismatch {
+            mode: ack.mode,
+            planned_passes,
+            accepted_passes: ack.passes,
+            temp_c: ack.temp_c,
+        });
+    }
+    Ok(AcceptedDriveMode { ack })
 }
 
 /// Scoped `0x0076` partial-write NACK codes.
@@ -287,6 +542,7 @@ pub enum DirectError {
     StartRejected,
     PartialRejected(PartialNack),
     DriveRejected { err: u8, mode: u8 },
+    DriveAcceptanceMismatch(DriveAcceptanceMismatch),
     DataFailed,
     EndIncomplete,
     RefreshTimeout,
@@ -798,13 +1054,15 @@ impl Default for DirectTransfer {
 mod kani_proofs {
     use super::*;
 
-    /// Prove the 4-quadrant `(INLINE_LUT, reserved)` + `PIPELINED` + `RESERVED_0xE0`
-    /// preflight table on [`DriveStartConfig::preflight_wire_flags`].
+    /// Prove the 4-quadrant `(INLINE_LUT, reserved)` + `RECT` claim (`R03`) +
+    /// `RECT + PIPELINED` (`R08`) + `RESERVED_0xE0` preflight table on
+    /// [`DriveStartConfig::preflight_wire_flags`].
     #[kani::proof]
     fn proof_drive_start_preflight_wire_flags_four_quadrant() {
         let flags: u8 = kani::any();
         let reserved: u16 = kani::any();
         let expect_pipelined: bool = kani::any();
+        let etag_raw: u32 = kani::any();
         let has_comp = (flags & 0x01) != 0;
         let pipelined = (flags & 0x02) != 0;
         let inline_lut = (flags & 0x04) != 0;
@@ -816,7 +1074,7 @@ mod kani_proofs {
             refresh: DirectRefreshMode::Full,
             flags,
             reserved,
-            old_etag: has_etag.then_some(1),
+            old_etag: has_etag.then_some(etag_raw),
             rect: has_rect.then_some(PartialRect {
                 x: 0,
                 y: 0,
@@ -828,6 +1086,7 @@ mod kani_proofs {
 
         let res = cfg.preflight_wire_flags(expect_pipelined);
         let reserved_bits = (flags & 0xE0) != 0;
+        let rect_missing_or_zero_etag = has_rect && (!has_etag || etag_raw == 0);
 
         let expected: Result<(), u8> = if reserved_bits {
             Err(0x01) // OD_ERR_DRIVE_BAD_ARGS
@@ -837,6 +1096,10 @@ mod kani_proofs {
             Err(0x05) // OD_ERR_DRIVE_UNSUPPORTED
         } else if !inline_lut && reserved != 0 {
             Err(0x01) // OD_ERR_DRIVE_BAD_ARGS
+        } else if rect_missing_or_zero_etag {
+            Err(0x01) // OD_ERR_DRIVE_BAD_ARGS (R03: G05/G06)
+        } else if has_rect && pipelined {
+            Err(0x05) // OD_ERR_DRIVE_UNSUPPORTED (R08: G11)
         } else if expect_pipelined && !pipelined {
             Err(0x01) // OD_ERR_DRIVE_BAD_ARGS
         } else if !expect_pipelined && pipelined {
@@ -852,5 +1115,73 @@ mod kani_proofs {
         kani::cover!(inline_lut && reserved == 0 && res == Err(0x01));
         kani::cover!(inline_lut && reserved != 0 && res == Err(0x05));
         kani::cover!(!inline_lut && reserved != 0 && res == Err(0x01));
+        kani::cover!(
+            has_rect
+                && !has_etag
+                && !reserved_bits
+                && !inline_lut
+                && reserved == 0
+                && res == Err(0x01)
+        );
+        kani::cover!(
+            has_rect
+                && has_etag
+                && etag_raw == 0
+                && !reserved_bits
+                && !inline_lut
+                && reserved == 0
+                && res == Err(0x01)
+        );
+        kani::cover!(
+            has_rect
+                && pipelined
+                && has_etag
+                && etag_raw != 0
+                && !reserved_bits
+                && !inline_lut
+                && reserved == 0
+                && res == Err(0x05)
+        );
+    }
+
+    #[kani::proof]
+    fn proof_validate_drive_acceptance_gates_mode_and_passes() {
+        let planned_mode: u8 = kani::any();
+        let planned_passes: u8 = kani::any();
+        let ack = DriveStartAck {
+            mode: kani::any(),
+            passes: kani::any(),
+            temp_c: kani::any(),
+        };
+
+        let res = validate_drive_acceptance(planned_mode, planned_passes, ack);
+        if ack.mode != planned_mode {
+            assert!(matches!(
+                res,
+                Err(DriveAcceptanceMismatch::ModeSubstituted { .. })
+            ));
+        } else if ack.passes != planned_passes {
+            assert!(matches!(
+                res,
+                Err(DriveAcceptanceMismatch::PassCountMismatch { .. })
+            ));
+        } else {
+            let Ok(accepted) = res else {
+                panic!("matching mode and passes must be accepted");
+            };
+            assert!(accepted.mode() == planned_mode);
+            assert!(accepted.passes() == planned_passes);
+            assert!(accepted.temp_c() == ack.temp_c);
+        }
+
+        kani::cover!(res.is_ok());
+        kani::cover!(matches!(
+            res,
+            Err(DriveAcceptanceMismatch::ModeSubstituted { .. })
+        ));
+        kani::cover!(matches!(
+            res,
+            Err(DriveAcceptanceMismatch::PassCountMismatch { .. })
+        ));
     }
 }

@@ -24,6 +24,7 @@ pub enum CommandDecodeError {
     InvalidConfig,
     InvalidPipePartial(PipeStartNack),
     InvalidPartialStart(PartialNack),
+    InvalidDriveStart { mode: u8, code: u8 },
     InvalidRefreshMode,
     InvalidPayload,
 }
@@ -306,30 +307,35 @@ fn decode_drive_start<'a>(reader: &mut WireReader<'a>) -> Result<Command<'a>, Co
         return Err(CommandDecodeError::InvalidPayload);
     }
     let mode = reader.u8()?;
-    let refresh = parse_direct_refresh_mode(reader.u8()?)?;
-    let flags = reader.u8()?;
-    let reserved = reader.u16_le()?;
+    let bad_args = CommandDecodeError::InvalidDriveStart {
+        mode,
+        code: wire::OD_ERR_DRIVE_BAD_ARGS as u8,
+    };
+    let refresh_raw = reader.u8().map_err(|_| bad_args)?;
+    let refresh = parse_direct_refresh_mode(refresh_raw).map_err(|_| bad_args)?;
+    let flags = reader.u8().map_err(|_| bad_args)?;
+    let reserved = reader.u16_le().map_err(|_| bad_args)?;
     if (flags & (wire::DRIVE_WRITE_FLAG_RESERVED as u8)) != 0 {
-        return Err(CommandDecodeError::InvalidConfig);
+        return Err(bad_args);
     }
     let old_etag = if (flags & (wire::DRIVE_WRITE_FLAG_ETAG as u8)) != 0 {
-        Some(reader.u32_be()?)
+        Some(reader.u32_be().map_err(|_| bad_args)?)
     } else {
         None
     };
     let rect = if (flags & (wire::DRIVE_WRITE_FLAG_RECT as u8)) != 0 {
-        let x = reader.u16_le()?;
-        let y = reader.u16_le()?;
-        let w = reader.u16_le()?;
-        let h = reader.u16_le()?;
+        let x = reader.u16_le().map_err(|_| bad_args)?;
+        let y = reader.u16_le().map_err(|_| bad_args)?;
+        let w = reader.u16_le().map_err(|_| bad_args)?;
+        let h = reader.u16_le().map_err(|_| bad_args)?;
         Some(PartialRect { x, y, w, h })
     } else {
         None
     };
     let uncompressed_size = if (flags & (wire::DRIVE_WRITE_FLAG_COMPRESSED as u8)) != 0 {
-        let sz = reader.u32_le()?;
+        let sz = reader.u32_le().map_err(|_| bad_args)?;
         if sz == 0 {
-            return Err(CommandDecodeError::InvalidConfig);
+            return Err(bad_args);
         }
         Some(sz)
     } else {
@@ -778,10 +784,8 @@ mod kani_proofs {
         }
 
         let res = CommandDecoder::decode_direct(&frame[..len]);
-        if refresh_raw > 2 {
-            assert!(res == Err(CommandDecodeError::InvalidRefreshMode));
-        } else if (flags & 0xE0) != 0 || (has_comp && sz == 0) {
-            assert!(res == Err(CommandDecodeError::InvalidConfig));
+        if refresh_raw > 2 || (flags & 0xE0) != 0 || (has_comp && sz == 0) {
+            assert!(res == Err(CommandDecodeError::InvalidDriveStart { mode, code: 0x01 }));
         } else if let Ok(Command::DriveWriteStart { config, .. }) = res {
             assert!(config.mode == mode);
             assert!(config.flags == flags);

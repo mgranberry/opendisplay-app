@@ -888,7 +888,8 @@ fn diff_pipe_drive_pipelined_and_error_paths() {
     let mut reorder_sync = vec![0u8; 8 * 4];
     let mut reorder_async = vec![0u8; 8 * 4];
 
-    let drive_cfg = DriveStartConfig {
+    // RECT + PIPELINED must be rejected with FF 85 05 01 (OD_ERR_DRIVE_UNSUPPORTED, R08 / G11).
+    let illegal_rect_pipe_cfg = DriveStartConfig {
         mode: 1,
         refresh: DirectRefreshMode::Partial,
         flags: (wire::DRIVE_WRITE_FLAG_PIPELINED
@@ -906,6 +907,26 @@ fn diff_pipe_drive_pipelined_and_error_paths() {
     };
     let mut out_s = [0u8; 12];
     let mut out_a = [0u8; 12];
+    let s_rej = rx_sync
+        .begin_drive_pipelined(illegal_rect_pipe_cfg, 1, 12, 22, &mut inf_sync, &mut out_s)
+        .unwrap();
+    let a_rej = rx_async
+        .begin_drive_pipelined(illegal_rect_pipe_cfg, 1, 12, 22, &mut inf_async, &mut out_a)
+        .unwrap();
+    assert_eq!(s_rej, a_rej);
+    assert_eq!(&out_s[..s_rej.reply_len], &[0xFF, 0x85, 0x05, 0x01]);
+    assert_eq!(&out_a[..a_rej.reply_len], &[0xFF, 0x85, 0x05, 0x01]);
+
+    // Valid full-frame pipelined 0x0085 (no RECT flag) starts cleanly.
+    let drive_cfg = DriveStartConfig {
+        mode: 1,
+        refresh: DirectRefreshMode::Partial,
+        flags: (wire::DRIVE_WRITE_FLAG_PIPELINED | wire::DRIVE_WRITE_FLAG_ETAG) as u8,
+        reserved: 0,
+        old_etag: Some(0x3333_4444),
+        rect: None,
+        uncompressed_size: None,
+    };
     let s_start = rx_sync
         .begin_drive_pipelined(drive_cfg, 1, 12, 22, &mut inf_sync, &mut out_s)
         .unwrap();

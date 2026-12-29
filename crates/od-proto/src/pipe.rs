@@ -1,6 +1,8 @@
 //! Pipe transfer state machine for START, DATA, and END commands.
 
-use crate::direct::DriveStartConfig;
+use crate::direct::{
+    validate_drive_acceptance, DriveAcceptanceMismatch, DriveStartAck, DriveStartConfig,
+};
 use crate::generated::wire_constants as wire;
 use crate::response::{DecodeError, Response, ResponseDecoder, SessionPhase};
 use crate::sack::{FrameIndex, RetransmitPlan, SackError, SackUpdate, SackWindow};
@@ -195,6 +197,7 @@ pub enum PipeError {
     ChunksOutstanding,
     Decode(DecodeError),
     StartRejected(PipeStartNack, PipeDisposition),
+    DriveAcceptanceMismatch(DriveAcceptanceMismatch),
     DataFatal(u8),
     EndIncomplete,
     RefreshTimeout,
@@ -232,6 +235,7 @@ enum Phase {
 pub struct PipeTransfer {
     phase: Phase,
     is_drive_pipelined: bool,
+    drive_planned: Option<(u8, u8)>,
     requested: Option<PipeStartConfig>,
     negotiated: Option<PipeNegotiated>,
     sack: Option<SackWindow>,
@@ -246,6 +250,7 @@ impl PipeTransfer {
         Self {
             phase: Phase::Idle,
             is_drive_pipelined: false,
+            drive_planned: None,
             requested: None,
             negotiated: None,
             sack: None,
@@ -296,6 +301,7 @@ impl PipeTransfer {
         Self {
             phase: Phase::Sending,
             is_drive_pipelined: false,
+            drive_planned: None,
             requested: Some(start_cfg),
             negotiated: Some(neg),
             sack: Some(SackWindow::kani_at_base(window, retry_budget, base)),
@@ -322,6 +328,7 @@ impl PipeTransfer {
             Self {
                 phase: Phase::WaitStart,
                 is_drive_pipelined: true,
+                drive_planned: Some((0, 1)),
                 requested: Some(start_cfg),
                 negotiated: None,
                 sack: None,
@@ -345,6 +352,7 @@ impl PipeTransfer {
             Self {
                 phase: Phase::Sending,
                 is_drive_pipelined: true,
+                drive_planned: Some((0, 1)),
                 requested: Some(start_cfg),
                 negotiated: Some(neg),
                 sack: Some(SackWindow::kani_at_base(2, 4, 0)),
@@ -520,6 +528,7 @@ impl PipeTransfer {
         }
         self.phase = Phase::WaitStart;
         self.is_drive_pipelined = false;
+        self.drive_planned = None;
         self.requested = Some(config);
         self.negotiated = None;
         self.sack = None;
@@ -530,7 +539,7 @@ impl PipeTransfer {
     }
 
     /// Validates `cfg` and writes a `CMD_DRIVE_WRITE_START` (`0x0085`) frame with
-    /// `DRIVE_WRITE_FLAG_PIPELINED` (`0x02`) into `out`.
+    /// `DRIVE_WRITE_FLAG_PIPELINED` (`0x02`) into `out`, expecting `1` pass in the ACK.
     pub fn start_drive_pipelined(
         &mut self,
         cfg: DriveStartConfig,
@@ -538,8 +547,27 @@ impl PipeTransfer {
         client_max_frame: u16,
         out: &mut [u8],
     ) -> Result<usize, PipeError> {
+        self.start_drive_pipelined_with_passes(cfg, 1, total_size, client_max_frame, out)
+    }
+
+    /// Validates `cfg` and writes a `CMD_DRIVE_WRITE_START` (`0x0085`) frame with
+    /// `DRIVE_WRITE_FLAG_PIPELINED` (`0x02`) into `out`, gating `Sending` on
+    /// `ack.mode == cfg.mode && ack.passes == planned_passes` (`OD-203` `R04`).
+    ///
+    /// Rejects `RECT + PIPELINED` (`OD-203` `R08`).
+    pub fn start_drive_pipelined_with_passes(
+        &mut self,
+        cfg: DriveStartConfig,
+        planned_passes: u8,
+        total_size: u32,
+        client_max_frame: u16,
+        out: &mut [u8],
+    ) -> Result<usize, PipeError> {
         if !cfg.is_valid()
             || (cfg.flags & (wire::DRIVE_WRITE_FLAG_PIPELINED as u8)) == 0
+            || (cfg.flags & (wire::DRIVE_WRITE_FLAG_RECT as u8)) != 0
+            || cfg.rect.is_some()
+            || planned_passes == 0
             || total_size == 0
             || client_max_frame <= wire::PIPE_FRAME_OVERHEAD as u16
             || client_max_frame > PIPE_MAX_FRAME_IP
@@ -579,6 +607,7 @@ impl PipeTransfer {
         };
         self.phase = Phase::WaitStart;
         self.is_drive_pipelined = true;
+        self.drive_planned = Some((cfg.mode, planned_passes));
         self.requested = Some(PipeStartConfig {
             flags: pipe_flags,
             req_window: DRIVE_PIPELINED_DEFAULT_WINDOW,
@@ -867,6 +896,19 @@ impl PipeTransfer {
                     if data.len() < 3 {
                         self.phase = Phase::Failed;
                         return Err(PipeError::UnexpectedResponse);
+                    }
+                    let (planned_mode, planned_passes) =
+                        self.drive_planned.ok_or(PipeError::WrongPhase)?;
+                    let ack = DriveStartAck {
+                        mode: data[0],
+                        passes: data[1],
+                        temp_c: data[2] as i8,
+                    };
+                    if let Err(mismatch) =
+                        validate_drive_acceptance(planned_mode, planned_passes, ack)
+                    {
+                        self.phase = Phase::Failed;
+                        return Err(PipeError::DriveAcceptanceMismatch(mismatch));
                     }
                     let req = self.requested.ok_or(PipeError::WrongPhase)?;
                     let effective_window = DRIVE_PIPELINED_DEFAULT_WINDOW;

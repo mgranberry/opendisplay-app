@@ -587,10 +587,11 @@ fn compressed_and_partial_pipe_require_explicit_end_and_validate_etags() {
         }
     );
     assert_eq!(rx.phase(), PipeReceivePhase::Failed);
-    assert_eq!(rx.committed_etag(), Some(0x1111_2222));
+    assert_eq!(rx.committed_etag(), None);
 
     // 2. Partial Pipe transfer with matching old_etag succeeds and updates ETag; mismatched ETag fails.
     rx.reset();
+    rx.set_committed_etag(Some(0x1111_2222));
     sink.clear();
     let mut tx_bad = PipeTransfer::new();
     let n = tx_bad
@@ -871,7 +872,7 @@ fn compressed_streaming_failures_are_terminal_and_preserve_prior_etag() {
         rx.complete_refresh(true, &mut reply),
         Err(PipeReceiveError::WrongPhase)
     );
-    assert_eq!(rx.committed_etag(), Some(1));
+    assert_eq!(rx.committed_etag(), None);
 
     // Explicit reset permits a clean subsequent transfer.
     rx.reset();
@@ -935,9 +936,9 @@ fn compressed_streaming_failures_are_terminal_and_preserve_prior_etag() {
         }
     );
     assert_eq!(rx.phase(), PipeReceivePhase::Failed);
-    assert_eq!(rx.committed_etag(), Some(2));
+    assert_eq!(rx.committed_etag(), None);
 
-    // 3. Sink failure after an earlier successful callback is terminal and preserves ETag=2.
+    // 3. Sink failure after an earlier successful callback is terminal and invalidates baseline (`OD-203` `R02`).
     rx.reset();
     rx.handle_frame(&start, &mut inflater, &mut reorder, &mut reply, |_, _| {
         Ok::<(), ()>(())
@@ -967,9 +968,9 @@ fn compressed_streaming_failures_are_terminal_and_preserve_prior_etag() {
         }
     );
     assert_eq!(rx.phase(), PipeReceivePhase::Failed);
-    assert_eq!(rx.committed_etag(), Some(2));
+    assert_eq!(rx.committed_etag(), None);
 
-    // 4. Corrupt stream after partial output is terminal and preserves ETag=2.
+    // 4. Corrupt stream after partial output is terminal and invalidates baseline (`OD-203` `R02`).
     rx.reset();
     rx.handle_frame(&start, &mut inflater, &mut reorder, &mut reply, |_, _| {
         Ok::<(), ()>(())
@@ -992,7 +993,7 @@ fn compressed_streaming_failures_are_terminal_and_preserve_prior_etag() {
         }
     );
     assert_eq!(rx.phase(), PipeReceivePhase::Failed);
-    assert_eq!(rx.committed_etag(), Some(2));
+    assert_eq!(rx.committed_etag(), None);
 }
 
 #[test]
@@ -1295,7 +1296,7 @@ fn compressed_multi_frame_pipe_round_trip_gbn_and_sr_and_failure_paths() {
         .unwrap();
         assert_eq!(rx.phase(), PipeReceivePhase::Refreshing);
         rx.complete_refresh(false, &mut reply).unwrap();
-        assert_eq!(rx.committed_etag(), Some(0xABCD_0001));
+        assert_eq!(rx.committed_etag(), None);
     }
 }
 

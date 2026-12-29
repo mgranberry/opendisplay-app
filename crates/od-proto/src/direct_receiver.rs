@@ -1,7 +1,12 @@
 //! Sans-I/O device-side state machine for Direct (`0x0070`–`0x0072`) and 1-bpp partial (`0x0076`) uploads.
 
+use core::num::NonZeroU32;
+
 use crate::command::{Command, CommandDecodeError, CommandDecoder, DirectEnd, DirectStart};
-use crate::direct::{DirectRefreshMode, DriveStartConfig, PartialNack, PARTIAL_FLAG_COMPRESSED};
+use crate::direct::{
+    DirectRefreshMode, DisplayedBaselineState, DriveRegion, DriveStartConfig, PartialNack,
+    PARTIAL_FLAG_COMPRESSED,
+};
 use crate::drive_modes::PartialRect;
 use crate::generated::wire_constants::{self as wire, CommandOpcode};
 use crate::response::{EncodeError, ResponseEncoder};
@@ -410,7 +415,7 @@ pub struct DirectReceiver {
     expected_bytes: u32,
     received_bytes: u32,
     pending_etag: Option<u32>,
-    committed_etag: Option<u32>,
+    baseline: DisplayedBaselineState,
     active_partial_rect: Option<PartialRect>,
     panel_width: u16,
     panel_height: u16,
@@ -435,7 +440,7 @@ impl DirectReceiver {
             expected_bytes: 0,
             received_bytes: 0,
             pending_etag: None,
-            committed_etag: config.initial_etag,
+            baseline: DisplayedBaselineState::from_option(config.initial_etag),
             supports_compression: config.supports_compression,
             supports_partial: config.supports_partial,
             is_1bpp: config.is_1bpp,
@@ -458,22 +463,35 @@ impl DirectReceiver {
         self.expected_bytes
     }
 
+    pub const fn baseline_state(&self) -> DisplayedBaselineState {
+        self.baseline
+    }
+
+    pub fn set_baseline_state(&mut self, state: DisplayedBaselineState) {
+        self.baseline = state;
+    }
+
     pub const fn committed_etag(&self) -> Option<u32> {
-        self.committed_etag
+        self.baseline.known_u32()
     }
 
     /// Synchronize the committed ETag from a sibling receiver (e.g. Pipe) after
     /// a successful refresh so Direct and Pipe partial checks stay coherent.
     pub fn set_committed_etag(&mut self, etag: Option<u32>) {
-        self.committed_etag = etag;
+        self.baseline = DisplayedBaselineState::from_option(etag);
     }
 
     pub const fn active_partial_rect(&self) -> Option<PartialRect> {
         self.active_partial_rect
     }
 
-    /// Resets active transfer state to [`DirectReceivePhase::Idle`], preserving `committed_etag`.
+    /// Resets active transfer state to [`DirectReceivePhase::Idle`].
+    ///
+    /// If a transfer was in progress (`DisplayedBaselineState::Updating`), transitions
+    /// the baseline conservatively to `Unknown` (`OD-203` `R02`). Preserves an already
+    /// confirmed `Known(E)` after `Complete`.
     pub fn reset(&mut self) {
+        self.baseline.fail_or_abort();
         self.phase = DirectReceivePhase::Idle;
         self.mode = DirectReceiveMode::Uncompressed;
         self.compressed = false;
@@ -698,6 +716,11 @@ impl DirectReceiver {
             Err(CommandDecodeError::InvalidPartialStart(nack)) => {
                 return self.reject_partial(nack, out).map(DirectFramePlan::Done);
             }
+            Err(CommandDecodeError::InvalidDriveStart { mode, code }) => {
+                return self
+                    .reject_drive(code, mode, out)
+                    .map(DirectFramePlan::Done);
+            }
             Err(CommandDecodeError::Truncated | CommandDecodeError::InvalidPayload)
                 if u32::from(op_byte) == wire::CMD_PARTIAL_WRITE_START =>
             {
@@ -772,16 +795,18 @@ impl DirectReceiver {
             ResponseEncoder::encode_refresh_timeout(out)?
         };
         if success {
-            self.committed_etag = self.pending_etag;
+            self.baseline
+                .commit_refresh(self.pending_etag.and_then(NonZeroU32::new));
             self.pending_etag = None;
             self.phase = DirectReceivePhase::Complete;
             Ok(DirectReceiveOutcome {
                 reply_len,
                 event: DirectReceiveEvent::Complete {
-                    committed_etag: self.committed_etag,
+                    committed_etag: self.committed_etag(),
                 },
             })
         } else {
+            self.baseline.fail_or_abort();
             self.pending_etag = None;
             self.phase = DirectReceivePhase::Failed;
             Ok(DirectReceiveOutcome {
@@ -789,6 +814,26 @@ impl DirectReceiver {
                 event: DirectReceiveEvent::RefreshTimeout,
             })
         }
+    }
+
+    /// Completes a refresh that was rejected by the panel controller **before**
+    /// any physical panel mutation, restoring the caller-supplied `prior` baseline.
+    pub fn complete_refresh_rejected_before_mutation(
+        &mut self,
+        prior: DisplayedBaselineState,
+        out: &mut [u8],
+    ) -> Result<DirectReceiveOutcome, DirectReceiveError> {
+        if self.phase != DirectReceivePhase::Refreshing {
+            return Err(DirectReceiveError::WrongPhase);
+        }
+        let reply_len = ResponseEncoder::encode_refresh_timeout(out)?;
+        self.baseline = prior;
+        self.pending_etag = None;
+        self.phase = DirectReceivePhase::Failed;
+        Ok(DirectReceiveOutcome {
+            reply_len,
+            event: DirectReceiveEvent::RefreshTimeout,
+        })
     }
 
     fn plan_direct_start<'a, I: DirectInflater>(
@@ -801,6 +846,7 @@ impl DirectReceiver {
         match start {
             DirectStart::Bare => {
                 let reply_len = ResponseEncoder::encode_ack(op, &[], out)?;
+                self.baseline.begin_update();
                 self.phase = DirectReceivePhase::Receiving;
                 self.mode = DirectReceiveMode::Uncompressed;
                 self.compressed = false;
@@ -856,6 +902,7 @@ impl DirectReceiver {
             return self.reject_nack(op, out, DirectReceiveReject::from_delivery(err));
         }
         let reply_len = ResponseEncoder::encode_ack(op, &[], out)?;
+        self.baseline.begin_update();
         self.phase = DirectReceivePhase::Receiving;
         self.mode = DirectReceiveMode::Compressed;
         self.compressed = true;
@@ -884,7 +931,12 @@ impl DirectReceiver {
                 .reject_partial(PartialNack::Unsupported, out)
                 .map(DirectFramePlan::Done);
         }
-        if self.committed_etag != Some(pcfg.old_etag) {
+        let Some(claim) = NonZeroU32::new(pcfg.old_etag) else {
+            return self
+                .reject_partial(PartialNack::EtagMismatch, out)
+                .map(DirectFramePlan::Done);
+        };
+        if self.baseline.verify_claim(claim).is_none() {
             return self
                 .reject_partial(PartialNack::EtagMismatch, out)
                 .map(DirectFramePlan::Done);
@@ -965,6 +1017,7 @@ impl DirectReceiver {
         }
         let op = CommandOpcode(wire::CMD_PARTIAL_WRITE_START as u16);
         let reply_len = ResponseEncoder::encode_ack(op, &[], out)?;
+        self.baseline.begin_update();
         self.phase = DirectReceivePhase::Receiving;
         self.mode = DirectReceiveMode::Partial1bpp;
         self.compressed = compressed;
@@ -1025,6 +1078,7 @@ impl DirectReceiver {
             if self.compressed {
                 inflater.reset();
             }
+            self.baseline.fail_or_abort();
             self.phase = DirectReceivePhase::Failed;
             self.pending_etag = None;
             return self.reject_nack(op, out, DirectReceiveReject::from_delivery(err));
@@ -1051,12 +1105,14 @@ impl DirectReceiver {
         let op = CommandOpcode(wire::CMD_DIRECT_WRITE_END as u16);
         if let Err(err) = delivery_res {
             inflater.reset();
+            self.baseline.fail_or_abort();
             self.phase = DirectReceivePhase::Failed;
             self.pending_etag = None;
             return self.reject_nack(op, out, DirectReceiveReject::from_delivery(err));
         }
         self.received_bytes = next_written;
         if self.received_bytes != self.expected_bytes {
+            self.baseline.fail_or_abort();
             self.phase = DirectReceivePhase::Failed;
             self.pending_etag = None;
             return self.reject_nack(op, out, DirectReceiveReject::Incomplete);
@@ -1167,6 +1223,7 @@ impl DirectReceiver {
         match cmd {
             Command::DirectWriteStart(DirectStart::Bare) => {
                 let reply_len = ResponseEncoder::encode_ack(op, &[], out)?;
+                self.baseline.begin_update();
                 self.phase = DirectReceivePhase::Receiving;
                 self.mode = DirectReceiveMode::Uncompressed;
                 self.compressed = false;
@@ -1199,6 +1256,7 @@ impl DirectReceiver {
                         .map(|o| (o, frame.len()));
                 }
                 let reply_len = ResponseEncoder::encode_ack(op, &[], out)?;
+                self.baseline.begin_update();
                 self.phase = DirectReceivePhase::Receiving;
                 self.mode = DirectReceiveMode::Compressed;
                 self.compressed = true;
@@ -1227,7 +1285,12 @@ impl DirectReceiver {
                         .reject_partial(PartialNack::Unsupported, out)
                         .map(|o| (o, frame.len()));
                 }
-                if self.committed_etag != Some(pcfg.old_etag) {
+                let Some(claim) = NonZeroU32::new(pcfg.old_etag) else {
+                    return self
+                        .reject_partial(PartialNack::EtagMismatch, out)
+                        .map(|o| (o, frame.len()));
+                };
+                if self.baseline.verify_claim(claim).is_none() {
                     return self
                         .reject_partial(PartialNack::EtagMismatch, out)
                         .map(|o| (o, frame.len()));
@@ -1261,6 +1324,7 @@ impl DirectReceiver {
                         .map(|o| (o, frame.len()));
                 }
                 let reply_len = ResponseEncoder::encode_ack(op, &[], out)?;
+                self.baseline.begin_update();
                 self.phase = DirectReceivePhase::Receiving;
                 self.mode = DirectReceiveMode::Partial1bpp;
                 self.compressed = compressed;
@@ -1311,11 +1375,34 @@ impl DirectReceiver {
         if let Err(err_code) = cfg.preflight_wire_flags(false) {
             return self.reject_drive(err_code, cfg.mode, out);
         }
-        if let Some(old_etag) = cfg.old_etag {
-            if old_etag != 0 && self.committed_etag != Some(old_etag) {
-                return self.reject_drive(wire::OD_ERR_DRIVE_ETAG_MISMATCH as u8, cfg.mode, out);
+        let region = match cfg.validated_region() {
+            Ok(region) => region,
+            Err(err_code) => return self.reject_drive(err_code, cfg.mode, out),
+        };
+        let active_rect = match region {
+            DriveRegion::Rectangle { prior_claim, rect } => {
+                let Some(_verified) = self.baseline.verify_claim(prior_claim) else {
+                    return self.reject_drive(
+                        wire::OD_ERR_DRIVE_ETAG_MISMATCH as u8,
+                        cfg.mode,
+                        out,
+                    );
+                };
+                Some(rect)
             }
-        }
+            DriveRegion::Full { prior_claim } => {
+                if let Some(claim) = prior_claim {
+                    let Some(_verified) = self.baseline.verify_claim(claim) else {
+                        return self.reject_drive(
+                            wire::OD_ERR_DRIVE_ETAG_MISMATCH as u8,
+                            cfg.mode,
+                            out,
+                        );
+                    };
+                }
+                None
+            }
+        };
         let compressed = (cfg.flags & (wire::DRIVE_WRITE_FLAG_COMPRESSED as u8)) != 0;
         if compressed {
             if !self.supports_compression {
@@ -1333,6 +1420,7 @@ impl DirectReceiver {
 
         let reply_len =
             ResponseEncoder::encode_drive_start_ack(cfg.mode, resolved_passes, temp_c, out)?;
+        self.baseline.begin_update();
         self.phase = DirectReceivePhase::Receiving;
         self.mode = if compressed {
             DirectReceiveMode::Compressed
@@ -1340,7 +1428,7 @@ impl DirectReceiver {
             DirectReceiveMode::Uncompressed
         };
         self.compressed = compressed;
-        self.active_partial_rect = cfg.rect;
+        self.active_partial_rect = active_rect;
         self.expected_bytes = expected_bytes;
         self.received_bytes = 0;
         self.pending_etag = None;
@@ -1387,6 +1475,7 @@ impl DirectReceiver {
             .map_err(DirectReceiveReject::from_delivery)
             .inspect_err(|_| {
                 inflater.reset();
+                self.baseline.fail_or_abort();
                 self.phase = DirectReceivePhase::Failed;
             })?;
             self.received_bytes = next_written;
@@ -1506,6 +1595,7 @@ mod kani_proofs {
         })
         .unwrap();
         rx.phase = DirectReceivePhase::Receiving;
+        rx.baseline.begin_update();
         rx.expected_bytes = 16;
         rx.received_bytes = 16;
 
@@ -1545,7 +1635,8 @@ mod kani_proofs {
             kani::cover!(has_new_etag && new_etag_raw != 0);
         } else {
             assert_eq!(out[..2], [0x00, 0x74]);
-            assert_eq!(rx.committed_etag(), initial_etag);
+            assert_eq!(rx.baseline_state(), DisplayedBaselineState::Unknown);
+            assert_eq!(rx.committed_etag(), None);
             kani::cover!(has_initial);
         }
     }
@@ -1655,22 +1746,25 @@ mod kani_proofs {
             })
             .unwrap();
         assert!(!wrote_any);
-        assert_eq!(rx.committed_etag(), Some(committed_etag));
 
         if old_etag != committed_etag {
             assert_eq!(outcome.reply_len, 3);
             assert_eq!(out[..3], [0xFF, 0x76, 1]);
             assert_eq!(rx.phase(), DirectReceivePhase::Idle);
+            assert_eq!(rx.committed_etag(), Some(committed_etag));
             kani::cover!(true);
         } else if u32::from(x) + u32::from(w) > 64 || u32::from(y) + u32::from(h) > 64 {
             assert_eq!(outcome.reply_len, 3);
             assert_eq!(out[..3], [0xFF, 0x76, 3]);
             assert_eq!(rx.phase(), DirectReceivePhase::Idle);
+            assert_eq!(rx.committed_etag(), Some(committed_etag));
             kani::cover!(true);
         } else {
             assert_eq!(outcome.reply_len, 2);
             assert_eq!(out[..2], [0x00, 0x76]);
             assert_eq!(rx.phase(), DirectReceivePhase::Receiving);
+            assert_eq!(rx.baseline_state(), DisplayedBaselineState::Updating);
+            assert_eq!(rx.committed_etag(), None);
             kani::cover!(true);
         }
     }
@@ -1749,6 +1843,7 @@ mod kani_proofs {
         })
         .unwrap();
         rx.phase = DirectReceivePhase::Receiving;
+        rx.baseline.begin_update();
         rx.expected_bytes = 32;
         rx.received_bytes = 4;
 
@@ -1770,8 +1865,82 @@ mod kani_proofs {
             }
         );
         assert_eq!(rx.phase(), DirectReceivePhase::Failed);
-        assert_eq!(rx.committed_etag(), Some(0xABCD_EF01));
+        assert_eq!(rx.baseline_state(), DisplayedBaselineState::Unknown);
+        assert_eq!(rx.committed_etag(), None);
         kani::cover!(true);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn proof_direct_receiver_drive_rect_requires_nonzero_verified_claim() {
+        let initial_etag_raw: u32 = kani::any();
+        let has_initial: bool = kani::any();
+        let initial_etag = if has_initial && initial_etag_raw != 0 {
+            Some(initial_etag_raw)
+        } else {
+            None
+        };
+        let has_etag: bool = kani::any();
+        let old_etag_raw: u32 = kani::any();
+        let mode: u8 = kani::any();
+
+        let mut rx = DirectReceiver::new(DirectReceiverConfig {
+            panel_width: 64,
+            panel_height: 64,
+            expected_frame_bytes: 512,
+            supports_compression: false,
+            supports_partial: true,
+            is_1bpp: true,
+            initial_etag,
+        })
+        .unwrap();
+
+        let mut flags = wire::DRIVE_WRITE_FLAG_RECT as u8;
+        if has_etag {
+            flags |= wire::DRIVE_WRITE_FLAG_ETAG as u8;
+        }
+        let cfg = DriveStartConfig {
+            mode,
+            refresh: DirectRefreshMode::Fast,
+            flags,
+            reserved: 0,
+            old_etag: has_etag.then_some(old_etag_raw),
+            rect: Some(PartialRect {
+                x: 0,
+                y: 0,
+                w: 16,
+                h: 8,
+            }),
+            uncompressed_size: None,
+        };
+        let mut inflater = NoInflater;
+        let mut out = [0u8; 8];
+        let Ok(outcome) = rx.begin_drive_write(cfg, 1, 32, 20, &mut inflater, &mut out) else {
+            panic!("begin_drive_write must not return API error");
+        };
+
+        if !has_etag || old_etag_raw == 0 {
+            assert!(outcome.reply_len == 4);
+            assert!(out[..4] == [0xFF, 0x85, 0x01, mode]);
+            assert!(rx.phase() == DirectReceivePhase::Idle);
+            assert!(rx.committed_etag() == initial_etag);
+            kani::cover!(!has_etag);
+            kani::cover!(has_etag && old_etag_raw == 0);
+        } else if initial_etag != Some(old_etag_raw) {
+            assert!(outcome.reply_len == 4);
+            assert!(out[..4] == [0xFF, 0x85, 0x09, mode]);
+            assert!(rx.phase() == DirectReceivePhase::Idle);
+            assert!(rx.committed_etag() == initial_etag);
+            kani::cover!(has_initial);
+            kani::cover!(!has_initial);
+        } else {
+            assert!(outcome.reply_len == 5);
+            assert!(out[..5] == [0x00, 0x85, mode, 1, 20]);
+            assert!(rx.phase() == DirectReceivePhase::Receiving);
+            assert!(rx.baseline_state() == DisplayedBaselineState::Updating);
+            assert!(rx.committed_etag().is_none());
+            kani::cover!(true);
+        }
     }
 
     #[kani::proof]
