@@ -126,6 +126,8 @@ class _StudioShellState extends State<StudioShell> {
     };
   }
 
+  final PageStorageBucket _pageStorageBucket = PageStorageBucket();
+
   @override
   Widget build(BuildContext context) {
     return LayoutBuilder(
@@ -197,7 +199,18 @@ class _StudioShellState extends State<StudioShell> {
           child: Divider(height: 1),
         ),
       ),
-      body: resolvedBody,
+      body: AnimatedSwitcher(
+        duration: const Duration(milliseconds: 160),
+        switchInCurve: Curves.easeOut,
+        switchOutCurve: Curves.easeIn,
+        child: KeyedSubtree(
+          key: ValueKey<StudioDestination>(widget.destination),
+          child: PageStorage(
+            bucket: _pageStorageBucket,
+            child: resolvedBody,
+          ),
+        ),
+      ),
       bottomNavigationBar: Column(
         mainAxisSize: MainAxisSize.min,
         children: [

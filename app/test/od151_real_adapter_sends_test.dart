@@ -16,7 +16,7 @@ import 'package:opendisplay_studio/src/shell/studio_playlist_host.dart';
 
 import 'support/rust_mirror_store_test_helper.dart';
 
-Uint8List _encodeTestPng(int width, int height, {int seed = 1}) {
+Future<Uint8List> _encodeTestPng(int width, int height, {int seed = 1}) {
   final rgba = Uint8List(width * height * 4);
   for (var y = 0; y < height; y++) {
     for (var x = 0; x < width; x++) {
@@ -541,8 +541,12 @@ void main() {
 
         final runtime = host.ensureRuntime();
         expect(runtime.scheduler.assetStore, isA<FileGalleryAssetStore>());
-        final pngA = _encodeTestPng(24, 16, seed: 1);
-        final pngB = _encodeTestPng(24, 16, seed: 5);
+        final pngA = (await tester.runAsync(
+          () => _encodeTestPng(24, 16, seed: 1),
+        ))!;
+        final pngB = (await tester.runAsync(
+          () => _encodeTestPng(24, 16, seed: 5),
+        ))!;
         runtime.scheduler.assetStore.retainBytes(
           assetId: 'art-1',
           bytes: pngA,
@@ -683,7 +687,9 @@ void main() {
 
       try {
         const androidTagKey = 'AA:BB:CC:15:10:01';
-        final pngBytes = _encodeTestPng(24, 16, seed: 3);
+        final pngBytes = (await tester.runAsync(
+          () => _encodeTestPng(24, 16, seed: 3),
+        ))!;
 
         await tester.runAsync(() async {
           await _ingestHeardBleTag(
@@ -798,7 +804,9 @@ void main() {
 
       try {
         const iosTagKey = 'AA:BB:CC:15:10:02';
-        final pngBytes = _encodeTestPng(24, 16, seed: 7);
+        final pngBytes = (await tester.runAsync(
+          () => _encodeTestPng(24, 16, seed: 7),
+        ))!;
 
         await tester.runAsync(() async {
           await _ingestHeardBleTag(
@@ -907,7 +915,9 @@ void main() {
 
       try {
         const webTagKey = 'AA:BB:CC:15:10:03';
-        final pngBytes = _encodeTestPng(24, 16, seed: 9);
+        final pngBytes = (await tester.runAsync(
+          () => _encodeTestPng(24, 16, seed: 9),
+        ))!;
 
         final runtime = host.ensureRuntime();
         runtime.scheduler.registerTargetProfile(

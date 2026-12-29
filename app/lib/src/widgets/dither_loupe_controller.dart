@@ -8,6 +8,7 @@ import 'package:flutter/widgets.dart';
 import '../bridge/studio_bridge.dart';
 import '../rust/api.dart' as frb;
 import '../shell/preview_image_cache.dart';
+import 'error_formatter.dart';
 
 /// Descriptor for one dithering kernel exposed in the Studio loupe explorer.
 @immutable
@@ -787,7 +788,7 @@ class DitherLoupeController extends ChangeNotifier {
       }
       _previewBusy = false;
       _isRefining = false;
-      _previewError = err.toString();
+      _previewError = formatStudioError(err, context: 'loupe.preview');
       _safeNotify();
     }
   }

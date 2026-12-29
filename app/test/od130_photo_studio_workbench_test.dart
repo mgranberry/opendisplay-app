@@ -21,7 +21,7 @@ import 'package:opendisplay_studio/src/widgets/physical_epaper_preview.dart';
 
 import 'support/rust_mirror_store_test_helper.dart';
 
-Uint8List _makeGradientPng(int width, int height, {int variant = 0}) {
+Future<Uint8List> _makeGradientPng(int width, int height, {int variant = 0}) {
   final rgba = Uint8List(width * height * 4);
   for (var y = 0; y < height; y++) {
     for (var x = 0; x < width; x++) {
@@ -166,8 +166,12 @@ void main() {
       final tmpDir = Directory.systemTemp.createTempSync('od130_mobile_');
       addTearDown(() => tmpDir.deleteSync(recursive: true));
 
-      final photoA = _makeGradientPng(32, 24, variant: 0);
-      final photoB = _makeGradientPng(32, 24, variant: 2);
+      final photoA = (await tester.runAsync(
+        () => _makeGradientPng(32, 24, variant: 0),
+      ))!;
+      final photoB = (await tester.runAsync(
+        () => _makeGradientPng(32, 24, variant: 2),
+      ))!;
       final ble = _RecordingStudioBle();
       final intake = ImageIntakeController(
         driver: _GalleryStubIntakeDriver([photoA, photoB]),
@@ -337,7 +341,9 @@ void main() {
       final tmpDir = Directory.systemTemp.createTempSync('od130_desktop_');
       addTearDown(() => tmpDir.deleteSync(recursive: true));
 
-      final photo = _makeGradientPng(40, 30, variant: 1);
+      final photo = (await tester.runAsync(
+        () => _makeGradientPng(40, 30, variant: 1),
+      ))!;
       final ble = _RecordingStudioBle();
       final intake = ImageIntakeController(
         driver: _GalleryStubIntakeDriver([photo]),
@@ -499,7 +505,7 @@ void main() {
         void Function(ui.Image image) onDecoded,
       ) {}
 
-      final photo = _makeGradientPng(32, 24, variant: 3);
+      final photo = await _makeGradientPng(32, 24, variant: 3);
       final ble = _RecordingStudioBle();
       final intake = ImageIntakeController(driver: const NoopImageIntakeDriver());
 

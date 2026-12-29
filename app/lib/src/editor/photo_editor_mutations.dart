@@ -198,7 +198,8 @@ extension _PhotoEditorMutations on PhotoEditorController {
       return true;
     } catch (err) {
       if (!_disposed) {
-        _sendError = 'Failed to save preset: $err';
+        _sendError =
+            'Failed to save preset: ${formatStudioError(err, context: 'editor.savePreset')}';
         _safeNotify();
       }
       return false;

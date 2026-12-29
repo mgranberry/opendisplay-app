@@ -40,7 +40,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 1977286144;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -1816282597;
 
 // Section: executor
 
@@ -1120,15 +1120,16 @@ fn wire__crate__api__decode_image_to_rgba_impl(
     )
 }
 fn wire__crate__api__encode_rgba_to_png_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
     rust_vec_len_: i32,
     data_len_: i32,
-) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
-    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
         flutter_rust_bridge::for_generated::TaskInfo {
             debug_name: "encode_rgba_to_png",
-            port: None,
-            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
         },
         move || {
             let message = unsafe {
@@ -1144,10 +1145,13 @@ fn wire__crate__api__encode_rgba_to_png_impl(
             let api_height = <u16>::sse_decode(&mut deserializer);
             let api_rgba = <Vec<u8>>::sse_decode(&mut deserializer);
             deserializer.end();
-            transform_result_sse::<_, String>((move || {
-                let output_ok = crate::api::encode_rgba_to_png(api_width, api_height, api_rgba)?;
-                std::result::Result::Ok(output_ok)
-            })())
+            move |context| {
+                transform_result_sse::<_, String>((move || {
+                    let output_ok =
+                        crate::api::encode_rgba_to_png(api_width, api_height, api_rgba)?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
         },
     )
 }
@@ -2293,6 +2297,41 @@ fn wire__crate__api__open_job_progress_stream_impl(
         },
     )
 }
+fn wire__crate__api__register_preview_source_encoded_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "register_preview_source_encoded",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_bytes = <Vec<u8>>::sse_decode(&mut deserializer);
+            let api_max_edge = <u16>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, String>((move || {
+                    let output_ok =
+                        crate::api::register_preview_source_encoded(api_bytes, api_max_edge)?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
 fn wire__crate__api__register_preview_source_rgba_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -2564,6 +2603,43 @@ fn wire__crate__api__set_app_prefs_impl(
         },
     )
 }
+fn wire__crate__api__smart_crop_analyze_saliency_handle_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "smart_crop_analyze_saliency_handle",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_source_handle = <u64>::sse_decode(&mut deserializer);
+            let api_target_aspect_ratio = <f64>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, String>((move || {
+                    let output_ok = crate::api::smart_crop_analyze_saliency_handle(
+                        api_source_handle,
+                        api_target_aspect_ratio,
+                    )?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
 fn wire__crate__api__smart_crop_analyze_saliency_rgba_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -2662,6 +2738,39 @@ fn wire__crate__api__smart_crop_cover_fraction_impl(
                 ))?;
                 std::result::Result::Ok(output_ok)
             })())
+        },
+    )
+}
+fn wire__crate__api__smart_crop_prepare_oriented_and_register_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "smart_crop_prepare_oriented_and_register",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_req = <crate::api::SmartCropOrientRequest>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, String>((move || {
+                    let output_ok = crate::api::smart_crop_prepare_oriented_and_register(api_req)?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
         },
     )
 }
@@ -4122,6 +4231,20 @@ impl SseDecode for crate::api::PreviewResponse {
     }
 }
 
+impl SseDecode for crate::api::PreviewSourceHandleInfo {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_handle = <u64>::sse_decode(deserializer);
+        let mut var_width = <u16>::sse_decode(deserializer);
+        let mut var_height = <u16>::sse_decode(deserializer);
+        return crate::api::PreviewSourceHandleInfo {
+            handle: var_handle,
+            width: var_width,
+            height: var_height,
+        };
+    }
+}
+
 impl SseDecode for crate::ble::ProbedDisplayConfig {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -4306,6 +4429,22 @@ impl SseDecode for crate::api::SmartCropOrientRequest {
             background_r: var_backgroundR,
             background_g: var_backgroundG,
             background_b: var_backgroundB,
+        };
+    }
+}
+
+impl SseDecode for crate::api::SmartCropOrientedResult {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_width = <u32>::sse_decode(deserializer);
+        let mut var_height = <u32>::sse_decode(deserializer);
+        let mut var_rgba = <Vec<u8>>::sse_decode(deserializer);
+        let mut var_sourceHandle = <u64>::sse_decode(deserializer);
+        return crate::api::SmartCropOrientedResult {
+            width: var_width,
+            height: var_height,
+            rgba: var_rgba,
+            source_handle: var_sourceHandle,
         };
     }
 }
@@ -4781,6 +4920,7 @@ fn pde_ffi_dispatcher_primary_impl(
         10 => wire__crate__api__BleLink_run_upload_impl(port, ptr, rust_vec_len, data_len),
         18 => wire__crate__api__ble_prepare_upload_frame_impl(port, ptr, rust_vec_len, data_len),
         27 => wire__crate__api__decode_image_to_rgba_impl(port, ptr, rust_vec_len, data_len),
+        28 => wire__crate__api__encode_rgba_to_png_impl(port, ptr, rust_vec_len, data_len),
         30 => wire__crate__api__fleet_claim_device_sec2_impl(port, ptr, rust_vec_len, data_len),
         31 => wire__crate__api__fleet_device_vault_summary_impl(port, ptr, rust_vec_len, data_len),
         32 => wire__crate__api__fleet_export_device_key_hex_impl(port, ptr, rust_vec_len, data_len),
@@ -4808,30 +4948,48 @@ fn pde_ffi_dispatcher_primary_impl(
         57 => wire__crate__api__mirror_store_mutate_impl(port, ptr, rust_vec_len, data_len),
         58 => wire__crate__api__mirror_store_snapshot_impl(port, ptr, rust_vec_len, data_len),
         60 => wire__crate__api__open_job_progress_stream_impl(port, ptr, rust_vec_len, data_len),
-        61 => {
+        61 => wire__crate__api__register_preview_source_encoded_impl(
+            port,
+            ptr,
+            rust_vec_len,
+            data_len,
+        ),
+        62 => {
             wire__crate__api__register_preview_source_rgba_impl(port, ptr, rust_vec_len, data_len)
         }
-        63 => wire__crate__api__render_preview_encoded_impl(port, ptr, rust_vec_len, data_len),
-        64 => wire__crate__api__render_preview_rgba_impl(port, ptr, rust_vec_len, data_len),
-        65 => wire__crate__api__run_scripted_upload_impl(port, ptr, rust_vec_len, data_len),
-        66 => wire__crate__api__run_scripted_upload_once_impl(port, ptr, rust_vec_len, data_len),
-        67 => wire__crate__api__save_last_sent_preview_impl(port, ptr, rust_vec_len, data_len),
-        68 => wire__crate__api__set_app_prefs_impl(port, ptr, rust_vec_len, data_len),
-        69 => wire__crate__api__smart_crop_analyze_saliency_rgba_impl(
+        64 => wire__crate__api__render_preview_encoded_impl(port, ptr, rust_vec_len, data_len),
+        65 => wire__crate__api__render_preview_rgba_impl(port, ptr, rust_vec_len, data_len),
+        66 => wire__crate__api__run_scripted_upload_impl(port, ptr, rust_vec_len, data_len),
+        67 => wire__crate__api__run_scripted_upload_once_impl(port, ptr, rust_vec_len, data_len),
+        68 => wire__crate__api__save_last_sent_preview_impl(port, ptr, rust_vec_len, data_len),
+        69 => wire__crate__api__set_app_prefs_impl(port, ptr, rust_vec_len, data_len),
+        70 => wire__crate__api__smart_crop_analyze_saliency_handle_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        72 => wire__crate__api__smart_crop_prepare_oriented_rgba_impl(
+        71 => wire__crate__api__smart_crop_analyze_saliency_rgba_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        73 => wire__crate__api__smart_crop_render_encoded_impl(port, ptr, rust_vec_len, data_len),
-        74 => wire__crate__api__smart_crop_rgba_impl(port, ptr, rust_vec_len, data_len),
-        76 => wire__crate__api__tone_overrides_default_impl(port, ptr, rust_vec_len, data_len),
+        74 => wire__crate__api__smart_crop_prepare_oriented_and_register_impl(
+            port,
+            ptr,
+            rust_vec_len,
+            data_len,
+        ),
+        75 => wire__crate__api__smart_crop_prepare_oriented_rgba_impl(
+            port,
+            ptr,
+            rust_vec_len,
+            data_len,
+        ),
+        76 => wire__crate__api__smart_crop_render_encoded_impl(port, ptr, rust_vec_len, data_len),
+        77 => wire__crate__api__smart_crop_rgba_impl(port, ptr, rust_vec_len, data_len),
+        79 => wire__crate__api__tone_overrides_default_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -4864,7 +5022,6 @@ fn pde_ffi_dispatcher_sync_impl(
         24 => wire__crate__api__ble_try_acquire_device_lease_impl(ptr, rust_vec_len, data_len),
         25 => wire__crate__api__cancel_upload_impl(ptr, rust_vec_len, data_len),
         26 => wire__crate__api__canonicalize_physical_target_id_impl(ptr, rust_vec_len, data_len),
-        28 => wire__crate__api__encode_rgba_to_png_impl(ptr, rust_vec_len, data_len),
         29 => wire__crate__api__evaluate_transport_route_impl(ptr, rust_vec_len, data_len),
         37 => wire__crate__api__fleet_record_telemetry_impl(ptr, rust_vec_len, data_len),
         39 => wire__crate__api__fleet_telemetry_snapshot_impl(ptr, rust_vec_len, data_len),
@@ -4875,16 +5032,16 @@ fn pde_ffi_dispatcher_sync_impl(
         53 => wire__crate__api__list_scripted_devices_impl(ptr, rust_vec_len, data_len),
         54 => wire__crate__api__list_tone_presets_impl(ptr, rust_vec_len, data_len),
         59 => wire__crate__api__notify_transport_route_fallback_impl(ptr, rust_vec_len, data_len),
-        62 => wire__crate__api__release_job_id_impl(ptr, rust_vec_len, data_len),
-        70 => wire__crate__api__smart_crop_clamp_rect_impl(ptr, rust_vec_len, data_len),
-        71 => wire__crate__api__smart_crop_cover_fraction_impl(ptr, rust_vec_len, data_len),
-        75 => wire__crate__api__toggle_transport_route_override_impl(ptr, rust_vec_len, data_len),
-        77 => wire__crate__api__transport_active_lease_count_impl(ptr, rust_vec_len, data_len),
-        78 => wire__crate__api__transport_is_target_leased_impl(ptr, rust_vec_len, data_len),
-        79 => wire__crate__api__transport_mark_lease_retiring_impl(ptr, rust_vec_len, data_len),
-        80 => wire__crate__api__transport_release_target_lease_impl(ptr, rust_vec_len, data_len),
-        81 => wire__crate__api__transport_retire_owner_leases_impl(ptr, rust_vec_len, data_len),
-        82 => {
+        63 => wire__crate__api__release_job_id_impl(ptr, rust_vec_len, data_len),
+        72 => wire__crate__api__smart_crop_clamp_rect_impl(ptr, rust_vec_len, data_len),
+        73 => wire__crate__api__smart_crop_cover_fraction_impl(ptr, rust_vec_len, data_len),
+        78 => wire__crate__api__toggle_transport_route_override_impl(ptr, rust_vec_len, data_len),
+        80 => wire__crate__api__transport_active_lease_count_impl(ptr, rust_vec_len, data_len),
+        81 => wire__crate__api__transport_is_target_leased_impl(ptr, rust_vec_len, data_len),
+        82 => wire__crate__api__transport_mark_lease_retiring_impl(ptr, rust_vec_len, data_len),
+        83 => wire__crate__api__transport_release_target_lease_impl(ptr, rust_vec_len, data_len),
+        84 => wire__crate__api__transport_retire_owner_leases_impl(ptr, rust_vec_len, data_len),
+        85 => {
             wire__crate__api__transport_try_acquire_target_lease_impl(ptr, rust_vec_len, data_len)
         }
         _ => unreachable!(),
@@ -5507,6 +5664,28 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::PreviewResponse>
     }
 }
 // Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::PreviewSourceHandleInfo {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.handle.into_into_dart().into_dart(),
+            self.width.into_into_dart().into_dart(),
+            self.height.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::PreviewSourceHandleInfo
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::PreviewSourceHandleInfo>
+    for crate::api::PreviewSourceHandleInfo
+{
+    fn into_into_dart(self) -> crate::api::PreviewSourceHandleInfo {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
 impl flutter_rust_bridge::IntoDart for crate::ble::ProbedDisplayConfig {
     fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
         [
@@ -5674,6 +5853,29 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::SmartCropOrientRequest>
     for crate::api::SmartCropOrientRequest
 {
     fn into_into_dart(self) -> crate::api::SmartCropOrientRequest {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::SmartCropOrientedResult {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.width.into_into_dart().into_dart(),
+            self.height.into_into_dart().into_dart(),
+            self.rgba.into_into_dart().into_dart(),
+            self.source_handle.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::SmartCropOrientedResult
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::SmartCropOrientedResult>
+    for crate::api::SmartCropOrientedResult
+{
+    fn into_into_dart(self) -> crate::api::SmartCropOrientedResult {
         self
     }
 }
@@ -6847,6 +7049,15 @@ impl SseEncode for crate::api::PreviewResponse {
     }
 }
 
+impl SseEncode for crate::api::PreviewSourceHandleInfo {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <u64>::sse_encode(self.handle, serializer);
+        <u16>::sse_encode(self.width, serializer);
+        <u16>::sse_encode(self.height, serializer);
+    }
+}
+
 impl SseEncode for crate::ble::ProbedDisplayConfig {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -6948,6 +7159,16 @@ impl SseEncode for crate::api::SmartCropOrientRequest {
         <u8>::sse_encode(self.background_r, serializer);
         <u8>::sse_encode(self.background_g, serializer);
         <u8>::sse_encode(self.background_b, serializer);
+    }
+}
+
+impl SseEncode for crate::api::SmartCropOrientedResult {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <u32>::sse_encode(self.width, serializer);
+        <u32>::sse_encode(self.height, serializer);
+        <Vec<u8>>::sse_encode(self.rgba, serializer);
+        <u64>::sse_encode(self.source_handle, serializer);
     }
 }
 

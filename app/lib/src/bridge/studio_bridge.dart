@@ -5,6 +5,7 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
 import '../rust/api.dart' as frb;
 import '../rust/frb_generated.dart';
+import '../widgets/error_formatter.dart';
 
 /// Abstraction over the `flutter_rust_bridge` v2 Rust backend so widget tests
 /// can inject deterministic or delayed responses without bypassing the contract.
@@ -241,7 +242,7 @@ class StudioUploadController extends ChangeNotifier {
     } catch (err) {
       if (_disposed || requestGen != _previewGeneration) return;
       _previewBusy = false;
-      _previewError = err.toString();
+      _previewError = formatStudioError(err, context: 'bridge.preview');
       _safeNotify();
     }
   }
@@ -300,7 +301,7 @@ class StudioUploadController extends ChangeNotifier {
               return;
             }
             _jobState = UploadJobState.error;
-            _uploadError = err.toString();
+            _uploadError = formatStudioError(err, context: 'bridge.send');
             _safeNotify();
             if (!completer.isCompleted) completer.complete();
           },
@@ -373,7 +374,7 @@ class StudioUploadController extends ChangeNotifier {
     } catch (err) {
       if (_disposed || _activeJobId != jobId) return null;
       _jobState = UploadJobState.error;
-      _uploadError = err.toString();
+      _uploadError = formatStudioError(err, context: 'bridge.sendOnce');
       _safeNotify();
       return null;
     }

@@ -134,7 +134,7 @@ class _CapturingSendBle extends BleBridgeController {
   }
 }
 
-Uint8List _makeAsymmetricPng(int width, int height) {
+Future<Uint8List> _makeAsymmetricPng(int width, int height) {
   final rgba = Uint8List(width * height * 4);
   for (var y = 0; y < height; y++) {
     for (var x = 0; x < width; x++) {
@@ -160,7 +160,9 @@ void main() {
       final tmpDir = Directory.systemTemp.createTempSync('od_audit_reach_');
       addTearDown(() => tmpDir.deleteSync(recursive: true));
 
-      final pngBytes = _makeAsymmetricPng(24, 16);
+      final pngBytes = (await tester.runAsync(
+        () => _makeAsymmetricPng(24, 16),
+      ))!;
 
       final ble = _CapturingSendBle();
       addTearDown(ble.dispose);
@@ -306,7 +308,7 @@ void main() {
         void Function(ui.Image image) onDecoded,
       ) {}
 
-      final pngBytes = _makeAsymmetricPng(32, 20);
+      final pngBytes = await _makeAsymmetricPng(32, 20);
       final ble = _CapturingSendBle();
       ble.addLanEndpoint(host: '127.0.0.1', port: 2446, name: 'Crop Frame');
       final intake = ImageIntakeController(driver: const NoopImageIntakeDriver());
@@ -349,7 +351,7 @@ void main() {
   test(
     'OD-151 StudioPlaylistHost.pickAndAddPhoto retains asset bytes in scheduler.assetStore on in-memory/Web stores',
     () async {
-      final pngBytes = _makeAsymmetricPng(16, 12);
+      final pngBytes = await _makeAsymmetricPng(16, 12);
       final ble = _CapturingSendBle();
       final intake = ImageIntakeController(
         driver: _FakeMultiPickDriver(pngBytes),

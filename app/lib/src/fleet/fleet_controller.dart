@@ -1,5 +1,6 @@
 import 'package:flutter/foundation.dart';
 
+import '../widgets/error_formatter.dart';
 import 'fleet_bridge.dart';
 import 'fleet_models.dart';
 
@@ -88,7 +89,7 @@ class FleetController extends ChangeNotifier {
         _telemetryByHardwareKey[snap.hardwareKey] = snap;
       }
     } catch (e) {
-      _lastError = e.toString();
+      _lastError = formatStudioError(e, context: 'fleet.refresh');
     } finally {
       _loading = false;
       _safeNotify();
@@ -196,7 +197,7 @@ class FleetController extends ChangeNotifier {
         outcome: 'error',
         claimState:
             _vaultByHardwareKey[hw]?.claimState ?? FleetClaimState.unclaimed,
-        message: e.toString(),
+        message: formatStudioError(e, context: 'fleet.action'),
         device: _vaultByHardwareKey[hw],
       );
       if (!_disposed && generation == _activeClaimGeneration) {

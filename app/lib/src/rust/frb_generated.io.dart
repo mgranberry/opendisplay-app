@@ -350,6 +350,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PreviewResponse dco_decode_preview_response(dynamic raw);
 
   @protected
+  PreviewSourceHandleInfo dco_decode_preview_source_handle_info(dynamic raw);
+
+  @protected
   ProbedDisplayConfig dco_decode_probed_display_config(dynamic raw);
 
   @protected
@@ -367,6 +370,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   SmartCropOrientRequest dco_decode_smart_crop_orient_request(dynamic raw);
+
+  @protected
+  SmartCropOrientedResult dco_decode_smart_crop_oriented_result(dynamic raw);
 
   @protected
   SmartCropRectDto dco_decode_smart_crop_rect_dto(dynamic raw);
@@ -812,6 +818,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PreviewResponse sse_decode_preview_response(SseDeserializer deserializer);
 
   @protected
+  PreviewSourceHandleInfo sse_decode_preview_source_handle_info(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   ProbedDisplayConfig sse_decode_probed_display_config(
     SseDeserializer deserializer,
   );
@@ -833,6 +844,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   SmartCropOrientRequest sse_decode_smart_crop_orient_request(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  SmartCropOrientedResult sse_decode_smart_crop_oriented_result(
     SseDeserializer deserializer,
   );
 
@@ -1391,6 +1407,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_preview_source_handle_info(
+    PreviewSourceHandleInfo self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_probed_display_config(
     ProbedDisplayConfig self,
     SseSerializer serializer,
@@ -1417,6 +1439,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_smart_crop_orient_request(
     SmartCropOrientRequest self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_smart_crop_oriented_result(
+    SmartCropOrientedResult self,
     SseSerializer serializer,
   );
 

@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import '../rust/api.dart' as frb;
 import '../rust/prefs.dart' as frb_prefs;
 import '../widgets/display_badges.dart';
+import '../widgets/error_formatter.dart';
 import 'studio_bridge.dart';
 
 typedef LoadAppPrefsFn = Future<frb_prefs.StudioAppPrefs> Function();
@@ -76,9 +77,10 @@ class StudioPrefsController extends ChangeNotifier {
       _loaded = true;
       setStudioTemperatureUnit(_prefs.temperatureUnit);
       setStudioClockFormat(_prefs.clockFormat);
+      setStudioShowTelemetryCharts(_prefs.showTelemetryCharts);
     } catch (err) {
       if (_disposed) return;
-      _lastError = err.toString();
+      _lastError = formatStudioError(err, context: 'prefs.load');
     } finally {
       if (!_disposed) {
         _busy = false;
@@ -103,13 +105,15 @@ class StudioPrefsController extends ChangeNotifier {
       _loaded = true;
       setStudioTemperatureUnit(_prefs.temperatureUnit);
       setStudioClockFormat(_prefs.clockFormat);
+      setStudioShowTelemetryCharts(_prefs.showTelemetryCharts);
       _safeNotify();
     } catch (err) {
       if (_disposed) return;
       _prefs = previous;
       setStudioTemperatureUnit(_prefs.temperatureUnit);
       setStudioClockFormat(_prefs.clockFormat);
-      _lastError = err.toString();
+      setStudioShowTelemetryCharts(_prefs.showTelemetryCharts);
+      _lastError = formatStudioError(err, context: 'prefs.update');
       _safeNotify();
     }
   }

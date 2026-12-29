@@ -143,7 +143,7 @@ extension _PhotoEditorSend on PhotoEditorController {
       return ok;
     } catch (err) {
       if (!_disposed) {
-        _sendError = err.toString();
+        _sendError = formatStudioError(err, context: 'editor.send');
         _sendStatusMessage = null;
       }
       return false;

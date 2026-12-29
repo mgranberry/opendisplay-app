@@ -30,12 +30,62 @@ abstract class SmartCropBridge {
     int backgroundB = 255,
   });
 
+  Future<({int width, int height, Uint8List rgba, BigInt? sourceHandle})>
+  prepareOrientedSourceWithHandle({
+    required int srcWidth,
+    required int srcHeight,
+    required Uint8List srcRgba,
+    int exifOrientation = 1,
+    int deviceRotationDeg = 0,
+    bool flipHorizontal = false,
+    bool flipVertical = false,
+    double userRotationDeg = 0.0,
+    int backgroundR = 255,
+    int backgroundG = 255,
+    int backgroundB = 255,
+  }) async {
+    final res = await prepareOrientedSource(
+      srcWidth: srcWidth,
+      srcHeight: srcHeight,
+      srcRgba: srcRgba,
+      exifOrientation: exifOrientation,
+      deviceRotationDeg: deviceRotationDeg,
+      flipHorizontal: flipHorizontal,
+      flipVertical: flipVertical,
+      userRotationDeg: userRotationDeg,
+      backgroundR: backgroundR,
+      backgroundG: backgroundG,
+      backgroundB: backgroundB,
+    );
+    return (
+      width: res.width,
+      height: res.height,
+      rgba: res.rgba,
+      sourceHandle: null,
+    );
+  }
+
   Future<SaliencyResult> analyzeSaliency({
     required int width,
     required int height,
     required Uint8List rgba,
     required double targetAspectRatio,
   });
+
+  Future<SaliencyResult> analyzeSaliencyByHandle({
+    required BigInt sourceHandle,
+    required int width,
+    required int height,
+    required Uint8List fallbackRgba,
+    required double targetAspectRatio,
+  }) {
+    return analyzeSaliency(
+      width: width,
+      height: height,
+      rgba: fallbackRgba,
+      targetAspectRatio: targetAspectRatio,
+    );
+  }
 
   Future<Uint8List> cropAndResizeToExactPanel({
     required int srcWidth,
@@ -110,6 +160,45 @@ class RustSmartCropBridge implements SmartCropBridge {
   }
 
   @override
+  Future<({int width, int height, Uint8List rgba, BigInt? sourceHandle})>
+  prepareOrientedSourceWithHandle({
+    required int srcWidth,
+    required int srcHeight,
+    required Uint8List srcRgba,
+    int exifOrientation = 1,
+    int deviceRotationDeg = 0,
+    bool flipHorizontal = false,
+    bool flipVertical = false,
+    double userRotationDeg = 0.0,
+    int backgroundR = 255,
+    int backgroundG = 255,
+    int backgroundB = 255,
+  }) async {
+    await ensureRustLibInitialized();
+    final res = await frb.smartCropPrepareOrientedAndRegister(
+      req: frb.SmartCropOrientRequest(
+        srcWidth: srcWidth,
+        srcHeight: srcHeight,
+        srcRgba: srcRgba,
+        exifOrientation: exifOrientation,
+        deviceRotationDeg: deviceRotationDeg,
+        flipHorizontal: flipHorizontal,
+        flipVertical: flipVertical,
+        userRotationDeg: userRotationDeg,
+        backgroundR: backgroundR,
+        backgroundG: backgroundG,
+        backgroundB: backgroundB,
+      ),
+    );
+    return (
+      width: res.width,
+      height: res.height,
+      rgba: res.rgba,
+      sourceHandle: res.sourceHandle,
+    );
+  }
+
+  @override
   Future<SaliencyResult> analyzeSaliency({
     required int width,
     required int height,
@@ -136,6 +225,41 @@ class RustSmartCropBridge implements SmartCropBridge {
       ),
       score: res.score,
     );
+  }
+
+  @override
+  Future<SaliencyResult> analyzeSaliencyByHandle({
+    required BigInt sourceHandle,
+    required int width,
+    required int height,
+    required Uint8List fallbackRgba,
+    required double targetAspectRatio,
+  }) async {
+    await ensureRustLibInitialized();
+    try {
+      final res = await frb.smartCropAnalyzeSaliencyHandle(
+        sourceHandle: sourceHandle,
+        targetAspectRatio: targetAspectRatio,
+      );
+      return SaliencyResult(
+        centerX: res.centerX,
+        centerY: res.centerY,
+        suggestedCrop: SmartCropRect(
+          x: res.suggestedCrop.x,
+          y: res.suggestedCrop.y,
+          width: res.suggestedCrop.width,
+          height: res.suggestedCrop.height,
+        ),
+        score: res.score,
+      );
+    } catch (_) {
+      return analyzeSaliency(
+        width: width,
+        height: height,
+        rgba: fallbackRgba,
+        targetAspectRatio: targetAspectRatio,
+      );
+    }
   }
 
   @override

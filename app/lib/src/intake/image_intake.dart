@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import '../bridge/studio_bridge.dart';
 import '../platform/local_fs.dart';
 import '../rust/api.dart' as frb;
+import '../widgets/error_formatter.dart';
 
 enum ImageIntakeSource {
   localPicker,
@@ -526,7 +527,8 @@ class ImageIntakeController extends ChangeNotifier {
       if (_disposed) return;
       _invalidatePreviewState();
       _selectedBytes = null;
-      _intakeError = 'materialization_failed: $err';
+      _intakeError =
+          'Failed to load image: ${formatStudioError(err, context: 'intake.materialize')}';
       _safeNotify();
     }
   }
@@ -570,7 +572,7 @@ class ImageIntakeController extends ChangeNotifier {
     } catch (err) {
       if (_disposed || gen != _previewGeneration) return;
       _previewBusy = false;
-      _previewError = err.toString();
+      _previewError = formatStudioError(err, context: 'intake.preview');
       _safeNotify();
     }
   }

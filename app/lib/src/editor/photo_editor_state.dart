@@ -129,7 +129,8 @@ extension _PhotoEditorLifecycleOps on PhotoEditorController {
       }
     } catch (err) {
       if (_disposed) return;
-      _renderError = 'Failed to load Rust presets: $err';
+      _renderError =
+          'Failed to load presets: ${formatStudioError(err, context: 'editor.presets')}';
     }
     _lifecycle = const _EditorReady();
     _syncPanels(triggerRender: false);

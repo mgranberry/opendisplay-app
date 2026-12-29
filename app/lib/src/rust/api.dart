@@ -157,6 +157,18 @@ bool transportIsTargetLeased({required String canonicalTargetId}) => RustLib
 List<BridgeDeviceInfo> listScriptedDevices() =>
     RustLib.instance.api.crateApiListScriptedDevices();
 
+/// Decodes encoded image bytes (JPEG/PNG/WebP/etc.) in Rust, optionally
+/// downscales to fit within `max_edge` (when `max_edge > 0`), and registers
+/// the resulting RGBA8888 buffer in [`PreviewSourceCache`] so Flutter can
+/// render multiple algorithm cards without re-copying multi-MB bytes over FRB.
+Future<PreviewSourceHandleInfo> registerPreviewSourceEncoded({
+  required List<int> bytes,
+  required int maxEdge,
+}) => RustLib.instance.api.crateApiRegisterPreviewSourceEncoded(
+  bytes: bytes,
+  maxEdge: maxEdge,
+);
+
 /// Registers an RGBA8888 source buffer in the bounded 4-entry Rust preview
 /// source LRU cache and returns its opaque handle for zero-copy slider ticks.
 Future<BigInt> registerPreviewSourceRgba({
@@ -584,6 +596,25 @@ Future<SmartCropSaliencyResult> smartCropAnalyzeSaliencyRgba({
   required SmartCropSaliencyRequest req,
 }) => RustLib.instance.api.crateApiSmartCropAnalyzeSaliencyRgba(req: req);
 
+/// Applies EXIF orientation, device 90-degree rotation, flip H/V, and arbitrary
+/// radial rotation, registers the oriented RGBA8888 buffer in Rust's preview
+/// source cache, and returns both the pixels (for UI display) and handle.
+Future<SmartCropOrientedResult> smartCropPrepareOrientedAndRegister({
+  required SmartCropOrientRequest req,
+}) =>
+    RustLib.instance.api.crateApiSmartCropPrepareOrientedAndRegister(req: req);
+
+/// Analyzes visual saliency on an oriented RGBA8888 image already registered
+/// in Rust's `PreviewSourceCache` via `source_handle`, avoiding a full RGBA
+/// copy across FRB.
+Future<SmartCropSaliencyResult> smartCropAnalyzeSaliencyHandle({
+  required BigInt sourceHandle,
+  required double targetAspectRatio,
+}) => RustLib.instance.api.crateApiSmartCropAnalyzeSaliencyHandle(
+  sourceHandle: sourceHandle,
+  targetAspectRatio: targetAspectRatio,
+);
+
 /// Applies smart crop / manual crop, rotation, flip, and exact panel resampling
 /// to RGBA8888 pixels via `od-photo::crop::smart_crop_rgb`.
 Future<SmartCropRgbaResult> smartCropRgba({
@@ -604,7 +635,8 @@ Future<SmartCropRgbaResult> decodeImageToRgba({required List<int> bytes}) =>
 
 /// Losslessly encodes an exact-panel RGBA8888 buffer into PNG bytes in Rust so
 /// pre-cropped `OD-56` frames traverse BLE/LAN upload pipelines bit-identically.
-Uint8List encodeRgbaToPng({
+/// Runs asynchronously on FRB's worker pool so it never blocks the Flutter UI isolate.
+Future<Uint8List> encodeRgbaToPng({
   required int width,
   required int height,
   required List<int> rgba,
@@ -1056,6 +1088,31 @@ class PreviewResponse {
           sourceHandle == other.sourceHandle;
 }
 
+/// Registered preview source handle and resolved dimensions.
+class PreviewSourceHandleInfo {
+  final BigInt handle;
+  final int width;
+  final int height;
+
+  const PreviewSourceHandleInfo({
+    required this.handle,
+    required this.width,
+    required this.height,
+  });
+
+  @override
+  int get hashCode => handle.hashCode ^ width.hashCode ^ height.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is PreviewSourceHandleInfo &&
+          runtimeType == other.runtimeType &&
+          handle == other.handle &&
+          width == other.width &&
+          height == other.height;
+}
+
 /// Request to execute an upload against a scripted Rust device (`OD-42` A1 shell).
 class ScriptedUploadRequest {
   final BigInt jobId;
@@ -1307,6 +1364,37 @@ class SmartCropOrientRequest {
           backgroundR == other.backgroundR &&
           backgroundG == other.backgroundG &&
           backgroundB == other.backgroundB;
+}
+
+/// Result of orienting an RGBA8888 buffer and registering it in Rust's
+/// `PreviewSourceCache` so subsequent saliency and preview calls avoid
+/// re-copying the full RGBA buffer back across FRB.
+class SmartCropOrientedResult {
+  final int width;
+  final int height;
+  final Uint8List rgba;
+  final BigInt sourceHandle;
+
+  const SmartCropOrientedResult({
+    required this.width,
+    required this.height,
+    required this.rgba,
+    required this.sourceHandle,
+  });
+
+  @override
+  int get hashCode =>
+      width.hashCode ^ height.hashCode ^ rgba.hashCode ^ sourceHandle.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is SmartCropOrientedResult &&
+          runtimeType == other.runtimeType &&
+          width == other.width &&
+          height == other.height &&
+          rgba == other.rgba &&
+          sourceHandle == other.sourceHandle;
 }
 
 /// Normalized crop rectangle in `[0.0, 1.0]` coordinates.

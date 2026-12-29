@@ -51,38 +51,92 @@ extension _PhotoEditorRenderAndSend on PhotoEditorController {
         final effectiveVibrance = isEffectiveMonochrome ? 0.0 : _vibrance;
         final panel = _selectedPanel;
 
+        BigInt? thumbHandle;
+        if (_useThumbSourceHandle) {
+          if (identical(_thumbSourceBytes, bytes) &&
+              _thumbSourceHandle != null) {
+            thumbHandle = _thumbSourceHandle;
+          } else {
+            try {
+              await ensureRustLibInitialized();
+              final info = await frb.registerPreviewSourceEncoded(
+                bytes: bytes,
+                maxEdge: 256,
+              );
+              if (_disposed || batchGen != _thumbGeneration) break;
+              _thumbSourceBytes = bytes;
+              _thumbSourceHandle = info.handle;
+              thumbHandle = info.handle;
+            } catch (_) {
+              thumbHandle = null;
+            }
+          }
+        }
+
         for (final card in kDesktopAlgorithmCards) {
           if (_disposed || batchGen != _thumbGeneration) break;
           try {
-            final res = await _renderEncoded(
-              frb.EncodedPreviewRequest(
-                generation: batchGen,
-                width: _kThumbWidth,
-                height: _kThumbHeight,
-                bytes: bytes,
-                colorSchemeWire: effectiveScheme,
-                paletteName: null,
-                deviceKey: panel.deviceKey,
-                driveMode: _selectedDriveMode,
-                algorithm: card.id,
-                rotationDeg: _rotationDeg,
-                fitMode: _fitMode,
-                contrast: _contrast,
-                exposure: _exposure,
-                saturation: _saturation,
-                autoContrast: _autoContrast,
-                toneMapKnee: 0.0,
-                gamma: _gamma,
-                shadowBoost: _shadowBoost,
-                highlightCompress: _highlightCompress,
-                vibrance: effectiveVibrance,
-                sharpen: _sharpen,
-                mattePx: 0,
-                refineDithering: false,
-                dbsMaxPasses: 0,
-                targetSurfaceId: null,
-              ),
-            );
+            final frb.PreviewResponse res;
+            if (thumbHandle != null) {
+              res = await _renderRgba(
+                frb.PreviewRequest(
+                  generation: batchGen,
+                  width: _kThumbWidth,
+                  height: _kThumbHeight,
+                  rgba: Uint8List(0),
+                  sourceHandle: thumbHandle,
+                  colorSchemeWire: effectiveScheme,
+                  paletteName: null,
+                  deviceKey: panel.deviceKey,
+                  driveMode: _selectedDriveMode,
+                  algorithm: card.id,
+                  contrast: _contrast,
+                  exposure: _exposure,
+                  saturation: _saturation,
+                  autoContrast: _autoContrast,
+                  toneMapKnee: 0.0,
+                  gamma: _gamma,
+                  shadowBoost: _shadowBoost,
+                  highlightCompress: _highlightCompress,
+                  vibrance: effectiveVibrance,
+                  sharpen: _sharpen,
+                  mattePx: 0,
+                  refineDithering: false,
+                  dbsMaxPasses: 0,
+                  targetSurfaceId: null,
+                ),
+              );
+            } else {
+              res = await _renderEncoded(
+                frb.EncodedPreviewRequest(
+                  generation: batchGen,
+                  width: _kThumbWidth,
+                  height: _kThumbHeight,
+                  bytes: bytes,
+                  colorSchemeWire: effectiveScheme,
+                  paletteName: null,
+                  deviceKey: panel.deviceKey,
+                  driveMode: _selectedDriveMode,
+                  algorithm: card.id,
+                  rotationDeg: _rotationDeg,
+                  fitMode: _fitMode,
+                  contrast: _contrast,
+                  exposure: _exposure,
+                  saturation: _saturation,
+                  autoContrast: _autoContrast,
+                  toneMapKnee: 0.0,
+                  gamma: _gamma,
+                  shadowBoost: _shadowBoost,
+                  highlightCompress: _highlightCompress,
+                  vibrance: effectiveVibrance,
+                  sharpen: _sharpen,
+                  mattePx: 0,
+                  refineDithering: false,
+                  dbsMaxPasses: 0,
+                  targetSurfaceId: null,
+                ),
+              );
+            }
             if (_disposed ||
                 batchGen != _thumbGeneration ||
                 res.generation != batchGen) {
@@ -271,7 +325,7 @@ extension _PhotoEditorRenderAndSend on PhotoEditorController {
     } catch (err) {
       if (_disposed || requestGen != _generation) return;
       _isRendering = false;
-      _renderError = err.toString();
+      _renderError = formatStudioError(err, context: 'editor.render');
       _safeNotify();
     }
   }

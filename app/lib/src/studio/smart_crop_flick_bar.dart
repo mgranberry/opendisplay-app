@@ -128,41 +128,84 @@ class _SmartCropFlickToSendBarState extends State<SmartCropFlickToSendBar> {
         ],
         if (externalStatus != null)
           externalStatus
-        else ...[
-          if (isBusy) ...[
-            const SizedBox(height: 8),
-            LinearProgressIndicator(
-              key: const ValueKey('flick_send_progress_bar'),
-              value: progress.fraction > 0 ? progress.fraction : null,
-              color: StudioColors.terracotta,
-              backgroundColor: StudioColors.hairline,
-            ),
-          ],
-          if (progress.stage == SmartCropTransferStage.completed &&
-              progress.message != null) ...[
-            const SizedBox(height: 6),
-            Text(
-              progress.message!,
-              key: const ValueKey('flick_send_completed_status'),
-              style: const TextStyle(
-                fontSize: 12,
-                fontWeight: FontWeight.w500,
-                color: StudioColors.sageSuccess,
+        else if (isBusy ||
+            (progress.stage == SmartCropTransferStage.completed &&
+                progress.message != null) ||
+            ctrl.sendError != null) ...[
+          const SizedBox(height: 8),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            decoration: BoxDecoration(
+              color: StudioColors.surfaceCard,
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(
+                color: ctrl.sendError != null
+                    ? StudioColors.crimsonAccent.withValues(alpha: 0.4)
+                    : StudioColors.hairline,
               ),
             ),
-          ],
-          if (ctrl.sendError != null) ...[
-            const SizedBox(height: 6),
-            Text(
-              ctrl.sendError!,
-              key: const ValueKey('flick_send_error_text'),
-              style: const TextStyle(
-                fontSize: 12,
-                fontWeight: FontWeight.w500,
-                color: StudioColors.crimsonAccent,
-              ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                if (isBusy)
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(4),
+                    child: LinearProgressIndicator(
+                      key: const ValueKey('flick_send_progress_bar'),
+                      minHeight: 5,
+                      value: progress.fraction > 0 ? progress.fraction : null,
+                      color: StudioColors.terracotta,
+                      backgroundColor: StudioColors.hairline,
+                    ),
+                  ),
+                if (progress.stage == SmartCropTransferStage.completed &&
+                    progress.message != null)
+                  Row(
+                    children: [
+                      const Icon(
+                        Icons.check_circle_outline_rounded,
+                        size: 15,
+                        color: StudioColors.sageSuccess,
+                      ),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Text(
+                          progress.message!,
+                          key: const ValueKey('flick_send_completed_status'),
+                          style: const TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w500,
+                            color: StudioColors.sageSuccess,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                if (ctrl.sendError != null)
+                  Row(
+                    children: [
+                      const Icon(
+                        Icons.error_outline_rounded,
+                        size: 15,
+                        color: StudioColors.crimsonAccent,
+                      ),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Text(
+                          ctrl.sendError!,
+                          key: const ValueKey('flick_send_error_text'),
+                          style: const TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w500,
+                            color: StudioColors.crimsonAccent,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+              ],
             ),
-          ],
+          ),
         ],
       ],
     );

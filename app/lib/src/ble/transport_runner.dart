@@ -11,6 +11,7 @@ import '../rust/ble.dart' as frb_ble;
 import '../rust/fleet.dart' as frb_fleet;
 import '../rust/frb_generated.dart' show RustLib;
 import '../rust/lan.dart' as frb_lan;
+import '../widgets/error_formatter.dart';
 import 'universal_ble_adapter.dart';
 
 export 'ble_attempt_link.dart';

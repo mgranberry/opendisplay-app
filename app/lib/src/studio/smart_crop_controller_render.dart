@@ -30,7 +30,7 @@ extension _SmartCropControllerRender on SmartCropController {
 
     final orientedGen = ++_orientedGeneration;
     final appliedRotationDeg = _transform.rotationDeg;
-    final oriented = await _cropBridge.prepareOrientedSource(
+    final oriented = await _cropBridge.prepareOrientedSourceWithHandle(
       srcWidth: _editingWidth,
       srcHeight: _editingHeight,
       srcRgba: source,
@@ -44,6 +44,7 @@ extension _SmartCropControllerRender on SmartCropController {
     _orientedWidth = oriented.width;
     _orientedHeight = oriented.height;
     _orientedRgba = oriented.rgba;
+    _orientedSourceHandle = oriented.sourceHandle;
     _orientedRotationDeg = appliedRotationDeg;
 
     if (!recomputeCrop &&
@@ -89,12 +90,21 @@ extension _SmartCropControllerRender on SmartCropController {
         effectiveAspectRatio ??
         (_device.panelWidth / math.max(1, _device.panelHeight));
     if (_transform.saliencyEnabled) {
-      final saliency = await _cropBridge.analyzeSaliency(
-        width: _orientedWidth,
-        height: _orientedHeight,
-        rgba: oriented,
-        targetAspectRatio: ratio,
-      );
+      final handle = _orientedSourceHandle;
+      final saliency = handle != null
+          ? await _cropBridge.analyzeSaliencyByHandle(
+              sourceHandle: handle,
+              width: _orientedWidth,
+              height: _orientedHeight,
+              fallbackRgba: oriented,
+              targetAspectRatio: ratio,
+            )
+          : await _cropBridge.analyzeSaliency(
+              width: _orientedWidth,
+              height: _orientedHeight,
+              rgba: oriented,
+              targetAspectRatio: ratio,
+            );
       if (_disposed ||
           cropGen != _autoCropGeneration ||
           orientedGen != _orientedGeneration) {
@@ -223,7 +233,7 @@ extension _SmartCropControllerRender on SmartCropController {
             continue;
           }
           _previewBusy = false;
-          _previewError = err.toString();
+          _previewError = formatStudioError(err, context: 'smartCrop.preview');
           _safeNotify();
         }
 
@@ -331,7 +341,7 @@ extension _SmartCropControllerRender on SmartCropController {
       _previewError = null;
     } catch (err) {
       if (_disposed || gen != _generation) return;
-      _previewError = err.toString();
+      _previewError = formatStudioError(err, context: 'smartCrop.preview');
     } finally {
       _previewBusy = false;
       _safeNotify();
@@ -445,7 +455,7 @@ extension _SmartCropControllerRender on SmartCropController {
       return _lastOutcome;
     } catch (err) {
       if (_disposed) return null;
-      _sendError = err.toString();
+      _sendError = formatStudioError(err, context: 'smartCrop.send');
       _transferProgress = SmartCropTransferProgress(
         stage: SmartCropTransferStage.error,
         fraction: 0.0,

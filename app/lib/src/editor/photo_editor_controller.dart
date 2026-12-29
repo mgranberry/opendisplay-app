@@ -14,6 +14,7 @@ import '../rust/ble.dart' as frb_ble;
 import '../rust/prefs.dart' as frb_prefs;
 import '../shell/preview_image_cache.dart';
 import '../studio/smart_crop_models.dart' show SmartCropRect;
+import '../widgets/error_formatter.dart';
 import 'photo_editor_models.dart';
 import 'preview_surface_client.dart';
 
@@ -56,6 +57,7 @@ class PhotoEditorController extends ChangeNotifier {
        _listTonePresets = listTonePresets ?? _defaultListTonePresets,
        _renderEncoded = renderEncoded ?? _defaultRenderEncoded,
        _renderRgba = renderRgba ?? _defaultRenderRgba,
+       _useThumbSourceHandle = renderEncoded == null && renderRgba == null,
        _renderSmartCropEncoded =
            renderSmartCropEncoded ?? _defaultRenderSmartCropEncoded,
        _savePresetFn = savePresetFn ?? _defaultSavePreset,
@@ -92,6 +94,9 @@ class PhotoEditorController extends ChangeNotifier {
   final ListTonePresetsFn _listTonePresets;
   final RenderEncodedFn _renderEncoded;
   final RenderRgbaFn _renderRgba;
+  final bool _useThumbSourceHandle;
+  Uint8List? _thumbSourceBytes;
+  BigInt? _thumbSourceHandle;
   final RenderSmartCropEncodedFn _renderSmartCropEncoded;
   final SaveEditorPresetFn _savePresetFn;
   final Duration _debounce;

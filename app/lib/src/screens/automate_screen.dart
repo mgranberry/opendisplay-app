@@ -46,52 +46,63 @@ class AutomateScreen extends StatelessWidget {
       );
     }
 
+    final hasBoth = mirror.capabilities.hasBothMirrorSources;
+    final tabs = <Tab>[
+      if (hasBoth || mirror.capabilities.notificationMirror)
+        const Tab(
+          key: ValueKey('automate_tab_notifications'),
+          text: 'Notifications',
+        ),
+      if (hasBoth || mirror.capabilities.widgetMirror)
+        const Tab(
+          key: ValueKey('automate_tab_widgets'),
+          text: 'Widgets',
+        ),
+      const Tab(
+        key: ValueKey('automate_tab_playlists'),
+        text: 'Playlists',
+      ),
+    ];
+    final views = <Widget>[
+      if (hasBoth || mirror.capabilities.notificationMirror)
+        AndroidMirrorScreenHost(
+          feature: mirror,
+          mode: AndroidMirrorScreenMode.notificationsOnly,
+          onOpenPreviewInStudio: onOpenPreviewInStudio ?? (_, _) async {},
+        ),
+      if (hasBoth || mirror.capabilities.widgetMirror)
+        AndroidMirrorScreenHost(
+          feature: mirror,
+          mode: AndroidMirrorScreenMode.widgetsOnly,
+          onOpenPreviewInStudio: onOpenPreviewInStudio ?? (_, _) async {},
+        ),
+      PlaylistScheduleScreen(
+        runtime: playlistRuntime,
+        playlistId: playlistId,
+        onAddPhoto: onAddPlaylistPhoto,
+      ),
+    ];
+
     return DefaultTabController(
-      length: 2,
+      length: tabs.length,
       child: Column(
         key: const ValueKey('automate_view'),
         children: [
-          const Material(
+          Material(
             color: StudioColors.surfaceCard,
             child: TabBar(
               labelColor: StudioColors.terracotta,
               unselectedLabelColor: StudioColors.mutedInk,
               indicatorColor: StudioColors.terracotta,
-              labelStyle: TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
-              tabs: [
-                Tab(
-                  key: ValueKey('automate_tab_notifications'),
-                  text: 'Notifications',
-                ),
-                Tab(
-                  key: ValueKey('automate_tab_playlists'),
-                  text: 'Playlists',
-                ),
-              ],
+              labelStyle: const TextStyle(
+                fontSize: 13,
+                fontWeight: FontWeight.w600,
+              ),
+              tabs: tabs,
             ),
           ),
           const Divider(height: 1),
-          Expanded(
-            child: TabBarView(
-              children: [
-                AndroidMirrorScreenHost(
-                  feature: mirror,
-                  mode: mirror.capabilities.hasBothMirrorSources
-                      ? AndroidMirrorScreenMode.grouped
-                      : (mirror.capabilities.notificationMirror
-                            ? AndroidMirrorScreenMode.notificationsOnly
-                            : AndroidMirrorScreenMode.widgetsOnly),
-                  onOpenPreviewInStudio:
-                      onOpenPreviewInStudio ?? (_, _) async {},
-                ),
-                PlaylistScheduleScreen(
-                  runtime: playlistRuntime,
-                  playlistId: playlistId,
-                  onAddPhoto: onAddPlaylistPhoto,
-                ),
-              ],
-            ),
-          ),
+          Expanded(child: TabBarView(children: views)),
         ],
       ),
     );

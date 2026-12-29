@@ -693,7 +693,7 @@ void main() {
         driver.disconnectOnDiscover = true;
         final r1 = await controller.sendTestPattern(deviceKeyOverride: key);
         expect(r1?.outcome, 'error');
-        expect(r1?.error, contains('platform_disconnected'));
+        expect(r1?.error, contains('Lost connection to the display'));
         expect(frb.transportActiveLeaseCount(), 0);
 
         // Attempt 2 connects cleanly on a new generation; pause at first write

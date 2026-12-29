@@ -181,7 +181,7 @@ extension _TransportRunnerUpload on TransportRunner {
             srcH > 0 &&
             (srcW != knownWidth || srcH != knownHeight) &&
             bleRgba.length == srcW * srcH * 4) {
-          bleEncoded = frb.encodeRgbaToPng(
+          bleEncoded = await frb.encodeRgbaToPng(
             width: srcW,
             height: srcH,
             rgba: bleRgba,
@@ -247,7 +247,7 @@ extension _TransportRunnerUpload on TransportRunner {
         var lanEncoded = encodedImage ?? Uint8List(0);
         if (lanEncoded.isEmpty && rgba != null && rgba.isNotEmpty) {
           if (srcW > 0 && srcH > 0 && rgba.length == srcW * srcH * 4) {
-            lanEncoded = frb.encodeRgbaToPng(
+            lanEncoded = await frb.encodeRgbaToPng(
               width: srcW,
               height: srcH,
               rgba: rgba,
@@ -375,7 +375,7 @@ extension _TransportRunnerUpload on TransportRunner {
       }
       return report;
     } catch (err) {
-      final msg = err.toString();
+      final msg = formatStudioError(err, context: 'transport.upload');
       if (msg.contains('UncertainOutcome')) {
         final report = syntheticReport(
           jobId: attempt.jobId ?? BigInt.zero,

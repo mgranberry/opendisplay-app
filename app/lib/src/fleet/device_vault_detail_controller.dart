@@ -1,6 +1,7 @@
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
+import '../widgets/error_formatter.dart';
 import 'fleet_controller.dart';
 import 'fleet_models.dart';
 
@@ -94,7 +95,9 @@ class DeviceVaultDetailController extends ChangeNotifier {
       }
     } catch (e) {
       if (_disposed || gen != _opGeneration) return;
-      _actionState = VaultActionFeedback('Vault action failed: $e');
+      _actionState = VaultActionFeedback(
+        'Vault action failed: ${formatStudioError(e, context: 'vault.action')}',
+      );
       _notifyIfAlive();
     }
   }
@@ -115,7 +118,9 @@ class DeviceVaultDetailController extends ChangeNotifier {
       return true;
     } catch (e) {
       if (_disposed || gen != _opGeneration) return false;
-      _actionState = VaultActionFeedback('Failed to export key: $e');
+      _actionState = VaultActionFeedback(
+        'Failed to export key: ${formatStudioError(e, context: 'vault.exportKey')}',
+      );
       _notifyIfAlive();
       return false;
     }
@@ -154,7 +159,7 @@ class DeviceVaultDetailController extends ChangeNotifier {
     } catch (e) {
       if (_disposed || gen != _opGeneration) return;
       _actionState = VaultActionImportError(
-        e.toString().replaceFirst('FormatException: ', ''),
+        formatStudioError(e, context: 'vault.importKey'),
       );
       _notifyIfAlive();
     }

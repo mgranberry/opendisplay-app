@@ -460,7 +460,7 @@ class BleControllerPlaylistTransport
           src.length == rendered.width * rendered.height * 4 &&
           rendered.width > 0 &&
           rendered.height > 0) {
-        return frb.encodeRgbaToPng(
+        return await frb.encodeRgbaToPng(
           width: rendered.width,
           height: rendered.height,
           rgba: src,

@@ -74,7 +74,7 @@ class RustLib extends BaseEntrypoint<RustLibApi, RustLibApiImpl, RustLibWire> {
   String get codegenVersion => '2.13.0';
 
   @override
-  int get rustContentHash => 1977286144;
+  int get rustContentHash => -1816282597;
 
   static const kDefaultExternalLibraryLoaderConfig =
       ExternalLibraryLoaderConfig(
@@ -197,7 +197,7 @@ abstract class RustLibApi extends BaseApi {
     required List<int> bytes,
   });
 
-  Uint8List crateApiEncodeRgbaToPng({
+  Future<Uint8List> crateApiEncodeRgbaToPng({
     required int width,
     required int height,
     required List<int> rgba,
@@ -362,6 +362,11 @@ abstract class RustLibApi extends BaseApi {
     required BigInt jobId,
   });
 
+  Future<PreviewSourceHandleInfo> crateApiRegisterPreviewSourceEncoded({
+    required List<int> bytes,
+    required int maxEdge,
+  });
+
   Future<BigInt> crateApiRegisterPreviewSourceRgba({
     required int width,
     required int height,
@@ -392,6 +397,11 @@ abstract class RustLibApi extends BaseApi {
 
   Future<StudioAppPrefs> crateApiSetAppPrefs({required StudioAppPrefs prefs});
 
+  Future<SmartCropSaliencyResult> crateApiSmartCropAnalyzeSaliencyHandle({
+    required BigInt sourceHandle,
+    required double targetAspectRatio,
+  });
+
   Future<SmartCropSaliencyResult> crateApiSmartCropAnalyzeSaliencyRgba({
     required SmartCropSaliencyRequest req,
   });
@@ -405,6 +415,10 @@ abstract class RustLibApi extends BaseApi {
     required int srcWidth,
     required int srcHeight,
     required double targetRatio,
+  });
+
+  Future<SmartCropOrientedResult> crateApiSmartCropPrepareOrientedAndRegister({
+    required SmartCropOrientRequest req,
   });
 
   Future<SmartCropRgbaResult> crateApiSmartCropPrepareOrientedRgba({
@@ -1326,19 +1340,24 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   );
 
   @override
-  Uint8List crateApiEncodeRgbaToPng({
+  Future<Uint8List> crateApiEncodeRgbaToPng({
     required int width,
     required int height,
     required List<int> rgba,
   }) {
-    return handler.executeSync(
-      SyncTask(
-        callFfi: () {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_u_16(width, serializer);
           sse_encode_u_16(height, serializer);
           sse_encode_list_prim_u_8_loose(rgba, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 28)!;
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 28,
+            port: port_,
+          );
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_list_prim_u_8_strict,
@@ -2513,6 +2532,41 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       );
 
   @override
+  Future<PreviewSourceHandleInfo> crateApiRegisterPreviewSourceEncoded({
+    required List<int> bytes,
+    required int maxEdge,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_list_prim_u_8_loose(bytes, serializer);
+          sse_encode_u_16(maxEdge, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 61,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_preview_source_handle_info,
+          decodeErrorData: sse_decode_String,
+        ),
+        constMeta: kCrateApiRegisterPreviewSourceEncodedConstMeta,
+        argValues: [bytes, maxEdge],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiRegisterPreviewSourceEncodedConstMeta =>
+      const TaskConstMeta(
+        debugName: "register_preview_source_encoded",
+        argNames: ["bytes", "maxEdge"],
+      );
+
+  @override
   Future<BigInt> crateApiRegisterPreviewSourceRgba({
     required int width,
     required int height,
@@ -2528,7 +2582,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 61,
+            funcId: 62,
             port: port_,
           );
         },
@@ -2556,7 +2610,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_u_64(jobId, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 62)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 63)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_unit,
@@ -2584,7 +2638,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 63,
+            funcId: 64,
             port: port_,
           );
         },
@@ -2617,7 +2671,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 64,
+            funcId: 65,
             port: port_,
           );
         },
@@ -2650,7 +2704,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
             pdeCallFfi(
               generalizedFrbRustBinding,
               serializer,
-              funcId: 65,
+              funcId: 66,
               port: port_,
             );
           },
@@ -2684,7 +2738,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 66,
+            funcId: 67,
             port: port_,
           );
         },
@@ -2720,7 +2774,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 67,
+            funcId: 68,
             port: port_,
           );
         },
@@ -2751,7 +2805,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 68,
+            funcId: 69,
             port: port_,
           );
         },
@@ -2770,6 +2824,41 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       const TaskConstMeta(debugName: "set_app_prefs", argNames: ["prefs"]);
 
   @override
+  Future<SmartCropSaliencyResult> crateApiSmartCropAnalyzeSaliencyHandle({
+    required BigInt sourceHandle,
+    required double targetAspectRatio,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_u_64(sourceHandle, serializer);
+          sse_encode_f_64(targetAspectRatio, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 70,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_smart_crop_saliency_result,
+          decodeErrorData: sse_decode_String,
+        ),
+        constMeta: kCrateApiSmartCropAnalyzeSaliencyHandleConstMeta,
+        argValues: [sourceHandle, targetAspectRatio],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiSmartCropAnalyzeSaliencyHandleConstMeta =>
+      const TaskConstMeta(
+        debugName: "smart_crop_analyze_saliency_handle",
+        argNames: ["sourceHandle", "targetAspectRatio"],
+      );
+
+  @override
   Future<SmartCropSaliencyResult> crateApiSmartCropAnalyzeSaliencyRgba({
     required SmartCropSaliencyRequest req,
   }) {
@@ -2781,7 +2870,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 69,
+            funcId: 71,
             port: port_,
           );
         },
@@ -2813,7 +2902,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_box_autoadd_smart_crop_rect_dto(rect, serializer);
           sse_encode_f_64(minExtent, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 70)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 72)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_smart_crop_rect_dto,
@@ -2844,7 +2933,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           sse_encode_u_32(srcWidth, serializer);
           sse_encode_u_32(srcHeight, serializer);
           sse_encode_f_64(targetRatio, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 71)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 73)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_smart_crop_rect_dto,
@@ -2864,6 +2953,39 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       );
 
   @override
+  Future<SmartCropOrientedResult> crateApiSmartCropPrepareOrientedAndRegister({
+    required SmartCropOrientRequest req,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_box_autoadd_smart_crop_orient_request(req, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 74,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_smart_crop_oriented_result,
+          decodeErrorData: sse_decode_String,
+        ),
+        constMeta: kCrateApiSmartCropPrepareOrientedAndRegisterConstMeta,
+        argValues: [req],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiSmartCropPrepareOrientedAndRegisterConstMeta =>
+      const TaskConstMeta(
+        debugName: "smart_crop_prepare_oriented_and_register",
+        argNames: ["req"],
+      );
+
+  @override
   Future<SmartCropRgbaResult> crateApiSmartCropPrepareOrientedRgba({
     required SmartCropOrientRequest req,
   }) {
@@ -2875,7 +2997,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 72,
+            funcId: 75,
             port: port_,
           );
         },
@@ -2911,7 +3033,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 73,
+            funcId: 76,
             port: port_,
           );
         },
@@ -2944,7 +3066,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 74,
+            funcId: 77,
             port: port_,
           );
         },
@@ -2975,7 +3097,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           sse_encode_String(targetId, serializer);
           sse_encode_String(routeKind, serializer);
           sse_encode_u_64(nowMs, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 75)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 78)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_opt_String,
@@ -3003,7 +3125,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 76,
+            funcId: 79,
             port: port_,
           );
         },
@@ -3027,7 +3149,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       SyncTask(
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 77)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 80)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_u_32,
@@ -3053,7 +3175,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_String(canonicalTargetId, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 78)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 81)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_bool,
@@ -3087,7 +3209,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           sse_encode_u_64(ownerId, serializer);
           sse_encode_u_64(attemptId, serializer);
           sse_encode_u_64(connectionGeneration, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 79)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 82)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_bool,
@@ -3131,7 +3253,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           sse_encode_u_64(ownerId, serializer);
           sse_encode_u_64(attemptId, serializer);
           sse_encode_u_64(connectionGeneration, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 80)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 83)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_bool,
@@ -3167,7 +3289,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_u_64(ownerId, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 81)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 84)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_u_32,
@@ -3203,7 +3325,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           sse_encode_u_64(attemptId, serializer);
           sse_encode_u_64(jobId, serializer);
           sse_encode_String(routeKind, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 82)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 85)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_target_lease_grant,
@@ -4160,6 +4282,19 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  PreviewSourceHandleInfo dco_decode_preview_source_handle_info(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 3)
+      throw Exception('unexpected arr length: expect 3 but see ${arr.length}');
+    return PreviewSourceHandleInfo(
+      handle: dco_decode_u_64(arr[0]),
+      width: dco_decode_u_16(arr[1]),
+      height: dco_decode_u_16(arr[2]),
+    );
+  }
+
+  @protected
   ProbedDisplayConfig dco_decode_probed_display_config(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
@@ -4284,6 +4419,20 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       backgroundR: dco_decode_u_8(arr[8]),
       backgroundG: dco_decode_u_8(arr[9]),
       backgroundB: dco_decode_u_8(arr[10]),
+    );
+  }
+
+  @protected
+  SmartCropOrientedResult dco_decode_smart_crop_oriented_result(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 4)
+      throw Exception('unexpected arr length: expect 4 but see ${arr.length}');
+    return SmartCropOrientedResult(
+      width: dco_decode_u_32(arr[0]),
+      height: dco_decode_u_32(arr[1]),
+      rgba: dco_decode_list_prim_u_8_strict(arr[2]),
+      sourceHandle: dco_decode_u_64(arr[3]),
     );
   }
 
@@ -5906,6 +6055,21 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  PreviewSourceHandleInfo sse_decode_preview_source_handle_info(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_handle = sse_decode_u_64(deserializer);
+    var var_width = sse_decode_u_16(deserializer);
+    var var_height = sse_decode_u_16(deserializer);
+    return PreviewSourceHandleInfo(
+      handle: var_handle,
+      width: var_width,
+      height: var_height,
+    );
+  }
+
+  @protected
   ProbedDisplayConfig sse_decode_probed_display_config(
     SseDeserializer deserializer,
   ) {
@@ -6099,6 +6263,23 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       backgroundR: var_backgroundR,
       backgroundG: var_backgroundG,
       backgroundB: var_backgroundB,
+    );
+  }
+
+  @protected
+  SmartCropOrientedResult sse_decode_smart_crop_oriented_result(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_width = sse_decode_u_32(deserializer);
+    var var_height = sse_decode_u_32(deserializer);
+    var var_rgba = sse_decode_list_prim_u_8_strict(deserializer);
+    var var_sourceHandle = sse_decode_u_64(deserializer);
+    return SmartCropOrientedResult(
+      width: var_width,
+      height: var_height,
+      rgba: var_rgba,
+      sourceHandle: var_sourceHandle,
     );
   }
 
@@ -7637,6 +7818,17 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  void sse_encode_preview_source_handle_info(
+    PreviewSourceHandleInfo self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_u_64(self.handle, serializer);
+    sse_encode_u_16(self.width, serializer);
+    sse_encode_u_16(self.height, serializer);
+  }
+
+  @protected
   void sse_encode_probed_display_config(
     ProbedDisplayConfig self,
     SseSerializer serializer,
@@ -7748,6 +7940,18 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_u_8(self.backgroundR, serializer);
     sse_encode_u_8(self.backgroundG, serializer);
     sse_encode_u_8(self.backgroundB, serializer);
+  }
+
+  @protected
+  void sse_encode_smart_crop_oriented_result(
+    SmartCropOrientedResult self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_u_32(self.width, serializer);
+    sse_encode_u_32(self.height, serializer);
+    sse_encode_list_prim_u_8_strict(self.rgba, serializer);
+    sse_encode_u_64(self.sourceHandle, serializer);
   }
 
   @protected

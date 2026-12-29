@@ -660,6 +660,46 @@ fn preview_source_cache() -> &'static Mutex<PreviewSourceCache> {
     CACHE.get_or_init(|| Mutex::new(PreviewSourceCache::new()))
 }
 
+/// Registered preview source handle and resolved dimensions.
+pub struct PreviewSourceHandleInfo {
+    pub handle: u64,
+    pub width: u16,
+    pub height: u16,
+}
+
+/// Decodes encoded image bytes (JPEG/PNG/WebP/etc.) in Rust, optionally
+/// downscales to fit within `max_edge` (when `max_edge > 0`), and registers
+/// the resulting RGBA8888 buffer in [`PreviewSourceCache`] so Flutter can
+/// render multiple algorithm cards without re-copying multi-MB bytes over FRB.
+pub fn register_preview_source_encoded(
+    bytes: Vec<u8>,
+    max_edge: u16,
+) -> Result<PreviewSourceHandleInfo, String> {
+    if bytes.is_empty() {
+        return Err("encoded image bytes are empty".to_owned());
+    }
+    let decoded =
+        image::load_from_memory(&bytes).map_err(|e| format!("failed to decode image: {e}"))?;
+    let resized = if max_edge > 0
+        && (decoded.width() > u32::from(max_edge) || decoded.height() > u32::from(max_edge))
+    {
+        decoded.thumbnail(u32::from(max_edge), u32::from(max_edge))
+    } else {
+        decoded
+    };
+    let rgba_img = resized.to_rgba8();
+    let width = u16::try_from(rgba_img.width())
+        .map_err(|_| format!("image width {} exceeds u16::MAX", rgba_img.width()))?;
+    let height = u16::try_from(rgba_img.height())
+        .map_err(|_| format!("image height {} exceeds u16::MAX", rgba_img.height()))?;
+    let handle = register_preview_source_rgba(width, height, rgba_img.into_raw())?;
+    Ok(PreviewSourceHandleInfo {
+        handle,
+        width,
+        height,
+    })
+}
+
 /// Registers an RGBA8888 source buffer in the bounded 4-entry Rust preview
 /// source LRU cache and returns its opaque handle for zero-copy slider ticks.
 pub fn register_preview_source_rgba(width: u16, height: u16, rgba: Vec<u8>) -> Result<u64, String> {
@@ -1907,6 +1947,67 @@ pub fn smart_crop_analyze_saliency_rgba(
     })
 }
 
+/// Result of orienting an RGBA8888 buffer and registering it in Rust's
+/// `PreviewSourceCache` so subsequent saliency and preview calls avoid
+/// re-copying the full RGBA buffer back across FRB.
+pub struct SmartCropOrientedResult {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+    pub source_handle: u64,
+}
+
+/// Applies EXIF orientation, device 90-degree rotation, flip H/V, and arbitrary
+/// radial rotation, registers the oriented RGBA8888 buffer in Rust's preview
+/// source cache, and returns both the pixels (for UI display) and handle.
+pub fn smart_crop_prepare_oriented_and_register(
+    req: SmartCropOrientRequest,
+) -> Result<SmartCropOrientedResult, String> {
+    let oriented = smart_crop_prepare_oriented_rgba(req)?;
+    let w16 = u16::try_from(oriented.width)
+        .map_err(|_| format!("oriented width {} exceeds u16::MAX", oriented.width))?;
+    let h16 = u16::try_from(oriented.height)
+        .map_err(|_| format!("oriented height {} exceeds u16::MAX", oriented.height))?;
+    let source_handle = register_preview_source_rgba(w16, h16, oriented.rgba.clone())?;
+    Ok(SmartCropOrientedResult {
+        width: oriented.width,
+        height: oriented.height,
+        rgba: oriented.rgba,
+        source_handle,
+    })
+}
+
+/// Analyzes visual saliency on an oriented RGBA8888 image already registered
+/// in Rust's `PreviewSourceCache` via `source_handle`, avoiding a full RGBA
+/// copy across FRB.
+pub fn smart_crop_analyze_saliency_handle(
+    source_handle: u64,
+    target_aspect_ratio: f64,
+) -> Result<SmartCropSaliencyResult, String> {
+    let (width, height, rgba) = {
+        let mut cache = preview_source_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache
+            .get(source_handle)
+            .ok_or_else(|| format!("preview source handle {source_handle} not found or evicted"))?
+    };
+    let rgb = rgba_to_rgb_over_bg(&rgba, [255, 255, 255])?;
+    let focus = analyze_saliency_ratio_rgb(
+        u32::from(width),
+        u32::from(height),
+        &rgb,
+        target_aspect_ratio,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(SmartCropSaliencyResult {
+        center_x: focus.center_x,
+        center_y: focus.center_y,
+        suggested_crop: focus.suggested_crop.into(),
+        score: focus.score,
+    })
+}
+
 /// Applies smart crop / manual crop, rotation, flip, and exact panel resampling
 /// to RGBA8888 pixels via `od-photo::crop::smart_crop_rgb`.
 pub fn smart_crop_rgba(req: SmartCropRgbaRequest) -> Result<SmartCropRgbaResult, String> {
@@ -2056,7 +2157,7 @@ pub fn decode_image_to_rgba(bytes: Vec<u8>) -> Result<SmartCropRgbaResult, Strin
 
 /// Losslessly encodes an exact-panel RGBA8888 buffer into PNG bytes in Rust so
 /// pre-cropped `OD-56` frames traverse BLE/LAN upload pipelines bit-identically.
-#[flutter_rust_bridge::frb(sync)]
+/// Runs asynchronously on FRB's worker pool so it never blocks the Flutter UI isolate.
 pub fn encode_rgba_to_png(width: u16, height: u16, rgba: Vec<u8>) -> Result<Vec<u8>, String> {
     use image::ImageEncoder as _;
     let expected = usize::from(width)

@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 
 import '../rust/api.dart' as frb;
 import '../rust/ble.dart' as frb_ble;
+import '../widgets/error_formatter.dart';
 import 'universal_ble_adapter.dart';
 
 /// Owns BLE scan subscription lifetime, Android OS scan rate limiting,
@@ -219,7 +220,10 @@ class BleDiscoveryScanner {
     } catch (err) {
       await _stopActiveScanOnly();
       _status = BleAdapterStatus.error;
-      _onStatusChanged(_status, error: err.toString());
+      _onStatusChanged(
+        _status,
+        error: formatStudioError(err, context: 'ble.scan'),
+      );
     }
     return _status;
   }

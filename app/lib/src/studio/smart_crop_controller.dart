@@ -9,6 +9,7 @@ import '../bridge/studio_bridge.dart';
 import '../rust/api.dart' as frb;
 import '../shell/preview_image_cache.dart';
 import '../widgets/dither_loupe_controller.dart' show RgbaPreviewRenderer;
+import '../widgets/error_formatter.dart';
 import 'smart_crop_bridge.dart';
 import 'smart_crop_models.dart';
 
@@ -112,6 +113,7 @@ class SmartCropController extends ChangeNotifier {
   int _orientedWidth = 0;
   int _orientedHeight = 0;
   Uint8List? _orientedRgba;
+  BigInt? _orientedSourceHandle;
   double _orientedRotationDeg = 0.0;
   double? _draftRotationDeg;
   SaliencyResult? _latestSaliency;

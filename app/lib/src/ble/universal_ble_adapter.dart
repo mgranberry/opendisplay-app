@@ -324,6 +324,22 @@ class BleBridgeController extends ChangeNotifier {
 
   frb_ble.ProbedDisplayConfig? cachedConfigFor(String deviceKey) =>
       _cachedConfigForImpl(deviceKey);
+
+  /// Single authoritative display-name resolver for any known or discovered
+  /// display key (`cachedConfigFor(key)?.friendlyName` -> `localName` ->
+  /// `deviceKey`).
+  String displayNameForKey(String deviceKey) {
+    final cfgName = cachedConfigFor(deviceKey)?.friendlyName?.trim();
+    if (cfgName != null && cfgName.isNotEmpty) return cfgName;
+    for (final tag in tags) {
+      if (tag.deviceKey == deviceKey) {
+        final local = tag.localName?.trim();
+        if (local != null && local.isNotEmpty) return local;
+        break;
+      }
+    }
+    return deviceKey;
+  }
   frb_ble.TransferSessionReport? get lastReport => _runner.lastReport;
   frb_ble.TransferProgressEvent? get latestProgress => _runner.latestProgress;
   String? get lastError => _runner.lastError ?? _lastError;

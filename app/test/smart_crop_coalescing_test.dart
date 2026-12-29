@@ -13,7 +13,7 @@ import 'package:opendisplay_studio/src/studio/smart_crop_models.dart';
 import 'package:opendisplay_studio/src/studio/smart_crop_viewport.dart';
 import 'package:opendisplay_studio/src/theme/studio_theme.dart';
 
-class _ControllableCropBridge implements SmartCropBridge {
+class _ControllableCropBridge extends SmartCropBridge {
   int prepareCalls = 0;
   int saliencyCalls = 0;
   int cropCalls = 0;

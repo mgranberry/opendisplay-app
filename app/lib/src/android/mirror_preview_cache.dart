@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:typed_data';
 
 import '../mock/studio_mocks.dart';
+import '../widgets/error_formatter.dart';
 import 'mirror_dispatcher.dart' show mostRestrictivePrivacy;
 import 'mirror_rules.dart';
 import 'notification_mirror_bridge.dart';
@@ -255,7 +256,9 @@ class MirrorPreviewCache {
       onShowSnack('Preview updated for ${notification.appLabel}');
     } catch (err) {
       if (_disposed || gen != _mirrorPreviewGeneration) return;
-      onShowSnack('Failed to render notification: $err');
+      onShowSnack(
+        'Failed to render notification: ${formatStudioError(err, context: 'mirror.preview')}',
+      );
     }
   }
 

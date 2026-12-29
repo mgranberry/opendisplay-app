@@ -284,8 +284,11 @@ object CompanionDeviceBridge {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return emptySet()
         val associated = getAssociatedAddresses(context)
         CompanionObservationTracker.pruneToAssociated(associated)
+        val alreadyConfirmed = CompanionObservationTracker.confirmedObservedMacs(associated)
         for (mac in associated) {
-            startObservingPresence(context, mac)
+            if (mac !in alreadyConfirmed) {
+                startObservingPresence(context, mac)
+            }
         }
         return CompanionObservationTracker.confirmedObservedMacs(associated)
     }

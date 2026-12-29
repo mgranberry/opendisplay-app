@@ -146,7 +146,8 @@ extension _TransportRunnerProbeAndClaim on TransportRunner {
         outcome: 'error',
         claimState: 'unclaimed',
         needsRebootAfterWrite: false,
-        message: 'Live SEC2 claim failed: $e',
+        message:
+            'Live SEC2 claim failed: ${formatStudioError(e, context: 'transport.claim')}',
       );
     } finally {
       await retireAttempt(attempt, 'claim_complete');
@@ -322,7 +323,7 @@ extension _TransportRunnerProbeAndClaim on TransportRunner {
           (isStillSelected?.call() ?? isSelected) &&
           err.toString() != 'probe cancelled' &&
           !attempt.cancelled) {
-        _lastError = err.toString();
+        _lastError = formatStudioError(err, context: 'transport.probe');
       }
       return null;
     } finally {
