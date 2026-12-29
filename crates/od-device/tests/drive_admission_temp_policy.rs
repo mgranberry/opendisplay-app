@@ -776,7 +776,8 @@ fn inline_lut_flag_fails_closed_with_unsupported_before_mode_or_temp_checks() {
         ]
     );
 
-    // 2) Direct with INLINE_LUT + reserved=0 also fails closed with UNSUPPORTED.
+    // 2) Direct with INLINE_LUT + reserved=0 (inline_len == 0) fails closed with BAD_ARGS
+    //    per upstream Firmware_Unified/shared/core/od_cmd_drive.c:329-334.
     let cfg_inline_zero = DriveStartConfig {
         mode: 0,
         refresh: DirectRefreshMode::Full,
@@ -796,7 +797,7 @@ fn inline_lut_flag_fails_closed_with_unsupported_before_mode_or_temp_checks() {
         &[
             wire::RESP_NACK as u8,
             wire::CMD_DRIVE_WRITE_START as u8,
-            wire::OD_ERR_DRIVE_UNSUPPORTED as u8,
+            wire::OD_ERR_DRIVE_BAD_ARGS as u8,
             0,
         ]
     );

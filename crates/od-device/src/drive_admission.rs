@@ -94,6 +94,28 @@ pub const fn evaluate_drive_temp_policy(
     }
 }
 
+/// Preflight `CMD_DRIVE_WRITE_START` (`0x0085`) `flags` (`INLINE_LUT`) and
+/// `reserved` (`inline_len`) before Flex config or temperature-policy resolution.
+///
+/// Mirrors upstream `Firmware_Unified/shared/core/od_cmd_drive.c`:
+/// - `INLINE_LUT` (`0x04`) with `reserved == 0` -> `Some(OD_ERR_DRIVE_BAD_ARGS)`
+/// - `INLINE_LUT` (`0x04`) with `reserved != 0` -> `Some(OD_ERR_DRIVE_UNSUPPORTED)`
+/// - `!INLINE_LUT` with `reserved != 0` -> `Some(OD_ERR_DRIVE_BAD_ARGS)`
+/// - `!INLINE_LUT` with `reserved == 0` -> `None`
+pub const fn preflight_drive_start_flags(flags: u8, reserved: u16) -> Option<u32> {
+    if (flags & DRIVE_WRITE_FLAG_INLINE_LUT) != 0 {
+        if reserved == 0 {
+            Some(wire::OD_ERR_DRIVE_BAD_ARGS)
+        } else {
+            Some(wire::OD_ERR_DRIVE_UNSUPPORTED)
+        }
+    } else if reserved != 0 {
+        Some(wire::OD_ERR_DRIVE_BAD_ARGS)
+    } else {
+        None
+    }
+}
+
 /// Returns `true` when a compressed `CMD_DRIVE_WRITE_START` substituted to mode `0`
 /// must be refused with `OD_ERR_DRIVE_TEMP_RANGE` (naming mode `0`) because the
 /// host's declared `uncompressed_size` was sized for the requested mode rather than
@@ -261,13 +283,8 @@ pub(crate) fn admit_drive_write_start(
     inflater: &mut DeviceInflater,
     mut sequence_scratch: Option<&mut [u8]>,
 ) -> Result<DriveAdmissionOutcome, DeviceError> {
-    if (config.flags & DRIVE_WRITE_FLAG_INLINE_LUT) != 0 {
-        let (reply, off) =
-            drive_start_nack(wire::OD_ERR_DRIVE_UNSUPPORTED, config.mode, request_len)?;
-        return Ok(DriveAdmissionOutcome::Rejected(reply, off));
-    }
-    if config.reserved != 0 {
-        let (reply, off) = drive_start_nack(wire::OD_ERR_DRIVE_BAD_ARGS, config.mode, request_len)?;
+    if let Some(code) = preflight_drive_start_flags(config.flags, config.reserved) {
+        let (reply, off) = drive_start_nack(code, config.mode, request_len)?;
         return Ok(DriveAdmissionOutcome::Rejected(reply, off));
     }
 
@@ -541,5 +558,28 @@ mod kani_proofs {
                 && declared != run_bytes
                 && !refused
         );
+
+        // INLINE_LUT (0x04) & reserved preflight oracle
+        // (OD_ERR_DRIVE_BAD_ARGS == 1, OD_ERR_DRIVE_UNSUPPORTED == 5).
+        let flags: u8 = kani::any();
+        let reserved: u16 = kani::any();
+        let preflight = preflight_drive_start_flags(flags, reserved);
+        let expect_preflight = if (flags & 0x04) != 0 {
+            if reserved == 0 {
+                Some(1u32)
+            } else {
+                Some(5u32)
+            }
+        } else if reserved != 0 {
+            Some(1u32)
+        } else {
+            None
+        };
+        assert!(preflight == expect_preflight);
+
+        kani::cover!((flags & 0x04) != 0 && reserved == 0 && preflight == Some(1));
+        kani::cover!((flags & 0x04) != 0 && reserved != 0 && preflight == Some(5));
+        kani::cover!((flags & 0x04) == 0 && reserved != 0 && preflight == Some(1));
+        kani::cover!((flags & 0x04) == 0 && reserved == 0 && preflight.is_none());
     }
 }
