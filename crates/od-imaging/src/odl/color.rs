@@ -207,6 +207,86 @@ impl OdlColor {
         Some(idx)
     }
 
+    /// Maps this color to a solid, position-independent canonical palette index for
+    /// `scheme`, eliminating checkerboard halftone speckling on post-dither overlays
+    /// (`OD-36`).
+    ///
+    /// Returns `None` for `OdlColor::Transparent`.
+    pub const fn to_crisp_palette_index(self, scheme: ColorScheme) -> Option<u8> {
+        let solid = match self {
+            Self::Transparent => return None,
+            Self::HalfBlack => Self::Black,
+            Self::HalfRed => Self::Red,
+            Self::HalfYellow => Self::Yellow,
+            Self::HalfAccent => Self::Accent,
+            other => other,
+        };
+
+        let idx = match scheme {
+            ColorScheme::Mono1Bpp => match solid {
+                Self::White => 1,
+                Self::Rgb(r, g, b) if luma_u8(r, g, b) >= 128 => 1,
+                _ => 0,
+            },
+            ColorScheme::BwrDualPlane => match solid {
+                Self::White => 1,
+                Self::Red | Self::Accent => 2,
+                Self::Rgb(r, g, b) => nearest_bwr(r, g, b),
+                _ => 0,
+            },
+            ColorScheme::BwyDualPlane => match solid {
+                Self::White => 1,
+                Self::Yellow | Self::Accent | Self::Red => 2,
+                Self::Rgb(r, g, b) => nearest_bwy(r, g, b),
+                _ => 0,
+            },
+            ColorScheme::Bwry2Bpp => match solid {
+                Self::White => 1,
+                Self::Yellow => 2,
+                Self::Red | Self::Accent => 3,
+                Self::Rgb(r, g, b) => nearest_bwry(r, g, b),
+                _ => 0,
+            },
+            ColorScheme::Spectra6Nibble => match solid {
+                Self::White => 1,
+                Self::Yellow => 2,
+                Self::Red | Self::Accent => 3,
+                Self::Blue => 4,
+                Self::Green => 5,
+                Self::Rgb(r, g, b) => nearest_spectra6(r, g, b),
+                _ => 0,
+            },
+            ColorScheme::Gray4Bpp2 => match solid {
+                Self::Black => 0,
+                Self::Gray | Self::Accent | Self::Red | Self::Blue | Self::Green => 1,
+                Self::Yellow => 2,
+                Self::White => 3,
+                Self::Rgb(r, g, b) => luma_u8(r, g, b) >> 6,
+                _ => 0,
+            },
+            ColorScheme::Gray16Bpp4 => match solid {
+                Self::Black => 0,
+                Self::Accent | Self::Red => 6,
+                Self::Blue | Self::Green => 7,
+                Self::Gray => 8,
+                Self::Yellow => 12,
+                Self::White => 15,
+                Self::Rgb(r, g, b) => luma_u8(r, g, b) >> 4,
+                _ => 0,
+            },
+            ColorScheme::SevenColor => match solid {
+                Self::White => 1,
+                Self::Yellow => 2,
+                Self::Red | Self::Accent => 3,
+                Self::Blue => 4,
+                Self::Green => 5,
+                Self::Rgb(r, g, b) => nearest_seven_color(r, g, b),
+                _ => 0,
+            },
+        };
+        Some(idx)
+    }
+
     /// Converts a canonical palette index for `scheme` into an `RGBA8888` preview pixel.
     pub const fn palette_index_to_rgba(scheme: ColorScheme, index: u8) -> [u8; 4] {
         match scheme {

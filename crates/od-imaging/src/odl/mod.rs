@@ -13,6 +13,7 @@
 //!    scene revisions.
 
 pub mod color;
+pub mod composite;
 pub mod coords;
 mod draw_media;
 mod draw_shapes;
@@ -22,6 +23,9 @@ pub mod render;
 pub mod types;
 
 pub use color::OdlColor;
+pub use composite::{
+    OdlBackdrop, OdlOverlayOptions, OdlPostDitherOverlay, OdlPostDitherScanlineSource,
+};
 pub use coords::{clip_rect, rects_intersect, OdlAnchor, OdlCoord};
 pub use render::{draw_scene_to_target, OdlPixelColor, OdlScanlineSource};
 pub use types::{
@@ -235,7 +239,7 @@ impl<'a> OdlScene<'a> {
     }
 }
 
-const fn union_rect(acc: Option<DisplayRect>, r: DisplayRect) -> DisplayRect {
+pub(crate) const fn union_rect(acc: Option<DisplayRect>, r: DisplayRect) -> DisplayRect {
     let Some(a) = acc else {
         return r;
     };

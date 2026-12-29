@@ -4,6 +4,8 @@
 use std::fmt;
 use std::str::FromStr;
 
+use od_imaging::ColorScheme;
+
 use crate::{PhotoError, RenderSettings};
 
 /// Named Studio tone presets (single source of truth across Rust & Flutter).
@@ -55,6 +57,25 @@ impl StudioTonePreset {
         settings.sharpen = info.sharpen;
         settings.matte_px = info.matte_px;
     }
+
+    /// Recommend the best default preset for a target display [`ColorScheme`].
+    pub const fn recommended_for_scheme(scheme: ColorScheme) -> Self {
+        match scheme {
+            ColorScheme::Mono1Bpp | ColorScheme::Gray4Bpp2 | ColorScheme::Gray16Bpp4 => {
+                Self::CrispBw
+            }
+            ColorScheme::BwrDualPlane
+            | ColorScheme::BwyDualPlane
+            | ColorScheme::Bwry2Bpp
+            | ColorScheme::Spectra6Nibble
+            | ColorScheme::SevenColor => Self::Auto,
+        }
+    }
+
+    /// Returns `true` when this preset is tuned specifically for monochrome/grayscale panels.
+    pub const fn is_monochrome_preset(self) -> bool {
+        matches!(self, Self::CrispBw)
+    }
 }
 
 impl fmt::Display for StudioTonePreset {
@@ -69,10 +90,10 @@ impl FromStr for StudioTonePreset {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             "auto" => Ok(Self::Auto),
-            "balanced" => Ok(Self::Balanced),
+            "balanced" | "natural" => Ok(Self::Balanced),
             "vivid" => Ok(Self::Vivid),
             "portrait" => Ok(Self::Portrait),
-            "crisp_bw" => Ok(Self::CrispBw),
+            "crisp_bw" | "crisp" | "crisp_mono" => Ok(Self::CrispBw),
             other => Err(PhotoError::UnknownTonePreset(other.to_owned())),
         }
     }
@@ -873,5 +894,108 @@ mod tests {
         }
         .validate()
         .is_err());
+
+        // Mortal-friendly aliases & scheme recommendations.
+        assert_eq!(
+            "natural".parse::<StudioTonePreset>().unwrap(),
+            StudioTonePreset::Balanced
+        );
+        assert_eq!(
+            "crisp".parse::<StudioTonePreset>().unwrap(),
+            StudioTonePreset::CrispBw
+        );
+        assert_eq!(
+            "crisp_mono".parse::<StudioTonePreset>().unwrap(),
+            StudioTonePreset::CrispBw
+        );
+        assert_eq!(
+            StudioTonePreset::recommended_for_scheme(ColorScheme::Mono1Bpp),
+            StudioTonePreset::CrispBw
+        );
+        assert_eq!(
+            StudioTonePreset::recommended_for_scheme(ColorScheme::Spectra6Nibble),
+            StudioTonePreset::Auto
+        );
+        assert!(StudioTonePreset::CrispBw.is_monochrome_preset());
+        assert!(!StudioTonePreset::Vivid.is_monochrome_preset());
+    }
+
+    #[test]
+    fn presets_improve_spectra6_bwry_and_mono_deterministically_with_preview_parity() {
+        use od_imaging::FrameLayout;
+
+        let w = 24u16;
+        let h = 24u16;
+        // Full-range muted colorful scene: black/white anchor rows + muted chromatic midtones.
+        let mut muted_rgb = Vec::with_capacity(usize::from(w) * usize::from(h) * 3);
+        for y in 0..h {
+            for x in 0..w {
+                let px = if y == 0 {
+                    [10, 10, 10]
+                } else if y == h - 1 {
+                    [248, 248, 248]
+                } else if x < w / 2 {
+                    [85, 115, 145]
+                } else {
+                    [110, 140, 105]
+                };
+                muted_rgb.extend_from_slice(&px);
+            }
+        }
+
+        let palettes = [
+            DisplayPalette::builtin_by_name("spectra_7_3_6color_v2").unwrap(),
+            DisplayPalette::builtin_by_name("ep397yr_bwry").unwrap(),
+            DisplayPalette::builtin_by_name("ideal_mono").unwrap(),
+        ];
+
+        for pal in &palettes {
+            for preset in [
+                StudioTonePreset::Auto,
+                StudioTonePreset::Balanced,
+                StudioTonePreset::Vivid,
+                StudioTonePreset::Portrait,
+                StudioTonePreset::CrispBw,
+            ] {
+                let mut settings = RenderSettings::default();
+                preset.apply_to(&mut settings);
+                let run1 = dither_rgb(w, h, &muted_rgb, pal, &settings).unwrap();
+                let run2 = dither_rgb(w, h, &muted_rgb, pal, &settings).unwrap();
+                assert_eq!(
+                    run1,
+                    run2,
+                    "preset {preset} on {} must be deterministic",
+                    pal.provenance().id
+                );
+
+                // Preview RGB and packed wire bytes both derive from canonical_pixels.
+                let lut = pal.canonical_preview_srgb();
+                for (px_idx, &canonical) in run1.canonical_pixels.iter().enumerate() {
+                    let expected_rgb = lut[usize::from(canonical)];
+                    assert_eq!(&run1.preview_rgb[px_idx * 3..px_idx * 3 + 3], &expected_rgb);
+                }
+                let wire = run1.pack_with_layout(FrameLayout::default()).unwrap();
+                assert_eq!(
+                    wire.len(),
+                    pal.provenance().scheme.required_len(w, h).unwrap()
+                );
+            }
+        }
+
+        // On measured Spectra 6, Vivid should use more chromatic ink (Y/R/B/G) than Balanced on muted scenes.
+        let s6 = &palettes[0];
+        let mut s_bal = RenderSettings::default();
+        StudioTonePreset::Balanced.apply_to(&mut s_bal);
+        let mut s_viv = RenderSettings::default();
+        StudioTonePreset::Vivid.apply_to(&mut s_viv);
+        let r_bal = dither_rgb(w, h, &muted_rgb, s6, &s_bal).unwrap();
+        let r_viv = dither_rgb(w, h, &muted_rgb, s6, &s_viv).unwrap();
+        let chroma_bal = r_bal.canonical_pixels.iter().filter(|&&p| p >= 2).count();
+        let chroma_viv = r_viv.canonical_pixels.iter().filter(|&&p| p >= 2).count();
+        assert!(
+            chroma_viv >= chroma_bal,
+            "Vivid should boost chromatic ink usage on Spectra 6 ({chroma_viv} vs {chroma_bal})"
+        );
+        assert_ne!(r_bal.fingerprint, r_viv.fingerprint);
     }
 }

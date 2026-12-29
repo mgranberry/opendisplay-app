@@ -52,6 +52,14 @@ pub enum OdlError {
         actual_h: u16,
     },
     InvalidImageBuffer,
+    InvalidBackdropLength {
+        expected: usize,
+        actual: usize,
+    },
+    InvalidBackdropIndex {
+        index: u8,
+        palette_len: u8,
+    },
 }
 
 /// Direction for [`OdlProgressBar`].
@@ -64,7 +72,7 @@ pub enum OdlProgressDirection {
     Down,
 }
 
-/// Built-in compact 8×8 status icons for zero-asset embedded dashboards.
+/// Built-in compact 8×8 status & weather icons for zero-asset embedded dashboards.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OdlBuiltinIcon {
     Bell,
@@ -73,6 +81,10 @@ pub enum OdlBuiltinIcon {
     Alert,
     Check,
     Clock,
+    Sun,
+    Cloud,
+    Rain,
+    Thermometer,
 }
 
 impl OdlBuiltinIcon {
@@ -84,6 +96,10 @@ impl OdlBuiltinIcon {
             Self::Alert => [0x18, 0x18, 0x3C, 0x3C, 0x7E, 0x66, 0x7E, 0x00],
             Self::Check => [0x00, 0x01, 0x03, 0x86, 0xCC, 0x78, 0x30, 0x00],
             Self::Clock => [0x3C, 0x42, 0x99, 0x91, 0x9F, 0x81, 0x42, 0x3C],
+            Self::Sun => [0x18, 0x99, 0x3C, 0x7E, 0x7E, 0x3C, 0x99, 0x18],
+            Self::Cloud => [0x00, 0x1C, 0x3E, 0x7F, 0xFF, 0xFF, 0x7E, 0x00],
+            Self::Rain => [0x1C, 0x3E, 0x7F, 0x7E, 0x00, 0x48, 0x90, 0x24],
+            Self::Thermometer => [0x18, 0x24, 0x24, 0x2C, 0x2C, 0x7E, 0x7E, 0x3C],
         }
     }
 }

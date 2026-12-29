@@ -6,6 +6,7 @@
 //! `od-imaging`; third-party types are never exposed in the public API.
 
 pub mod crop;
+pub mod preview;
 pub mod tone;
 
 pub use crop::{
@@ -16,6 +17,10 @@ pub use crop::{
 #[cfg(feature = "decode")]
 pub use crop::{
     decode_and_center_crop_bytes, decode_and_smart_crop_bytes, dither_smart_crop_bytes,
+};
+pub use preview::{
+    render_physical_preview_rgb, render_physical_preview_rgba, PhysicalPreviewOptions,
+    PreviewIlluminant, PreviewViewMode,
 };
 pub use tone::{all_tone_presets, StudioTonePreset, ToneParams, TonePresetInfo};
 
@@ -944,6 +949,23 @@ impl RenderResult {
             rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
         }
         rgba
+    }
+
+    /// Render a physical e-paper RGB24 preview with unnormalized reflectance,
+    /// ambient illuminant, and optional viewing-distance optical PSF (`OD-190`).
+    pub fn render_physical_preview_rgb(
+        &self,
+        options: &PhysicalPreviewOptions,
+    ) -> Result<Vec<u8>, PhotoError> {
+        preview::render_physical_preview_rgb(self.width, self.height, &self.preview_rgb, options)
+    }
+
+    /// Render a physical e-paper opaque `RGBA8888` preview (`OD-190`).
+    pub fn render_physical_preview_rgba(
+        &self,
+        options: &PhysicalPreviewOptions,
+    ) -> Result<Vec<u8>, PhotoError> {
+        preview::render_physical_preview_rgba(self.width, self.height, &self.preview_rgb, options)
     }
 
     /// Pack [`Self::canonical_pixels`] into wire framebuffer bytes using `od-imaging`.
