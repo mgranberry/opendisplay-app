@@ -17,6 +17,28 @@ use crate::inflater_adapter::DeviceInflater;
 /// in OpenDisplay `CMD_DRIVE_WRITE_START` ACKs and temperature-policy checks.
 pub const UNKNOWN_TEMPERATURE_C: i8 = 0x7f;
 
+/// `CMD_DRIVE_WRITE_START` (`0x0085`) flag bit 2 (`INLINE_LUT`): per-update
+/// host-built inline waveform table prefix (`rsv` LE byte length).
+///
+/// Rodie does not yet implement an inline waveform cache, so admission fails
+/// closed with `OD_ERR_DRIVE_UNSUPPORTED` before parsing Flex modes or touching
+/// receiver/panel state.
+pub const DRIVE_WRITE_FLAG_INLINE_LUT: u8 = 0x04;
+
+/// Outcome of evaluating a `DisplayMode`'s `temp_policy` at
+/// `CMD_DRIVE_WRITE_START` (`0x0085`) admission time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DriveTempDecision {
+    /// Proceed with the requested drive mode.
+    Allow,
+    /// Out of temperature range under `DriveTempPolicy::Substitute` (`1`);
+    /// substitute mode `0` if mode `0` exists and its own temperature window
+    /// covers `temp_c`, otherwise NACK `OD_ERR_DRIVE_TEMP_RANGE`.
+    SubstituteMode0,
+    /// Reject immediately with `OD_ERR_DRIVE_TEMP_RANGE` naming the requested mode.
+    Reject,
+}
+
 /// Convert a 0.5 °C telemetry reading (`i16`) to whole °C (`i8`), clamped to
 /// `[-128, 126]` so a valid sensor reading never aliases [`UNKNOWN_TEMPERATURE_C`].
 pub const fn temp_c_from_half_c(half_c: i16) -> i8 {
@@ -30,13 +52,61 @@ pub const fn temp_c_from_half_c(half_c: i16) -> i8 {
     }
 }
 
+/// Returns `true` when `temp_c` is covered by `[min_c, max_c]`, when `temp_c`
+/// is [`UNKNOWN_TEMPERATURE_C`], or when no temperature window is declared
+/// (`min_c == 0 && max_c == 0`).
+pub const fn is_drive_temp_in_window(temp_c: i8, min_c: i8, max_c: i8) -> bool {
+    temp_c == UNKNOWN_TEMPERATURE_C
+        || (min_c == 0 && max_c == 0)
+        || (temp_c >= min_c && temp_c <= max_c)
+}
+
 /// Returns `true` when `CMD_DRIVE_WRITE_START` (`0x0085`) must reject the write
-/// with `OD_ERR_DRIVE_TEMP_RANGE` for the given live temperature and mode policy.
+/// with `OD_ERR_DRIVE_TEMP_RANGE` for the given live temperature and `Reject` policy.
 pub const fn is_drive_temp_rejected(temp_c: i8, policy: u8, min_c: i8, max_c: i8) -> bool {
-    temp_c != UNKNOWN_TEMPERATURE_C
+    !is_drive_temp_in_window(temp_c, min_c, max_c)
         && (policy as u32) == wire::DriveTempPolicy::Reject as u32
-        && (min_c != 0 || max_c != 0)
-        && (temp_c < min_c || temp_c > max_c)
+}
+
+/// Evaluate `DisplayMode.temp_policy` for a `CMD_DRIVE_WRITE_START` (`0x0085`)
+/// request per `opendisplay-protocol 2.9` and `Firmware_Unified`.
+pub const fn evaluate_drive_temp_policy(
+    requested_mode: u8,
+    has_rect: bool,
+    temp_c: i8,
+    policy: u8,
+    min_c: i8,
+    max_c: i8,
+) -> DriveTempDecision {
+    if is_drive_temp_in_window(temp_c, min_c, max_c) {
+        return DriveTempDecision::Allow;
+    }
+    match wire::DriveTempPolicy::from_wire(policy as u32) {
+        Some(wire::DriveTempPolicy::Reject) => DriveTempDecision::Reject,
+        Some(wire::DriveTempPolicy::Substitute) => {
+            if has_rect || requested_mode == 0 {
+                DriveTempDecision::Reject
+            } else {
+                DriveTempDecision::SubstituteMode0
+            }
+        }
+        Some(wire::DriveTempPolicy::Advisory) | None => DriveTempDecision::Allow,
+    }
+}
+
+/// Returns `true` when a compressed `CMD_DRIVE_WRITE_START` substituted to mode `0`
+/// must be refused with `OD_ERR_DRIVE_TEMP_RANGE` (naming mode `0`) because the
+/// host's declared `uncompressed_size` was sized for the requested mode rather than
+/// the substituted mode (mirrors upstream `od_drive_subst.h`).
+pub const fn is_compressed_subst_refused(
+    uncompressed_size: Option<u32>,
+    asked_bytes: u32,
+    run_bytes: u32,
+) -> bool {
+    match uncompressed_size {
+        Some(declared) => asked_bytes != run_bytes && declared == asked_bytes,
+        None => false,
+    }
 }
 
 /// Validated `CMD_DRIVE_WRITE_START` parameters ready for [`crate::transfer_mux::TransferMux`]
@@ -88,6 +158,94 @@ pub(crate) fn decode_drive_write_start(
     Ok((config, initial_data, initial_offset))
 }
 
+fn lookup_configured_mode(
+    env: &od_proto::config::FlexEnvelope<'_>,
+    mode: u8,
+    #[cfg_attr(
+        not(all(feature = "bounded-inflate", not(feature = "zlib-rs"))),
+        allow(unused_variables)
+    )]
+    inflater: &mut DeviceInflater,
+    #[cfg_attr(
+        not(all(feature = "bounded-inflate", not(feature = "zlib-rs"))),
+        allow(unused_variables)
+    )]
+    sequence_scratch: Option<&mut [u8]>,
+) -> Option<od_proto::drive_modes::ConfiguredDriveMode> {
+    #[cfg(all(feature = "bounded-inflate", not(feature = "zlib-rs")))]
+    let res = od_proto::drive_modes::ConfiguredDriveMode::from_flex_with_decoder(
+        env,
+        0,
+        mode,
+        inflater,
+        sequence_scratch,
+    );
+    #[cfg(not(all(feature = "bounded-inflate", not(feature = "zlib-rs"))))]
+    let res = od_proto::drive_modes::ConfiguredDriveMode::from_flex(env, 0, mode);
+    res.ok().flatten()
+}
+
+fn validate_drive_rect(
+    mode_meta: &od_proto::drive_modes::ConfiguredDriveMode,
+    rect: od_proto::drive_modes::PartialRect,
+) -> Result<(), u32> {
+    let is_full_frame_diff = mode_meta.requires_old_and_new_planes()
+        && rect.x == 0
+        && rect.y == 0
+        && rect.w == mode_meta.width()
+        && rect.h == mode_meta.height();
+    if is_full_frame_diff {
+        return Ok(());
+    }
+    mode_meta.validate_rectangle(rect).map_err(|err| match err {
+        od_proto::drive_modes::DriveModeError::UnsupportedMode
+            if !mode_meta.supports_rectangle() =>
+        {
+            wire::OD_ERR_DRIVE_BAD_ARGS
+        }
+        od_proto::drive_modes::DriveModeError::EmptyRect => wire::OD_ERR_DRIVE_BAD_ARGS,
+        od_proto::drive_modes::DriveModeError::UnsupportedMode
+        | od_proto::drive_modes::DriveModeError::RectOutOfBounds
+        | od_proto::drive_modes::DriveModeError::RectUnaligned => wire::OD_ERR_DRIVE_BAD_SIZE,
+    })
+}
+
+fn compute_expected_bytes(
+    mode_meta: &od_proto::drive_modes::ConfiguredDriveMode,
+    config: &DriveStartConfig,
+) -> Option<(usize, bool)> {
+    let (eff_w, eff_h) = match config.rect {
+        Some(r) => (r.w, r.h),
+        None => (mode_meta.width(), mode_meta.height()),
+    };
+    let expected_display = DisplayConfiguration {
+        width: eff_w,
+        height: eff_h,
+        color_scheme: mode_meta.color_scheme(),
+        supports_partial: mode_meta.supports_rectangle(),
+    };
+    let base_bytes = expected_display
+        .frame_len()
+        .and_then(|n| n.checked_mul(usize::from(mode_meta.passes())))?;
+    if !mode_meta.requires_old_and_new_planes() {
+        return Some((base_bytes, false));
+    }
+    // Stock opendisplay.org web UI sends 1-plane (NEW only) full-frame 0x0085
+    // for mode 1 (`partial`) — both compressed (`uncompressed_size == base_bytes`)
+    // and uncompressed (`uncompressed_size == None && rect == None`) — relying on
+    // controller 0x26 OLD RAM; windowed or 2-plane callers send `2 * base_bytes`
+    // (OLD + NEW). Accept both cleanly.
+    let is_single_plane_full = config.uncompressed_size == u32::try_from(base_bytes).ok()
+        || (config.uncompressed_size.is_none()
+            && config.rect.is_none()
+            && config.old_etag.is_none());
+    if is_single_plane_full {
+        Some((base_bytes, true))
+    } else {
+        base_bytes.checked_mul(2).map(|two| (two, false))
+    }
+}
+
 /// Validate `CMD_DRIVE_WRITE_START` against `config_blob`, live temperature, and
 /// board frame capacity. Must only be called when `TransferMux` is idle so
 /// `inflater` is unowned.
@@ -100,81 +258,131 @@ pub(crate) fn admit_drive_write_start(
     config_blob: &[u8],
     temperature_c: i8,
     capacity: usize,
-    #[cfg_attr(
-        not(all(feature = "bounded-inflate", not(feature = "zlib-rs"))),
-        allow(unused_variables)
-    )]
     inflater: &mut DeviceInflater,
-    #[cfg_attr(
-        not(all(feature = "bounded-inflate", not(feature = "zlib-rs"))),
-        allow(unused_variables)
-    )]
-    sequence_scratch: Option<&mut [u8]>,
+    mut sequence_scratch: Option<&mut [u8]>,
 ) -> Result<DriveAdmissionOutcome, DeviceError> {
+    if (config.flags & DRIVE_WRITE_FLAG_INLINE_LUT) != 0 {
+        let (reply, off) =
+            drive_start_nack(wire::OD_ERR_DRIVE_UNSUPPORTED, config.mode, request_len)?;
+        return Ok(DriveAdmissionOutcome::Rejected(reply, off));
+    }
+    if config.reserved != 0 {
+        let (reply, off) = drive_start_nack(wire::OD_ERR_DRIVE_BAD_ARGS, config.mode, request_len)?;
+        return Ok(DriveAdmissionOutcome::Rejected(reply, off));
+    }
+
     let Ok(env) = od_proto::config::FlexEnvelope::parse(config_blob) else {
         let (reply, off) =
             drive_start_nack(wire::OD_ERR_DRIVE_NO_CONFIG, config.mode, request_len)?;
         return Ok(DriveAdmissionOutcome::Rejected(reply, off));
     };
 
-    #[cfg(all(feature = "bounded-inflate", not(feature = "zlib-rs")))]
-    let mode_meta_res = od_proto::drive_modes::ConfiguredDriveMode::from_flex_with_decoder(
-        &env,
-        0,
-        config.mode,
-        inflater,
-        sequence_scratch,
-    );
-    #[cfg(not(all(feature = "bounded-inflate", not(feature = "zlib-rs"))))]
-    let mode_meta_res = od_proto::drive_modes::ConfiguredDriveMode::from_flex(&env, 0, config.mode);
-
-    let Ok(Some(mode_meta)) = mode_meta_res else {
+    let Some(asked_meta) =
+        lookup_configured_mode(&env, config.mode, inflater, sequence_scratch.as_deref_mut())
+    else {
         let (reply, off) = drive_start_nack(wire::OD_ERR_DRIVE_BAD_MODE, config.mode, request_len)?;
         return Ok(DriveAdmissionOutcome::Rejected(reply, off));
     };
 
-    if is_drive_temp_rejected(
+    let asked_mode = config.mode;
+    let mut effective_config = config;
+    let (mode_meta, substituted_from) = match evaluate_drive_temp_policy(
+        asked_mode,
+        config.rect.is_some(),
         temperature_c,
-        mode_meta.temp_policy(),
-        mode_meta.temp_min_c(),
-        mode_meta.temp_max_c(),
+        asked_meta.temp_policy(),
+        asked_meta.temp_min_c(),
+        asked_meta.temp_max_c(),
     ) {
-        let (reply, off) =
-            drive_start_nack(wire::OD_ERR_DRIVE_TEMP_RANGE, config.mode, request_len)?;
+        DriveTempDecision::Allow => (asked_meta, None),
+        DriveTempDecision::Reject => {
+            let (reply, off) =
+                drive_start_nack(wire::OD_ERR_DRIVE_TEMP_RANGE, asked_mode, request_len)?;
+            return Ok(DriveAdmissionOutcome::Rejected(reply, off));
+        }
+        DriveTempDecision::SubstituteMode0 => {
+            let Some(mode0_meta) = lookup_configured_mode(&env, 0, inflater, sequence_scratch)
+            else {
+                let (reply, off) =
+                    drive_start_nack(wire::OD_ERR_DRIVE_TEMP_RANGE, asked_mode, request_len)?;
+                return Ok(DriveAdmissionOutcome::Rejected(reply, off));
+            };
+            if !is_drive_temp_in_window(
+                temperature_c,
+                mode0_meta.temp_min_c(),
+                mode0_meta.temp_max_c(),
+            ) {
+                let (reply, off) =
+                    drive_start_nack(wire::OD_ERR_DRIVE_TEMP_RANGE, asked_mode, request_len)?;
+                return Ok(DriveAdmissionOutcome::Rejected(reply, off));
+            }
+            effective_config.mode = 0;
+            (mode0_meta, Some(asked_meta))
+        }
+    };
+
+    if let Some(r) = effective_config.rect {
+        if let Err(code) = validate_drive_rect(&mode_meta, r) {
+            let (reply, off) = drive_start_nack(code, effective_config.mode, request_len)?;
+            return Ok(DriveAdmissionOutcome::Rejected(reply, off));
+        }
+    }
+
+    let Some((expected_bytes, skip_old_plane)) =
+        compute_expected_bytes(&mode_meta, &effective_config)
+    else {
+        let (reply, off) = drive_start_nack(
+            wire::OD_ERR_DRIVE_BAD_SIZE,
+            effective_config.mode,
+            request_len,
+        )?;
+        return Ok(DriveAdmissionOutcome::Rejected(reply, off));
+    };
+    let Ok(expected_u32) = u32::try_from(expected_bytes) else {
+        let (reply, off) = drive_start_nack(
+            wire::OD_ERR_DRIVE_BAD_SIZE,
+            effective_config.mode,
+            request_len,
+        )?;
+        return Ok(DriveAdmissionOutcome::Rejected(reply, off));
+    };
+
+    if let Some(ref asked_meta) = substituted_from {
+        if let Some((asked_bytes, _)) = compute_expected_bytes(asked_meta, &config) {
+            if let Ok(asked_u32) = u32::try_from(asked_bytes) {
+                if is_compressed_subst_refused(
+                    effective_config.uncompressed_size,
+                    asked_u32,
+                    expected_u32,
+                ) {
+                    let (reply, off) = drive_start_nack(
+                        wire::OD_ERR_DRIVE_TEMP_RANGE,
+                        effective_config.mode,
+                        request_len,
+                    )?;
+                    return Ok(DriveAdmissionOutcome::Rejected(reply, off));
+                }
+            }
+        }
+    }
+
+    if expected_bytes > capacity {
+        let (reply, off) = drive_start_nack(
+            wire::OD_ERR_DRIVE_BAD_SIZE,
+            effective_config.mode,
+            request_len,
+        )?;
         return Ok(DriveAdmissionOutcome::Rejected(reply, off));
     }
 
-    if let Some(r) = config.rect {
-        let rect = od_proto::drive_modes::PartialRect {
-            x: r.x,
-            y: r.y,
-            w: r.w,
-            h: r.h,
-        };
-        let is_full_frame_diff = mode_meta.requires_old_and_new_planes()
-            && rect.x == 0
-            && rect.y == 0
-            && rect.w == mode_meta.width()
-            && rect.h == mode_meta.height();
-        if !is_full_frame_diff {
-            if let Err(err) = mode_meta.validate_rectangle(rect) {
-                let code = match err {
-                    od_proto::drive_modes::DriveModeError::UnsupportedMode
-                        if !mode_meta.supports_rectangle() =>
-                    {
-                        wire::OD_ERR_DRIVE_BAD_ARGS
-                    }
-                    od_proto::drive_modes::DriveModeError::EmptyRect => wire::OD_ERR_DRIVE_BAD_ARGS,
-                    od_proto::drive_modes::DriveModeError::UnsupportedMode
-                    | od_proto::drive_modes::DriveModeError::RectOutOfBounds
-                    | od_proto::drive_modes::DriveModeError::RectUnaligned => {
-                        wire::OD_ERR_DRIVE_BAD_SIZE
-                    }
-                };
-                let (reply, off) = drive_start_nack(code, config.mode, request_len)?;
-                return Ok(DriveAdmissionOutcome::Rejected(reply, off));
-            }
-        }
+    let is_pipelined = effective_config.flags & (wire::DRIVE_WRITE_FLAG_PIPELINED as u8) != 0;
+    if is_pipelined && !initial_data.is_empty() {
+        let (reply, off) = drive_start_nack(
+            wire::OD_ERR_DRIVE_UNSUPPORTED,
+            effective_config.mode,
+            request_len,
+        )?;
+        return Ok(DriveAdmissionOutcome::Rejected(reply, off));
     }
 
     let panel_display = DisplayConfiguration {
@@ -183,64 +391,9 @@ pub(crate) fn admit_drive_write_start(
         color_scheme: mode_meta.color_scheme(),
         supports_partial: mode_meta.supports_rectangle(),
     };
-    let (eff_w, eff_h) = match config.rect {
-        Some(r) => (r.w, r.h),
-        None => (mode_meta.width(), mode_meta.height()),
-    };
-    let expected_display = DisplayConfiguration {
-        width: eff_w,
-        height: eff_h,
-        color_scheme: mode_meta.color_scheme(),
-        supports_partial: mode_meta.supports_rectangle(),
-    };
-    let Some(base_bytes) = expected_display
-        .frame_len()
-        .and_then(|n| n.checked_mul(usize::from(mode_meta.passes())))
-    else {
-        let (reply, off) = drive_start_nack(wire::OD_ERR_DRIVE_BAD_SIZE, config.mode, request_len)?;
-        return Ok(DriveAdmissionOutcome::Rejected(reply, off));
-    };
-    let (expected_bytes, skip_old_plane) = if mode_meta.requires_old_and_new_planes() {
-        // Stock opendisplay.org web UI sends 1-plane (NEW only) full-frame 0x0085
-        // for mode 1 (`partial`) — both compressed (`uncompressed_size == base_bytes`)
-        // and uncompressed (`uncompressed_size == None && rect == None`) — relying on
-        // controller 0x26 OLD RAM; windowed or 2-plane callers send `2 * base_bytes`
-        // (OLD + NEW). Accept both cleanly.
-        let is_single_plane_full = config.uncompressed_size == u32::try_from(base_bytes).ok()
-            || (config.uncompressed_size.is_none()
-                && config.rect.is_none()
-                && config.old_etag.is_none());
-        if is_single_plane_full {
-            (base_bytes, true)
-        } else {
-            let Some(two_planes) = base_bytes.checked_mul(2) else {
-                let (reply, off) =
-                    drive_start_nack(wire::OD_ERR_DRIVE_BAD_SIZE, config.mode, request_len)?;
-                return Ok(DriveAdmissionOutcome::Rejected(reply, off));
-            };
-            (two_planes, false)
-        }
-    } else {
-        (base_bytes, false)
-    };
-    let Ok(expected_u32) = u32::try_from(expected_bytes) else {
-        let (reply, off) = drive_start_nack(wire::OD_ERR_DRIVE_BAD_SIZE, config.mode, request_len)?;
-        return Ok(DriveAdmissionOutcome::Rejected(reply, off));
-    };
-    if expected_bytes > capacity {
-        let (reply, off) = drive_start_nack(wire::OD_ERR_DRIVE_BAD_SIZE, config.mode, request_len)?;
-        return Ok(DriveAdmissionOutcome::Rejected(reply, off));
-    }
-
-    let is_pipelined = config.flags & (wire::DRIVE_WRITE_FLAG_PIPELINED as u8) != 0;
-    if is_pipelined && !initial_data.is_empty() {
-        let (reply, off) =
-            drive_start_nack(wire::OD_ERR_DRIVE_UNSUPPORTED, config.mode, request_len)?;
-        return Ok(DriveAdmissionOutcome::Rejected(reply, off));
-    }
 
     Ok(DriveAdmissionOutcome::Admitted(AdmittedDriveStart {
-        config,
+        config: effective_config,
         passes: mode_meta.passes(),
         expected_bytes: expected_u32,
         panel_display,
@@ -262,11 +415,11 @@ mod kani_proofs {
         assert!(converted != 0x7f);
         let expected_whole = half_c / 2;
         if expected_whole < -128 {
-            assert_eq!(converted, -128);
+            assert!(converted == -128);
         } else if expected_whole > 126 {
-            assert_eq!(converted, 126);
+            assert!(converted == 126);
         } else {
-            assert_eq!(i16::from(converted), expected_whole);
+            assert!(i16::from(converted) == expected_whole);
         }
         kani::cover!(expected_whole < -128);
         kani::cover!(expected_whole > 126);
@@ -283,7 +436,7 @@ mod kani_proofs {
             && policy == 2
             && (min_c != 0 || max_c != 0)
             && (temp_c < min_c || temp_c > max_c);
-        assert_eq!(rejected, expect_reject);
+        assert!(rejected == expect_reject);
 
         kani::cover!(temp_c == 0x7f && policy == 2 && !rejected);
         kani::cover!(policy == 2 && min_c == 0 && max_c == 0 && !rejected);
@@ -292,5 +445,101 @@ mod kani_proofs {
         kani::cover!(policy == 2 && min_c == 15 && max_c == 30 && temp_c == 30 && !rejected);
         kani::cover!(policy == 2 && min_c == 15 && max_c == 30 && temp_c == 31 && rejected);
         kani::cover!(policy != 2 && min_c == 15 && max_c == 30 && temp_c == 10 && !rejected);
+    }
+
+    #[kani::proof]
+    fn prove_drive_temp_policy_substitute_and_compressed_refusal() {
+        let requested_mode: u8 = kani::any();
+        let has_rect: bool = kani::any();
+        let temp_c: i8 = kani::any();
+        let policy: u8 = kani::any();
+        let min_c: i8 = kani::any();
+        let max_c: i8 = kani::any();
+
+        let decision =
+            evaluate_drive_temp_policy(requested_mode, has_rect, temp_c, policy, min_c, max_c);
+
+        // Independent wire-level oracle (Advisory=0, Substitute=1, Reject=2, unknown=0x7f).
+        let in_window =
+            temp_c == 0x7f || (min_c == 0 && max_c == 0) || (temp_c >= min_c && temp_c <= max_c);
+        let expected = if in_window {
+            DriveTempDecision::Allow
+        } else if policy == 2 {
+            DriveTempDecision::Reject
+        } else if policy == 1 {
+            if has_rect || requested_mode == 0 {
+                DriveTempDecision::Reject
+            } else {
+                DriveTempDecision::SubstituteMode0
+            }
+        } else {
+            DriveTempDecision::Allow
+        };
+        assert!(decision == expected);
+
+        kani::cover!(policy == 0 && !in_window && decision == DriveTempDecision::Allow);
+        kani::cover!(
+            policy == 1
+                && !in_window
+                && !has_rect
+                && requested_mode != 0
+                && decision == DriveTempDecision::SubstituteMode0
+        );
+        kani::cover!(
+            policy == 1 && !in_window && has_rect && decision == DriveTempDecision::Reject
+        );
+        kani::cover!(
+            policy == 1
+                && !in_window
+                && !has_rect
+                && requested_mode == 0
+                && decision == DriveTempDecision::Reject
+        );
+        kani::cover!(policy == 1 && temp_c == 0x7f && decision == DriveTempDecision::Allow);
+        kani::cover!(
+            policy == 1 && min_c == 0 && max_c == 0 && decision == DriveTempDecision::Allow
+        );
+        kani::cover!(
+            policy == 1
+                && min_c == 15
+                && max_c == 30
+                && temp_c == 15
+                && decision == DriveTempDecision::Allow
+        );
+        kani::cover!(
+            policy == 1
+                && min_c == 15
+                && max_c == 30
+                && temp_c == 30
+                && decision == DriveTempDecision::Allow
+        );
+        kani::cover!(policy == 2 && !in_window && decision == DriveTempDecision::Reject);
+        kani::cover!(policy > 2 && !in_window && decision == DriveTempDecision::Allow);
+
+        // Compressed substitution size-refusal oracle.
+        let is_compressed: bool = kani::any();
+        let declared: u32 = kani::any();
+        let asked_bytes: u32 = kani::any();
+        let run_bytes: u32 = kani::any();
+        let opt = if is_compressed { Some(declared) } else { None };
+        let refused = is_compressed_subst_refused(opt, asked_bytes, run_bytes);
+        let expect_refused = is_compressed && asked_bytes != run_bytes && declared == asked_bytes;
+        assert!(refused == expect_refused);
+
+        kani::cover!(!is_compressed && !refused);
+        kani::cover!(is_compressed && asked_bytes == run_bytes && !refused);
+        kani::cover!(
+            is_compressed && asked_bytes != run_bytes && declared == asked_bytes && refused
+        );
+        kani::cover!(
+            is_compressed && asked_bytes != run_bytes && declared == run_bytes && !refused
+        );
+        kani::cover!(
+            is_compressed
+                && asked_bytes != run_bytes
+                && declared != asked_bytes
+                && declared != run_bytes
+                && !refused
+        );
     }
 }
