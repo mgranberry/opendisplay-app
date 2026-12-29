@@ -156,6 +156,7 @@ impl ImageUploadDriver {
         );
         ctx.partial_requires_full_frame = plan.partial_requires_full_frame;
         ctx.drive_mode_supports_rect = plan.drive_mode_supports_rect;
+        ctx.drive_expected_passes = plan.drive_expected_passes.max(1);
         ctx.partial_wire_layout = plan.partial_wire_layout;
         ctx.partial_rect_alignment = plan.partial_rect_alignment;
         ctx.require_auth = plan.require_auth;

@@ -42,7 +42,12 @@ fn two_clients_share_receiver_and_retired_generation_is_rejected() {
     assert!(!send(&b, &end).is_ack());
     send(&a, &[0, data, 4, 5, 6]);
     assert!(send(&a, &end).refresh_pending);
-    assert!(a.complete_refresh(true).unwrap().image_complete);
+    let ticket = a.take_refresh_ticket().unwrap();
+    assert!(
+        a.complete_refresh_with_ticket(ticket, RefreshOutcome::Completed)
+            .unwrap()
+            .image_complete
+    );
 
     assert!(send(&a, &start).is_ack());
     send(&a, &[0, data, 99, 98, 97]);
@@ -61,7 +66,13 @@ fn two_clients_share_receiver_and_retired_generation_is_rejected() {
     );
     send(&replacement, &[0, data, 6, 5, 4, 3, 2, 1]);
     assert!(send(&replacement, &end).refresh_pending);
-    assert!(replacement.complete_refresh(true).unwrap().image_complete);
+    let ticket = replacement.take_refresh_ticket().unwrap();
+    assert!(
+        replacement
+            .complete_refresh_with_ticket(ticket, RefreshOutcome::Completed)
+            .unwrap()
+            .image_complete
+    );
 
     // Partial START with partial disabled returns exact 3-byte FF 76 07.
     let partial_start = [
@@ -110,7 +121,10 @@ fn partial_start_calls_begin_frame_before_streaming_initial_data() {
         .process_packet(&DevicePacket::copy_from(&end_pkt).unwrap())
         .unwrap();
     assert!(r_end.refresh_pending);
-    client.complete_refresh(true).unwrap();
+    let ticket = client.take_refresh_ticket().unwrap();
+    client
+        .complete_refresh_with_ticket(ticket, RefreshOutcome::Completed)
+        .unwrap();
 
     // Now send 0x0075 PartialWriteStart with 4 bytes of inline initial_stream.
     let mut pkt = [0u8; 23];

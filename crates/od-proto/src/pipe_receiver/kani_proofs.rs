@@ -2,6 +2,7 @@ use super::{
     PipeReceivePhase, PipeReceiver, PipeReceiverConfig, PipeRefreshMode, PipeSessionKind,
     PipeStartConfig,
 };
+use crate::direct::DisplayedBaselineState;
 use crate::direct_receiver::NoInflater;
 use crate::drive_modes::PartialRect;
 use crate::generated::wire_constants as wire;
@@ -48,7 +49,7 @@ impl PipeReceiver {
             expected_bytes,
             written_bytes: base,
             pending_etag: None,
-            committed_etag: Some(initial_etag),
+            baseline: DisplayedBaselineState::from_option(Some(initial_etag)),
         }
     }
 

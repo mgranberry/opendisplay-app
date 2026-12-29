@@ -156,8 +156,20 @@ module connections {
         event: "auth_denied"
       }
     } else if (msg.kind == "start") {
-      if (s.phase != "idle") {
-        // Competing or repeated START while busy -> pinned busy NACK, state unchanged.
+      if (isOwner and s.phase == "receiving") {
+        // Same-owner replacement START while Receiving (`OD-203` `R11`):
+        // abort prior staged upload and begin replacement frame under the same owner.
+        s' = {
+          ...s,
+          pending: rest,
+          staged: 0,
+          deadline: s.clock + 1,
+          retiredViolation: s.retiredViolation or not(live),
+          authViolation: s.authViolation or not(authed),
+          event: "start_replace"
+        }
+      } else if (s.phase != "idle") {
+        // Competing foreign START or owner START while Refreshing -> pinned busy NACK, state unchanged.
         s' = {
           ...s,
           pending: rest,

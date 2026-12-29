@@ -1140,7 +1140,7 @@ impl Default for PipeTransfer {
 
 #[cfg(kani)]
 mod proofs {
-    use super::PipePartial;
+    use super::{PipeError, PipeEvent, PipePartial, PipeTransfer};
 
     #[kani::proof]
     fn partial_geometry_stays_inside_the_panel() {

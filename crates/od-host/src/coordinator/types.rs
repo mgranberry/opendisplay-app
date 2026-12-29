@@ -804,6 +804,7 @@ pub struct EffectiveUploadCapabilities {
     pub transfer_caps: TransferCapabilities,
     pub partial_requires_full_frame: bool,
     pub drive_mode_supports_rect: bool,
+    pub drive_expected_passes: u8,
     pub partial_wire_layout: PartialWireLayout,
     pub partial_rect_alignment: u16,
 }

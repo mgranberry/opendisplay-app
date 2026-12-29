@@ -662,6 +662,7 @@ impl DeviceState {
             transfer_caps: self.transfer_caps,
             partial_requires_full_frame: self.partial_requires_full_frame_effective(),
             drive_mode_supports_rect: true,
+            drive_expected_passes: 1,
             partial_wire_layout: PartialWireLayout::LEGACY_TWO_PLANE_1BPP,
             partial_rect_alignment: PARTIAL_PIXEL_ALIGNMENT,
         };
@@ -700,6 +701,7 @@ impl DeviceState {
             partial_requires_full_frame: mode_requires_full_frame,
             drive_mode_supports_rect: mode.supports_rectangle
                 && !mode.rectangle_requires_full_frame,
+            drive_expected_passes: mode.passes.max(1),
             partial_wire_layout,
             partial_rect_alignment,
         }

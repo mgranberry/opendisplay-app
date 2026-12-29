@@ -1522,6 +1522,36 @@ fn replay_trace(trace_name: &str, states: &[ModelState]) -> Result<(), String> {
                 env.staged_len = 0;
                 env.refresh_in_progress = false;
             }
+            "start_replace" => {
+                let msg = find_delivered_message(prev, curr).map_err(|e| format!("{ctx}: {e}"))?;
+                if msg.kind != "start" {
+                    return Err(format!(
+                        "{ctx}: start_replace for non-start kind {:?}",
+                        msg.kind
+                    ));
+                }
+                let slice = env.unseal_authenticated_command(&msg, &ctx)?;
+                let reply = env
+                    .device
+                    .on_request_with_sink(msg.generation, &slice, |_, _| {})
+                    .map_err(|e| format!("{ctx}: SharedDevice start_replace error: {e:?}"))?;
+                let expected = [wire::RESP_ACK as u8, wire::CMD_DIRECT_WRITE_START as u8];
+                if reply.response() != expected
+                    || !reply.begin_frame_pending
+                    || !reply.abort_pending
+                {
+                    return Err(format!(
+                        "{ctx}: start_replace mismatch reply={:?} begin_frame_pending={} abort_pending={}",
+                        reply.response(),
+                        reply.begin_frame_pending,
+                        reply.abort_pending
+                    ));
+                }
+                env.owner_gen = Some(msg.generation);
+                env.staging = [0u8; 6];
+                env.staged_len = 0;
+                env.refresh_in_progress = false;
+            }
             "data_accept" => {
                 let msg = find_delivered_message(prev, curr).map_err(|e| format!("{ctx}: {e}"))?;
                 if msg.kind != "data" {

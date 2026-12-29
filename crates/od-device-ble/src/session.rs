@@ -17,8 +17,8 @@ use od_device::PartialRect;
 #[cfg(test)]
 use od_device::RefreshMode;
 use od_device::{
-    DeviceError, DevicePacket, DeviceReply, DisplayConfiguration, DisplaySink, SharedDevice,
-    MAX_DEVICE_REPLY_LEN,
+    DeviceError, DevicePacket, DeviceReply, DisplayConfiguration, DisplaySink, RefreshOutcome,
+    RefreshTicket, SharedDevice, MAX_DEVICE_REPLY_LEN,
 };
 #[cfg(feature = "ota-smp")]
 use od_ota::smp::{SmpReassembler, SMP_MAX_PACKET_LEN};
@@ -788,10 +788,20 @@ impl<'a, const FRAME: usize> Client<'a, FRAME> {
             .await
     }
 
-    fn complete_refresh(&self, success: bool) -> Result<DeviceReply, DeviceError> {
+    pub(super) fn take_refresh_ticket(&self) -> Option<RefreshTicket> {
         self.device
             .borrow_mut()
-            .complete_refresh(self.generation, success)
+            .take_refresh_ticket(self.generation)
+    }
+
+    pub(super) fn complete_refresh_with_ticket(
+        &self,
+        ticket: RefreshTicket,
+        outcome: RefreshOutcome,
+    ) -> Result<DeviceReply, DeviceError> {
+        self.device
+            .borrow_mut()
+            .complete_refresh_with_ticket(ticket, outcome)
     }
 
     pub(crate) fn disconnect(&mut self) -> bool {

@@ -14,7 +14,7 @@ use od_device::security::{
     ConnectionIngress, ConnectionSecurity, EncryptedConfigReadError, SealedReplyStaging,
 };
 use od_device::storage::ConfigWriteReassembler;
-use od_device::{DeviceError, DisplaySink, PipeLimits, SharedDevice};
+use od_device::{DeviceError, DisplaySink, PipeLimits, RefreshOutcome, SharedDevice};
 use od_proto::generated::wire_constants as wire;
 
 /// Default pipe negotiation ceilings for IP TCP sessions (`TCP_RX_BUF_LEN = 4096`),
@@ -570,10 +570,18 @@ where
         let t_before_refresh = now_ms();
         cadence.on_refresh_start();
         energy.set_high_energy(false);
+        let ticket = device
+            .take_refresh_ticket(generation)
+            .ok_or(TcpSessionError::Device(DeviceError::InvalidRequest))?;
         let ok = sink.refresh(reply.refresh_mode).await.is_ok();
         let t_after_refresh = now_ms();
+        let outcome = if ok {
+            RefreshOutcome::Completed
+        } else {
+            RefreshOutcome::FailedAfterPanelMutation
+        };
         let done_reply = device
-            .complete_refresh(generation, ok)
+            .complete_refresh_with_ticket(ticket, outcome)
             .map_err(TcpSessionError::Device)?;
         if !done_reply.response().is_empty() {
             send_staged_reply(

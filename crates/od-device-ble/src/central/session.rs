@@ -16,8 +16,6 @@ use od_proto::image_upload::{
 };
 use od_proto::pipe_sender::AckTimerEffect;
 
-const CMD_READ_CONFIG_FRAME: [u8; 2] = (CMD_CONFIG_READ as u16).to_be_bytes();
-
 /// Error returned by control/config operations on [`CentralSession`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CentralError<E> {
@@ -84,17 +82,18 @@ impl<L: CentralLink> CentralSession<L> {
         &mut self,
         storage: &mut ConfigReaderStorage<CAP, SLOTS>,
     ) -> Result<Option<usize>, CentralError<L::Error>> {
+        let read_config_frame = (CMD_CONFIG_READ as u16).to_be_bytes();
         let cap = self.link.max_payload();
-        if CMD_READ_CONFIG_FRAME.len() > cap {
+        if read_config_frame.len() > cap {
             return Err(CentralError::PayloadTooLarge {
-                len: CMD_READ_CONFIG_FRAME.len(),
+                len: read_config_frame.len(),
                 cap,
             });
         }
 
         with_timeout(
             self.timeouts.write,
-            self.link.write(&CMD_READ_CONFIG_FRAME, true),
+            self.link.write(&read_config_frame, true),
         )
         .await
         .map_err(|_| CentralError::Timeout)?

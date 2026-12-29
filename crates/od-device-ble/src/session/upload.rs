@@ -12,7 +12,8 @@ use od_device::control::TransferTimings;
 use od_device::security::{ConnectionSecurity, ReplyProtection};
 use od_device::storage::ConfigWriteReassembler;
 use od_device::{
-    DevicePacket, DisplayConfiguration, DisplaySink, PartialRect, RefreshMode, MAX_DEVICE_REPLY_LEN,
+    DevicePacket, DisplayConfiguration, DisplaySink, PartialRect, RefreshMode, RefreshOutcome,
+    MAX_DEVICE_REPLY_LEN,
 };
 use od_proto::generated::wire_constants as wire;
 use trouble_host::prelude::*;
@@ -323,6 +324,18 @@ pub(super) async fn prepare_begin_frame_and_abort<'stack, 'server, S, P, const F
     S: DisplaySink,
     P: ConfigPersistence,
 {
+    if step.abort_pending {
+        sink.abort().await;
+        if !step.begin_frame_pending {
+            *upload_protection = ReplyProtection::Plain;
+            set_transfer_activity(monitor, persistence, false);
+            if timings.has_activity() {
+                persistence.on_transfer_timings(timings);
+                timings.reset();
+                *upload_start = None;
+            }
+        }
+    }
     if step.begin_frame_pending {
         set_transfer_activity(monitor, persistence, true);
         timings.start_conn_interval_us = connection.raw().params().conn_interval.as_micros() as u32;
@@ -348,16 +361,6 @@ pub(super) async fn prepare_begin_frame_and_abort<'stack, 'server, S, P, const F
             sink.set_temperature_c(live_temp_c(persistence));
             sink.preheat().await;
             step.deferred_begin_frame = Some((display, step.partial_rect));
-        }
-    }
-    if step.abort_pending {
-        *upload_protection = ReplyProtection::Plain;
-        set_transfer_activity(monitor, persistence, false);
-        sink.abort().await;
-        if timings.has_activity() {
-            persistence.on_transfer_timings(timings);
-            timings.reset();
-            *upload_start = None;
         }
     }
 }
@@ -804,6 +807,7 @@ where
         timings.transfer_us =
             saturating_us_u32(ref_start.saturating_duration_since(started).as_micros());
     }
+    let refresh_ticket = client.take_refresh_ticket();
     let ok = sink.refresh(refresh_mode).await.is_ok();
     timings.refresh_us = saturating_us_u32(ref_start.elapsed().as_micros());
     if let Some(started) = *upload_start {
@@ -817,23 +821,30 @@ where
     *deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
     let refresh_prot = *upload_protection;
     *upload_protection = ReplyProtection::Plain;
-    if let Ok(refresh_reply) = client.complete_refresh(ok) {
-        set_transfer_activity(monitor, persistence, false);
-        if !seal_and_notify_or_teardown(
-            command,
-            connection,
-            sec,
-            refresh_prot,
-            PreparedReply::new(refresh_reply.response()),
-            *deadline,
-            client,
-            sink,
-            persistence,
-            timings,
-        )
-        .await
-        {
-            return false;
+    let refresh_outcome = if ok {
+        RefreshOutcome::Completed
+    } else {
+        RefreshOutcome::FailedAfterPanelMutation
+    };
+    if let Some(ticket) = refresh_ticket {
+        if let Ok(refresh_reply) = client.complete_refresh_with_ticket(ticket, refresh_outcome) {
+            set_transfer_activity(monitor, persistence, false);
+            if !seal_and_notify_or_teardown(
+                command,
+                connection,
+                sec,
+                refresh_prot,
+                PreparedReply::new(refresh_reply.response()),
+                *deadline,
+                client,
+                sink,
+                persistence,
+                timings,
+            )
+            .await
+            {
+                return false;
+            }
         }
     }
     persistence.on_transfer_timings(timings);

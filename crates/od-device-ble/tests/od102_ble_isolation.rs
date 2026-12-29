@@ -230,8 +230,11 @@ fn ble_staged_pipe_rx_teardown_and_handle_reuse_isolates_clients() {
     ))
     .unwrap();
     assert!(end_reply.refresh_pending);
+    let ticket = device.take_refresh_ticket(gen_b).unwrap();
     block_on(sink_b.refresh(RefreshMode::Full)).unwrap();
-    let fin = device.complete_refresh(gen_b, true).unwrap();
+    let fin = device
+        .complete_refresh_with_ticket(ticket, od_device::RefreshOutcome::Completed)
+        .unwrap();
     assert!(fin.image_complete);
     assert_eq!(
         fin.response(),

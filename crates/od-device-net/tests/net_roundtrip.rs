@@ -328,7 +328,13 @@ fn t11_cross_route_etag_sync_rejects_stale_partial_and_preserves_on_failed_refre
             .encode_end(DirectRefreshMode::Full, Some(etag), &mut buf)
             .unwrap();
         assert!(d.on_request(g, &buf[..n]).unwrap().refresh_pending);
-        d.complete_refresh(g, ok).unwrap();
+        let ticket = d.take_refresh_ticket(g).unwrap();
+        let outcome = if ok {
+            od_device::RefreshOutcome::Completed
+        } else {
+            od_device::RefreshOutcome::FailedAfterPanelMutation
+        };
+        d.complete_refresh_with_ticket(ticket, outcome).unwrap();
         d.disconnect(g);
     };
     let accepts_partial = |d: &mut SharedDevice<64>, base_etag: u32| -> bool {
@@ -366,11 +372,16 @@ fn t11_cross_route_etag_sync_rejects_stale_partial_and_preserves_on_failed_refre
         "route A must reject old ETag 1 after route B committed ETag 2"
     );
 
-    // Failed refresh on route A must not clobber ETag 2.
+    // R02: Failed refresh after panel mutation invalidates Updating -> Unknown
+    // across all routes so subsequent partial updates cannot assume ETag 2.
     full(&mut route_a, 3, 0x11, false);
     assert!(
-        accepts_partial(&mut route_a, 2),
-        "route A should accept partial against preserved ETag 2"
+        !accepts_partial(&mut route_a, 2),
+        "route A must reject partial against ETag 2 after failed refresh (R02)"
+    );
+    assert!(
+        !accepts_partial(&mut route_b, 2),
+        "route B must reject partial against ETag 2 after failed refresh on route A (R02)"
     );
 }
 

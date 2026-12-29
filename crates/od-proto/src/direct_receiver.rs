@@ -1506,9 +1506,11 @@ impl DirectReceiver {
 #[cfg(kani)]
 mod kani_proofs {
     use super::{
-        DirectReceiveError, DirectReceiveEvent, DirectReceivePhase, DirectReceiveReject,
-        DirectReceiver, DirectReceiverConfig, NoInflater,
+        wire, DirectReceiveError, DirectReceiveEvent, DirectReceivePhase, DirectReceiveReject,
+        DirectReceiver, DirectReceiverConfig, DirectRefreshMode, DisplayedBaselineState,
+        DriveStartConfig, NoInflater,
     };
+    use crate::drive_modes::PartialRect;
 
     #[kani::proof]
     #[kani::unwind(6)]
@@ -1871,7 +1873,7 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(4)]
+    #[kani::unwind(6)]
     fn proof_direct_receiver_drive_rect_requires_nonzero_verified_claim() {
         let initial_etag_raw: u32 = kani::any();
         let has_initial: bool = kani::any();
