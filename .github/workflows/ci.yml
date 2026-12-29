@@ -123,6 +123,7 @@ jobs:
           txt = pathlib.Path("app/android/app/src/main/AndroidManifest.xml").read_text()
           assert "android:debuggable=\"true\"" not in txt, "debuggable must not be hardcoded in main AndroidManifest.xml"
           assert "android:usesCleartextTraffic=\"true\"" not in txt, "usesCleartextTraffic must not be enabled in main AndroidManifest.xml"
+          # Note: add `android:allowBackup="false"` assertion once AndroidManifest.xml enables it.
           '
 
       - name: Run Android Kotlin JVM unit tests
@@ -214,14 +215,26 @@ jobs:
             ~/.kani
             ~/.cargo/bin/cargo-kani
             ~/.cargo/bin/kani
-            ~/.cargo/bin/kani-driver
           key: kani-0.68.0-${{ runner.os }}-${{ runner.arch }}
 
-      - name: Install Kani 0.68.0 (cache miss)
-        if: steps.kani-cache.outputs.cache-hit != 'true'
+      - name: Install or restore Kani 0.68.0 toolchain
         run: |
-          cargo install --locked kani-verifier --version 0.68.0
-          cargo kani setup
+          set -euo pipefail
+          if [ "${{ steps.kani-cache.outputs.cache-hit }}" != "true" ]; then
+            cargo install --locked kani-verifier --version 0.68.0
+            cargo kani setup
+          elif [ ! -e "$HOME/.kani/kani-0.68.0/toolchain" ]; then
+            # ~/.kani/kani-0.68.0/toolchain symlinks into ~/.rustup/toolchains/<nightly>;
+            # restore the exact pinned toolchain on a fresh runner so the symlink resolves.
+            if [ -f "$HOME/.kani/kani-0.68.0/rust-toolchain-version" ]; then
+              kani_tc="$(cat "$HOME/.kani/kani-0.68.0/rust-toolchain-version")"
+              rustup toolchain install "$kani_tc" --profile minimal --component rustc-dev,rust-src,llvm-tools-preview
+            fi
+            if [ ! -e "$HOME/.kani/kani-0.68.0/toolchain" ]; then
+              cargo kani setup
+            fi
+          fi
+          test -e "$HOME/.kani/kani-0.68.0/toolchain"
 
       - name: Verify workspace Kani proofs and budgets
         run: cargo xtask kani --all --check-budgets

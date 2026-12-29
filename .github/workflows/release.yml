@@ -135,9 +135,10 @@ jobs:
           submodules: recursive
           persist-credentials: false
 
-      - name: Set up Rust toolchain for WASM
-        uses: dtolnay/rust-toolchain@stable
+      - name: Set up Rust nightly toolchain for FRB threaded WASM
+        uses: dtolnay/rust-toolchain@nightly
         with:
+          components: rust-src
           targets: wasm32-unknown-unknown
 
       - name: Cache Cargo artifacts
@@ -146,19 +147,30 @@ jobs:
       - name: Install wasm-pack
         uses: taiki-e/install-action@wasm-pack
 
+      - name: Cache flutter_rust_bridge_codegen 2.13.0
+        id: frb-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/flutter_rust_bridge_codegen
+          key: frb-codegen-2.13.0-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Install flutter_rust_bridge_codegen 2.13.0 (cache miss)
+        if: steps.frb-cache.outputs.cache-hit != 'true'
+        run: cargo install --locked flutter_rust_bridge_codegen --version 2.13.0
+
       - name: Set up Flutter
         uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
         with:
           channel: stable
           cache: true
 
-      - name: Build od-bridge WASM and Flutter Web release bundle
+      - name: Build od-bridge FRB WASM and Flutter Web release bundle
         run: |
           set -euo pipefail
           rm -rf dist && mkdir -p dist
-          wasm-pack build crates/od-bridge --target no-modules --release --out-dir ../../app/web/pkg
           cd app
           flutter pub get
+          flutter_rust_bridge_codegen build-web --release
           flutter build web --release --no-pub
           tar -czf ../dist/opendisplay-studio-web.tar.gz -C build/web .
 
@@ -203,11 +215,11 @@ jobs:
           name: opendisplay-studio-web
           path: dist-web
 
-      - name: Prepare Docker build context
+      - name: Prepare Web Studio build output in repo root context
         if: steps.dockerfile.outputs.exists == 'true'
         run: |
-          rm -rf deploy-ctx && mkdir -p deploy-ctx/web
-          tar -xzf dist-web/opendisplay-studio-web.tar.gz -C deploy-ctx/web
+          rm -rf app/build/web && mkdir -p app/build/web
+          tar -xzf dist-web/opendisplay-studio-web.tar.gz -C app/build/web
 
       - name: Log in to GHCR
         if: steps.dockerfile.outputs.exists == 'true'
@@ -228,9 +240,10 @@ jobs:
           repo_lc="$(printf '%s' "$IMAGE_REPO" | tr '[:upper:]' '[:lower:]')"
           echo "IMAGE_REPO_LC=${repo_lc}" >> "$GITHUB_ENV"
           docker build --pull \
+            --build-arg WEB_BUILD_DIR=app/build/web \
             -t "${repo_lc}:${PRIMARY_TAG}" \
             -t "${repo_lc}:${SECONDARY_TAG}" \
-            -f infra/deploy/Dockerfile deploy-ctx
+            -f infra/deploy/Dockerfile .
 
       - name: Scan container image with Trivy
         if: steps.dockerfile.outputs.exists == 'true'
