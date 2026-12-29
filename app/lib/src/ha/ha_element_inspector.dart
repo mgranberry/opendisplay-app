@@ -326,6 +326,15 @@ class _CommitTextFieldState extends State<_CommitTextField> {
   );
 
   @override
+  void didUpdateWidget(covariant _CommitTextField oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.initialValue != widget.initialValue &&
+        _ctrl.text != widget.initialValue) {
+      _ctrl.text = widget.initialValue;
+    }
+  }
+
+  @override
   void dispose() {
     _ctrl.dispose();
     super.dispose();

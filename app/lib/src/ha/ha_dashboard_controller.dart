@@ -8,8 +8,10 @@ import '../rust/api.dart' as frb;
 import '../rust/odl_preview.dart' as frb_odl;
 import 'ha_connection_config.dart';
 import 'ha_odl_composer_models.dart';
+import 'ha_odl_geometry.dart';
 import 'ha_rest_client.dart';
 import 'ha_yaml_generator.dart';
+import 'ha_yaml_importer.dart';
 
 /// Function signature for rendering an ODL scene via `od-bridge` Rust FFI/WASM.
 typedef OdlPreviewRendererFn = Future<frb_odl.OdlPreviewResponse> Function(
@@ -133,6 +135,7 @@ class HaDashboardController extends ChangeNotifier {
   String _refreshType = 'full';
   final bool _measuredPalette = true;
   bool _dryRun = false;
+  bool _snapToGrid = false;
   HaYamlMode _yamlMode = HaYamlMode.actionCall;
 
   late List<HaOdlElement> _elements;
@@ -164,6 +167,7 @@ class HaDashboardController extends ChangeNotifier {
   String get refreshType => _refreshType;
   bool get measuredPalette => _measuredPalette;
   bool get dryRun => _dryRun;
+  bool get snapToGrid => _snapToGrid;
   HaYamlMode get yamlMode => _yamlMode;
 
   List<HaOdlElement> get elements => List.unmodifiable(_elements);
@@ -366,6 +370,12 @@ class HaDashboardController extends ChangeNotifier {
     _safeNotify();
   }
 
+  void setSnapToGrid(bool value) {
+    if (_snapToGrid == value) return;
+    _snapToGrid = value;
+    _safeNotify();
+  }
+
   void setYamlMode(HaYamlMode mode) {
     if (_yamlMode == mode) return;
     _yamlMode = mode;
@@ -484,6 +494,100 @@ class HaDashboardController extends ChangeNotifier {
     final next = List<HaOdlElement>.from(_elements);
     next[idx] = updated;
     _elements = next;
+    _safeNotify();
+    unawaited(refreshPreview());
+  }
+
+  /// Translates element at [index] by `(dx, dy)` panel pixels, respecting
+  /// panel bounds and [snapToGrid].
+  void moveElement(int index, {required int dx, required int dy}) {
+    if (index < 0 || index >= _elements.length) return;
+    final current = _elements[index];
+    final moved = HaOdlElementGeometry.move(
+      current,
+      dx: dx,
+      dy: dy,
+      panelWidth: _preset.width,
+      panelHeight: _preset.height,
+      snapToGrid: _snapToGrid,
+    );
+    if (moved.x == current.x &&
+        moved.y == current.y &&
+        moved.xEnd == current.xEnd &&
+        moved.yEnd == current.yEnd) {
+      return;
+    }
+    final next = List<HaOdlElement>.from(_elements);
+    next[index] = moved;
+    _elements = next;
+    _selectedIndex = index;
+    _safeNotify();
+    unawaited(refreshPreview());
+  }
+
+  /// Resizes element at [index] by `(dx, dy)` panel pixels from its
+  /// bottom-right handle, respecting panel bounds and [snapToGrid].
+  void resizeElement(int index, {required int dx, required int dy}) {
+    if (index < 0 || index >= _elements.length) return;
+    final current = _elements[index];
+    final resized = HaOdlElementGeometry.resize(
+      current,
+      dx: dx,
+      dy: dy,
+      panelWidth: _preset.width,
+      panelHeight: _preset.height,
+      snapToGrid: _snapToGrid,
+    );
+    if (resized.xEnd == current.xEnd &&
+        resized.yEnd == current.yEnd &&
+        resized.size == current.size &&
+        resized.radius == current.radius) {
+      return;
+    }
+    final next = List<HaOdlElement>.from(_elements);
+    next[index] = resized;
+    _elements = next;
+    _selectedIndex = index;
+    _safeNotify();
+    unawaited(refreshPreview());
+  }
+
+  /// Applies a 1-tap snap/alignment action to the currently selected element.
+  void alignSelectedElement(HaElementAlignment alignment) {
+    final idx = _selectedIndex;
+    if (idx == null || idx < 0 || idx >= _elements.length) return;
+    final current = _elements[idx];
+    final aligned = HaOdlElementGeometry.align(
+      current,
+      alignment: alignment,
+      liveStates: _entityById,
+      panelWidth: _preset.width,
+      panelHeight: _preset.height,
+    );
+    updateSelectedElement(aligned);
+  }
+
+  /// Loads a validated [HaImportedDashboard] parsed from HA YAML / ODL JSON
+  /// straight into the live editable element list & Rust ODL preview.
+  void applyImportedDashboard(HaImportedDashboard imported) {
+    _elements = List<HaOdlElement>.from(imported.elements);
+    _selectedIndex = _elements.isEmpty ? null : 0;
+    if (imported.background != null && imported.background!.trim().isNotEmpty) {
+      _background = imported.background!.trim();
+    }
+    if (imported.rotate != null) {
+      _rotate = imported.rotate!;
+    }
+    if (imported.dither != null && imported.dither!.trim().isNotEmpty) {
+      _dither = imported.dither!.trim();
+    }
+    if (imported.refreshType != null &&
+        imported.refreshType!.trim().isNotEmpty) {
+      _refreshType = imported.refreshType!.trim();
+    }
+    if (imported.deviceId != null && imported.deviceId!.trim().isNotEmpty) {
+      _selectedDeviceId = imported.deviceId!.trim();
+    }
     _safeNotify();
     unawaited(refreshPreview());
   }

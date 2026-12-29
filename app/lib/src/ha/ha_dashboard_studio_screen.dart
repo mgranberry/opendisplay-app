@@ -3,12 +3,14 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../theme/studio_theme.dart';
-import '../widgets/physical_epaper_preview.dart';
 import 'ha_connection_sheet.dart';
 import 'ha_dashboard_controller.dart';
 import 'ha_element_inspector.dart';
+import 'ha_import_yaml_dialog.dart';
 import 'ha_odl_composer_models.dart';
+import 'ha_wysiwyg_canvas.dart';
 import 'ha_yaml_generator.dart';
+import 'ha_yaml_importer.dart';
 
 /// Home Assistant ODL Dashboard Studio (`FE-3`):
 /// - Live Home Assistant connection (Base URL + `RedactedHaToken`)
@@ -66,6 +68,22 @@ class _HaDashboardStudioScreenState extends State<HaDashboardStudioScreen> {
     await showDialog<bool>(
       context: context,
       builder: (_) => HaConnectionDialog(controller: _controller),
+    );
+  }
+
+  Future<void> _openImportDialog() async {
+    final imported = await showDialog<HaImportedDashboard>(
+      context: context,
+      builder: (_) => const HaImportYamlDialog(),
+    );
+    if (!mounted || imported == null) return;
+    _controller.applyImportedDashboard(imported);
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          'Imported ${imported.elements.length} ODL element${imported.elements.length == 1 ? '' : 's'} into canvas',
+        ),
+      ),
     );
   }
 
@@ -202,12 +220,15 @@ class _HaDashboardStudioScreenState extends State<HaDashboardStudioScreen> {
                       color: pillFg,
                     ),
                     const SizedBox(width: 6),
-                    Text(
-                      pillText,
-                      style: TextStyle(
-                        fontSize: 12.5,
-                        fontWeight: FontWeight.w600,
-                        color: pillFg,
+                    Flexible(
+                      child: Text(
+                        pillText,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                          color: pillFg,
+                        ),
                       ),
                     ),
                   ],
@@ -340,17 +361,7 @@ class _HaDashboardStudioScreenState extends State<HaDashboardStudioScreen> {
                   ],
                 ),
                 const SizedBox(height: 10),
-                PhysicalEpaperPreview(
-                  image: ctrl.previewImage,
-                  panelWidth: ctrl.panelWidth,
-                  panelHeight: ctrl.panelHeight,
-                  colorSchemeWire: ctrl.colorSchemeWire,
-                  algorithmLabel: 'Rust ODL Engine',
-                  paletteLabel: ctrl.preset.label,
-                  isRefreshing: ctrl.isRenderingPreview,
-                  errorText: ctrl.previewError,
-                  maxHeight: 280,
-                ),
+                HaWysiwygCanvas(controller: ctrl, maxHeight: 280),
                 const SizedBox(height: 12),
                 Wrap(
                   spacing: 6,
@@ -359,7 +370,14 @@ class _HaDashboardStudioScreenState extends State<HaDashboardStudioScreen> {
                     for (var i = 0; i < ctrl.elements.length; i++)
                       ChoiceChip(
                         key: ValueKey('ha_el_chip_$i'),
-                        label: Text(ctrl.elements[i].summaryTitle),
+                        label: ConstrainedBox(
+                          constraints: const BoxConstraints(maxWidth: 240),
+                          child: Text(
+                            ctrl.elements[i].summaryTitle,
+                            overflow: TextOverflow.ellipsis,
+                            maxLines: 1,
+                          ),
+                        ),
                         selected: ctrl.selectedIndex == i,
                         onSelected: (_) => ctrl.selectElement(i),
                       ),
@@ -407,6 +425,12 @@ class _HaDashboardStudioScreenState extends State<HaDashboardStudioScreen> {
                       onPressed: _copyYaml,
                       icon: const Icon(Icons.copy, size: 16),
                       label: const Text('Copy Home Assistant YAML'),
+                    ),
+                    OutlinedButton.icon(
+                      key: const ValueKey('ha_import_yaml_btn'),
+                      onPressed: _openImportDialog,
+                      icon: const Icon(Icons.file_upload_outlined, size: 16),
+                      label: const Text('Import YAML / JSON'),
                     ),
                     FilledButton.tonalIcon(
                       key: const ValueKey('ha_send_drawcustom_btn'),
