@@ -1179,8 +1179,7 @@ fn normalize_and_fit_dynamic(
     height: u16,
     transform: SourceTransform,
 ) -> Result<NormalizedImage, PhotoError> {
-    use image::imageops::{resize, rotate180, rotate270, rotate90, FilterType};
-    use image::{Rgb, RgbImage};
+    use image::imageops::{rotate180, rotate270, rotate90};
 
     if width == 0 || height == 0 {
         return Err(PhotoError::ZeroDimension);
@@ -1198,46 +1197,13 @@ fn normalize_and_fit_dynamic(
         return Err(PhotoError::ZeroDimension);
     }
 
-    let dst_w = u32::from(width);
-    let dst_h = u32::from(height);
-    let fitted = if src_w == dst_w && src_h == dst_h {
-        rgb.into_raw()
-    } else {
-        let out = match transform.fit {
-            FitMode::Stretch => resize(&rgb, dst_w, dst_h, FilterType::Lanczos3),
-            FitMode::Cover => {
-                // Crop the source to the target aspect ratio before resizing so extreme aspect
-                // ratios (e.g. 1x16384) never trigger an unbounded intermediate allocation.
-                let (crop_w, crop_h) = if src_w as u64 * dst_h as u64 > dst_w as u64 * src_h as u64
-                {
-                    let cw = ((src_h as f64 * dst_w as f64 / dst_h as f64).round() as u32)
-                        .clamp(1, src_w);
-                    (cw, src_h)
-                } else {
-                    let ch = ((src_w as f64 * dst_h as f64 / dst_w as f64).round() as u32)
-                        .clamp(1, src_h);
-                    (src_w, ch)
-                };
-                let crop_x = (src_w - crop_w) / 2;
-                let crop_y = (src_h - crop_h) / 2;
-                let cropped = image::imageops::crop_imm(&rgb, crop_x, crop_y, crop_w, crop_h);
-                resize(&cropped.to_image(), dst_w, dst_h, FilterType::Lanczos3)
-            }
-            FitMode::Contain => {
-                let scale = (dst_w as f64 / src_w as f64).min(dst_h as f64 / src_h as f64);
-                let scaled_w = ((src_w as f64 * scale).round() as u32).clamp(1, dst_w);
-                let scaled_h = ((src_h as f64 * scale).round() as u32).clamp(1, dst_h);
-                let resized = resize(&rgb, scaled_w, scaled_h, FilterType::Lanczos3);
-                let mut canvas = RgbImage::from_pixel(dst_w, dst_h, Rgb(transform.background_rgb));
-                let offset_x = i64::from((dst_w - scaled_w) / 2);
-                let offset_y = i64::from((dst_h - scaled_h) / 2);
-                image::imageops::overlay(&mut canvas, &resized, offset_x, offset_y);
-                canvas
-            }
-        };
-        out.into_raw()
-    };
-
+    let fitted = fit_dynamic_rgb(
+        rgb,
+        u32::from(width),
+        u32::from(height),
+        transform.fit,
+        transform.background_rgb,
+    );
     let sha256 = Sha256::digest(&fitted).into();
     Ok(NormalizedImage {
         width,
@@ -1245,6 +1211,75 @@ fn normalize_and_fit_dynamic(
         rgb: fitted,
         sha256,
     })
+}
+
+#[cfg(feature = "decode")]
+fn fit_dynamic_rgb(
+    rgb: image::RgbImage,
+    dst_w: u32,
+    dst_h: u32,
+    fit: FitMode,
+    background_rgb: [u8; 3],
+) -> Vec<u8> {
+    let (src_w, src_h) = rgb.dimensions();
+    if src_w == dst_w && src_h == dst_h {
+        return rgb.into_raw();
+    }
+    match fit {
+        FitMode::Stretch => {
+            image::imageops::resize(&rgb, dst_w, dst_h, image::imageops::FilterType::Lanczos3)
+                .into_raw()
+        }
+        FitMode::Cover => fit_dynamic_cover(&rgb, dst_w, dst_h).into_raw(),
+        FitMode::Contain => fit_dynamic_contain(&rgb, dst_w, dst_h, background_rgb).into_raw(),
+    }
+}
+
+#[cfg(feature = "decode")]
+fn fit_dynamic_cover(rgb: &image::RgbImage, dst_w: u32, dst_h: u32) -> image::RgbImage {
+    let (src_w, src_h) = rgb.dimensions();
+    // Crop the source to the target aspect ratio before resizing so extreme aspect
+    // ratios (e.g. 1x16384) never trigger an unbounded intermediate allocation.
+    let (crop_w, crop_h) = if src_w as u64 * dst_h as u64 > dst_w as u64 * src_h as u64 {
+        let cw = ((src_h as f64 * dst_w as f64 / dst_h as f64).round() as u32).clamp(1, src_w);
+        (cw, src_h)
+    } else {
+        let ch = ((src_w as f64 * dst_h as f64 / dst_w as f64).round() as u32).clamp(1, src_h);
+        (src_w, ch)
+    };
+    let crop_x = (src_w - crop_w) / 2;
+    let crop_y = (src_h - crop_h) / 2;
+    let cropped = image::imageops::crop_imm(rgb, crop_x, crop_y, crop_w, crop_h);
+    image::imageops::resize(
+        &cropped.to_image(),
+        dst_w,
+        dst_h,
+        image::imageops::FilterType::Lanczos3,
+    )
+}
+
+#[cfg(feature = "decode")]
+fn fit_dynamic_contain(
+    rgb: &image::RgbImage,
+    dst_w: u32,
+    dst_h: u32,
+    background_rgb: [u8; 3],
+) -> image::RgbImage {
+    let (src_w, src_h) = rgb.dimensions();
+    let scale = (dst_w as f64 / src_w as f64).min(dst_h as f64 / src_h as f64);
+    let scaled_w = ((src_w as f64 * scale).round() as u32).clamp(1, dst_w);
+    let scaled_h = ((src_h as f64 * scale).round() as u32).clamp(1, dst_h);
+    let resized = image::imageops::resize(
+        rgb,
+        scaled_w,
+        scaled_h,
+        image::imageops::FilterType::Lanczos3,
+    );
+    let mut canvas = image::RgbImage::from_pixel(dst_w, dst_h, image::Rgb(background_rgb));
+    let offset_x = i64::from((dst_w - scaled_w) / 2);
+    let offset_y = i64::from((dst_h - scaled_h) / 2);
+    image::imageops::overlay(&mut canvas, &resized, offset_x, offset_y);
+    canvas
 }
 
 #[cfg(feature = "decode")]
