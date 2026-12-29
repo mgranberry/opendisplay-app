@@ -298,7 +298,7 @@ enum PollOutcome {
 }
 
 enum SleepDecision {
-    DeepSleep,
+    DeepSleep(Option<core::num::NonZeroU16>),
     NextPoll(Instant),
 }
 
@@ -682,6 +682,7 @@ async fn enter_power_off(
 
 #[allow(clippy::too_many_arguments)]
 fn enter_deep_sleep(
+    override_wake_seconds: Option<core::num::NonZeroU16>,
     ready: &mut StatelessReady<'_>,
     pwr_latch: Option<Output<'static>>,
     sd_cs: Option<Output<'static>>,
@@ -691,7 +692,9 @@ fn enter_deep_sleep(
     deep_sleep: DeepSleep,
 ) -> ! {
     esp_println::println!("entering deep sleep");
-    let sleep_secs = app::TELEMETRY.deep_sleep_time_seconds();
+    let sleep_secs = override_wake_seconds
+        .map(core::num::NonZeroU16::get)
+        .unwrap_or_else(|| app::TELEMETRY.deep_sleep_time_seconds());
     let wake_after_ms = NonZeroU64::new(u64::from(sleep_secs) * 1_000);
     let ctx = DeepSleepWakeContext::wakeable(
         od_esp32::power::ESP_MAX_RTC_GPIO_PIN,
@@ -903,6 +906,14 @@ fn maybe_enter_deep_sleep(
     #[cfg(feature = "dynamic-cpu-clock")]
     od_esp32::power::set_awake_cpu_speed(cpu_boost);
 
+    if !stay_awake {
+        if let Some(override_secs) = app::TELEMETRY.take_deep_sleep_requested() {
+            return SleepDecision::DeepSleep(override_secs);
+        }
+    } else if snap.usb_high {
+        app::TELEMETRY.clear_deep_sleep_requested();
+    }
+
     if state.idle_sleep.tick(
         snap.dt_ms,
         stay_awake,
@@ -910,7 +921,7 @@ fn maybe_enter_deep_sleep(
         app::TELEMETRY.deep_sleep_time_seconds(),
         app::TELEMETRY.min_wake_time_seconds(),
     ) {
-        return SleepDecision::DeepSleep;
+        return SleepDecision::DeepSleep(None);
     }
 
     state.poll_ms = state.cadence.next_interval_ms(cpu_boost, snap.dt_ms);
@@ -1058,7 +1069,8 @@ pub(crate) async fn board_monitor_task(inputs: BoardMonitorInputs) {
             #[cfg(feature = "calibrated-guard")]
             sensors.usb_high(),
         ) {
-            SleepDecision::DeepSleep => enter_deep_sleep(
+            SleepDecision::DeepSleep(override_secs) => enter_deep_sleep(
+                override_secs,
                 &mut ready,
                 pwr_latch,
                 sd_cs,

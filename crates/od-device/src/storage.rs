@@ -591,6 +591,58 @@ impl PersistentConfigStore {
         Ok(next_gen)
     }
 
+    /// Erase both persisted config slots (`SECTOR_SLOT_A` and `SECTOR_SLOT_B`) so the
+    /// next boot falls back cleanly to compiled-in factory defaults (`CMD_CONFIG_CLEAR`).
+    ///
+    /// Rejected with [`StorageError::Busy`] while the current boot is unconfirmed or a
+    /// config mutation has already been committed during this boot.
+    pub fn clear<F: NorFlashRegion>(
+        &mut self,
+        flash: &mut F,
+    ) -> Result<(), StorageError<F::Error>> {
+        if !self.can_commit() {
+            return Err(StorageError::Busy);
+        }
+        for sector in [SECTOR_SLOT_A, SECTOR_SLOT_B] {
+            flash.erase_sector(sector).map_err(StorageError::Flash)?;
+        }
+        self.mark_cleared();
+        Ok(())
+    }
+
+    /// Async counterpart to [`Self::clear`] for radio-timeslot flash drivers.
+    pub async fn clear_async<F: AsyncNorFlashRegion>(
+        &mut self,
+        flash: &mut F,
+    ) -> Result<(), StorageError<F::Error>> {
+        if !self.can_commit() {
+            return Err(StorageError::Busy);
+        }
+        for sector in [SECTOR_SLOT_A, SECTOR_SLOT_B] {
+            flash
+                .erase_sector(sector)
+                .await
+                .map_err(StorageError::Flash)?;
+        }
+        self.mark_cleared();
+        Ok(())
+    }
+
+    /// Marks both persisted slots as cleared after an external driver (such as
+    /// `OfflineEraseFlash`) has durably invalidated both slot headers on flash.
+    pub fn mark_cleared(&mut self) {
+        self.failed_sectors.clear(SECTOR_SLOT_A);
+        self.failed_sectors.clear(SECTOR_SLOT_B);
+        self.active_slot = None;
+        self.active_generation = 0;
+        self.committed_this_boot = true;
+    }
+
+    /// Whether a config commit or clear has already succeeded during this boot.
+    pub const fn committed_this_boot(&self) -> bool {
+        self.committed_this_boot
+    }
+
     /// Whether a commit may safely erase and overwrite [`Self::inactive_sector`].
     ///
     /// - Running on compiled-in defaults (`active_slot == None`) is allowed once per boot.

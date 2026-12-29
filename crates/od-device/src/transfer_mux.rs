@@ -1375,6 +1375,17 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
         self.core.mux.baseline_state()
     }
 
+    /// Invalidate the committed display baseline (`DisplayedBaselineState::Unknown`)
+    /// when idle (e.g., after `CMD_CONFIG_CLEAR` resets device config).
+    pub fn invalidate_baseline(&mut self) {
+        if !self.is_upload_active() {
+            self.core
+                .mux
+                .sync_baseline_state(DisplayedBaselineState::Unknown);
+            self.publish_baseline_to_shared();
+        }
+    }
+
     fn sync_etag_from_shared(&mut self) {
         if let Some(shared) = self.shared_etag {
             self.core.mux.sync_baseline_state(shared.load_state());

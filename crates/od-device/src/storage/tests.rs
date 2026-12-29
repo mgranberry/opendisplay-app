@@ -1021,3 +1021,51 @@ fn commit_async_cancellation_mid_await_does_not_panic() {
     assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
     // Dropping `fut` mid-await cleanly aborts `ConfigWriteTx` without panicking.
 }
+
+#[test]
+fn clear_erases_both_slots_and_reboots_into_defaults() {
+    let mut default_buf = [0u8; 64];
+    let default_len = encode_config(&[], &mut default_buf).unwrap();
+    let default_cfg = &default_buf[..default_len];
+
+    let mut custom_buf = [0u8; 128];
+    let mut sys = od_proto::generated::tlv_schema::SystemConfig::zeroed();
+    sys.set_ic_type(1);
+    let mut builder = od_proto::config::FlexBuilder::new(&mut custom_buf).unwrap();
+    builder.push(&sys).unwrap();
+    let custom_cfg = builder.finish().unwrap();
+
+    let mut flash = MockFlash::new();
+    let mut out = [0u8; 128];
+
+    // Boot, commit custom config to Slot A, mark healthy.
+    let mut store = PersistentConfigStore::new();
+    store
+        .boot_and_load(&mut flash, default_cfg, &mut out)
+        .unwrap();
+    store.commit(&mut flash, custom_cfg).unwrap();
+    store.mark_boot_healthy(&mut flash).unwrap();
+
+    // Reboot: loads custom config from Slot A; before healthy mark, clear() must fail Busy.
+    let mut store2 = PersistentConfigStore::new();
+    let loaded = store2
+        .boot_and_load(&mut flash, default_cfg, &mut out)
+        .unwrap();
+    assert_eq!(&out[..loaded.len], custom_cfg);
+    assert!(matches!(store2.clear(&mut flash), Err(StorageError::Busy)));
+
+    // After healthy mark, clear() succeeds once and rejects a second clear in the same boot.
+    store2.mark_boot_healthy(&mut flash).unwrap();
+    store2.clear(&mut flash).unwrap();
+    assert!(store2.committed_this_boot());
+    assert!(matches!(store2.clear(&mut flash), Err(StorageError::Busy)));
+
+    // Reboot after clear: falls back cleanly to default_cfg with generation 0.
+    let mut store3 = PersistentConfigStore::new();
+    let after_clear = store3
+        .boot_and_load(&mut flash, default_cfg, &mut out)
+        .unwrap();
+    assert_eq!(after_clear.generation, 0);
+    assert_eq!(after_clear.recovery, BootRecovery::DefaultInitial);
+    assert_eq!(&out[..after_clear.len], default_cfg);
+}

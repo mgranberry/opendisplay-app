@@ -1,5 +1,6 @@
 //! Atomic board power, battery, charger, transfer, and button telemetry (`OD-194`).
 
+use core::num::NonZeroU16;
 use core::sync::atomic::{AtomicBool, AtomicI16, AtomicU16, AtomicU8, Ordering};
 
 use od_proto::battery::{capacity_estimator_or_default, power_mode_or_default};
@@ -49,6 +50,8 @@ pub struct BoardTelemetry {
     deep_sleep_time_seconds: AtomicU16,
     min_wake_time_seconds: AtomicU16,
     power_off_requested: AtomicBool,
+    deep_sleep_requested: AtomicBool,
+    deep_sleep_wake_seconds: AtomicU16,
     ble_connected: AtomicBool,
     ble_transfer_active: AtomicBool,
     ip_transfer_active: AtomicBool,
@@ -82,6 +85,8 @@ impl BoardTelemetry {
             deep_sleep_time_seconds: AtomicU16::new(0),
             min_wake_time_seconds: AtomicU16::new(0),
             power_off_requested: AtomicBool::new(false),
+            deep_sleep_requested: AtomicBool::new(false),
+            deep_sleep_wake_seconds: AtomicU16::new(0),
             ble_connected: AtomicBool::new(false),
             ble_transfer_active: AtomicBool::new(false),
             ip_transfer_active: AtomicBool::new(false),
@@ -165,6 +170,35 @@ impl BoardTelemetry {
             self.power_off_requested.store(false, Ordering::Relaxed);
         }
         val
+    }
+
+    /// Latch a `CMD_DEEP_SLEEP` request with an optional timed wake override (`OD-199`).
+    pub fn request_deep_sleep(&self, wake_seconds: Option<NonZeroU16>) {
+        self.deep_sleep_wake_seconds
+            .store(wake_seconds.map_or(0, NonZeroU16::get), Ordering::Relaxed);
+        self.deep_sleep_requested.store(true, Ordering::Release);
+    }
+
+    /// Returns `true` when a `CMD_DEEP_SLEEP` request is pending.
+    pub fn is_deep_sleep_requested(&self) -> bool {
+        self.deep_sleep_requested.load(Ordering::Acquire)
+    }
+
+    /// Clears any pending `CMD_DEEP_SLEEP` request without entering sleep.
+    pub fn clear_deep_sleep_requested(&self) {
+        self.deep_sleep_requested.store(false, Ordering::Release);
+        self.deep_sleep_wake_seconds.store(0, Ordering::Relaxed);
+    }
+
+    /// Consumes a pending `CMD_DEEP_SLEEP` request, returning `Some(override_wake_seconds)`.
+    pub fn take_deep_sleep_requested(&self) -> Option<Option<NonZeroU16>> {
+        if !self.deep_sleep_requested.load(Ordering::Acquire) {
+            return None;
+        }
+        let secs = NonZeroU16::new(self.deep_sleep_wake_seconds.load(Ordering::Relaxed));
+        self.deep_sleep_requested.store(false, Ordering::Release);
+        self.deep_sleep_wake_seconds.store(0, Ordering::Relaxed);
+        Some(secs)
     }
 
     /// Resolve whether the current board-monitor tick should enter latched power-off.

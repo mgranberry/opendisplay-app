@@ -3,12 +3,17 @@
 //!
 //! Covers `CMD_READ_IDENT` (`0x0046`), `CMD_FIRMWARE_VERSION` (`0x0043`),
 //! `CMD_CONFIG_READ` (`0x0040`), `CMD_CONFIG_WRITE`/`CMD_CONFIG_CHUNK`
-//! (`0x0041`/`0x0042`), `CMD_READ_MSD` (`0x0044`), `CMD_POWER_OFF` (`0x000E`),
-//! and `CMD_REBOOT` (`0x000F`).
+//! (`0x0041`/`0x0042`), `CMD_CONFIG_CLEAR` (`0x0045`), `CMD_READ_MSD` (`0x0044`),
+//! `CMD_ENTER_DFU` (`0x0051`), `CMD_POWER_OFF` (`0x0052`), `CMD_DEEP_SLEEP`
+//! (`0x0053`), `CMD_LED_ACTIVATE` (`0x0073`), `CMD_LED_STOP` (`0x0075`),
+//! `CMD_BUZZER` (`0x0077`), and `CMD_REBOOT` (`0x000F`).
+
+use core::num::NonZeroU16;
 
 use od_proto::config_read::{FIRST_DATA_LEN, NEXT_DATA_LEN};
 use od_proto::generated::wire_constants as wire;
 use od_proto::identity::{DeviceIdentity, DisplayIdentity, FirmwareTarget, IdentityTail};
+use od_proto::lifecycle::{decode_lifecycle_command, LedFlashPattern, LifecycleCommand};
 use od_proto::response::{ConfigReadChunk, EncodeError, ResponseEncoder};
 
 pub use od_crypto_rust::sec2::ecdh::P256Provider;
@@ -196,9 +201,10 @@ impl<B: BoardCrypto + ?Sized> BoardCrypto for &mut B {
 }
 
 use crate::command_dispatch::{
-    finalize_config_commit, CommandOutcome, ConfigReadCursor, RebootObligation, RebootReason,
-    TransferScratch,
+    finalize_config_clear, finalize_config_commit, CommandOutcome, ConfigReadCursor,
+    RebootObligation, RebootReason, TransferScratch,
 };
+use crate::config::is_config_read_only;
 use crate::storage::{ConfigWriteReassembler, ConfigWriteStep};
 use crate::DisplayConfiguration;
 
@@ -532,11 +538,52 @@ impl core::fmt::Display for TransferTimings {
     }
 }
 
-/// Result of committing a new Flex configuration blob to persistent storage.
+/// Result of committing or clearing a Flex configuration blob in persistent storage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ControlCommitError {
     Busy,
     Failed,
+}
+
+/// Typed rejection reason for `CMD_DEEP_SLEEP` (`0x0053`), mapping 1:1 to
+/// upstream `OD_ERR_DEEP_SLEEP_*` / `OD_ERR_PANEL_BUSY` wire codes (`OD-199`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeepSleepError {
+    Unsupported,
+    Disabled,
+    NotBattery,
+    BadArgs,
+    PersistFailed,
+    Busy,
+}
+
+impl DeepSleepError {
+    /// Wire error byte appended to `[RESP_NACK, CMD_DEEP_SLEEP, code]`.
+    #[inline]
+    pub const fn wire_code(self) -> u8 {
+        match self {
+            Self::Unsupported => wire::OD_ERR_DEEP_SLEEP_UNSUPPORTED as u8,
+            Self::Disabled => wire::OD_ERR_DEEP_SLEEP_DISABLED as u8,
+            Self::NotBattery => wire::OD_ERR_DEEP_SLEEP_NOT_BATTERY as u8,
+            Self::BadArgs => wire::OD_ERR_DEEP_SLEEP_BAD_ARGS as u8,
+            Self::PersistFailed => wire::OD_ERR_DEEP_SLEEP_PERSIST_FAILED as u8,
+            Self::Busy => wire::OD_ERR_PANEL_BUSY as u8,
+        }
+    }
+}
+
+/// Typed hardware outcome for LED (`0x0073`/`0x0075`) and buzzer (`0x0077`)
+/// feedback commands (`OD-199`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FeedbackOutcome {
+    /// Hardware accepted and applied the feedback request.
+    Accepted,
+    /// Board lacks the requested LED/buzzer instance or peripheral.
+    Unsupported,
+    /// Peripheral is temporarily busy.
+    Busy,
+    /// Parameters are invalid for this hardware.
+    InvalidArgs,
 }
 
 /// Transport-neutral platform control hook shared by BLE, Thread, and Wi-Fi.
@@ -551,6 +598,10 @@ pub trait DeviceControl {
     fn ident(&self) -> DeviceIdentConfig;
     fn current_config(&self) -> &[u8];
     async fn commit_config(&mut self, blob: &[u8]) -> Result<(), ControlCommitError>;
+    /// Clears persisted configuration back to factory defaults (`CMD_CONFIG_CLEAR`).
+    async fn clear_config(&mut self) -> Result<(), ControlCommitError> {
+        Err(ControlCommitError::Failed)
+    }
     fn allow_write(&self) -> bool {
         true
     }
@@ -564,8 +615,237 @@ pub trait DeviceControl {
     fn power_off(&mut self) -> bool {
         false
     }
+    /// Requests deep sleep with an optional timed wake duration (`CMD_DEEP_SLEEP`).
+    fn deep_sleep(&mut self, _wake_seconds: Option<NonZeroU16>) -> Result<(), DeepSleepError> {
+        Err(DeepSleepError::Unsupported)
+    }
+    /// Returns `true` when this board supports `CMD_ENTER_DFU` (`0x0051`).
+    fn supports_dfu(&self) -> bool {
+        false
+    }
+    /// Resets the board into its DFU/UF2 bootloader (`CMD_ENTER_DFU`).
+    fn enter_dfu(&mut self) -> ! {
+        self.reboot()
+    }
+    /// Activates an LED flash pattern on `instance` (`CMD_LED_ACTIVATE`).
+    fn led_activate(&mut self, _instance: u8, _pattern: LedFlashPattern) -> FeedbackOutcome {
+        FeedbackOutcome::Unsupported
+    }
+    /// Stops any active LED pattern on `instance` (`CMD_LED_STOP`).
+    fn led_stop(&mut self, _instance: u8) -> FeedbackOutcome {
+        FeedbackOutcome::Unsupported
+    }
+    /// Plays a validated buzzer melody on `instance` (`CMD_BUZZER`).
+    fn buzzer_play(
+        &mut self,
+        _instance: u8,
+        _outer_repeats: u8,
+        _patterns: &[u8],
+    ) -> FeedbackOutcome {
+        FeedbackOutcome::Unsupported
+    }
     fn on_transfer_timings(&mut self, _timings: &TransferTimings) {}
     fn reboot(&mut self) -> !;
+}
+
+fn encode_feedback_reply(
+    op: wire::CommandOpcode,
+    outcome: FeedbackOutcome,
+    out: &mut [u8; 3],
+) -> usize {
+    match outcome {
+        FeedbackOutcome::Accepted => ResponseEncoder::encode_ack(op, &[], out).unwrap_or(0),
+        FeedbackOutcome::Unsupported => ResponseEncoder::encode_nack(op, &[0x00], out).unwrap_or(0),
+        FeedbackOutcome::Busy => {
+            ResponseEncoder::encode_nack(op, &[wire::OD_ERR_PANEL_BUSY as u8], out).unwrap_or(0)
+        }
+        FeedbackOutcome::InvalidArgs => ResponseEncoder::encode_nack(op, &[], out).unwrap_or(0),
+    }
+}
+
+async fn handle_config_clear<C, E, SendFn>(
+    frame: &[u8],
+    busy: bool,
+    control: &mut C,
+    config_writer: &ConfigWriteReassembler,
+    send_reply: &mut SendFn,
+) -> Result<CommandOutcome, E>
+where
+    C: DeviceControl,
+    SendFn: core::ops::AsyncFnMut(&[u8]) -> Result<(), E>,
+{
+    let op = wire::CommandOpcode(wire::CMD_CONFIG_CLEAR as u16);
+    let mut status_buf = [0u8; 3];
+    if frame.len() != 2 || is_config_read_only(control.current_config()) {
+        let n = ResponseEncoder::encode_nack(op, &[], &mut status_buf).unwrap_or(0);
+        send_reply(&status_buf[..n]).await?;
+        return Ok(CommandOutcome::SingleReply { len: n });
+    }
+    if busy || config_writer.is_active() {
+        let n = ResponseEncoder::encode_nack(
+            op,
+            &[wire::OD_ERR_CONFIG_WRITE_BUSY as u8],
+            &mut status_buf,
+        )
+        .unwrap_or(0);
+        send_reply(&status_buf[..n]).await?;
+        return Ok(CommandOutcome::SingleReply { len: n });
+    }
+    if !control.allow_write() {
+        let n = ResponseEncoder::encode_nack(
+            op,
+            &[wire::OD_ERR_CONFIG_WRITE_FAILED as u8],
+            &mut status_buf,
+        )
+        .unwrap_or(0);
+        send_reply(&status_buf[..n]).await?;
+        return Ok(CommandOutcome::SingleReply { len: n });
+    }
+    let clear_res = control.clear_config().await;
+    let reply_len = match clear_res {
+        Ok(()) => ResponseEncoder::encode_ack(op, &[], &mut status_buf).unwrap_or(0),
+        Err(ControlCommitError::Busy) => ResponseEncoder::encode_nack(
+            op,
+            &[wire::OD_ERR_CONFIG_WRITE_BUSY as u8],
+            &mut status_buf,
+        )
+        .unwrap_or(0),
+        Err(ControlCommitError::Failed) => ResponseEncoder::encode_nack(
+            op,
+            &[wire::OD_ERR_CONFIG_WRITE_FAILED as u8],
+            &mut status_buf,
+        )
+        .unwrap_or(0),
+    };
+    let send_res = send_reply(&status_buf[..reply_len]).await;
+    finalize_config_clear(clear_res, reply_len, send_res)
+}
+
+async fn handle_enter_dfu<C, E, SendFn>(
+    frame: &[u8],
+    busy: bool,
+    control: &mut C,
+    config_writer: &ConfigWriteReassembler,
+    send_reply: &mut SendFn,
+) -> Result<CommandOutcome, E>
+where
+    C: DeviceControl,
+    SendFn: core::ops::AsyncFnMut(&[u8]) -> Result<(), E>,
+{
+    let op = wire::CommandOpcode(wire::CMD_ENTER_DFU as u16);
+    let mut status_buf = [0u8; 3];
+    if !matches!(
+        decode_lifecycle_command(frame),
+        Ok(LifecycleCommand::EnterDfu)
+    ) {
+        let n = ResponseEncoder::encode_nack(op, &[], &mut status_buf).unwrap_or(0);
+        send_reply(&status_buf[..n]).await?;
+        return Ok(CommandOutcome::SingleReply { len: n });
+    }
+    if busy || config_writer.is_active() {
+        let n = ResponseEncoder::encode_nack(op, &[wire::OD_ERR_PANEL_BUSY as u8], &mut status_buf)
+            .unwrap_or(0);
+        send_reply(&status_buf[..n]).await?;
+        return Ok(CommandOutcome::SingleReply { len: n });
+    }
+    if !control.supports_dfu() {
+        let n = ResponseEncoder::encode_nack(op, &[0x00], &mut status_buf).unwrap_or(0);
+        send_reply(&status_buf[..n]).await?;
+        return Ok(CommandOutcome::SingleReply { len: n });
+    }
+    let n = ResponseEncoder::encode_ack(op, &[], &mut status_buf).unwrap_or(0);
+    let _ = send_reply(&status_buf[..n]).await;
+    Ok(CommandOutcome::CommittedReboot(RebootObligation::new(
+        RebootReason::EnterDfu,
+    )))
+}
+
+async fn handle_deep_sleep<C, E, SendFn>(
+    frame: &[u8],
+    busy: bool,
+    control: &mut C,
+    config_writer: &ConfigWriteReassembler,
+    send_reply: &mut SendFn,
+) -> Result<CommandOutcome, E>
+where
+    C: DeviceControl,
+    SendFn: core::ops::AsyncFnMut(&[u8]) -> Result<(), E>,
+{
+    let op = wire::CommandOpcode(wire::CMD_DEEP_SLEEP as u16);
+    let mut status_buf = [0u8; 3];
+    let Ok(LifecycleCommand::DeepSleep { wake_seconds }) = decode_lifecycle_command(frame) else {
+        let n = ResponseEncoder::encode_nack(
+            op,
+            &[DeepSleepError::BadArgs.wire_code()],
+            &mut status_buf,
+        )
+        .unwrap_or(0);
+        send_reply(&status_buf[..n]).await?;
+        return Ok(CommandOutcome::SingleReply { len: n });
+    };
+    if busy || config_writer.is_active() {
+        let n =
+            ResponseEncoder::encode_nack(op, &[DeepSleepError::Busy.wire_code()], &mut status_buf)
+                .unwrap_or(0);
+        send_reply(&status_buf[..n]).await?;
+        return Ok(CommandOutcome::SingleReply { len: n });
+    }
+    match control.deep_sleep(wake_seconds) {
+        Ok(()) => {
+            let n = ResponseEncoder::encode_ack(op, &[], &mut status_buf).unwrap_or(0);
+            send_reply(&status_buf[..n]).await?;
+            Ok(CommandOutcome::Close)
+        }
+        Err(err) => {
+            let n =
+                ResponseEncoder::encode_nack(op, &[err.wire_code()], &mut status_buf).unwrap_or(0);
+            send_reply(&status_buf[..n]).await?;
+            Ok(CommandOutcome::SingleReply { len: n })
+        }
+    }
+}
+
+async fn handle_feedback_command<C, E, SendFn>(
+    frame: &[u8],
+    op: wire::CommandOpcode,
+    busy: bool,
+    control: &mut C,
+    send_reply: &mut SendFn,
+) -> Result<CommandOutcome, E>
+where
+    C: DeviceControl,
+    SendFn: core::ops::AsyncFnMut(&[u8]) -> Result<(), E>,
+{
+    let mut status_buf = [0u8; 3];
+    let Ok(cmd) = decode_lifecycle_command(frame) else {
+        let n = ResponseEncoder::encode_nack(op, &[], &mut status_buf).unwrap_or(0);
+        send_reply(&status_buf[..n]).await?;
+        return Ok(CommandOutcome::SingleReply { len: n });
+    };
+    if busy {
+        let n = ResponseEncoder::encode_nack(op, &[wire::OD_ERR_PANEL_BUSY as u8], &mut status_buf)
+            .unwrap_or(0);
+        send_reply(&status_buf[..n]).await?;
+        return Ok(CommandOutcome::SingleReply { len: n });
+    }
+    let outcome = match cmd {
+        LifecycleCommand::LedActivate { instance, pattern } => {
+            control.led_activate(instance, pattern)
+        }
+        LifecycleCommand::LedStop { instance } => control.led_stop(instance),
+        LifecycleCommand::Buzzer {
+            instance,
+            outer_repeats,
+            patterns,
+        } => control.buzzer_play(instance, outer_repeats, patterns),
+        LifecycleCommand::Reboot
+        | LifecycleCommand::EnterDfu
+        | LifecycleCommand::PowerOff
+        | LifecycleCommand::DeepSleep { .. } => FeedbackOutcome::InvalidArgs,
+    };
+    let n = encode_feedback_reply(op, outcome, &mut status_buf);
+    send_reply(&status_buf[..n]).await?;
+    Ok(CommandOutcome::SingleReply { len: n })
 }
 
 /// Single-source-of-truth dispatcher for transport-neutral control opcodes:
@@ -719,6 +999,43 @@ where
         send_res?;
         return Ok(CommandOutcome::SingleReply { len: reply_len });
     }
+    if cmd_lo == wire::CMD_CONFIG_CLEAR {
+        return handle_config_clear(
+            frame,
+            busy_for_config_write,
+            control,
+            config_writer,
+            &mut send_reply,
+        )
+        .await;
+    }
+    if cmd_lo == wire::CMD_ENTER_DFU {
+        return handle_enter_dfu(
+            frame,
+            busy_for_config_write,
+            control,
+            config_writer,
+            &mut send_reply,
+        )
+        .await;
+    }
+    if cmd_lo == wire::CMD_DEEP_SLEEP {
+        return handle_deep_sleep(
+            frame,
+            busy_for_config_write,
+            control,
+            config_writer,
+            &mut send_reply,
+        )
+        .await;
+    }
+    if matches!(
+        cmd_lo,
+        wire::CMD_LED_ACTIVATE | wire::CMD_LED_STOP | wire::CMD_BUZZER
+    ) {
+        return handle_feedback_command(frame, op, busy_for_config_write, control, &mut send_reply)
+            .await;
+    }
     if frame.len() == 2 && cmd_lo == wire::CMD_POWER_OFF {
         let accepted = control.power_off();
         let n = if accepted {
@@ -869,6 +1186,408 @@ mod tests {
         t.bytes_rx = 10_000;
         t.transfer_us = 1;
         assert_eq!(t.rate_bps(), u32::MAX);
+    }
+
+    #[test]
+    fn od199_p1_commands_dispatch_exact_wire_replies_and_outcomes() {
+        use core::future::Future;
+        use core::pin::pin;
+        use core::task::{Context, Poll, Waker};
+        use od_proto::config::FlexBuilder;
+        use od_proto::generated::tlv_schema::ManufacturerData as TlvMfr;
+        use od_proto::lifecycle::encode_lifecycle_command;
+
+        fn block_on_ready<F: Future>(fut: F) -> F::Output {
+            let mut fut = pin!(fut);
+            let waker = Waker::noop();
+            let mut cx = Context::from_waker(waker);
+            match fut.as_mut().poll(&mut cx) {
+                Poll::Ready(v) => v,
+                Poll::Pending => panic!("future unexpectedly pending"),
+            }
+        }
+
+        struct StubControl {
+            config: std::vec::Vec<u8>,
+            allow_write: bool,
+            clear_res: Result<(), ControlCommitError>,
+            clear_calls: usize,
+            deep_sleep_res: Result<(), DeepSleepError>,
+            deep_sleep_calls: std::vec::Vec<Option<NonZeroU16>>,
+            dfu_supported: bool,
+            led_outcome: FeedbackOutcome,
+            led_activate_calls: std::vec::Vec<(u8, LedFlashPattern)>,
+            led_stop_calls: std::vec::Vec<u8>,
+            buzzer_outcome: FeedbackOutcome,
+            buzzer_calls: std::vec::Vec<(u8, u8, std::vec::Vec<u8>)>,
+            crypto: NoopBoardCrypto,
+        }
+
+        impl Default for StubControl {
+            fn default() -> Self {
+                Self {
+                    config: std::vec::Vec::new(),
+                    allow_write: true,
+                    clear_res: Ok(()),
+                    clear_calls: 0,
+                    deep_sleep_res: Ok(()),
+                    deep_sleep_calls: std::vec::Vec::new(),
+                    dfu_supported: true,
+                    led_outcome: FeedbackOutcome::Accepted,
+                    led_activate_calls: std::vec::Vec::new(),
+                    led_stop_calls: std::vec::Vec::new(),
+                    buzzer_outcome: FeedbackOutcome::Accepted,
+                    buzzer_calls: std::vec::Vec::new(),
+                    crypto: NoopBoardCrypto,
+                }
+            }
+        }
+
+        impl DeviceControl for StubControl {
+            type Crypto = NoopBoardCrypto;
+            fn board_crypto(&self) -> &Self::Crypto {
+                &self.crypto
+            }
+            fn board_crypto_mut(&mut self) -> &mut Self::Crypto {
+                &mut self.crypto
+            }
+            fn ident(&self) -> DeviceIdentConfig {
+                DeviceIdentConfig {
+                    display: DisplayConfiguration {
+                        width: 200,
+                        height: 200,
+                        color_scheme: 0,
+                        supports_partial: false,
+                    },
+                    target: FirmwareTarget::Nrf52840,
+                    panel_ic_type: 1,
+                    board: None,
+                }
+            }
+            fn current_config(&self) -> &[u8] {
+                &self.config
+            }
+            async fn commit_config(&mut self, _blob: &[u8]) -> Result<(), ControlCommitError> {
+                Ok(())
+            }
+            async fn clear_config(&mut self) -> Result<(), ControlCommitError> {
+                self.clear_calls += 1;
+                self.clear_res
+            }
+            fn allow_write(&self) -> bool {
+                self.allow_write
+            }
+            fn deep_sleep(
+                &mut self,
+                wake_seconds: Option<NonZeroU16>,
+            ) -> Result<(), DeepSleepError> {
+                self.deep_sleep_calls.push(wake_seconds);
+                self.deep_sleep_res
+            }
+            fn supports_dfu(&self) -> bool {
+                self.dfu_supported
+            }
+            fn led_activate(&mut self, instance: u8, pattern: LedFlashPattern) -> FeedbackOutcome {
+                self.led_activate_calls.push((instance, pattern));
+                self.led_outcome
+            }
+            fn led_stop(&mut self, instance: u8) -> FeedbackOutcome {
+                self.led_stop_calls.push(instance);
+                self.led_outcome
+            }
+            fn buzzer_play(
+                &mut self,
+                instance: u8,
+                outer_repeats: u8,
+                patterns: &[u8],
+            ) -> FeedbackOutcome {
+                self.buzzer_calls
+                    .push((instance, outer_repeats, patterns.to_vec()));
+                self.buzzer_outcome
+            }
+            fn reboot(&mut self) -> ! {
+                unreachable!("stub reboot")
+            }
+        }
+
+        fn run_cmd(
+            frame: &[u8],
+            busy: bool,
+            ctrl: &mut StubControl,
+            fail_send: bool,
+        ) -> (std::vec::Vec<u8>, Result<CommandOutcome, &'static str>) {
+            let mut cw = ConfigWriteReassembler::new();
+            let mut backing = [0u8; 64];
+            let mut scratch = TransferScratch::new(&mut backing);
+            let mut reply = std::vec::Vec::new();
+            let res = block_on_ready(dispatch_control_frame(
+                frame,
+                busy,
+                ctrl,
+                &mut cw,
+                &mut scratch,
+                async |bytes| {
+                    reply.extend_from_slice(bytes);
+                    if fail_send {
+                        Err("send-err")
+                    } else {
+                        Ok(())
+                    }
+                },
+            ));
+            (reply, res)
+        }
+
+        // 1. CMD_DEEP_SLEEP: indefinite, timed, malformed (0s / 1-byte), busy, NotBattery.
+        let mut ctrl = StubControl::default();
+        let (rep, res) = run_cmd(&[0x00, wire::CMD_DEEP_SLEEP as u8], false, &mut ctrl, false);
+        assert_eq!(rep, [wire::RESP_ACK as u8, wire::CMD_DEEP_SLEEP as u8]);
+        assert_eq!(res, Ok(CommandOutcome::Close));
+        assert_eq!(ctrl.deep_sleep_calls, std::vec![None]);
+
+        let (rep, res) = run_cmd(
+            &[0x00, wire::CMD_DEEP_SLEEP as u8, 0x01, 0x2C],
+            false,
+            &mut ctrl,
+            false,
+        );
+        assert_eq!(rep, [wire::RESP_ACK as u8, wire::CMD_DEEP_SLEEP as u8]);
+        assert_eq!(res, Ok(CommandOutcome::Close));
+        assert_eq!(
+            ctrl.deep_sleep_calls.last().copied(),
+            Some(NonZeroU16::new(300))
+        );
+
+        // wake_seconds == 0 -> OD_ERR_DEEP_SLEEP_BAD_ARGS
+        let (rep, res) = run_cmd(
+            &[0x00, wire::CMD_DEEP_SLEEP as u8, 0x00, 0x00],
+            false,
+            &mut ctrl,
+            false,
+        );
+        assert_eq!(
+            rep,
+            [
+                wire::RESP_NACK as u8,
+                wire::CMD_DEEP_SLEEP as u8,
+                wire::OD_ERR_DEEP_SLEEP_BAD_ARGS as u8
+            ]
+        );
+        assert_eq!(res, Ok(CommandOutcome::SingleReply { len: 3 }));
+
+        // Busy -> OD_ERR_PANEL_BUSY
+        let (rep, res) = run_cmd(&[0x00, wire::CMD_DEEP_SLEEP as u8], true, &mut ctrl, false);
+        assert_eq!(
+            rep,
+            [
+                wire::RESP_NACK as u8,
+                wire::CMD_DEEP_SLEEP as u8,
+                wire::OD_ERR_PANEL_BUSY as u8
+            ]
+        );
+        assert_eq!(res, Ok(CommandOutcome::SingleReply { len: 3 }));
+
+        // NotBattery -> OD_ERR_DEEP_SLEEP_NOT_BATTERY
+        ctrl.deep_sleep_res = Err(DeepSleepError::NotBattery);
+        let (rep, res) = run_cmd(&[0x00, wire::CMD_DEEP_SLEEP as u8], false, &mut ctrl, false);
+        assert_eq!(
+            rep,
+            [
+                wire::RESP_NACK as u8,
+                wire::CMD_DEEP_SLEEP as u8,
+                wire::OD_ERR_DEEP_SLEEP_NOT_BATTERY as u8
+            ]
+        );
+        assert_eq!(res, Ok(CommandOutcome::SingleReply { len: 3 }));
+
+        // 2. CMD_CONFIG_CLEAR: happy path (including lost ACK), trailing byte, busy, low-batt, read-only.
+        let mut ctrl = StubControl::default();
+        let (rep, res) = run_cmd(
+            &[0x00, wire::CMD_CONFIG_CLEAR as u8],
+            false,
+            &mut ctrl,
+            true,
+        );
+        assert_eq!(rep, [wire::RESP_ACK as u8, wire::CMD_CONFIG_CLEAR as u8]);
+        assert!(matches!(
+            res,
+            Ok(CommandOutcome::CommittedReboot(ref ob)) if ob.reason() == RebootReason::ConfigCleared
+        ));
+        assert_eq!(ctrl.clear_calls, 1);
+
+        // Trailing byte -> bare NACK
+        let (rep, res) = run_cmd(
+            &[0x00, wire::CMD_CONFIG_CLEAR as u8, 0x01],
+            false,
+            &mut ctrl,
+            false,
+        );
+        assert_eq!(rep, [wire::RESP_NACK as u8, wire::CMD_CONFIG_CLEAR as u8]);
+        assert_eq!(res, Ok(CommandOutcome::SingleReply { len: 2 }));
+        assert_eq!(ctrl.clear_calls, 1);
+
+        // Busy -> OD_ERR_CONFIG_WRITE_BUSY
+        let (rep, _) = run_cmd(
+            &[0x00, wire::CMD_CONFIG_CLEAR as u8],
+            true,
+            &mut ctrl,
+            false,
+        );
+        assert_eq!(
+            rep,
+            [
+                wire::RESP_NACK as u8,
+                wire::CMD_CONFIG_CLEAR as u8,
+                wire::OD_ERR_CONFIG_WRITE_BUSY as u8
+            ]
+        );
+
+        // Low battery -> OD_ERR_CONFIG_WRITE_FAILED
+        ctrl.allow_write = false;
+        let (rep, _) = run_cmd(
+            &[0x00, wire::CMD_CONFIG_CLEAR as u8],
+            false,
+            &mut ctrl,
+            false,
+        );
+        assert_eq!(
+            rep,
+            [
+                wire::RESP_NACK as u8,
+                wire::CMD_CONFIG_CLEAR as u8,
+                wire::OD_ERR_CONFIG_WRITE_FAILED as u8
+            ]
+        );
+        ctrl.allow_write = true;
+
+        // Read-only config flag -> bare NACK
+        let mut mfr = TlvMfr::zeroed();
+        mfr.set_firmware_flags(wire::OD_FW_FLAG_CONFIG_READ_ONLY as u8);
+        let mut ro_buf = [0u8; 64];
+        let mut builder = FlexBuilder::new(&mut ro_buf).unwrap();
+        builder.push(&mfr).unwrap();
+        let ro_slice = builder.finish().unwrap();
+        ctrl.config = ro_slice.to_vec();
+        let (rep, _) = run_cmd(
+            &[0x00, wire::CMD_CONFIG_CLEAR as u8],
+            false,
+            &mut ctrl,
+            false,
+        );
+        assert_eq!(rep, [wire::RESP_NACK as u8, wire::CMD_CONFIG_CLEAR as u8]);
+        assert_eq!(ctrl.clear_calls, 1);
+
+        // 3. CMD_ENTER_DFU: supported (survives lost ACK), unsupported, busy, trailing byte.
+        let mut ctrl = StubControl::default();
+        let (rep, res) = run_cmd(&[0x00, wire::CMD_ENTER_DFU as u8], false, &mut ctrl, true);
+        assert_eq!(rep, [wire::RESP_ACK as u8, wire::CMD_ENTER_DFU as u8]);
+        assert!(matches!(
+            res,
+            Ok(CommandOutcome::CommittedReboot(ref ob)) if ob.reason() == RebootReason::EnterDfu
+        ));
+
+        ctrl.dfu_supported = false;
+        let (rep, res) = run_cmd(&[0x00, wire::CMD_ENTER_DFU as u8], false, &mut ctrl, false);
+        assert_eq!(
+            rep,
+            [wire::RESP_NACK as u8, wire::CMD_ENTER_DFU as u8, 0x00]
+        );
+        assert_eq!(res, Ok(CommandOutcome::SingleReply { len: 3 }));
+
+        let (rep, _) = run_cmd(&[0x00, wire::CMD_ENTER_DFU as u8], true, &mut ctrl, false);
+        assert_eq!(
+            rep,
+            [
+                wire::RESP_NACK as u8,
+                wire::CMD_ENTER_DFU as u8,
+                wire::OD_ERR_PANEL_BUSY as u8
+            ]
+        );
+
+        let (rep, _) = run_cmd(
+            &[0x00, wire::CMD_ENTER_DFU as u8, 0xAA],
+            false,
+            &mut ctrl,
+            false,
+        );
+        assert_eq!(rep, [wire::RESP_NACK as u8, wire::CMD_ENTER_DFU as u8]);
+
+        // 4. LED & Buzzer: valid, malformed, busy, unsupported.
+        let mut ctrl = StubControl::default();
+        let pat = LedFlashPattern {
+            mode_brightness: 0x1F,
+            color1: 0x07,
+            group_repeats: 2,
+            ..LedFlashPattern::default()
+        };
+        let mut led_frame = [0u8; 32];
+        let led_len = encode_lifecycle_command(
+            LifecycleCommand::LedActivate {
+                instance: 0,
+                pattern: pat,
+            },
+            &mut led_frame,
+        )
+        .unwrap();
+        let (rep, res) = run_cmd(&led_frame[..led_len], false, &mut ctrl, false);
+        assert_eq!(rep, [wire::RESP_ACK as u8, wire::CMD_LED_ACTIVATE as u8]);
+        assert_eq!(res, Ok(CommandOutcome::SingleReply { len: 2 }));
+        assert_eq!(ctrl.led_activate_calls, std::vec![(0, pat)]);
+
+        // Non-zero reserved byte 11 -> bare NACK
+        led_frame[led_len - 1] = 0x01;
+        let (rep, _) = run_cmd(&led_frame[..led_len], false, &mut ctrl, false);
+        assert_eq!(rep, [wire::RESP_NACK as u8, wire::CMD_LED_ACTIVATE as u8]);
+
+        // CMD_LED_STOP valid & unsupported
+        let (rep, _) = run_cmd(
+            &[0x00, wire::CMD_LED_STOP as u8, 0],
+            false,
+            &mut ctrl,
+            false,
+        );
+        assert_eq!(rep, [wire::RESP_ACK as u8, wire::CMD_LED_STOP as u8]);
+        assert_eq!(ctrl.led_stop_calls, std::vec![0]);
+
+        ctrl.led_outcome = FeedbackOutcome::Unsupported;
+        let (rep, _) = run_cmd(
+            &[0x00, wire::CMD_LED_STOP as u8, 1],
+            false,
+            &mut ctrl,
+            false,
+        );
+        assert_eq!(rep, [wire::RESP_NACK as u8, wire::CMD_LED_STOP as u8, 0x00]);
+
+        // CMD_BUZZER valid, busy, and bad declared_count
+        let mut buz_frame = [0u8; 32];
+        let buz_len = encode_lifecycle_command(
+            LifecycleCommand::Buzzer {
+                instance: 0,
+                outer_repeats: 1,
+                patterns: &[1, 60, 10],
+            },
+            &mut buz_frame,
+        )
+        .unwrap();
+        let (rep, _) = run_cmd(&buz_frame[..buz_len], false, &mut ctrl, false);
+        assert_eq!(rep, [wire::RESP_ACK as u8, wire::CMD_BUZZER as u8]);
+        assert_eq!(ctrl.buzzer_calls.len(), 1);
+        assert_eq!(ctrl.buzzer_calls[0].2, std::vec![1, 60, 10]);
+
+        let (rep, _) = run_cmd(&buz_frame[..buz_len], true, &mut ctrl, false);
+        assert_eq!(
+            rep,
+            [
+                wire::RESP_NACK as u8,
+                wire::CMD_BUZZER as u8,
+                wire::OD_ERR_PANEL_BUSY as u8
+            ]
+        );
+
+        // Corrupt pattern count -> bare NACK
+        buz_frame[4] = 9;
+        let (rep, _) = run_cmd(&buz_frame[..buz_len], false, &mut ctrl, false);
+        assert_eq!(rep, [wire::RESP_NACK as u8, wire::CMD_BUZZER as u8]);
     }
 }
 

@@ -4,7 +4,7 @@
 
 use embedded_io_async::{Read, Write};
 use od_device::command_dispatch::{
-    finalize_ota_action, guard_busy_upload_frame, CommandOutcome, TransferScratch,
+    finalize_ota_action, guard_busy_upload_frame, CommandOutcome, RebootReason, TransferScratch,
 };
 use od_device::control::{
     dispatch_control_frame, DeviceControl, TransferTimings, TransferTransport,
@@ -40,11 +40,13 @@ pub enum TcpSessionError<IoErr, SinkErr> {
 pub enum FrameOutcome {
     /// Keep session open.
     Continue,
-    /// Close current connection cleanly (e.g., `CMD_POWER_OFF` accepted).
+    /// Close current connection cleanly (e.g., `CMD_POWER_OFF` / `CMD_DEEP_SLEEP` accepted).
     Close,
     /// Close current connection cleanly and reboot the device (`CMD_REBOOT`,
-    /// committed `CMD_CONFIG_WRITE`, or finished OTA).
+    /// committed `CMD_CONFIG_WRITE`, `CMD_CONFIG_CLEAR`, or finished OTA).
     Reboot,
+    /// Close current connection cleanly and reset into DFU/UF2 bootloader (`CMD_ENTER_DFU`).
+    EnterDfu,
 }
 
 /// Per-upload timing accumulator for IP (Thread/Wi-Fi TCP) sessions,
@@ -221,6 +223,10 @@ impl<C: DeviceControl, D: DisplaySink> DeviceControl for SinkValidatedControl<'_
         self.control.commit_config(blob).await
     }
 
+    async fn clear_config(&mut self) -> Result<(), od_device::control::ControlCommitError> {
+        self.control.clear_config().await
+    }
+
     fn allow_write(&self) -> bool {
         self.control.allow_write()
     }
@@ -239,6 +245,42 @@ impl<C: DeviceControl, D: DisplaySink> DeviceControl for SinkValidatedControl<'_
 
     fn power_off(&mut self) -> bool {
         self.control.power_off()
+    }
+
+    fn deep_sleep(
+        &mut self,
+        wake_seconds: Option<core::num::NonZeroU16>,
+    ) -> Result<(), od_device::control::DeepSleepError> {
+        self.control.deep_sleep(wake_seconds)
+    }
+
+    fn supports_dfu(&self) -> bool {
+        self.control.supports_dfu()
+    }
+
+    fn enter_dfu(&mut self) -> ! {
+        self.control.enter_dfu()
+    }
+
+    fn led_activate(
+        &mut self,
+        instance: u8,
+        pattern: od_proto::lifecycle::LedFlashPattern,
+    ) -> od_device::control::FeedbackOutcome {
+        self.control.led_activate(instance, pattern)
+    }
+
+    fn led_stop(&mut self, instance: u8) -> od_device::control::FeedbackOutcome {
+        self.control.led_stop(instance)
+    }
+
+    fn buzzer_play(
+        &mut self,
+        instance: u8,
+        outer_repeats: u8,
+        patterns: &[u8],
+    ) -> od_device::control::FeedbackOutcome {
+        self.control.buzzer_play(instance, outer_repeats, patterns)
     }
 
     fn reboot(&mut self) -> ! {
@@ -384,11 +426,12 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn try_dispatch_control_phase<D, C, IoErr, SendFn>(
+async fn try_dispatch_control_phase<const CAPACITY: usize, D, C, IoErr, SendFn>(
     frame: &[u8],
     t_rx: u64,
     busy: bool,
     protection: od_device::security::ReplyProtection,
+    device: &mut SharedDevice<CAPACITY>,
     sink: &mut D,
     control: &mut C,
     config_writer: &mut ConfigWriteReassembler,
@@ -421,8 +464,16 @@ where
         CommandOutcome::CommittedReboot(ob) => {
             // Preserve committed reboot obligation even if flushing the final reply failed.
             let _ = flush_res;
-            let _ = ob.into_reason();
-            Ok(Some(FrameOutcome::Reboot))
+            match ob.into_reason() {
+                RebootReason::EnterDfu => Ok(Some(FrameOutcome::EnterDfu)),
+                RebootReason::ConfigCleared => {
+                    device.invalidate_baseline();
+                    Ok(Some(FrameOutcome::Reboot))
+                }
+                RebootReason::OtaCommitted
+                | RebootReason::ConfigCommitted
+                | RebootReason::ExplicitCommand => Ok(Some(FrameOutcome::Reboot)),
+            }
         }
         CommandOutcome::Silence
         | CommandOutcome::SingleReply { .. }
@@ -706,6 +757,7 @@ where
         t_rx,
         device.is_upload_active() || ota_rx.is_active(),
         protection,
+        device,
         sink,
         control,
         config_writer,
@@ -901,7 +953,11 @@ where
     let mut ota_rx = OtaReceiver::default();
     let mut sec = ConnectionSecurity::new_from_control(control, 100);
     let mut tracker = NetTransferTracker::new(TransferTransport::Tcp);
-    let mut pending_reboot = false;
+    enum PendingReset {
+        Reboot,
+        EnterDfu,
+    }
+    let mut pending_reset: Option<PendingReset> = None;
 
     let mut last_activity_ms = now_ms();
     cadence.on_activity(last_activity_ms, false);
@@ -987,7 +1043,11 @@ where
                 FrameOutcome::Continue => {}
                 FrameOutcome::Close => return Ok(()),
                 FrameOutcome::Reboot => {
-                    pending_reboot = true;
+                    pending_reset = Some(PendingReset::Reboot);
+                    return Ok(());
+                }
+                FrameOutcome::EnterDfu => {
+                    pending_reset = Some(PendingReset::EnterDfu);
                     return Ok(());
                 }
             }
@@ -1003,8 +1063,9 @@ where
     tracker.on_abort(now_ms(), control);
     cadence.on_disconnect();
     energy.set_high_energy(false);
-    if pending_reboot {
-        control.reboot();
+    match pending_reset {
+        Some(PendingReset::Reboot) => control.reboot(),
+        Some(PendingReset::EnterDfu) => control.enter_dfu(),
+        None => outcome,
     }
-    outcome
 }

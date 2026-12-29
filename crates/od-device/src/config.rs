@@ -2,7 +2,8 @@
 
 use od_proto::config::{decode_config, FlexEnvelope, PacketReader};
 use od_proto::generated::tlv_schema::{
-    BinaryInputs, DataBus, DataBusRef, DisplayConfig, PowerOption, SystemConfig,
+    BinaryInputs, DataBus, DataBusRef, DisplayConfig, LedConfig, LedConfigRef, ManufacturerData,
+    PassiveBuzzer, PassiveBuzzerRef, PowerOption, SystemConfig,
 };
 use od_proto::generated::wire_constants as wire;
 
@@ -903,6 +904,108 @@ pub fn friendly_name(blob: &[u8]) -> Option<FriendlyName> {
     None
 }
 
+/// Parsed `LedConfig` (`0x21`) hardware descriptor for one LED instance (`OD-199`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResolvedLedConfig {
+    pub instance: u8,
+    pub led_type: u8,
+    /// GPIO pin numbers `[led_1_r, led_2_g, led_3_b, led_4]` (`PIN_UNUSED` when absent).
+    pub pins: [u8; 4],
+    /// Bitmask of `OD_LED_FLAG_*` invert/behavior flags.
+    pub flags: u8,
+}
+
+impl ResolvedLedConfig {
+    /// Returns `true` if channel `idx` (`0..4`) is active-low (`OD_LED_FLAG_LED{1..4}_INVERT`).
+    #[inline]
+    pub const fn is_inverted(&self, idx: usize) -> bool {
+        idx < 4 && (self.flags & (1u8 << idx)) != 0
+    }
+
+    /// Returns `true` if at least one LED pin is configured (`!= PIN_UNUSED`).
+    #[inline]
+    pub const fn has_any_pin(&self) -> bool {
+        self.pins[0] != PIN_UNUSED
+            || self.pins[1] != PIN_UNUSED
+            || self.pins[2] != PIN_UNUSED
+            || self.pins[3] != PIN_UNUSED
+    }
+}
+
+/// Finds the `LedConfig` (`0x21`) TLV matching `instance` with at least one usable pin.
+pub fn find_led_config(blob: &[u8], instance: u8) -> Option<ResolvedLedConfig> {
+    let payload = decode_config(blob).ok()?;
+    let mut reader = PacketReader::new(payload);
+    while let Ok(Some(pkt)) = reader.next_packet() {
+        if pkt.id != LedConfig::<()>::ID {
+            continue;
+        }
+        let Ok(led) = LedConfigRef::decode_ref(pkt.body) else {
+            continue;
+        };
+        if led.instance_number() != instance {
+            continue;
+        }
+        let resolved = ResolvedLedConfig {
+            instance,
+            led_type: led.led_type(),
+            pins: [led.led_1_r(), led.led_2_g(), led.led_3_b(), led.led_4()],
+            flags: led.led_flags(),
+        };
+        if resolved.has_any_pin() {
+            return Some(resolved);
+        }
+    }
+    None
+}
+
+/// Parsed `PassiveBuzzer` (`0x29`) hardware descriptor for one buzzer instance (`OD-199`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResolvedBuzzerConfig {
+    pub instance: u8,
+    pub drive_pin: u8,
+    pub enable_pin: u8,
+    pub flags: u8,
+    pub duty_percent: u8,
+}
+
+/// Finds the `PassiveBuzzer` (`0x29`) TLV matching `instance` with a valid `drive_pin`.
+pub fn find_buzzer_config(blob: &[u8], instance: u8) -> Option<ResolvedBuzzerConfig> {
+    let payload = decode_config(blob).ok()?;
+    let mut reader = PacketReader::new(payload);
+    while let Ok(Some(pkt)) = reader.next_packet() {
+        if pkt.id != PassiveBuzzer::<()>::ID {
+            continue;
+        }
+        let Ok(buz) = PassiveBuzzerRef::decode_ref(pkt.body) else {
+            continue;
+        };
+        if buz.instance_number() != instance || buz.drive_pin() == PIN_UNUSED {
+            continue;
+        }
+        return Some(ResolvedBuzzerConfig {
+            instance,
+            drive_pin: buz.drive_pin(),
+            enable_pin: buz.enable_pin(),
+            flags: buz.flags(),
+            duty_percent: buz.duty_percent(),
+        });
+    }
+    None
+}
+
+/// Returns `true` when the FlexTLV `ManufacturerData` (`0x02`) packet marks the
+/// configuration read-only (`OD_FW_FLAG_CONFIG_READ_ONLY`).
+pub fn is_config_read_only(blob: &[u8]) -> bool {
+    let Ok(env) = FlexEnvelope::parse(blob) else {
+        return false;
+    };
+    let Ok(Some(mfr)) = env.tlvs().get::<ManufacturerData>() else {
+        return false;
+    };
+    (mfr.firmware_flags() & (wire::OD_FW_FLAG_CONFIG_READ_ONLY as u8)) != 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1623,6 +1726,52 @@ mod tests {
         assert!(!set.contains(5));
         assert!(set.any_reserved(&[9, 3]));
         assert!(!set.any_reserved(&[9, 10]));
+    }
+    #[test]
+    fn finds_led_buzzer_and_read_only_config_tlvs() {
+        let mut led = LedConfig::zeroed();
+        led.set_instance_number(0);
+        led.set_led_type(wire::OD_LED_TYPE_RGB as u8);
+        led.set_led_1_r(26);
+        led.set_led_2_g(30);
+        led.set_led_3_b(6);
+        led.set_led_4(PIN_UNUSED);
+        led.set_led_flags(
+            (wire::OD_LED_FLAG_LED1_INVERT
+                | wire::OD_LED_FLAG_LED2_INVERT
+                | wire::OD_LED_FLAG_LED3_INVERT) as u8,
+        );
+
+        let mut buz = PassiveBuzzer::zeroed();
+        buz.set_instance_number(0);
+        buz.set_drive_pin(12);
+        buz.set_enable_pin(PIN_UNUSED);
+        buz.set_duty_percent(50);
+
+        let mut mfr = ManufacturerData::zeroed();
+        mfr.set_firmware_flags(wire::OD_FW_FLAG_CONFIG_READ_ONLY as u8);
+
+        let (blob, len) = encode_packets_for_test(&[
+            (ManufacturerData::<()>::ID, mfr.as_bytes()),
+            (LedConfig::<()>::ID, led.as_bytes()),
+            (PassiveBuzzer::<()>::ID, buz.as_bytes()),
+        ]);
+        let slice = &blob[..len];
+
+        assert!(is_config_read_only(slice));
+        let found_led = find_led_config(slice, 0).expect("led 0");
+        assert_eq!(found_led.pins, [26, 30, 6, PIN_UNUSED]);
+        assert!(found_led.is_inverted(0));
+        assert!(found_led.is_inverted(1));
+        assert!(found_led.is_inverted(2));
+        assert!(!found_led.is_inverted(3));
+        assert_eq!(find_led_config(slice, 1), None);
+
+        let found_buz = find_buzzer_config(slice, 0).expect("buzzer 0");
+        assert_eq!(found_buz.drive_pin, 12);
+        assert_eq!(found_buz.enable_pin, PIN_UNUSED);
+        assert_eq!(found_buz.duty_percent, 50);
+        assert_eq!(find_buzzer_config(slice, 1), None);
     }
 }
 

@@ -133,6 +133,13 @@ impl<S: DisplaySink, P: ConfigPersistence> od_device::control::DeviceControl
             })
     }
 
+    async fn clear_config(&mut self) -> Result<(), od_device::control::ControlCommitError> {
+        self.persistence.clear_config().await.map_err(|e| match e {
+            ConfigCommitError::Busy => od_device::control::ControlCommitError::Busy,
+            ConfigCommitError::Failed => od_device::control::ControlCommitError::Failed,
+        })
+    }
+
     fn allow_write(&self) -> bool {
         self.persistence.allow_write()
     }
@@ -147,6 +154,43 @@ impl<S: DisplaySink, P: ConfigPersistence> od_device::control::DeviceControl
 
     fn power_off(&mut self) -> bool {
         self.persistence.power_off()
+    }
+
+    fn deep_sleep(
+        &mut self,
+        wake_seconds: Option<core::num::NonZeroU16>,
+    ) -> Result<(), od_device::control::DeepSleepError> {
+        self.persistence.deep_sleep(wake_seconds)
+    }
+
+    fn supports_dfu(&self) -> bool {
+        self.persistence.supports_dfu()
+    }
+
+    fn enter_dfu(&mut self) -> ! {
+        self.persistence.enter_dfu()
+    }
+
+    fn led_activate(
+        &mut self,
+        instance: u8,
+        pattern: od_proto::lifecycle::LedFlashPattern,
+    ) -> od_device::control::FeedbackOutcome {
+        self.persistence.led_activate(instance, pattern)
+    }
+
+    fn led_stop(&mut self, instance: u8) -> od_device::control::FeedbackOutcome {
+        self.persistence.led_stop(instance)
+    }
+
+    fn buzzer_play(
+        &mut self,
+        instance: u8,
+        outer_repeats: u8,
+        patterns: &[u8],
+    ) -> od_device::control::FeedbackOutcome {
+        self.persistence
+            .buzzer_play(instance, outer_repeats, patterns)
     }
 
     fn reboot(&mut self) -> ! {
@@ -668,6 +712,10 @@ impl<'a, const FRAME: usize> Client<'a, FRAME> {
 
     fn is_upload_active(&self) -> bool {
         self.device.borrow().is_upload_active()
+    }
+
+    pub(super) fn invalidate_baseline(&mut self) {
+        self.device.borrow_mut().invalidate_baseline();
     }
 
     fn is_upload_compressed(&self) -> bool {

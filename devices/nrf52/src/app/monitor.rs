@@ -206,15 +206,18 @@ fn set_divider_enabled(batt_en: &mut Option<Output<'static>>, inverted: bool, en
     pin.set_level(level);
 }
 
-/// Returns `true` when `CMD_POWER_OFF` is pending, off-USB, wakeable/latchable,
-/// and all `SleepLock` guards have been released so the caller may drop awake
-/// borrows and invoke `Ready::prepare_shutdown`.
+/// Returns `true` when `CMD_POWER_OFF` or `CMD_DEEP_SLEEP` is pending, off-USB,
+/// wakeable/latchable, and all `SleepLock` guards have been released so the caller
+/// may drop awake borrows and invoke `Ready::prepare_shutdown`.
 fn check_power_off_ready(sleep_plan: &SleepPinPlan, access: &WakeAccess<'_>) -> bool {
-    if !app::TELEMETRY.is_power_off_requested() {
+    let pending =
+        app::TELEMETRY.is_power_off_requested() || app::TELEMETRY.is_deep_sleep_requested();
+    if !pending {
         return false;
     }
     if od_nrf::power::usb_vbus_present() {
         app::TELEMETRY.clear_power_off_requested();
+        app::TELEMETRY.clear_deep_sleep_requested();
         return false;
     }
     let can_shutdown = sleep_plan.has_unconditional_external_wake_up_to(NRF52840_MAX_PIN)
@@ -222,14 +225,16 @@ fn check_power_off_ready(sleep_plan: &SleepPinPlan, access: &WakeAccess<'_>) -> 
     if !can_shutdown {
         // Permanent refusal (e.g. NoWakeSource) — clear so we do not spin.
         app::TELEMETRY.clear_power_off_requested();
+        app::TELEMETRY.clear_deep_sleep_requested();
         return false;
     }
     if !access.lock().can_deep_sleep() {
-        // Preserve `power_off_requested`: the monitor loop zero-poll awaits
+        // Preserve pending request: the monitor loop zero-poll awaits
         // `access.lock().wait_can_deep_sleep()` on the next iteration.
         return false;
     }
     app::TELEMETRY.clear_power_off_requested();
+    app::TELEMETRY.clear_deep_sleep_requested();
     true
 }
 
@@ -277,7 +282,7 @@ pub(crate) async fn run_board_monitor(hw: BoardMonitorHw, access: &WakeAccess<'_
     loop {
         let interval_ms = telemetry_sample_interval_ms(od_nrf::power::usb_vbus_present());
         let power_off_ready = async {
-            if app::TELEMETRY.is_power_off_requested() {
+            if app::TELEMETRY.is_power_off_requested() || app::TELEMETRY.is_deep_sleep_requested() {
                 access.lock().wait_can_deep_sleep().await;
             } else {
                 POWER_OFF_WAKE.wait().await;

@@ -299,6 +299,33 @@ impl<F: BondSector> OfflineEraseFlash<F> {
         self.pending_bond = None;
         Ok(())
     }
+
+    /// Invalidates both persisted config slots without a blocking sector erase
+    /// (NOR 1->0 programming of `[0u8; 4]` over both slot magic headers) so the
+    /// next boot falls back cleanly to compiled-in defaults (`CMD_CONFIG_CLEAR`)
+    /// and subsequent offline `prepare()` reclaims the erased sector.
+    pub async fn clear_config(
+        &mut self,
+        store: &mut PersistentConfigStore,
+    ) -> Result<(), Error<F::Error>> {
+        if !store.can_commit() {
+            return Err(Error::NotPrepared);
+        }
+        let zero_magic = [0u8; 4];
+        for sector in [0u32, 1u32] {
+            let base = sector * SECTOR_SIZE as u32;
+            self.flash.write(base, &zero_magic).map_err(Error::Flash)?;
+            yield_now().await;
+            let mut verify = [0xFFu8; 4];
+            self.flash.read(base, &mut verify).map_err(Error::Flash)?;
+            if verify != zero_magic {
+                return Err(Error::Verification);
+            }
+        }
+        self.blank = None;
+        store.mark_cleared();
+        Ok(())
+    }
 }
 
 impl<F: BondSector> AsyncNorFlashRegion for OfflineEraseFlash<F> {
@@ -817,5 +844,51 @@ mod tests {
         );
         assert_eq!(o_rec.generation, 1);
         assert_eq!(&out[..o_rec.len], v1_cfg);
+    }
+
+    #[test]
+    fn clear_config_invalidates_slots_without_blocking_erase_and_boots_defaults() {
+        let mut def_buf = [0u8; 64];
+        let mut v1_buf = [0u8; 64];
+        let def_cfg = config(&mut def_buf, 400);
+        let v1_cfg = config(&mut v1_buf, 600);
+
+        let mut flash = Flash::new();
+        let mut out = [0u8; MAX_PERSISTED_CONFIG_LEN];
+        let mut store = PersistentConfigStore::new();
+        store.boot_and_load(&mut flash, def_cfg, &mut out).unwrap();
+        store.commit(&mut flash, v1_cfg).unwrap();
+        store.mark_boot_healthy(&mut flash).unwrap();
+
+        let mut s_boot = PersistentConfigStore::new();
+        let loaded = s_boot.boot_and_load(&mut flash, def_cfg, &mut out).unwrap();
+        assert_eq!(loaded.generation, 1);
+        let mut driver = OfflineEraseFlash::open(flash, &s_boot).unwrap();
+
+        // Unconfirmed boot must reject clear_config as NotPrepared.
+        assert!(matches!(
+            block_on(driver.clear_config(&mut s_boot)),
+            Err(Error::NotPrepared)
+        ));
+
+        driver.mark_boot_healthy_only(&mut s_boot).unwrap();
+        let erases_before = driver.flash.erases;
+        block_on(driver.clear_config(&mut s_boot)).unwrap();
+        // Zero blocking sector erases during live BLE session!
+        assert_eq!(driver.flash.erases, erases_before);
+        assert!(s_boot.committed_this_boot());
+
+        // Next boot falls back cleanly to defaults.
+        let mut flash = driver.flash;
+        let mut s_after = PersistentConfigStore::new();
+        let o_after = s_after
+            .boot_and_load(&mut flash, def_cfg, &mut out)
+            .unwrap();
+        assert_eq!(o_after.generation, 0);
+        assert_eq!(
+            o_after.recovery,
+            od_device::storage::BootRecovery::DefaultInitial
+        );
+        assert_eq!(&out[..o_after.len], def_cfg);
     }
 }

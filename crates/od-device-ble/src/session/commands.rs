@@ -7,7 +7,7 @@
 
 use embassy_futures::select::{select, select3, Either, Either3};
 use embassy_time::{Instant, Timer};
-use od_device::command_dispatch::{CommandOutcome, PreparedReply, TransferScratch};
+use od_device::command_dispatch::{CommandOutcome, PreparedReply, RebootReason, TransferScratch};
 use od_device::control::TransferTimings;
 #[cfg(any(feature = "ota-rodie", feature = "ota-smp"))]
 use od_device::ota::OtaAction;
@@ -624,6 +624,7 @@ where
         config_writer,
         client.is_upload_active() || any_ota_active,
         deadline,
+        client,
         sink,
         persistence,
         startup,
@@ -806,7 +807,7 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn handle_control_command<'stack, 'server, S, P>(
+async fn handle_control_command<'stack, 'server, S, P, const FRAME: usize>(
     bytes: &[u8],
     command: &'server Characteristic<heapless::Vec<u8, CHARACTERISTIC_CAPACITY>>,
     connection: &GattConnection<'stack, 'server, DefaultPacketPool>,
@@ -816,6 +817,7 @@ async fn handle_control_command<'stack, 'server, S, P>(
     config_writer: &mut ConfigWriteReassembler,
     busy: bool,
     deadline: &mut Instant,
+    client: &mut Client<'_, FRAME>,
     sink: &mut S,
     persistence: &mut P,
     startup: &mut AdvStartupSupervisor,
@@ -877,10 +879,19 @@ where
             ServiceStep::Exit(SessionExit::local_disconnect())
         }
         Ok(CommandOutcome::CommittedReboot(ob)) => {
-            let _ = ob.into_reason();
+            let reason = ob.into_reason();
+            if matches!(reason, RebootReason::ConfigCleared) {
+                client.invalidate_baseline();
+            }
             Timer::after(REBOOT_FLUSH_DELAY).await;
             disconnect_and_confirm_before_reboot(connection, startup, persistence).await;
-            persistence.reboot();
+            match reason {
+                RebootReason::EnterDfu => persistence.enter_dfu(),
+                RebootReason::OtaCommitted
+                | RebootReason::ConfigCommitted
+                | RebootReason::ConfigCleared
+                | RebootReason::ExplicitCommand => persistence.reboot(),
+            }
         }
         Err(()) => ServiceStep::Exit(SessionExit::local_disconnect()),
         Ok(CommandOutcome::Unhandled) => ServiceStep::Unhandled,

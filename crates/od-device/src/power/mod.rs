@@ -752,4 +752,26 @@ mod tests {
             Some(PowerOffReason::LongPress)
         );
     }
+
+    #[test]
+    fn deep_sleep_request_roundtrips_indefinite_and_timed_override() {
+        let telemetry = BoardTelemetry::new();
+        assert!(!telemetry.is_deep_sleep_requested());
+        assert_eq!(telemetry.take_deep_sleep_requested(), None);
+
+        telemetry.request_deep_sleep(None);
+        assert!(telemetry.is_deep_sleep_requested());
+        assert_eq!(telemetry.take_deep_sleep_requested(), Some(None));
+        assert!(!telemetry.is_deep_sleep_requested());
+
+        let wake = core::num::NonZeroU16::new(120);
+        telemetry.request_deep_sleep(wake);
+        assert!(telemetry.is_deep_sleep_requested());
+        assert_eq!(telemetry.take_deep_sleep_requested(), Some(wake));
+        assert_eq!(telemetry.take_deep_sleep_requested(), None);
+
+        telemetry.request_deep_sleep(wake);
+        telemetry.clear_deep_sleep_requested();
+        assert!(!telemetry.is_deep_sleep_requested());
+    }
 }

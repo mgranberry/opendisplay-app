@@ -2,12 +2,18 @@
 //! persistence adapters shared by BLE (`ConfigPersistence`) and Thread
 //! (`DeviceControl`) (`OD-181`).
 
+use core::num::NonZeroU16;
+
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_time::Instant;
-use od_device::config::DevicePowerConfig;
+use od_device::config::{find_led_config, DevicePowerConfig, PIN_UNUSED};
 #[cfg(feature = "thread")]
 use od_device::control::MSD_PAYLOAD_LEN;
-use od_device::control::{BoardCrypto, MsdTelemetry, TransferTimings};
+use od_device::control::{
+    BoardCrypto, DeepSleepError, FeedbackOutcome, MsdTelemetry, TransferTimings,
+};
+use od_proto::generated::wire_constants as wire;
+use od_proto::lifecycle::LedFlashPattern;
 use od_device::security::{BoardClaimWindow, ClaimWindow};
 use od_device::storage::{BootRecovery, PersistentConfigStore, MAX_PERSISTED_CONFIG_LEN};
 use od_device_ble::bond::{load_bond_records, save_bond_record, BondList, BondRecency};
@@ -173,6 +179,63 @@ impl BleRuntimeHooks for NrfBleHooks<'_> {
         true
     }
 
+    fn deep_sleep(&mut self, wake_seconds: Option<NonZeroU16>) -> Result<(), DeepSleepError> {
+        if od_nrf::power::usb_vbus_present() {
+            return Err(DeepSleepError::NotBattery);
+        }
+        // nRF52840 System OFF wakes only on GPIO SENSE (no RTC timer wake).
+        if !self.has_wake_source || wake_seconds.is_some() {
+            return Err(DeepSleepError::Unsupported);
+        }
+        TELEMETRY.request_deep_sleep(None);
+        crate::POWER_OFF_WAKE.signal(());
+        Ok(())
+    }
+
+    fn supports_dfu(&self) -> bool {
+        true
+    }
+
+    fn enter_dfu(&mut self) -> ! {
+        od_nrf::power::enter_uf2_bootloader();
+    }
+
+    fn led_activate(&mut self, instance: u8, pattern: LedFlashPattern) -> FeedbackOutcome {
+        let Some(cfg) = find_led_config(self.active_config, instance) else {
+            return FeedbackOutcome::Unsupported;
+        };
+        let is_single = cfg.led_type == wire::OD_LED_TYPE_SINGLE as u8;
+        for (idx, &pin) in cfg.pins.iter().enumerate() {
+            if pin == PIN_UNUSED {
+                continue;
+            }
+            let active = if is_single {
+                idx == 0 && pattern.color1 != 0
+            } else {
+                (pattern.color1 & (1u8 << idx)) != 0
+            };
+            od_nrf::power::drive_pin_level(pin, active ^ cfg.is_inverted(idx));
+            if !active {
+                od_nrf::power::disconnect_pin_input(pin);
+            }
+        }
+        FeedbackOutcome::Accepted
+    }
+
+    fn led_stop(&mut self, instance: u8) -> FeedbackOutcome {
+        let Some(cfg) = find_led_config(self.active_config, instance) else {
+            return FeedbackOutcome::Unsupported;
+        };
+        for (idx, &pin) in cfg.pins.iter().enumerate() {
+            if pin == PIN_UNUSED {
+                continue;
+            }
+            od_nrf::power::drive_pin_level(pin, cfg.is_inverted(idx));
+            od_nrf::power::disconnect_pin_input(pin);
+        }
+        FeedbackOutcome::Accepted
+    }
+
     fn on_ble_connected(&mut self, connected: bool) {
         #[cfg(feature = "thread")]
         nrf_802154::note_ble_connection(connected);
@@ -327,6 +390,26 @@ impl BleRuntimeHooks for NrfConfigPersistence<'_> {
         self.hooks.power_off()
     }
 
+    fn deep_sleep(&mut self, wake_seconds: Option<NonZeroU16>) -> Result<(), DeepSleepError> {
+        self.hooks.deep_sleep(wake_seconds)
+    }
+
+    fn supports_dfu(&self) -> bool {
+        self.hooks.supports_dfu()
+    }
+
+    fn enter_dfu(&mut self) -> ! {
+        self.hooks.enter_dfu()
+    }
+
+    fn led_activate(&mut self, instance: u8, pattern: LedFlashPattern) -> FeedbackOutcome {
+        self.hooks.led_activate(instance, pattern)
+    }
+
+    fn led_stop(&mut self, instance: u8) -> FeedbackOutcome {
+        self.hooks.led_stop(instance)
+    }
+
     fn on_ble_connected(&mut self, connected: bool) {
         self.hooks.on_ble_connected(connected)
     }
@@ -395,6 +478,30 @@ impl ConfigPersistence for NrfConfigPersistence<'_> {
         }
         sleep_guard.release();
         res.map(|_| ())
+    }
+
+    async fn clear_config(&mut self) -> Result<(), ConfigCommitError> {
+        let Ok(sleep_guard) = self.hooks.sleep_lock.acquire_linear_no_deep_sleep() else {
+            return Err(ConfigCommitError::Busy);
+        };
+        let Some(flash) = self.flash.as_mut() else {
+            sleep_guard.release();
+            return Err(ConfigCommitError::Failed);
+        };
+        if !self.config_loaded {
+            sleep_guard.release();
+            return Err(ConfigCommitError::Failed);
+        }
+        let res = self
+            .store
+            .clear_async(flash)
+            .await
+            .map_err(|err| match err {
+                od_device::storage::StorageError::Busy => ConfigCommitError::Busy,
+                _ => ConfigCommitError::Failed,
+            });
+        sleep_guard.release();
+        res
     }
 
     async fn mark_healthy(&mut self) {
@@ -515,6 +622,17 @@ impl od_device::control::DeviceControl for NrfThreadControl<'_, '_> {
         })
     }
 
+    async fn clear_config(&mut self) -> Result<(), od_device::control::ControlCommitError> {
+        let mut inner = self.mutex.lock().await;
+        if !self.hooks.allow_write() {
+            return Err(od_device::control::ControlCommitError::Busy);
+        }
+        inner.clear_config().await.map_err(|e| match e {
+            ConfigCommitError::Busy => od_device::control::ControlCommitError::Busy,
+            ConfigCommitError::Failed => od_device::control::ControlCommitError::Failed,
+        })
+    }
+
     fn allow_write(&self) -> bool {
         self.hooks.allow_write()
     }
@@ -535,6 +653,26 @@ impl od_device::control::DeviceControl for NrfThreadControl<'_, '_> {
 
     fn power_off(&mut self) -> bool {
         self.hooks.power_off()
+    }
+
+    fn deep_sleep(&mut self, wake_seconds: Option<NonZeroU16>) -> Result<(), DeepSleepError> {
+        self.hooks.deep_sleep(wake_seconds)
+    }
+
+    fn supports_dfu(&self) -> bool {
+        self.hooks.supports_dfu()
+    }
+
+    fn enter_dfu(&mut self) -> ! {
+        self.hooks.enter_dfu()
+    }
+
+    fn led_activate(&mut self, instance: u8, pattern: LedFlashPattern) -> FeedbackOutcome {
+        self.hooks.led_activate(instance, pattern)
+    }
+
+    fn led_stop(&mut self, instance: u8) -> FeedbackOutcome {
+        self.hooks.led_stop(instance)
     }
 
     fn on_transfer_timings(&mut self, t: &TransferTimings) {

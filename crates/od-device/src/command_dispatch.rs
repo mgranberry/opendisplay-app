@@ -109,8 +109,12 @@ pub enum RebootReason {
     OtaCommitted,
     /// Durable Flex configuration committed to persistent storage.
     ConfigCommitted,
+    /// Persisted Flex configuration cleared back to factory defaults (`CMD_CONFIG_CLEAR`).
+    ConfigCleared,
     /// Explicit `CMD_REBOOT` (`0x000F`) accepted.
     ExplicitCommand,
+    /// Explicit `CMD_ENTER_DFU` (`0x0051`) accepted; reset into bootloader/DFU mode.
+    EnterDfu,
 }
 
 /// Proof minted inside `od-device` that a durable update or explicit reboot
@@ -338,6 +342,29 @@ pub fn finalize_config_commit<E>(
     }
 }
 
+/// Resolves a `CMD_CONFIG_CLEAR` result plus the transport's final-send result
+/// into an exhaustive [`CommandOutcome`], preserving [`RebootObligation`] even
+/// if delivering the final ACK fails after a durable config clear (`OD-199`).
+#[inline]
+pub fn finalize_config_clear<E>(
+    clear_result: Result<(), ControlCommitError>,
+    reply_len: usize,
+    send_result: Result<(), E>,
+) -> Result<CommandOutcome, E> {
+    match clear_result {
+        Ok(()) => {
+            let _ = send_result;
+            Ok(CommandOutcome::CommittedReboot(RebootObligation::new(
+                RebootReason::ConfigCleared,
+            )))
+        }
+        Err(_) => {
+            send_result?;
+            Ok(CommandOutcome::SingleReply { len: reply_len })
+        }
+    }
+}
+
 /// Encodes the canonical busy-upload NACK for `frame` across BLE, TCP, and UDP:
 /// - `CMD_DRIVE_WRITE_START` (`0x0076`) -> 4-byte `[RESP_NACK, 0x76, OD_ERR_DRIVE_PANEL_BUSY, mode_id]`
 /// - other upload starts (`0x0070`/`0x0075`/`0x0080`/`0x0085`) -> 3-byte `[RESP_NACK, op, OD_ERR_PANEL_BUSY]`
@@ -439,6 +466,15 @@ mod tests {
             cfg.unwrap().into_reboot_reason(),
             Some(RebootReason::ConfigCommitted)
         );
+
+        let cleared = finalize_config_clear(Ok(()), 2, Err("lost-ack"));
+        assert_eq!(
+            cleared.unwrap().into_reboot_reason(),
+            Some(RebootReason::ConfigCleared)
+        );
+
+        let clear_err = finalize_config_clear(Err(ControlCommitError::Busy), 3, Err("lost-nack"));
+        assert_eq!(clear_err, Err("lost-nack"));
 
         // Non-committed reply still propagates send error.
         let reply = finalize_ota_action(OtaAction::Reply(2), Err("lost-reply"));
