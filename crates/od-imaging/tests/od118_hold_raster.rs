@@ -222,4 +222,38 @@ fn spectra6_subrect_hold_raster_maps_changed_panel_codes_and_rejects_invalid() {
         ),
         Err(HoldCodeError::OutOfRangeHoldCode)
     );
+
+    // Reject out-of-range unchanged palette index (e.g. 99 == 99 must NOT silently emit hold_code)
+    let bad_pixels = vec![99u8; 32];
+    let mut bad_prior = SliceSource {
+        full_width: 8,
+        x0: 2,
+        y0: 1,
+        pixels: &bad_pixels,
+    };
+    let mut bad_current = SliceSource {
+        full_width: 8,
+        x0: 2,
+        y0: 1,
+        pixels: &bad_pixels,
+    };
+    assert_eq!(
+        pack_hold_code_rect(
+            &mut bad_prior,
+            &mut bad_current,
+            w,
+            h,
+            rect,
+            ColorScheme::Spectra6Nibble,
+            spec,
+            &mut prior_row,
+            &mut current_row,
+            &mut out,
+        ),
+        Err(HoldCodeError::InvalidPaletteIndex {
+            x: 2,
+            y: 1,
+            index: 99,
+        })
+    );
 }

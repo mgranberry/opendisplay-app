@@ -92,6 +92,7 @@ pub struct ConfiguredDriveMode {
     passes: u8,
     fast_stream_requirement: FastStreamRequirement,
     rectangle_alignment: u8,
+    linear_layout: bool,
     hold_code_mask: Option<u8>,
     held_k_code: Option<u8>,
     sequence_has_window: bool,
@@ -154,9 +155,10 @@ impl ConfiguredDriveMode {
         self.held_k_code
     }
     /// Returns validated single-pass hold-code substitution parameters when this mode
-    /// is a proven single-pass, non-differential multi-bit mode with a valid hold mask.
+    /// is a proven single-pass, linear-layout, non-differential multi-bit mode with a
+    /// valid hold mask (no out-of-range bits above the scheme's max code).
     pub const fn single_pass_hold_spec(&self) -> Option<HoldCodeSpec> {
-        if self.passes != 1 || self.requires_old_and_new_planes() {
+        if self.passes != 1 || self.requires_old_and_new_planes() || !self.linear_layout {
             return None;
         }
         let Some(mask) = self.hold_code_mask else {
@@ -168,6 +170,9 @@ impl ConfiguredDriveMode {
         let Some(max_code) = hold_scheme_max_code(self.color_scheme) else {
             return None;
         };
+        if ((mask as u16) >> (max_code + 1)) != 0 {
+            return None;
+        }
         let hold_code = mask.trailing_zeros() as u8;
         if hold_code > max_code {
             return None;
@@ -401,21 +406,14 @@ fn is_named_fast_mode(name: &[u8; 12]) -> bool {
     name.starts_with(b"fast\0")
 }
 
-/// Returns the maximum valid panel code for multi-bit schemes that can carry a hold code.
-/// 1-bpp `Mono` has only black (`0`) and white (`1`) and cannot carry a hold code.
+/// Returns the maximum valid panel code for proven single-plane multi-bit schemes
+/// supported by single-pass hold-code raster encoding (`od_imaging::hold`).
 const fn hold_scheme_max_code(color_scheme: u8) -> Option<u8> {
     match color_scheme as u32 {
-        x if x == wire::ColorScheme::Bwr as u32
-            || x == wire::ColorScheme::Bwy as u32
-            || x == wire::ColorScheme::Gray4 as u32
-            || x == wire::ColorScheme::Bwry as u32 =>
-        {
-            Some(3)
-        }
+        x if x == wire::ColorScheme::Bwry as u32 => Some(3),
         x if x == wire::ColorScheme::Bwgbry as u32
             || x == wire::ColorScheme::Gray16 as u32
-            || x == wire::ColorScheme::SevenColor as u32
-            || x == wire::ColorScheme::Bwry16 as u32 =>
+            || x == wire::ColorScheme::SevenColor as u32 =>
         {
             Some(15)
         }
@@ -464,6 +462,7 @@ mod kani_proofs {
             sequence_has_window: true,
             image_count: 1,
             rectangle_alignment: align,
+            linear_layout: true,
             hold_code_mask: None,
             held_k_code: None,
             rectangle_support,
@@ -533,6 +532,7 @@ mod kani_proofs {
         let held_k_val: u8 = kani::any();
         let held_k_code = has_held_k.then_some(held_k_val);
         let fast_diff: bool = kani::any();
+        let linear_layout: bool = kani::any();
 
         let mode = ConfiguredDriveMode {
             mode_index: 1,
@@ -544,6 +544,7 @@ mod kani_proofs {
                 FastStreamRequirement::NotFast
             },
             rectangle_alignment: 8,
+            linear_layout,
             hold_code_mask,
             held_k_code,
             sequence_has_window: false,
@@ -557,7 +558,11 @@ mod kani_proofs {
         };
 
         let spec = mode.single_pass_hold_spec();
-        if passes != 1 || fast_diff || color_scheme == 0 {
+        if passes != 1
+            || fast_diff
+            || !linear_layout
+            || hold_scheme_max_code(color_scheme).is_none()
+        {
             assert!(spec.is_none());
         }
         if matches!(hold_code_mask, None | Some(0) | Some(0xFF)) {
@@ -566,12 +571,15 @@ mod kani_proofs {
         if let Some(s) = spec {
             assert!(passes == 1);
             assert!(!fast_diff);
-            assert!(color_scheme != 0);
+            assert!(linear_layout);
             assert!(s.held_k_code != Some(0xFF));
             let Some(max_code) = hold_scheme_max_code(color_scheme) else {
-                panic!("valid spec must have a multi-bit color scheme");
+                panic!("valid spec must have a single-plane multi-bit color scheme");
             };
             assert!(s.hold_code <= max_code);
+            if let Some(mask) = hold_code_mask {
+                assert!((u16::from(mask) >> (max_code + 1)) == 0);
+            }
             if let Some(k) = s.held_k_code {
                 assert!(k <= max_code);
             }

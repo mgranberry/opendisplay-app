@@ -678,10 +678,12 @@ impl DeviceState {
                 supports_pipe: self.transfer_caps.supports_pipe,
                 supports_compression: self.transfer_caps.supports_compression,
                 supports_partial: mode_supports_partial,
-                is_1bpp: mode_is_1bpp,
+                // Configured FW 3.x drive modes with validated RECT or single-pass hold support
+                // are eligible for partial updates even on multi-bit (2bpp/4bpp) color schemes.
+                is_1bpp: mode_is_1bpp || mode.supports_rectangle || mode.hold_spec().is_some(),
             },
             mode_requires_full_frame,
-            mode.supports_rectangle,
+            mode.supports_rectangle && !mode.rectangle_requires_full_frame,
         )
     }
 

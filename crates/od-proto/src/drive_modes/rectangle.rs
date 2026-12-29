@@ -49,6 +49,7 @@ pub(super) fn configured_mode(
         passes: selected.mode.passes(),
         fast_stream_requirement,
         rectangle_alignment: assessment.alignment,
+        linear_layout: is_linear_frame_layout(&selected.display),
         hold_code_mask: extension.hold_code_mask,
         held_k_code: extension.held_k_code,
         sequence_has_window: assessment.sequence_has_window

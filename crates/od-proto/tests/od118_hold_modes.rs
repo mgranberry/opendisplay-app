@@ -146,4 +146,30 @@ fn valid_single_pass_hold_spec_and_rejections() {
         .expect("resolve")
         .expect("present");
     assert_eq!(m_mono.single_pass_hold_spec(), None);
+
+    // 2-plane BWR / Gray4 -> rejected (not supported by single-plane hold raster)
+    let raw_bwr = build_config_with_mode(wire::ColorScheme::Bwr, 1, 0xFF, 1, Some(&ext_valid));
+    let env_bwr = FlexEnvelope::parse(&raw_bwr).expect("parse");
+    let m_bwr = ConfiguredDriveMode::from_flex(&env_bwr, 0, 1)
+        .expect("resolve")
+        .expect("present");
+    assert_eq!(m_bwr.single_pass_hold_spec(), None);
+
+    // High-bit out-of-range mask on 2-bpp BWRY (0x88 has bit 7 > max_code 3) -> rejected
+    let ext_high_bit = [
+        wire::OD_DRIVE_MODE_EXT_VERSION as u8,
+        wire::OD_DRIVE_MODE_FLAG_AREA as u8,
+        0,
+        wire::OD_DRIVE_MODE_SCRUB_NONE as u8,
+        0x88, // bit 3 + invalid bit 7 for 2-bpp
+        wire::OD_DRIVE_MODE_HELD_K_NONE as u8,
+        8,
+    ];
+    let raw_hi = build_config_with_mode(wire::ColorScheme::Bwry, 1, 0xFF, 1, Some(&ext_high_bit));
+    let env_hi = FlexEnvelope::parse(&raw_hi).expect("parse");
+    let m_hi = ConfiguredDriveMode::from_flex(&env_hi, 0, 1)
+        .expect("resolve")
+        .expect("present");
+    assert_eq!(m_hi.hold_code_mask(), Some(0x88));
+    assert_eq!(m_hi.single_pass_hold_spec(), None);
 }

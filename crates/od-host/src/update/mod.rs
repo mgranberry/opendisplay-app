@@ -621,7 +621,7 @@ pub(crate) fn pack_single_plane_rect(
     let mut offset = 0usize;
     while offset < total_len {
         let written = packer
-            .write_next(&mut src, shape, &mut out[offset..], &mut scratch)
+            .write_next(&mut src, shape, &mut scratch, &mut out[offset..])
             .map_err(|e| UpdateError::InvalidSource(format!("single-plane rect pack: {e:?}")))?;
         if written == 0 {
             return Err(UpdateError::InvalidSource(

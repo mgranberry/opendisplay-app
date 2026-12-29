@@ -33,22 +33,24 @@ pub enum HoldCodeError<PriorErr, CurrentErr = PriorErr> {
     Current(CurrentErr),
 }
 
-/// Substitutes a single pixel for a proven single-pass hold-code drive mode.
+/// Substitutes a single **panel/frame code** for a proven single-pass hold-code drive mode.
 ///
-/// - When `prior == current` (unchanged): emits `spec.held_k_code` if `current == 0`
-///   and `held_k_code` is configured, otherwise `spec.hold_code`.
-/// - When `prior != current` (changed): returns `current` unchanged.
+/// Both `prior_code` and `current_code` are already-mapped panel/frame codes (not raw palette
+/// indices).
+/// - When `prior_code == current_code` (unchanged): emits `spec.held_k_code` if
+///   `current_code == 0` (black) and `held_k_code` is configured, otherwise `spec.hold_code`.
+/// - When `prior_code != current_code` (changed): returns `current_code` unchanged.
 #[inline]
-pub const fn substitute_hold_pixel(spec: HoldCodeSpec, prior: u8, current: u8) -> u8 {
-    if prior == current {
-        if current == BLACK_PIXEL_CODE {
+pub const fn substitute_hold_pixel(spec: HoldCodeSpec, prior_code: u8, current_code: u8) -> u8 {
+    if prior_code == current_code {
+        if current_code == BLACK_PIXEL_CODE {
             if let Some(held_k) = spec.held_k_code {
                 return held_k;
             }
         }
         spec.hold_code
     } else {
-        current
+        current_code
     }
 }
 
@@ -157,18 +159,21 @@ where
             while sub < ppb_usize {
                 let p_idx = prior_row[base_px + sub];
                 let c_idx = current_row[base_px + sub];
-                let code = if p_idx == c_idx {
-                    substitute_hold_pixel(spec, p_idx, c_idx)
-                } else {
-                    let Some(panel_code) = scheme.plane_code(c_idx, 0) else {
-                        return Err(HoldCodeError::InvalidPaletteIndex {
-                            x: rect.x + (base_px + sub) as u16,
-                            y: rect.y + dy as u16,
-                            index: c_idx,
-                        });
-                    };
-                    panel_code
+                let Some(p_code) = scheme.plane_code(p_idx, 0) else {
+                    return Err(HoldCodeError::InvalidPaletteIndex {
+                        x: rect.x + (base_px + sub) as u16,
+                        y: rect.y + dy as u16,
+                        index: p_idx,
+                    });
                 };
+                let Some(c_code) = scheme.plane_code(c_idx, 0) else {
+                    return Err(HoldCodeError::InvalidPaletteIndex {
+                        x: rect.x + (base_px + sub) as u16,
+                        y: rect.y + dy as u16,
+                        index: c_idx,
+                    });
+                };
+                let code = substitute_hold_pixel(spec, p_code, c_code);
                 let shift = 8u8 - bpp * ((sub as u8) + 1);
                 packed |= (code & max_code) << shift;
                 sub += 1;

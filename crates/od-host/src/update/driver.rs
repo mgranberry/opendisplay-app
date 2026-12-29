@@ -337,7 +337,11 @@ impl PreparedSource {
         }
     }
 
-    fn effective_partial_rect(&self, partial_requires_full_frame: bool) -> Option<PartialRect> {
+    fn effective_partial_rect(
+        &self,
+        partial_requires_full_frame: bool,
+        has_full_frame_hold_baseline: bool,
+    ) -> Option<PartialRect> {
         if self.is_unchanged {
             return self.partial_rect;
         }
@@ -350,8 +354,14 @@ impl PreparedSource {
         match self.partial_rect {
             // FullFrame source submitted with UpdateKind::Partial -> full-frame partial.
             None => full,
-            // Diff source on a FullFrameOnly panel -> expand changed bounds to full frame.
-            Some(_) if partial_requires_full_frame && self.before.is_some() => full,
+            // Diff source or full-frame hold mode (Diff/Region/Regions) on a FullFrameOnly panel
+            // -> expand changed bounds to full frame so hold codes cover unchanged pixels.
+            Some(_)
+                if partial_requires_full_frame
+                    && (self.before.is_some() || has_full_frame_hold_baseline) =>
+            {
+                full
+            }
             // Explicit Region/Regions or sub-rect Diff on a sub-rect-capable panel -> preserve.
             Some(rect) => Some(rect),
         }
@@ -361,6 +371,7 @@ impl PreparedSource {
         &self,
         kind: UpdateKind,
         partial_requires_full_frame: bool,
+        has_full_frame_hold_baseline: bool,
     ) -> Vec<PartialRect> {
         if kind != UpdateKind::Partial {
             return Vec::new();
@@ -368,7 +379,7 @@ impl PreparedSource {
         if let Some(rects) = &self.requested_rects {
             return rects.clone();
         }
-        self.effective_partial_rect(partial_requires_full_frame)
+        self.effective_partial_rect(partial_requires_full_frame, has_full_frame_hold_baseline)
             .into_iter()
             .collect()
     }
@@ -391,7 +402,12 @@ impl PreparedSource {
             }
             return self.after.pack_full();
         }
-        let Some(rect) = self.effective_partial_rect(partial_requires_full_frame) else {
+        let has_full_frame_hold_baseline = drive_mode_summary
+            .is_some_and(|m| m.hold_spec().is_some())
+            && (self.before.is_some() || baseline.is_some());
+        let Some(rect) =
+            self.effective_partial_rect(partial_requires_full_frame, has_full_frame_hold_baseline)
+        else {
             return if self.is_unchanged {
                 Ok(Vec::new())
             } else {
@@ -1151,8 +1167,19 @@ where
         let run_id = UpdateRunId(self.next_run);
         self.next_run += 1;
 
+        let drive_mode_summary = options
+            .drive_mode
+            .and_then(|mode_idx| {
+                self.coordinator
+                    .drive_mode_summary(self.device_id, mode_idx)
+            })
+            .cloned();
+        let has_full_frame_hold_baseline = drive_mode_summary
+            .as_ref()
+            .is_some_and(|m| m.hold_spec().is_some())
+            && (source.before.is_some() || self.baseline_frame.is_some());
         let effective_partial_rect = if kind == UpdateKind::Partial {
-            source.effective_partial_rect(partial_requires_full_frame)
+            source.effective_partial_rect(partial_requires_full_frame, has_full_frame_hold_baseline)
         } else {
             source.partial_rect
         };
@@ -1171,20 +1198,17 @@ where
             require_auth: options.require_auth,
         };
         let plan = plan_upload(&caps, &policy_req).map_err(map_policy_error)?;
-        let drive_mode_summary = options
-            .drive_mode
-            .and_then(|mode_idx| {
-                self.coordinator
-                    .drive_mode_summary(self.device_id, mode_idx)
-            })
-            .cloned();
         let frame_bytes = source.pack_for_kind(
             kind,
             self.baseline_frame.as_ref(),
             partial_requires_full_frame,
             drive_mode_summary.as_ref(),
         )?;
-        let applied_rects = source.applied_rects(kind, partial_requires_full_frame);
+        let applied_rects = source.applied_rects(
+            kind,
+            partial_requires_full_frame,
+            has_full_frame_hold_baseline,
+        );
 
         let new_etag = if plan.can_commit_etag
             && (kind == UpdateKind::Partial || options.establish_baseline)
@@ -1420,6 +1444,7 @@ where
                     outcome_uncertain, ..
                 } => {
                     let err = if outcome_uncertain {
+                        self.baseline_frame = None;
                         UpdateError::UncertainOutcome("refresh or transfer timed out".into())
                     } else {
                         UpdateError::Timeout
@@ -1436,6 +1461,7 @@ where
                     outcome_uncertain, ..
                 } => {
                     let err = if outcome_uncertain {
+                        self.baseline_frame = None;
                         UpdateError::UncertainOutcome("disconnected during commit".into())
                     } else {
                         UpdateError::Transport("disconnected".into())
@@ -1454,6 +1480,7 @@ where
                     ..
                 } => {
                     let err = if outcome_uncertain {
+                        self.baseline_frame = None;
                         UpdateError::UncertainOutcome(format!("{reason:?}"))
                     } else {
                         map_failure_reason(reason)
@@ -1470,6 +1497,7 @@ where
                     Err(err)
                 }
                 TerminalOutcome::UnknownDeviceOutcome { reason, .. } => {
+                    self.baseline_frame = None;
                     let err = UpdateError::UncertainOutcome(reason);
                     self.push_event(UpdateEvent {
                         run_id,
