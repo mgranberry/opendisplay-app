@@ -261,6 +261,7 @@ async fn main(spawner: Spawner) {
                 p.SAADC,
                 clock,
                 epd_stage,
+                boot_usb,
                 #[cfg(od_board_qspi_dfu)]
                 qspi_present,
             );
@@ -345,10 +346,12 @@ async fn main(spawner: Spawner) {
     };
 
     // Awake borrows (`app_fut`, `monitor_fut`, `awake`) have dropped with zero active
-    // `SleepLock` guards; prepare and execute System OFF through `Ready::prepare_shutdown`.
+    // `SleepLock` guards; audit hardware registers and enter System OFF through
+    // `Ready::prepare_shutdown`.
     let ctx = od_nrf::power::nrf52840_system_off_context(false, true);
     let extra: &[u8] = if preserve_xiao_qspi_csn { &[25] } else { &[] };
-    match ready.prepare_shutdown(&sleep_plan, ctx, miser::dormant::IdleAuditReport::default()) {
+    let audit = od_nrf::power::audit_idle_peripherals_for_shutdown();
+    match ready.prepare_shutdown(&sleep_plan, ctx, audit) {
         Ok(prepared) => {
             od_nrf::power::enter_system_off_with_plan(prepared, extra);
             // Returns only if USB VBUS appeared before the System OFF critical section.

@@ -93,24 +93,134 @@ pub mod power {
         }
     }
 
+    /// `raw_detail` bit positions for extended nRF52840 idle-leak register checks
+    /// (extending `hypnos_nrf::gpio::audit_idle_peripherals` bits `0..=20`):
+    /// - `bit 21`: `SPIM0..=3` `PSEL.{SCK,MOSI,MISO}` left connected (`!= 0xFFFF_FFFF`)
+    /// - `bit 22`: `SAADC.CH[0..=7].PSELP != Nc`
+    /// - `bit 23`: `QSPI.IFCONFIG0.DPMENABLE && !QSPI.IFCONFIG1.DPMEN`
+    /// - `bit 24`: `UARTE0..=1` or `TWIM0..=1` `PSEL` left connected (`!= 0xFFFF_FFFF`)
+    /// - `bit 25`: `COMP.ENABLE != 0`
+    /// - `bit 26`: `PWM0..=3.ENABLE != 0`, `PDM.ENABLE != 0`, or `I2S.ENABLE != 0`
+    /// - `bit 27`: Cortex-M4F `FPSCR` sticky exception bits (`0x9F`, Errata 87 WFE wake loop)
+    const AUDIT_BIT_SPIM_PSEL: u32 = 1 << 21;
+    const AUDIT_BIT_SAADC_PSELP: u32 = 1 << 22;
+    const AUDIT_BIT_QSPI_NO_DPMEN: u32 = 1 << 23;
+    const AUDIT_BIT_AUX_PSEL: u32 = 1 << 24;
+    const AUDIT_BIT_COMP_EN: u32 = 1 << 25;
+    const AUDIT_BIT_MEDIA_EN: u32 = 1 << 26;
+    const AUDIT_BIT_FPU_EXC: u32 = 1 << 27;
+
+    #[inline]
+    fn psel_connected(val: u32) -> bool {
+        val != 0xFFFF_FFFF
+    }
+
+    #[inline]
+    fn fpu_sticky_exceptions_pending() -> bool {
+        #[cfg(all(target_arch = "arm", target_feature = "vfp2"))]
+        {
+            let fpscr: u32;
+            // SAFETY: Reading the Cortex-M4F `FPSCR` status register has no side effects.
+            unsafe {
+                core::arch::asm!("vmrs {}, fpscr", out(reg) fpscr, options(nomem, nostack, preserves_flags));
+            }
+            // IDC(7) | IXC(4) | UFC(3) | OFC(2) | DZC(1) | IOC(0) — nRF52840 Errata 87.
+            (fpscr & 0x9F) != 0
+        }
+        #[cfg(not(all(target_arch = "arm", target_feature = "vfp2")))]
+        {
+            false
+        }
+    }
+
+    fn audit_extended_nrf52840_detail() -> u32 {
+        let mut ext: u32 = 0;
+
+        let spim_psel_live = [
+            pac::SPIM0.psel(),
+            pac::SPIM1.psel(),
+            pac::SPIM2.psel(),
+            pac::SPIM3.psel(),
+        ]
+        .into_iter()
+        .any(|p| {
+            psel_connected(p.sck().read().0)
+                || psel_connected(p.mosi().read().0)
+                || psel_connected(p.miso().read().0)
+        });
+        if spim_psel_live {
+            ext |= AUDIT_BIT_SPIM_PSEL;
+        }
+
+        let mut ch = 0usize;
+        while ch < 8 {
+            if pac::SAADC.ch(ch).pselp().read().pselp() != pac::saadc::vals::Psel::Nc {
+                ext |= AUDIT_BIT_SAADC_PSELP;
+                break;
+            }
+            ch += 1;
+        }
+
+        if pac::QSPI.ifconfig0().read().dpmenable() && !pac::QSPI.ifconfig1().read().dpmen() {
+            ext |= AUDIT_BIT_QSPI_NO_DPMEN;
+        }
+
+        let aux_psel_live = [pac::UARTE0.psel(), pac::UARTE1.psel()]
+            .into_iter()
+            .any(|p| {
+                psel_connected(p.txd().read().0)
+                    || psel_connected(p.rxd().read().0)
+                    || psel_connected(p.rts().read().0)
+                    || psel_connected(p.cts().read().0)
+            })
+            || [pac::TWIM0.psel(), pac::TWIM1.psel()]
+                .into_iter()
+                .any(|p| psel_connected(p.scl().read().0) || psel_connected(p.sda().read().0));
+        if aux_psel_live {
+            ext |= AUDIT_BIT_AUX_PSEL;
+        }
+
+        if pac::COMP.enable().read().0 != 0 {
+            ext |= AUDIT_BIT_COMP_EN;
+        }
+
+        if pac::PWM0.enable().read().0 != 0
+            || pac::PWM1.enable().read().0 != 0
+            || pac::PWM2.enable().read().0 != 0
+            || pac::PWM3.enable().read().0 != 0
+            || pac::PDM.enable().read().0 != 0
+            || pac::I2S.enable().read().0 != 0
+        {
+            ext |= AUDIT_BIT_MEDIA_EN;
+        }
+
+        if fpu_sticky_exceptions_pending() {
+            ext |= AUDIT_BIT_FPU_EXC;
+        }
+
+        ext
+    }
+
     /// One-shot hardware register audit of nRF52840 peripherals that can leak
-    /// steady-state current in System ON idle (delegated to [`hypnos_nrf::gpio::audit_idle_peripherals`]).
+    /// steady-state current in System ON idle (extends [`hypnos_nrf::gpio::audit_idle_peripherals`]
+    /// with `PSEL == 0xFFFF_FFFF`, `SAADC.CH[0..=7].PSELP == Nc`, `QSPI.IFCONFIG1.DPMEN`,
+    /// `COMP`/`PWM0..3`/`PDM`/`I2S`, and Errata 87 `FPSCR` checks).
     pub fn audit_idle_peripherals() -> od_device::power::IdleAuditReport {
         use od_device::power::{IdleAuditReport, IdleLeakFlags};
 
         let raw = hypnos_nrf::gpio::audit_idle_peripherals();
-        let detail = raw.raw_detail;
+        let detail = raw.raw_detail | audit_extended_nrf52840_detail();
         let mut leaks = IdleLeakFlags::empty();
-        if (detail & (1 << 0)) != 0 {
+        if (detail & ((1 << 0) | AUDIT_BIT_QSPI_NO_DPMEN)) != 0 {
             leaks |= IdleLeakFlags::EXT_FLASH;
         }
-        if (detail & 0x001E) != 0 {
+        if (detail & (0x001E | AUDIT_BIT_SPIM_PSEL)) != 0 {
             leaks |= IdleLeakFlags::EPD_SPI;
         }
-        if (detail & (1 << 5)) != 0 {
+        if (detail & ((1 << 5) | AUDIT_BIT_SAADC_PSELP | AUDIT_BIT_COMP_EN)) != 0 {
             leaks |= IdleLeakFlags::ADC;
         }
-        if (detail & 0x03C0) != 0 {
+        if (detail & (0x03C0 | AUDIT_BIT_AUX_PSEL | AUDIT_BIT_MEDIA_EN)) != 0 {
             leaks |= IdleLeakFlags::AUX_BUS;
         }
         if (detail & 0x0003_FC00) != 0 {
@@ -122,13 +232,45 @@ pub mod power {
         if (detail & (1 << 19)) != 0 {
             leaks |= IdleLeakFlags::DCDC_OFF;
         }
-        if (detail & (1 << 20)) != 0 {
+        if (detail & ((1 << 20) | AUDIT_BIT_FPU_EXC)) != 0 {
             leaks |= IdleLeakFlags::HF_CLOCK;
         }
         IdleAuditReport {
             leaks,
             raw_detail: detail,
         }
+    }
+
+    /// Hardware register audit for `Ready::prepare_shutdown` before nRF52840 System OFF.
+    ///
+    /// Checks all steady-state peripheral, `PSEL`, `DPMEN`, `GPIOTE`, `USBD`, `DCDC`, and
+    /// Errata 87 FPU registers while excluding transient `CLOCK.HFCLKSTAT` (bit 20), which
+    /// MPSL may briefly hold for a radio slot right before `SYSTEMOFF = 1` powers down HFXO.
+    pub fn audit_idle_peripherals_for_shutdown() -> crate::miser::dormant::IdleAuditReport {
+        use crate::miser::dormant::{IdleAuditReport, IdleLeakFlags};
+
+        let raw = hypnos_nrf::gpio::audit_idle_peripherals();
+        let detail = (raw.raw_detail & !(1 << 20)) | audit_extended_nrf52840_detail();
+        let mut leaks = IdleLeakFlags::NONE;
+        if (detail & ((1 << 0) | AUDIT_BIT_QSPI_NO_DPMEN)) != 0 {
+            leaks.set(IdleLeakFlags::QSPI | IdleLeakFlags::EXT_FLASH);
+        }
+        if (detail & (0x001E | AUDIT_BIT_SPIM_PSEL)) != 0 {
+            leaks.set(IdleLeakFlags::SPIM);
+        }
+        if (detail & ((1 << 5) | AUDIT_BIT_SAADC_PSELP | AUDIT_BIT_COMP_EN)) != 0 {
+            leaks.set(IdleLeakFlags::SAADC);
+        }
+        if (detail & (0x03C0 | AUDIT_BIT_AUX_PSEL | AUDIT_BIT_MEDIA_EN)) != 0 {
+            leaks.set(IdleLeakFlags::UARTE | IdleLeakFlags::TWIM);
+        }
+        if (detail & 0x0003_FC00) != 0 {
+            leaks.set(IdleLeakFlags::GPIO_HIGH_ACC);
+        }
+        if (detail & ((1 << 18) | (1 << 19) | AUDIT_BIT_FPU_EXC)) != 0 {
+            leaks.set(IdleLeakFlags::POWER_OR_CLOCK);
+        }
+        IdleAuditReport::with_raw_detail(leaks, detail)
     }
 
     /// Config-driven [`PanelPowerGate`] for nRF52840 boards (`SystemConfig.pwr_pin`).
@@ -228,6 +370,32 @@ pub mod power {
             spim.psel().mosi().write_value(PSEL_DISCONNECTED);
             spim.psel().miso().write_value(PSEL_DISCONNECTED);
         }
+
+        fn park_switched_rail_pins(&self) {
+            disconnect_pin_input(self.busy_pin);
+            drive_pin_level(self.cs_pin, false);
+            if let Some(cs2) = self.cs2_pin {
+                drive_pin_level(cs2, false);
+            }
+            drive_pin_level(self.sck_pin, false);
+            drive_pin_level(self.mosi_pin, false);
+            if let Some(miso) = self.miso_pin {
+                disconnect_pin_input(miso);
+            }
+        }
+
+        /// Synchronously park `SPIM2` (`ENABLE=0`, `PSEL=0xFFFF_FFFF`) and, when a switched
+        /// panel rail is configured, disconnect `BUSY`/`MISO` and drive `CS`/`CS2`/`SCK`/`MOSI`
+        /// LOW right after `Spim::new` so the bus is dormant even if boot screen is skipped.
+        pub fn park_idle_sync(&mut self) {
+            self.disable_spim2();
+            if let Some(rail) = self.rail {
+                self.park_switched_rail_pins();
+                drive_pin_level(rail.pin, rail.active_low);
+                self.powered = false;
+            }
+            self.hfclk = None;
+        }
     }
 
     impl PanelPowerGate for NrfPanelPowerGate {
@@ -263,16 +431,7 @@ pub mod power {
             // SPIM2 cannot override GPIO levels or hold idle clock/EasyDMA active.
             self.disable_spim2();
             if let Some(rail) = self.rail {
-                disconnect_pin_input(self.busy_pin);
-                drive_pin_level(self.cs_pin, false);
-                if let Some(cs2) = self.cs2_pin {
-                    drive_pin_level(cs2, false);
-                }
-                drive_pin_level(self.sck_pin, false);
-                drive_pin_level(self.mosi_pin, false);
-                if let Some(miso) = self.miso_pin {
-                    disconnect_pin_input(miso);
-                }
+                self.park_switched_rail_pins();
                 Timer::after_millis(1).await;
                 drive_pin_level(rail.pin, rail.active_low);
                 self.powered = false;

@@ -574,7 +574,7 @@ fn wire_panel_spim(
     epd_stage: &'static mut [u8; WRITE_STAGE_LEN],
     pin_pool: &mut [Option<Peri<'static, AnyPin>>; (NRF52840_MAX_PIN as usize) + 1],
 ) -> NrfPanelIo {
-    let power_gate = od_nrf::power::NrfPanelPowerGate::new(
+    let mut power_gate = od_nrf::power::NrfPanelPowerGate::new(
         rail_cfg,
         display_bus.cs,
         display_bus.sck,
@@ -611,6 +611,9 @@ fn wire_panel_spim(
     } else {
         Spim::new_txonly(spi2, Irqs, spi_sck, spi_mosi, spim_cfg)
     };
+    // Immediately park SPIM2 (`ENABLE=0`, `PSEL=0xFFFF_FFFF`) and switched-rail pins
+    // so `SPIM2` and `BUSY` do not leak before/without a boot-screen refresh.
+    power_gate.park_idle_sync();
     static SPI_BUS: StaticCell<Mutex<NoopRawMutex, Spim<'static>>> = StaticCell::new();
     let spi_bus = SPI_BUS.init(Mutex::<NoopRawMutex, _>::new(spim));
     let epd_spi = SpiDevice::new(spi_bus, epd_cs);
@@ -656,6 +659,7 @@ pub(crate) fn wire_board_hardware(
     saadc_periph: Peri<'static, SAADC>,
     clock: &'static SharedHfclk,
     epd_stage: &'static mut [u8; WRITE_STAGE_LEN],
+    boot_usb: bool,
     #[cfg(od_board_qspi_dfu)] qspi_present: bool,
 ) -> WiredBoard {
     let display_bus = ResolvedDisplayBus::from_blob_or_default(
@@ -727,6 +731,19 @@ pub(crate) fn wire_board_hardware(
             };
             Output::new(pin, idle_level, OutputDrive::Standard)
         });
+
+    // Disconnect input buffers and pulls on every unclaimed, unreserved GPIO left in
+    // `pin_pool` so any pins configured by the UF2 bootloader cannot float or leak in
+    // System ON. On USB boot, early-boot LED pins (P0.06/P0.26/P0.30) are disconnected
+    // right after `finish_boot_usb_leds` finishes.
+    for pin in 0..=NRF52840_MAX_PIN {
+        if pin_pool[pin as usize].is_some()
+            && !reserved_pins.contains(pin)
+            && !(boot_usb && matches!(pin, 6 | 26 | 30))
+        {
+            od_nrf::power::disconnect_pin_input(pin);
+        }
+    }
 
     WiredBoard {
         panel,
