@@ -906,6 +906,111 @@ mod kani_proofs {
                 })
         );
 
+        // Verify ESP-IDF `0xE9` + `esp_app_desc_t` (`0xABCD5432`) separation:
+        // Stock project_name -> StockEsp32App (rejected on Rodie);
+        // Rodie project_name (`od-device-*` / `rodie-*`) -> RodieEsp32App (rejected on Stock);
+        // bad seg_count / bad app_desc magic / empty project_name -> UnrecognizedFormat.
+        let mut esp_stock = [0u8; ESP_APP_DESC_MIN_IMAGE_LEN];
+        esp_stock[0] = 0xE9;
+        let seg: u8 = kani::any();
+        kani::assume(seg >= 1 && seg <= ESP32_MAX_SEGMENTS);
+        esp_stock[1] = seg;
+        esp_stock[ESP_APP_DESC_OFFSET] = 0x32;
+        esp_stock[ESP_APP_DESC_OFFSET + 1] = 0x54;
+        esp_stock[ESP_APP_DESC_OFFSET + 2] = 0xCD;
+        esp_stock[ESP_APP_DESC_OFFSET + 3] = 0xAB;
+        let stock_name = b"OpenDisplay";
+        let mut i = 0;
+        while i < stock_name.len() {
+            esp_stock[ESP_APP_DESC_PROJECT_NAME_OFFSET + i] = stock_name[i];
+            i += 1;
+        }
+        let Ok(esp_stock_fmt) = classify_ota_image(&esp_stock) else {
+            panic!("valid Stock ESP32 header must classify");
+        };
+        assert!(esp_stock_fmt == OtaImageFormat::StockEsp32App);
+        assert!(
+            validate_ota_compatibility(FirmwareFamily::Rodie, esp_stock_fmt)
+                == Err(OtaCompatibilityError::StockImageForRodieDevice {
+                    image_format: OtaImageFormat::StockEsp32App,
+                })
+        );
+
+        let mut esp_rodie = [0u8; ESP_APP_DESC_MIN_IMAGE_LEN];
+        esp_rodie[0] = 0xE9;
+        esp_rodie[1] = seg;
+        esp_rodie[ESP_APP_DESC_OFFSET] = 0x32;
+        esp_rodie[ESP_APP_DESC_OFFSET + 1] = 0x54;
+        esp_rodie[ESP_APP_DESC_OFFSET + 2] = 0xCD;
+        esp_rodie[ESP_APP_DESC_OFFSET + 3] = 0xAB;
+        let use_od_prefix: bool = kani::any();
+        let rodie_name: &[u8] = if use_od_prefix {
+            b"od-device-x4"
+        } else {
+            b"rodie-esp32"
+        };
+        let mut j = 0;
+        while j < rodie_name.len() {
+            esp_rodie[ESP_APP_DESC_PROJECT_NAME_OFFSET + j] = rodie_name[j];
+            j += 1;
+        }
+        let Ok(esp_rodie_fmt) = classify_ota_image(&esp_rodie) else {
+            panic!("valid Rodie ESP32 header must classify");
+        };
+        assert!(esp_rodie_fmt == OtaImageFormat::RodieEsp32App);
+        assert!(
+            validate_ota_compatibility(FirmwareFamily::StockOpenDisplay, esp_rodie_fmt)
+                == Err(OtaCompatibilityError::RodieImageForStockDevice {
+                    image_format: OtaImageFormat::RodieEsp32App,
+                })
+        );
+        kani::cover!(use_od_prefix);
+        kani::cover!(!use_od_prefix);
+
+        // Corrupt ESP32 variants fail closed.
+        let mut esp_bad_seg = esp_stock;
+        let bad_seg: u8 = kani::any();
+        kani::assume(bad_seg == 0 || bad_seg > ESP32_MAX_SEGMENTS);
+        esp_bad_seg[1] = bad_seg;
+        assert!(
+            classify_ota_image(&esp_bad_seg) == Err(ImageClassificationError::UnrecognizedFormat)
+        );
+
+        let mut esp_bad_magic = esp_stock;
+        let bad_m0: u8 = kani::any();
+        kani::assume(bad_m0 != 0x32);
+        esp_bad_magic[ESP_APP_DESC_OFFSET] = bad_m0;
+        assert!(
+            classify_ota_image(&esp_bad_magic) == Err(ImageClassificationError::UnrecognizedFormat)
+        );
+
+        let mut esp_empty_name = esp_stock;
+        esp_empty_name[ESP_APP_DESC_PROJECT_NAME_OFFSET] = 0;
+        assert!(
+            classify_ota_image(&esp_empty_name)
+                == Err(ImageClassificationError::UnrecognizedFormat)
+        );
+
+        // Exhaustive Rodie silicon-target architecture isolation check.
+        let target_wire: u8 = kani::any();
+        kani::assume(target_wire >= 1 && target_wire <= 5);
+        let Some(target) = OtaTarget::from_wire(target_wire) else {
+            panic!("1..=5 must decode to OtaTarget");
+        };
+        let expected_arch_ok = match (target, image_format) {
+            (OtaTarget::Nrf52840 | OtaTarget::Nrf54L15, OtaImageFormat::RodieNrfRawApp)
+            | (
+                OtaTarget::Esp32C3 | OtaTarget::Esp32S3 | OtaTarget::Esp32C6,
+                OtaImageFormat::RodieEsp32App,
+            ) => true,
+            _ => false,
+        };
+        assert!(
+            validate_rodie_target_architecture(target, image_format).is_ok() == expected_arch_ok
+        );
+        kani::cover!(expected_arch_ok);
+        kani::cover!(!expected_arch_ok);
+
         // Empty input always fails closed.
         assert!(classify_ota_image(&[]) == Err(ImageClassificationError::Empty));
     }

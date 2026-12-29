@@ -283,12 +283,16 @@ fn cli_ota_stock_image_for_rodie_device_fails_closed_without_ota_start() {
 
 #[test]
 fn cli_ota_rodie_image_for_stock_device_fails_closed_without_ota_start() {
-    let cases: [(&str, Vec<u8>); 2] = [
-        ("rodie-nrf", make_rodie_nrf_image(256)),
-        ("rodie-esp32", make_esp32_image(b"od-device-xteink-x4", 256)),
+    let cases: [(&str, &str, Vec<u8>); 2] = [
+        ("rodie-nrf", "nrf52840", make_rodie_nrf_image(256)),
+        (
+            "rodie-esp32",
+            "esp32c3",
+            make_esp32_image(b"od-device-xteink-x4", 256),
+        ),
     ];
 
-    for (label, image) in cases {
+    for (label, target, image) in cases {
         let tmp =
             std::env::temp_dir().join(format!("od200-rodie-{label}-{}.bin", std::process::id()));
         std::fs::write(&tmp, &image).expect("write rodie image");
@@ -303,7 +307,7 @@ fn cli_ota_rodie_image_for_stock_device_fails_closed_without_ota_start() {
                 "--device",
                 &srv.endpoint,
                 "--target",
-                "nrf52840",
+                target,
                 tmp.to_str().unwrap(),
             ])
             .output()
@@ -398,6 +402,51 @@ fn cli_ota_rejects_corrupt_and_unsupported_headers_before_connecting() {
         assert!(
             stderr.contains(expected_err),
             "case {label} expected {expected_err}, stderr: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn cli_ota_rejects_rodie_cross_architecture_before_connecting() {
+    let cases: [(&str, &str, Vec<u8>); 2] = [
+        (
+            "nrf-target-with-esp32-img",
+            "nrf52840",
+            make_esp32_image(b"od-device-xteink-x4", 256),
+        ),
+        (
+            "esp32-target-with-nrf-img",
+            "esp32c3",
+            make_rodie_nrf_image(256),
+        ),
+    ];
+
+    for (label, target, bytes) in cases {
+        let tmp =
+            std::env::temp_dir().join(format!("od200-arch-{label}-{}.bin", std::process::id()));
+        std::fs::write(&tmp, &bytes).expect("write image");
+
+        // Unreachable address proves preflight rejects cross-arch BEFORE any TCP connect.
+        let out = Command::new(env!("CARGO_BIN_EXE_od"))
+            .args([
+                "ota",
+                "--transport",
+                "tcp",
+                "--device",
+                "127.0.0.1:1",
+                "--target",
+                target,
+                tmp.to_str().unwrap(),
+            ])
+            .output()
+            .expect("run od ota");
+        let _ = std::fs::remove_file(&tmp);
+
+        assert_eq!(out.status.code(), Some(2), "case {label} must exit USAGE");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("refusing cross-architecture Rodie flash"),
+            "case {label} stderr: {stderr}"
         );
     }
 }

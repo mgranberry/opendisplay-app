@@ -684,9 +684,24 @@ fn cli_tcp_loopback_ota_compressed_and_target_rejection() {
     image[4..8].copy_from_slice(&0x0000_3101u32.to_le_bytes());
     let tmp_path = std::env::temp_dir().join(format!("od-tcp-ota-{}.bin", std::process::id()));
     std::fs::write(&tmp_path, &image).expect("write temp OTA image");
+    let mut esp32_image = vec![0x33u8; 256];
+    esp32_image[0] = od_ota::family::ESP32_IMAGE_HEADER_MAGIC;
+    esp32_image[1] = 2;
+    esp32_image[od_ota::family::ESP_APP_DESC_OFFSET..od_ota::family::ESP_APP_DESC_OFFSET + 4]
+        .copy_from_slice(&od_ota::family::ESP_APP_DESC_MAGIC_LE);
+    esp32_image[od_ota::family::ESP_APP_DESC_PROJECT_NAME_OFFSET
+        ..od_ota::family::ESP_APP_DESC_PROJECT_NAME_OFFSET + 32]
+        .fill(0);
+    let proj = b"od-device-xteink-x4";
+    esp32_image[od_ota::family::ESP_APP_DESC_PROJECT_NAME_OFFSET
+        ..od_ota::family::ESP_APP_DESC_PROJECT_NAME_OFFSET + proj.len()]
+        .copy_from_slice(proj);
+    let esp32_tmp_path =
+        std::env::temp_dir().join(format!("od-tcp-ota-esp32-{}.bin", std::process::id()));
+    std::fs::write(&esp32_tmp_path, &esp32_image).expect("write temp ESP32 OTA image");
     let od = env!("CARGO_BIN_EXE_od");
 
-    // 1. Target mismatch (esp32c3 against nrf52840 sink) fails cleanly.
+    // 1. Target mismatch (esp32c3 image+flag against nrf52840 sink) fails cleanly on wire.
     let bad = Command::new(od)
         .args([
             "ota",
@@ -696,10 +711,11 @@ fn cli_tcp_loopback_ota_compressed_and_target_rejection() {
             &endpoint,
             "--target",
             "esp32c3",
-            tmp_path.to_str().unwrap(),
+            esp32_tmp_path.to_str().unwrap(),
         ])
         .output()
         .expect("run od tcp ota mismatch");
+    let _ = std::fs::remove_file(&esp32_tmp_path);
     assert_ne!(bad.status.code(), Some(0));
     assert!(
         String::from_utf8_lossy(&bad.stderr).contains("TargetMismatch"),

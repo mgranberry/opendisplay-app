@@ -14,7 +14,8 @@ use od_host::sec2_client::{
 use od_host::zlib::ZlibRsEncoder;
 use od_ota::family::{
     classify_device_family_from_version, classify_ota_image, validate_ota_compatibility,
-    FirmwareFamily, OtaChannel, OtaCompatibilityError, OtaCompatibilityPermit, OtaImageFormat,
+    validate_rodie_target_architecture, FirmwareFamily, OtaChannel, OtaCompatibilityError,
+    OtaCompatibilityPermit, OtaImageFormat,
 };
 use od_ota::wire::{
     decode_reply, encode_abort, encode_data, encode_finish, encode_start, is_ota_reply_frame,
@@ -478,6 +479,13 @@ async fn run_rodie_ota_session<L: OtaLink>(
                 .into(),
         ));
     }
+    if let Err(err) = validate_rodie_target_architecture(req.target, permit.image_format()) {
+        link.close().await;
+        return Err((
+            EXIT_USAGE,
+            format!("refusing cross-architecture Rodie flash: {err:?}"),
+        ));
+    }
     if interrupt::is_interrupted() {
         link.close().await;
         return Err((EXIT_CANCELLED, "OTA cancelled by SIGINT".into()));
@@ -700,6 +708,15 @@ pub(super) fn run(args: &[String]) -> u8 {
             return EXIT_USAGE;
         }
     };
+    if image_format.family() == FirmwareFamily::Rodie {
+        if let Err(err) = validate_rodie_target_architecture(parsed.target, image_format) {
+            eprintln!(
+                "error: refusing cross-architecture Rodie flash for '{}': {err:?}",
+                parsed.image_path
+            );
+            return EXIT_USAGE;
+        }
+    }
     let Ok(total_len) = u32::try_from(raw.len()) else {
         eprintln!("error: image exceeds 4 GiB");
         return EXIT_USAGE;
@@ -1617,6 +1634,43 @@ mod tests {
         assert!(err.1.contains("MissingVersionTag"), "msg: {}", err.1);
         assert!(!link.sent_ota_start());
         assert!(stock.dispatched.is_empty());
+    }
+
+    #[test]
+    fn dual_channel_rodie_cross_architecture_rejected_before_ota_start() {
+        let payload = [0x22u8; 64];
+        for (target, image_format) in [
+            (OtaTarget::Nrf52840, OtaImageFormat::RodieEsp32App),
+            (OtaTarget::Esp32C3, OtaImageFormat::RodieNrfRawApp),
+        ] {
+            let req = OtaStartRequest {
+                total_len: payload.len() as u32,
+                sha256: [0x33; 32],
+                target,
+                flags: 0,
+            };
+            let mut link = DualChannelScriptedLink::with_fw_version("rodie-0.1.0", vec![]);
+            let mut stock = RecordingStockHandler {
+                dispatched: Vec::new(),
+            };
+            let err = poll_ready(run_dual_channel_ota_session(
+                &mut link,
+                image_format,
+                &req,
+                &payload,
+                &mut stock,
+            ))
+            .expect_err("Rodie cross-architecture flash must fail closed");
+            assert_eq!(err.0, EXIT_USAGE);
+            assert!(
+                err.1.contains("refusing cross-architecture Rodie flash"),
+                "msg: {}",
+                err.1
+            );
+            assert!(!link.sent_ota_start());
+            assert!(link.closed);
+            assert!(stock.dispatched.is_empty());
+        }
     }
 }
 
