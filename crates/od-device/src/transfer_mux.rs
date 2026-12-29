@@ -131,7 +131,9 @@ pub struct TransferMux {
     pipe_reorder: [u8; PIPE_SR_REORDER_LEN],
     active: ActiveProtocol,
     temperature_c: i8,
-    pre_update_baseline: Option<NonZeroU32>,
+    /// Tracks whether the single transfer-scoped `RefreshTicket` has been minted
+    /// for the active `Refreshing` attempt (packed into `TransferMux` padding).
+    refresh_ticket_issued: bool,
     inflater: DeviceInflater,
 }
 
@@ -193,7 +195,7 @@ impl TransferMux {
             pipe_reorder: [0u8; PIPE_SR_REORDER_LEN],
             active: ActiveProtocol::Idle,
             temperature_c: UNKNOWN_TEMPERATURE_C,
-            pre_update_baseline: None,
+            refresh_ticket_issued: false,
             inflater: DeviceInflater::new(),
         }
     }
@@ -291,19 +293,41 @@ impl TransferMux {
 
     /// Sole reset point for receivers, `inflater`, and `ActiveProtocol`.
     fn reset(&mut self) {
+        let active = self.active;
         self.receiver.reset();
         self.pipe_receiver.reset();
+        match active {
+            ActiveProtocol::Direct => self
+                .pipe_receiver
+                .set_baseline_state(self.receiver.baseline_state()),
+            ActiveProtocol::Pipe => self
+                .receiver
+                .set_baseline_state(self.pipe_receiver.baseline_state()),
+            ActiveProtocol::Idle => {}
+        }
         self.inflater.reset();
         self.active = ActiveProtocol::Idle;
-        self.pre_update_baseline = None;
+        self.refresh_ticket_issued = false;
     }
 
-    fn mark_both_updating(&mut self, prior: DisplayedBaselineState) {
-        self.pre_update_baseline = prior.known_etag();
-        self.receiver
-            .set_baseline_state(DisplayedBaselineState::Updating);
-        self.pipe_receiver
-            .set_baseline_state(DisplayedBaselineState::Updating);
+    fn mark_active_updating(&mut self, prior: DisplayedBaselineState) {
+        let stashed_prior = match prior.known_etag() {
+            Some(nz) => DisplayedBaselineState::Known(nz),
+            None => DisplayedBaselineState::Unknown,
+        };
+        match self.active {
+            ActiveProtocol::Direct => {
+                self.receiver
+                    .set_baseline_state(DisplayedBaselineState::Updating);
+                self.pipe_receiver.set_baseline_state(stashed_prior);
+            }
+            ActiveProtocol::Pipe => {
+                self.pipe_receiver
+                    .set_baseline_state(DisplayedBaselineState::Updating);
+                self.receiver.set_baseline_state(stashed_prior);
+            }
+            ActiveProtocol::Idle => {}
+        }
     }
 
     fn encode_busy_reply(request: &[u8]) -> Result<DeviceReply, DeviceError> {
@@ -369,7 +393,7 @@ impl TransferMux {
         match outcome.event {
             PipeReceiveEvent::Started { .. } => {
                 self.active = ActiveProtocol::Pipe;
-                self.mark_both_updating(prior_baseline);
+                self.mark_active_updating(prior_baseline);
                 begin_frame_pending = true;
                 partial_rect = self.pipe_receiver.active_partial_rect();
             }
@@ -432,7 +456,7 @@ impl TransferMux {
         match outcome.event {
             DirectReceiveEvent::Started { .. } => {
                 self.active = ActiveProtocol::Direct;
-                self.mark_both_updating(prior_baseline);
+                self.mark_active_updating(prior_baseline);
                 begin_frame_pending = true;
                 partial_rect = self.receiver.active_partial_rect();
             }
@@ -584,7 +608,7 @@ impl TransferMux {
         let started = matches!(outcome.event, PipeReceiveEvent::Started { .. });
         if started {
             self.active = ActiveProtocol::Pipe;
-            self.mark_both_updating(prior_baseline);
+            self.mark_active_updating(prior_baseline);
         }
         if self.pipe_receiver.phase() == PipeReceivePhase::Failed {
             self.reset();
@@ -620,7 +644,7 @@ impl TransferMux {
         let started = matches!(outcome.event, DirectReceiveEvent::Started { .. });
         if started {
             self.active = ActiveProtocol::Direct;
-            self.mark_both_updating(prior_baseline);
+            self.mark_active_updating(prior_baseline);
         } else if matches!(outcome.event, DirectReceiveEvent::Rejected { .. })
             && self.receiver.phase() == DirectReceivePhase::Failed
         {
@@ -680,7 +704,7 @@ impl TransferMux {
         let mut partial_rect = None;
         if let DirectReceiveEvent::Started { .. } = outcome.event {
             self.active = ActiveProtocol::Direct;
-            self.mark_both_updating(prior_baseline);
+            self.mark_active_updating(prior_baseline);
             begin_frame_pending = true;
             partial_rect = self.receiver.active_partial_rect();
         }
@@ -849,13 +873,10 @@ impl TransferMux {
         outcome_kind: RefreshOutcome,
     ) -> Result<DeviceReply, DeviceError> {
         let mut reply_buf = [0u8; MAX_DEVICE_REPLY_LEN];
-        let prior = match self.pre_update_baseline {
-            Some(nz) => DisplayedBaselineState::Known(nz),
-            None => DisplayedBaselineState::Unknown,
-        };
         let success = matches!(outcome_kind, RefreshOutcome::Completed);
         match self.active {
             ActiveProtocol::Direct => {
+                let prior = self.pipe_receiver.baseline_state();
                 let outcome = match outcome_kind {
                     RefreshOutcome::Completed => self
                         .receiver
@@ -876,6 +897,7 @@ impl TransferMux {
                 DeviceReply::from_slice(&reply_buf[..outcome.reply_len], false, success, None)
             }
             ActiveProtocol::Pipe => {
+                let prior = self.receiver.baseline_state();
                 let outcome = match outcome_kind {
                     RefreshOutcome::Completed => self
                         .pipe_receiver
@@ -1206,12 +1228,12 @@ pub enum RefreshOutcome {
 /// connection generations, and transfer generations:
 ///
 /// ```compile_fail
-/// use core::num::{NonZeroU16, NonZeroU32};
+/// use core::num::{NonZeroU32, NonZeroU64};
 /// use od_device::RefreshTicket;
 /// use od_proto::obligations::TransferGen;
 ///
 /// let _forged = RefreshTicket {
-///     instance_id: NonZeroU16::new(1).unwrap(),
+///     instance_id: NonZeroU64::new(1).unwrap(),
 ///     conn_gen: NonZeroU32::new(1).unwrap(),
 ///     transfer_gen: TransferGen::new(1),
 /// };
@@ -1245,7 +1267,7 @@ pub enum RefreshOutcome {
 #[must_use = "RefreshTicket must be passed to SharedDevice::complete_refresh_with_ticket or explicitly retired"]
 #[derive(Debug, PartialEq, Eq)]
 pub struct RefreshTicket {
-    instance_id: core::num::NonZeroU16,
+    instance_id: core::num::NonZeroU64,
     conn_gen: NonZeroU32,
     transfer_gen: TransferGen,
     #[cfg(any(test, debug_assertions, kani))]
@@ -1254,7 +1276,7 @@ pub struct RefreshTicket {
 
 impl RefreshTicket {
     const fn new(
-        instance_id: core::num::NonZeroU16,
+        instance_id: core::num::NonZeroU64,
         conn_gen: NonZeroU32,
         transfer_gen: TransferGen,
     ) -> Self {
@@ -1324,44 +1346,108 @@ impl ActiveTransferLease {
     }
 }
 
-fn next_shared_device_id() -> core::num::NonZeroU16 {
-    static NEXT_SHARED_DEVICE_ID: core::sync::atomic::AtomicU16 =
-        core::sync::atomic::AtomicU16::new(1);
+/// Race-free 64-bit monotonic allocator over a pair of 32-bit atomics guarded by
+/// a 32-bit atomic lock (used on 32-bit targets without 64-bit atomics such as
+/// `thumbv7em-none-eabihf`, and unit-tested directly on host).
+#[cfg(any(test, all(not(target_has_atomic = "64"), target_has_atomic = "32")))]
+fn alloc_u64_from_atomic_pair(
+    lock: &core::sync::atomic::AtomicU32,
+    lo_cell: &core::sync::atomic::AtomicU32,
+    hi_cell: &core::sync::atomic::AtomicU32,
+) -> core::num::NonZeroU64 {
+    use core::sync::atomic::Ordering;
 
-    #[cfg(target_has_atomic = "16")]
-    let raw = NEXT_SHARED_DEVICE_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    #[cfg(not(target_has_atomic = "16"))]
-    let raw = {
-        let id = NEXT_SHARED_DEVICE_ID.load(core::sync::atomic::Ordering::Relaxed);
-        NEXT_SHARED_DEVICE_ID.store(id.wrapping_add(1), core::sync::atomic::Ordering::Relaxed);
-        id
+    while lock
+        .compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        core::hint::spin_loop();
+    }
+
+    let lo = lo_cell.load(Ordering::Relaxed);
+    let hi = hi_cell.load(Ordering::Relaxed);
+    let cur = (u64::from(hi) << 32) | u64::from(lo);
+    let Some(next) = cur.checked_add(1) else {
+        lock.store(0, Ordering::Release);
+        panic!("SharedDevice instance_id exhausted");
     };
-    match core::num::NonZeroU16::new(raw) {
-        Some(nz) => nz,
-        None => {
-            #[cfg(target_has_atomic = "16")]
-            let retry = NEXT_SHARED_DEVICE_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            #[cfg(not(target_has_atomic = "16"))]
-            let retry = {
-                let id = NEXT_SHARED_DEVICE_ID.load(core::sync::atomic::Ordering::Relaxed);
-                NEXT_SHARED_DEVICE_ID
-                    .store(id.wrapping_add(1), core::sync::atomic::Ordering::Relaxed);
-                id
+    lo_cell.store(next as u32, Ordering::Relaxed);
+    hi_cell.store((next >> 32) as u32, Ordering::Relaxed);
+    lock.store(0, Ordering::Release);
+
+    let Some(nz) = core::num::NonZeroU64::new(cur) else {
+        panic!("SharedDevice instance_id exhausted");
+    };
+    nz
+}
+
+/// Allocate a strictly monotonic, non-wrapping 64-bit receiver identity so
+/// [`RefreshTicket`]s from destroyed or independent [`SharedDevice`] instances
+/// can never collide (`OD-203` `R14`).
+fn next_shared_device_id() -> core::num::NonZeroU64 {
+    #[cfg(target_has_atomic = "64")]
+    {
+        static NEXT_SHARED_DEVICE_ID: core::sync::atomic::AtomicU64 =
+            core::sync::atomic::AtomicU64::new(1);
+
+        let mut cur = NEXT_SHARED_DEVICE_ID.load(core::sync::atomic::Ordering::Relaxed);
+        loop {
+            let Some(next) = cur.checked_add(1) else {
+                panic!("SharedDevice instance_id exhausted");
             };
-            core::num::NonZeroU16::new(retry).unwrap_or(core::num::NonZeroU16::MIN)
+            match NEXT_SHARED_DEVICE_ID.compare_exchange_weak(
+                cur,
+                next,
+                core::sync::atomic::Ordering::Relaxed,
+                core::sync::atomic::Ordering::Relaxed,
+            ) {
+                Ok(id) => {
+                    let Some(nz) = core::num::NonZeroU64::new(id) else {
+                        panic!("SharedDevice instance_id exhausted");
+                    };
+                    return nz;
+                }
+                Err(observed) => cur = observed,
+            }
         }
+    }
+
+    #[cfg(all(not(target_has_atomic = "64"), target_has_atomic = "32"))]
+    {
+        static LOCK: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+        static NEXT_LO: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
+        static NEXT_HI: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+        alloc_u64_from_atomic_pair(&LOCK, &NEXT_LO, &NEXT_HI)
+    }
+
+    #[cfg(not(target_has_atomic = "32"))]
+    {
+        static NEXT_LO: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
+        static NEXT_HI: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+        let lo = NEXT_LO.load(core::sync::atomic::Ordering::Relaxed);
+        let hi = NEXT_HI.load(core::sync::atomic::Ordering::Relaxed);
+        let cur = (u64::from(hi) << 32) | u64::from(lo);
+        let Some(next) = cur.checked_add(1) else {
+            panic!("SharedDevice instance_id exhausted");
+        };
+        NEXT_LO.store(next as u32, core::sync::atomic::Ordering::Relaxed);
+        NEXT_HI.store((next >> 32) as u32, core::sync::atomic::Ordering::Relaxed);
+        let Some(nz) = core::num::NonZeroU64::new(cur) else {
+            panic!("SharedDevice instance_id exhausted");
+        };
+        nz
     }
 }
 
 pub struct SharedDevice<const CAPACITY: usize> {
     core: DeviceCore<CAPACITY>,
     owner_lease: LeaseSlot<ActiveTransferLease>,
-    instance_id: core::num::NonZeroU16,
+    instance_id: core::num::NonZeroU64,
     next_generation: TransferGen,
     next_transfer_gen: TransferGen,
     connections: [Option<NonZeroU32>; 4],
     shared_etag: Option<&'static SharedCommittedEtag>,
-    refresh_ticket_issued: bool,
 }
 
 impl<const CAPACITY: usize> Drop for SharedDevice<CAPACITY> {
@@ -1388,7 +1474,6 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
             next_transfer_gen: TransferGen::new(0),
             connections: [None; 4],
             shared_etag: None,
-            refresh_ticket_issued: false,
         }
     }
 
@@ -1476,13 +1561,13 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
             if let Some(lease) = self.owner_lease.take() {
                 lease.release();
             }
-            self.refresh_ticket_issued = false;
+            self.core.mux.refresh_ticket_issued = false;
             self.publish_baseline_to_shared();
         } else if self.core.is_active() && (!self.owner_lease.is_occupied() || replaced_prior) {
             if let Some(old_lease) = self.owner_lease.take() {
                 old_lease.release();
             }
-            self.refresh_ticket_issued = false;
+            self.core.mux.refresh_ticket_issued = false;
             let transfer_gen = self.next_transfer_generation();
             let _ = self.owner_lease.install(ActiveTransferLease::new(
                 gen_nz,
@@ -1909,7 +1994,7 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
     pub fn take_refresh_ticket(&mut self, generation: u32) -> Option<RefreshTicket> {
         if !self.is_connected(generation)
             || !self.core.mux.is_refreshing()
-            || self.refresh_ticket_issued
+            || self.core.mux.refresh_ticket_issued
         {
             return None;
         }
@@ -1917,7 +2002,7 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
         if lease.conn_gen.get() != generation {
             return None;
         }
-        self.refresh_ticket_issued = true;
+        self.core.mux.refresh_ticket_issued = true;
         Some(RefreshTicket::new(
             self.instance_id,
             lease.conn_gen,
@@ -1944,7 +2029,7 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
         if !self.is_connected(conn_gen.get()) {
             return Err(DeviceError::RetiredConnection);
         }
-        if !self.refresh_ticket_issued {
+        if !self.core.mux.refresh_ticket_issued {
             return Err(DeviceError::InvalidRequest);
         }
         let matches_active = self
@@ -1956,7 +2041,7 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
         }
         let reply = self.core.complete_refresh_outcome(outcome)?;
         self.publish_baseline_to_shared();
-        self.refresh_ticket_issued = false;
+        self.core.mux.refresh_ticket_issued = false;
         if let Some(lease) = self.owner_lease.take() {
             lease.release();
         }
@@ -1978,7 +2063,7 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
         let Some(lease) = self.owner_lease.as_ref() else {
             return Err(DeviceError::InvalidRequest);
         };
-        if lease.conn_gen.get() != generation || self.refresh_ticket_issued {
+        if lease.conn_gen.get() != generation || self.core.mux.refresh_ticket_issued {
             return Err(DeviceError::InvalidRequest);
         }
         let outcome = if success {
@@ -1988,7 +2073,7 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
         };
         let reply = self.core.complete_refresh_outcome(outcome)?;
         self.publish_baseline_to_shared();
-        self.refresh_ticket_issued = false;
+        self.core.mux.refresh_ticket_issued = false;
         if let Some(lease) = self.owner_lease.take() {
             lease.release();
         }
@@ -2005,7 +2090,7 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
         }
         self.core.abort();
         self.publish_baseline_to_shared();
-        self.refresh_ticket_issued = false;
+        self.core.mux.refresh_ticket_issued = false;
         if let Some(lease) = self.owner_lease.take() {
             lease.release();
         }
@@ -2130,6 +2215,75 @@ mod refresh_ticket_tests {
         assert_eq!(
             new_dev.baseline_state(),
             DisplayedBaselineState::Known(NonZeroU32::new(0x5566_7788).unwrap())
+        );
+    }
+
+    #[test]
+    fn instance_id_does_not_wrap_after_65535_allocations() {
+        // Reproduces the u16 wrap counterexample (`OD-203` `R14`):
+        // 1. Construct receiver A and retain its first refresh ticket.
+        let ticket_a = {
+            let mut dev_a = SharedDevice::<16>::new(test_display()).unwrap();
+            let conn_a = dev_a.connect().unwrap();
+            advance_to_refreshing(&mut dev_a, conn_a, [0xAA, 0xAA, 0xAA, 0xAA]);
+            dev_a.take_refresh_ticket(conn_a).unwrap()
+        };
+
+        // 2. Construct and discard 65,534 receivers (which wrapped NonZeroU16 back to A's ID).
+        for _ in 0..65_534 {
+            let dev = SharedDevice::<16>::new(test_display()).unwrap();
+            core::hint::black_box(&dev);
+        }
+
+        // 3. Construct receiver B, advance to Refreshing, and mint B's own ticket.
+        let mut dev_b = SharedDevice::<16>::new(test_display()).unwrap();
+        let conn_b = dev_b.connect().unwrap();
+        advance_to_refreshing(&mut dev_b, conn_b, [0xBB, 0xBB, 0xBB, 0xBB]);
+        let ticket_b = dev_b.take_refresh_ticket(conn_b).unwrap();
+
+        // 4. Submit A's retained stale ticket to B — must be rejected without mutating B.
+        let err = dev_b
+            .complete_refresh_with_ticket(ticket_a, RefreshOutcome::Completed)
+            .unwrap_err();
+        assert_eq!(err, DeviceError::InvalidRequest);
+        assert!(dev_b.is_upload_active());
+        assert_eq!(dev_b.baseline_state(), DisplayedBaselineState::Updating);
+
+        // 5. B completes cleanly with its own ticket.
+        let done = dev_b
+            .complete_refresh_with_ticket(ticket_b, RefreshOutcome::Completed)
+            .unwrap();
+        assert!(done.image_complete);
+        assert!(!dev_b.is_upload_active());
+        assert_eq!(
+            dev_b.baseline_state(),
+            DisplayedBaselineState::Known(NonZeroU32::new(0xBBBB_BBBB).unwrap())
+        );
+    }
+
+    #[test]
+    fn atomic_pair_u64_allocator_carries_cleanly_across_u32_rollover() {
+        use core::sync::atomic::AtomicU32;
+
+        let lock = AtomicU32::new(0);
+        let lo = AtomicU32::new(u32::MAX - 1);
+        let hi = AtomicU32::new(0);
+
+        assert_eq!(
+            alloc_u64_from_atomic_pair(&lock, &lo, &hi).get(),
+            0x0000_0000_FFFF_FFFE
+        );
+        assert_eq!(
+            alloc_u64_from_atomic_pair(&lock, &lo, &hi).get(),
+            0x0000_0000_FFFF_FFFF
+        );
+        assert_eq!(
+            alloc_u64_from_atomic_pair(&lock, &lo, &hi).get(),
+            0x0000_0001_0000_0000
+        );
+        assert_eq!(
+            alloc_u64_from_atomic_pair(&lock, &lo, &hi).get(),
+            0x0000_0001_0000_0001
         );
     }
 }

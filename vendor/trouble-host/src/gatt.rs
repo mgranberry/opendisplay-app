@@ -1036,6 +1036,36 @@ impl<'lst, const MTU: usize> NotificationListener<'lst, MTU> {
             }
         }
     }
+
+    /// Get the next notification from the rx queue, returning `Err(missed)` if
+    /// any notifications were evicted due to queue overflow (`WaitResult::Lagged`).
+    pub async fn next_checked(&mut self) -> Result<Notification<MTU>, u64> {
+        loop {
+            match self.listener.next_message().await {
+                WaitResult::Message(m) => {
+                    if self.handle.is_none() || self.handle == Some(m.handle) {
+                        return Ok(m);
+                    }
+                }
+                WaitResult::Lagged(missed) => return Err(missed),
+            }
+        }
+    }
+
+    /// Non-blocking poll for the next notification, returning `Some(Err(missed))`
+    /// if any notifications were evicted due to queue overflow (`WaitResult::Lagged`).
+    pub fn try_next_checked(&mut self) -> Option<Result<Notification<MTU>, u64>> {
+        loop {
+            match self.listener.try_next_message()? {
+                WaitResult::Message(m) => {
+                    if self.handle.is_none() || self.handle == Some(m.handle) {
+                        return Some(Ok(m));
+                    }
+                }
+                WaitResult::Lagged(missed) => return Some(Err(missed)),
+            }
+        }
+    }
 }
 
 const MAX_NOTIF: usize = config::GATT_CLIENT_NOTIFICATION_MAX_SUBSCRIBERS;
@@ -2260,5 +2290,48 @@ mod tests {
             0,
             "rejected Execute Write must clear the prepare queue",
         );
+    }
+
+    #[test]
+    fn test_notification_listener_checked_surfaces_lag() {
+        let ch: PubSubChannel<NoopRawMutex, Notification<8>, 2, 1, 1> = PubSubChannel::new();
+        let sub = ch.dyn_subscriber().unwrap();
+        let mut listener = NotificationListener {
+            handle: Some(0x0010),
+            listener: sub,
+        };
+
+        // Empty queue returns None on non-blocking poll.
+        assert!(listener.try_next_checked().is_none());
+
+        // Publish 4 notifications into a 2-slot queue -> 2 messages are evicted.
+        let pub_imm = ch.immediate_publisher();
+        for seq in 0u8..4 {
+            pub_imm.publish_immediate(Notification {
+                handle: 0x0010,
+                data: [seq; 8],
+                len: 1,
+                indication: false,
+            });
+        }
+
+        // First checked read must surface Err(2) instead of silently skipping lost messages.
+        assert_eq!(listener.try_next_checked(), Some(Err(2)));
+        // Remaining 2 newest notifications are still readable in order.
+        let n2 = listener.try_next_checked().unwrap().unwrap();
+        assert_eq!(n2.as_ref(), &[2]);
+        let n3 = embassy_futures::block_on(listener.next_checked()).unwrap();
+        assert_eq!(n3.as_ref(), &[3]);
+
+        // Verify async next_checked() also surfaces Err(missed) on overflow.
+        for seq in 10u8..13 {
+            pub_imm.publish_immediate(Notification {
+                handle: 0x0010,
+                data: [seq; 8],
+                len: 1,
+                indication: false,
+            });
+        }
+        assert_eq!(embassy_futures::block_on(listener.next_checked()), Err(1));
     }
 }

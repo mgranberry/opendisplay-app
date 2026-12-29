@@ -21,4 +21,7 @@ pub mod trouble_adapter;
 pub use discovery::{parse_opendisplay_advertisement, DiscoveredTag, MAX_TAG_NAME_LEN};
 pub use link::{CentralLink, CentralTimeouts, TryNotification};
 pub use session::{CentralError, CentralSession, CentralUploadError};
-pub use trouble_adapter::{TroubleCentralError, TroubleCentralLink};
+pub use trouble_adapter::{
+    CentralPacket, CentralPacketPool, TroubleCentralError, TroubleCentralLink,
+    CENTRAL_PACKET_POOL_MTU, MIN_CENTRAL_PACKET_POOL_SIZE,
+};

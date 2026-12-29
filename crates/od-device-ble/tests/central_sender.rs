@@ -594,3 +594,99 @@ fn pipe_upload_recovers_dropped_packet_via_sack_and_completes_refresh() {
     assert_eq!(completion.confirmed_kind, UpdateKind::Full);
     assert_eq!(session.link().received, image);
 }
+
+#[test]
+fn read_config_reassembles_max_4000_byte_42_chunk_burst() {
+    // A max 4,000-byte OpenDisplay config spans 42 notifications:
+    // chunk 0 carries 94 payload bytes (after 6-byte header), chunks 1..=41 carry up to 96 bytes.
+    const FIRST_CHUNK_BYTES: usize = 94;
+    const NEXT_CHUNK_BYTES: usize = 96;
+    const MAX_CONFIG_BYTES: usize = 4_000;
+
+    // Build a valid config blob close to 4,000 bytes using extended unknown TLV records
+    // so ConfigReader's CRC/envelope validation passes on the full 42-chunk burst.
+    let mut records = Vec::new();
+    let mut seq = 0u8;
+    // Overhead: 4-byte config header (len+crc) + 12 bytes max padding; each extended TLV is 4 + 240 = 244 B.
+    // 16 * 244 = 3,904 B + 4 B header + 1 * 92 B (4 + 88) = 4,000 B exact!
+    for _ in 0..16 {
+        records.push(seq); // instance
+        records.push(0x80); // unknown extended TLV id
+        records.extend_from_slice(&240u16.to_le_bytes());
+        records.extend((0..240).map(|i| seq.wrapping_add(i as u8)));
+        seq = seq.wrapping_add(1);
+    }
+    // Final TLV to hit exactly 4,000 bytes including the 5-byte config envelope (3 B header + 2 B CRC).
+    let rem_payload = (MAX_CONFIG_BYTES - 5) - records.len() - 4;
+    records.push(seq);
+    records.push(0x80);
+    records.extend_from_slice(&(rem_payload as u16).to_le_bytes());
+    records.extend((0..rem_payload).map(|i| 0xA5u8 ^ (i as u8)));
+
+    let mut cfg_buf = [0u8; MAX_CONFIG_BYTES];
+    let cfg_len = encode_config(&records, &mut cfg_buf).expect("4000 B config should encode");
+    assert_eq!(cfg_len, MAX_CONFIG_BYTES);
+    let payload = &cfg_buf[..cfg_len];
+
+    let mut link = MockCentralLink::new(247);
+    let total_len = payload.len() as u16;
+    let mut offset = 0usize;
+    let mut chunk_num = 0u16;
+    while offset < payload.len() {
+        let take = if chunk_num == 0 {
+            FIRST_CHUNK_BYTES.min(payload.len() - offset)
+        } else {
+            NEXT_CHUNK_BYTES.min(payload.len() - offset)
+        };
+        let mut frame = Vec::with_capacity(6 + take);
+        frame.extend_from_slice(&[0x00, 0x40]);
+        frame.extend_from_slice(&chunk_num.to_le_bytes());
+        if chunk_num == 0 {
+            frame.extend_from_slice(&total_len.to_le_bytes());
+        }
+        frame.extend_from_slice(&payload[offset..offset + take]);
+        link.push_notification(frame);
+        offset += take;
+        chunk_num += 1;
+    }
+    assert_eq!(chunk_num, 42, "4,000-byte config must be 42 chunks");
+
+    let mut session = CentralSession::new(link, fast_timeouts(), 4);
+    let mut storage = ConfigReaderStorage::<4096, 48>::new();
+    let read_bytes = block_on(session.read_config(&mut storage))
+        .expect("42-chunk 4,000-byte config read should succeed");
+    assert_eq!(read_bytes, Some(payload));
+}
+
+#[test]
+fn trouble_central_queues_have_capacity_for_42_chunk_config_burst() {
+    use od_device_ble::central::{CentralPacketPool, MIN_CENTRAL_PACKET_POOL_SIZE};
+    use trouble_host::PacketPool;
+
+    const {
+        assert!(trouble_host::config::L2CAP_RX_QUEUE_SIZE >= 64);
+        assert!(trouble_host::config::GATT_CLIENT_NOTIFICATION_QUEUE_SIZE >= 64);
+        assert!(MIN_CENTRAL_PACKET_POOL_SIZE >= 64);
+    }
+
+    assert_eq!(CentralPacketPool::capacity(), MIN_CENTRAL_PACKET_POOL_SIZE);
+    assert_eq!(CentralPacketPool::MTU, 251);
+
+    // Allocate all 64 packets simultaneously, stamp distinct bytes, verify 65th is None,
+    // then verify drop releases slots cleanly.
+    let mut held = Vec::with_capacity(MIN_CENTRAL_PACKET_POOL_SIZE);
+    for i in 0..MIN_CENTRAL_PACKET_POOL_SIZE {
+        let mut pkt = CentralPacketPool::allocate().expect("slot should be available");
+        pkt.as_mut()[0] = i as u8;
+        held.push(pkt);
+    }
+    assert!(
+        CentralPacketPool::allocate().is_none(),
+        "65th simultaneous allocation must return None"
+    );
+    for (i, pkt) in held.iter().enumerate() {
+        assert_eq!(pkt.as_ref()[0], i as u8);
+    }
+    drop(held);
+    assert!(CentralPacketPool::allocate().is_some());
+}
