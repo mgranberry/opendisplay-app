@@ -690,3 +690,48 @@ fn trouble_central_queues_have_capacity_for_42_chunk_config_burst() {
     drop(held);
     assert!(CentralPacketPool::allocate().is_some());
 }
+
+#[test]
+fn central_pool_reservation_blocks_oversubscribed_concurrent_links_and_releases_on_drop() {
+    use od_device_ble::central::trouble_adapter::{
+        CentralPacketPool, CentralPoolReservation, TroubleCentralError,
+        MIN_CENTRAL_PACKET_POOL_SIZE,
+    };
+
+    // Undersized 32-slot pool is rejected even for the first link.
+    let err_small = CentralPoolReservation::try_acquire::<()>(32).unwrap_err();
+    assert!(matches!(
+        err_small,
+        TroubleCentralError::PacketPoolTooSmall { cap: 32, min: 64 }
+    ));
+
+    // First link on the global 64-slot CentralPacketPool succeeds.
+    let first = CentralPoolReservation::try_acquire_for_pool::<CentralPacketPool, ()>()
+        .expect("1st link fits in 64-slot pool");
+
+    // Second concurrent link on the same 64-slot pool is rejected (needs 128 slots).
+    let err_second =
+        CentralPoolReservation::try_acquire_for_pool::<CentralPacketPool, ()>().unwrap_err();
+    assert!(matches!(
+        err_second,
+        TroubleCentralError::PacketPoolTooSmall { cap: 64, min: 128 }
+    ));
+
+    // Once the first reservation drops, a new reservation on the 64-slot pool succeeds.
+    drop(first);
+    let reopened = CentralPoolReservation::try_acquire_for_pool::<CentralPacketPool, ()>()
+        .expect("slot budget released on drop");
+    drop(reopened);
+
+    // A 128-slot pool admits two concurrent links and rejects the third.
+    let cap_128 = 2 * MIN_CENTRAL_PACKET_POOL_SIZE;
+    let a = CentralPoolReservation::try_acquire::<()>(cap_128).expect("1st of 2");
+    let b = CentralPoolReservation::try_acquire::<()>(cap_128).expect("2nd of 2");
+    let err_third = CentralPoolReservation::try_acquire::<()>(cap_128).unwrap_err();
+    assert!(matches!(
+        err_third,
+        TroubleCentralError::PacketPoolTooSmall { cap: 128, min: 192 }
+    ));
+    drop(a);
+    drop(b);
+}

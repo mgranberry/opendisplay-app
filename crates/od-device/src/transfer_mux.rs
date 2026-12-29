@@ -131,9 +131,6 @@ pub struct TransferMux {
     pipe_reorder: [u8; PIPE_SR_REORDER_LEN],
     active: ActiveProtocol,
     temperature_c: i8,
-    /// Tracks whether the single transfer-scoped `RefreshTicket` has been minted
-    /// for the active `Refreshing` attempt (packed into `TransferMux` padding).
-    refresh_ticket_issued: bool,
     inflater: DeviceInflater,
 }
 
@@ -195,7 +192,6 @@ impl TransferMux {
             pipe_reorder: [0u8; PIPE_SR_REORDER_LEN],
             active: ActiveProtocol::Idle,
             temperature_c: UNKNOWN_TEMPERATURE_C,
-            refresh_ticket_issued: false,
             inflater: DeviceInflater::new(),
         }
     }
@@ -307,7 +303,6 @@ impl TransferMux {
         }
         self.inflater.reset();
         self.active = ActiveProtocol::Idle;
-        self.refresh_ticket_issued = false;
     }
 
     fn mark_active_updating(&mut self, prior: DisplayedBaselineState) {
@@ -1233,7 +1228,7 @@ pub enum RefreshOutcome {
 /// use od_proto::obligations::TransferGen;
 ///
 /// let _forged = RefreshTicket {
-///     instance_id: NonZeroU64::new(1).unwrap(),
+///     ticket_id: NonZeroU64::new(1).unwrap(),
 ///     conn_gen: NonZeroU32::new(1).unwrap(),
 ///     transfer_gen: TransferGen::new(1),
 /// };
@@ -1267,7 +1262,7 @@ pub enum RefreshOutcome {
 #[must_use = "RefreshTicket must be passed to SharedDevice::complete_refresh_with_ticket or explicitly retired"]
 #[derive(Debug, PartialEq, Eq)]
 pub struct RefreshTicket {
-    instance_id: core::num::NonZeroU64,
+    ticket_id: core::num::NonZeroU64,
     conn_gen: NonZeroU32,
     transfer_gen: TransferGen,
     #[cfg(any(test, debug_assertions, kani))]
@@ -1276,12 +1271,12 @@ pub struct RefreshTicket {
 
 impl RefreshTicket {
     const fn new(
-        instance_id: core::num::NonZeroU64,
+        ticket_id: core::num::NonZeroU64,
         conn_gen: NonZeroU32,
         transfer_gen: TransferGen,
     ) -> Self {
         Self {
-            instance_id,
+            ticket_id,
             conn_gen,
             transfer_gen,
             #[cfg(any(test, debug_assertions, kani))]
@@ -1381,21 +1376,22 @@ fn alloc_u64_from_atomic_pair(
     nz
 }
 
-/// Allocate a strictly monotonic, non-wrapping 64-bit receiver identity so
-/// [`RefreshTicket`]s from destroyed or independent [`SharedDevice`] instances
+/// Allocate a strictly monotonic, non-wrapping 64-bit identifier used for both
+/// [`SharedDevice`] receiver identities and per-issuance [`RefreshTicket`] IDs
+/// so tickets from destroyed instances or wrapped `u32` transfer generations
 /// can never collide (`OD-203` `R14`).
-fn next_shared_device_id() -> core::num::NonZeroU64 {
+fn next_non_zero_u64() -> core::num::NonZeroU64 {
     #[cfg(target_has_atomic = "64")]
     {
-        static NEXT_SHARED_DEVICE_ID: core::sync::atomic::AtomicU64 =
+        static NEXT_NON_ZERO_U64: core::sync::atomic::AtomicU64 =
             core::sync::atomic::AtomicU64::new(1);
 
-        let mut cur = NEXT_SHARED_DEVICE_ID.load(core::sync::atomic::Ordering::Relaxed);
+        let mut cur = NEXT_NON_ZERO_U64.load(core::sync::atomic::Ordering::Relaxed);
         loop {
             let Some(next) = cur.checked_add(1) else {
-                panic!("SharedDevice instance_id exhausted");
+                panic!("SharedDevice monotonic u64 id exhausted");
             };
-            match NEXT_SHARED_DEVICE_ID.compare_exchange_weak(
+            match NEXT_NON_ZERO_U64.compare_exchange_weak(
                 cur,
                 next,
                 core::sync::atomic::Ordering::Relaxed,
@@ -1403,7 +1399,7 @@ fn next_shared_device_id() -> core::num::NonZeroU64 {
             ) {
                 Ok(id) => {
                     let Some(nz) = core::num::NonZeroU64::new(id) else {
-                        panic!("SharedDevice instance_id exhausted");
+                        panic!("SharedDevice monotonic u64 id exhausted");
                     };
                     return nz;
                 }
@@ -1429,12 +1425,12 @@ fn next_shared_device_id() -> core::num::NonZeroU64 {
         let hi = NEXT_HI.load(core::sync::atomic::Ordering::Relaxed);
         let cur = (u64::from(hi) << 32) | u64::from(lo);
         let Some(next) = cur.checked_add(1) else {
-            panic!("SharedDevice instance_id exhausted");
+            panic!("SharedDevice monotonic u64 id exhausted");
         };
         NEXT_LO.store(next as u32, core::sync::atomic::Ordering::Relaxed);
         NEXT_HI.store((next >> 32) as u32, core::sync::atomic::Ordering::Relaxed);
         let Some(nz) = core::num::NonZeroU64::new(cur) else {
-            panic!("SharedDevice instance_id exhausted");
+            panic!("SharedDevice monotonic u64 id exhausted");
         };
         nz
     }
@@ -1443,7 +1439,7 @@ fn next_shared_device_id() -> core::num::NonZeroU64 {
 pub struct SharedDevice<const CAPACITY: usize> {
     core: DeviceCore<CAPACITY>,
     owner_lease: LeaseSlot<ActiveTransferLease>,
-    instance_id: core::num::NonZeroU64,
+    issued_refresh_ticket_id: Option<core::num::NonZeroU64>,
     next_generation: TransferGen,
     next_transfer_gen: TransferGen,
     connections: [Option<NonZeroU32>; 4],
@@ -1469,7 +1465,7 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
         Self {
             core: DeviceCore::from_validated(validated),
             owner_lease: LeaseSlot::empty(),
-            instance_id: next_shared_device_id(),
+            issued_refresh_ticket_id: None,
             next_generation: TransferGen::new(0),
             next_transfer_gen: TransferGen::new(0),
             connections: [None; 4],
@@ -1561,13 +1557,13 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
             if let Some(lease) = self.owner_lease.take() {
                 lease.release();
             }
-            self.core.mux.refresh_ticket_issued = false;
+            self.issued_refresh_ticket_id = None;
             self.publish_baseline_to_shared();
         } else if self.core.is_active() && (!self.owner_lease.is_occupied() || replaced_prior) {
             if let Some(old_lease) = self.owner_lease.take() {
                 old_lease.release();
             }
-            self.core.mux.refresh_ticket_issued = false;
+            self.issued_refresh_ticket_id = None;
             let transfer_gen = self.next_transfer_generation();
             let _ = self.owner_lease.install(ActiveTransferLease::new(
                 gen_nz,
@@ -1978,6 +1974,7 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
             .feed_initial_drive_data_streaming(initial_data, chunk_buf, sink)
             .await;
         if res.is_err() {
+            self.issued_refresh_ticket_id = None;
             if let Some(lease) = self.owner_lease.take() {
                 lease.release();
             }
@@ -1994,7 +1991,7 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
     pub fn take_refresh_ticket(&mut self, generation: u32) -> Option<RefreshTicket> {
         if !self.is_connected(generation)
             || !self.core.mux.is_refreshing()
-            || self.core.mux.refresh_ticket_issued
+            || self.issued_refresh_ticket_id.is_some()
         {
             return None;
         }
@@ -2002,35 +1999,34 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
         if lease.conn_gen.get() != generation {
             return None;
         }
-        self.core.mux.refresh_ticket_issued = true;
+        let ticket_id = next_non_zero_u64();
+        self.issued_refresh_ticket_id = Some(ticket_id);
         Some(RefreshTicket::new(
-            self.instance_id,
+            ticket_id,
             lease.conn_gen,
             lease.transfer_gen,
         ))
     }
 
     /// Complete the transfer identified by `ticket` with a typed [`RefreshOutcome`],
-    /// fencing delayed completions across same-connection transfer replacements and
-    /// independent [`SharedDevice`] instances (`OD-203` `R14`, `G21`).
+    /// fencing delayed completions across same-connection transfer replacements,
+    /// `u32` `transfer_gen` wraparound, and independent [`SharedDevice`] instances
+    /// (`OD-203` `R14`, `G21`).
     pub fn complete_refresh_with_ticket(
         &mut self,
         mut ticket: RefreshTicket,
         outcome: RefreshOutcome,
     ) -> Result<DeviceReply, DeviceError> {
-        let instance_id = ticket.instance_id;
+        let ticket_id = ticket.ticket_id;
         let conn_gen = ticket.conn_gen;
         let transfer_gen = ticket.transfer_gen;
         ticket.disarm();
 
-        if instance_id != self.instance_id {
+        if self.issued_refresh_ticket_id != Some(ticket_id) {
             return Err(DeviceError::InvalidRequest);
         }
         if !self.is_connected(conn_gen.get()) {
             return Err(DeviceError::RetiredConnection);
-        }
-        if !self.core.mux.refresh_ticket_issued {
-            return Err(DeviceError::InvalidRequest);
         }
         let matches_active = self
             .owner_lease
@@ -2041,7 +2037,7 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
         }
         let reply = self.core.complete_refresh_outcome(outcome)?;
         self.publish_baseline_to_shared();
-        self.core.mux.refresh_ticket_issued = false;
+        self.issued_refresh_ticket_id = None;
         if let Some(lease) = self.owner_lease.take() {
             lease.release();
         }
@@ -2063,7 +2059,7 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
         let Some(lease) = self.owner_lease.as_ref() else {
             return Err(DeviceError::InvalidRequest);
         };
-        if lease.conn_gen.get() != generation || self.core.mux.refresh_ticket_issued {
+        if lease.conn_gen.get() != generation || self.issued_refresh_ticket_id.is_some() {
             return Err(DeviceError::InvalidRequest);
         }
         let outcome = if success {
@@ -2073,7 +2069,7 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
         };
         let reply = self.core.complete_refresh_outcome(outcome)?;
         self.publish_baseline_to_shared();
-        self.core.mux.refresh_ticket_issued = false;
+        self.issued_refresh_ticket_id = None;
         if let Some(lease) = self.owner_lease.take() {
             lease.release();
         }
@@ -2090,7 +2086,7 @@ impl<const CAPACITY: usize> SharedDevice<CAPACITY> {
         }
         self.core.abort();
         self.publish_baseline_to_shared();
-        self.core.mux.refresh_ticket_issued = false;
+        self.issued_refresh_ticket_id = None;
         if let Some(lease) = self.owner_lease.take() {
             lease.release();
         }
@@ -2284,6 +2280,49 @@ mod refresh_ticket_tests {
         assert_eq!(
             alloc_u64_from_atomic_pair(&lock, &lo, &hi).get(),
             0x0000_0001_0000_0001
+        );
+    }
+
+    #[test]
+    fn stale_refresh_ticket_is_rejected_even_after_u32_transfer_gen_wraps() {
+        // Reproduces the u32 transfer_gen recycling counterexample (`OD-203` `R14`):
+        // 1. Retain the first refresh ticket and abort its upload.
+        let mut dev = SharedDevice::<16>::new(test_display()).unwrap();
+        let conn = dev.connect().unwrap();
+        advance_to_refreshing(&mut dev, conn, [0xAA, 0xAA, 0xAA, 0xAA]);
+        let stale_ticket = dev.take_refresh_ticket(conn).unwrap();
+        assert_eq!(stale_ticket.connection_gen(), 1);
+        assert_eq!(stale_ticket.transfer_gen(), TransferGen::new(1));
+        assert!(dev.abort_upload(conn));
+
+        // 2. Simulate 4,294,967,294 additional transfers so the next transfer wraps
+        //    `u32` `transfer_gen` back to `1` on the same receiver and connection.
+        dev.next_transfer_gen = TransferGen::new(u32::MAX);
+
+        // 3. Advance the new transfer to `Refreshing` and mint its ticket.
+        advance_to_refreshing(&mut dev, conn, [0xBB, 0xBB, 0xBB, 0xBB]);
+        let live_ticket = dev.take_refresh_ticket(conn).unwrap();
+        assert_eq!(live_ticket.connection_gen(), stale_ticket.connection_gen());
+        assert_eq!(live_ticket.transfer_gen(), stale_ticket.transfer_gen());
+        assert_ne!(live_ticket, stale_ticket);
+
+        // 4. Submit the original stale ticket — must be rejected without mutating baseline or ownership.
+        let err = dev
+            .complete_refresh_with_ticket(stale_ticket, RefreshOutcome::Completed)
+            .unwrap_err();
+        assert_eq!(err, DeviceError::InvalidRequest);
+        assert!(dev.is_upload_active());
+        assert_eq!(dev.baseline_state(), DisplayedBaselineState::Updating);
+
+        // 5. The live ticket still completes cleanly and publishes the current transfer's baseline.
+        let done = dev
+            .complete_refresh_with_ticket(live_ticket, RefreshOutcome::Completed)
+            .unwrap();
+        assert!(done.image_complete);
+        assert!(!dev.is_upload_active());
+        assert_eq!(
+            dev.baseline_state(),
+            DisplayedBaselineState::Known(NonZeroU32::new(0xBBBB_BBBB).unwrap())
         );
     }
 }

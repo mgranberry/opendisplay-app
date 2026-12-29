@@ -3,6 +3,8 @@
 use crate::central::link::{CentralLink, TryNotification};
 use crate::OPENDISPLAY_BLE_SERVICE_UUID_16;
 use core::cell::{RefCell, UnsafeCell};
+#[cfg(target_has_atomic = "ptr")]
+use core::sync::atomic::{AtomicUsize, Ordering};
 use embassy_futures::select::{select, Either};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::blocking_mutex::Mutex;
@@ -107,7 +109,8 @@ pub enum TroubleCentralError<E> {
     Host(BleHostError<E>),
     ServiceNotFound,
     CharacteristicNotFound,
-    /// Caller's `PacketPool` has fewer than [`MIN_CENTRAL_PACKET_POOL_SIZE`] (64) slots.
+    /// Caller's `PacketPool` has fewer slots than required for all active concurrent
+    /// central links (`(active_links + 1) * MIN_CENTRAL_PACKET_POOL_SIZE`).
     PacketPoolTooSmall {
         cap: usize,
         min: usize,
@@ -120,6 +123,111 @@ pub enum TroubleCentralError<E> {
     NotificationLagged {
         missed: u64,
     },
+}
+
+#[cfg(target_has_atomic = "ptr")]
+static ACTIVE_CENTRAL_LINKS: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(not(target_has_atomic = "ptr"))]
+static ACTIVE_CENTRAL_LINKS: Mutex<CriticalSectionRawMutex, RefCell<usize>> =
+    Mutex::new(RefCell::new(0));
+
+/// RAII reservation of one [`MIN_CENTRAL_PACKET_POOL_SIZE`]-slot budget slice in a
+/// global `trouble-host` [`PacketPool`] for an active [`TroubleCentralLink`] (`OD-105`).
+///
+/// Because `trouble-host`'s packet pool is global across connections while GATT ingress
+/// queues are per connection, concurrent central links must each reserve
+/// [`MIN_CENTRAL_PACKET_POOL_SIZE`] (64) slots (`(active_links + 1) * 64 <= P::capacity()`).
+/// Holding this guard prevents a second concurrent link from oversubscribing a 64-slot
+/// pool and silently losing config-burst notifications.
+#[must_use = "CentralPoolReservation must be held for the lifetime of the active central link"]
+#[derive(Debug)]
+pub struct CentralPoolReservation {
+    _private: (),
+}
+
+impl CentralPoolReservation {
+    /// Atomically reserve one [`MIN_CENTRAL_PACKET_POOL_SIZE`]-slot slice against
+    /// `pool_capacity`, returning [`TroubleCentralError::PacketPoolTooSmall`] if the
+    /// cumulative active-link budget would exceed `pool_capacity`.
+    pub fn try_acquire<E>(pool_capacity: usize) -> Result<Self, TroubleCentralError<E>> {
+        #[cfg(target_has_atomic = "ptr")]
+        {
+            let mut active = ACTIVE_CENTRAL_LINKS.load(Ordering::Acquire);
+            loop {
+                let next = active.checked_add(1);
+                let required = next.and_then(|n| n.checked_mul(MIN_CENTRAL_PACKET_POOL_SIZE));
+                match (next, required) {
+                    (Some(next_active), Some(min)) if min <= pool_capacity => {
+                        match ACTIVE_CENTRAL_LINKS.compare_exchange_weak(
+                            active,
+                            next_active,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        ) {
+                            Ok(_) => return Ok(Self { _private: () }),
+                            Err(observed) => active = observed,
+                        }
+                    }
+                    (_, required) => {
+                        return Err(TroubleCentralError::PacketPoolTooSmall {
+                            cap: pool_capacity,
+                            min: required.unwrap_or(usize::MAX),
+                        });
+                    }
+                }
+            }
+        }
+
+        #[cfg(not(target_has_atomic = "ptr"))]
+        {
+            ACTIVE_CENTRAL_LINKS.lock(|cell| {
+                let mut active = cell.borrow_mut();
+                let next = active.checked_add(1);
+                let required = next.and_then(|n| n.checked_mul(MIN_CENTRAL_PACKET_POOL_SIZE));
+                match (next, required) {
+                    (Some(next_active), Some(min)) if min <= pool_capacity => {
+                        *active = next_active;
+                        Ok(Self { _private: () })
+                    }
+                    (_, required) => Err(TroubleCentralError::PacketPoolTooSmall {
+                        cap: pool_capacity,
+                        min: required.unwrap_or(usize::MAX),
+                    }),
+                }
+            })
+        }
+    }
+
+    /// Atomically reserve one [`MIN_CENTRAL_PACKET_POOL_SIZE`]-slot slice for pool `P`.
+    pub fn try_acquire_for_pool<P: PacketPool, E>() -> Result<Self, TroubleCentralError<E>> {
+        Self::try_acquire(P::capacity())
+    }
+}
+
+impl Drop for CentralPoolReservation {
+    fn drop(&mut self) {
+        #[cfg(target_has_atomic = "ptr")]
+        {
+            let prev = ACTIVE_CENTRAL_LINKS.fetch_sub(1, Ordering::AcqRel);
+            debug_assert!(
+                prev > 0,
+                "CentralPoolReservation active-link counter underflow"
+            );
+        }
+
+        #[cfg(not(target_has_atomic = "ptr"))]
+        {
+            ACTIVE_CENTRAL_LINKS.lock(|cell| {
+                let mut active = cell.borrow_mut();
+                debug_assert!(
+                    *active > 0,
+                    "CentralPoolReservation active-link counter underflow"
+                );
+                *active = active.saturating_sub(1);
+            });
+        }
+    }
 }
 
 impl<E> From<BleHostError<E>> for TroubleCentralError<E> {
@@ -142,6 +250,7 @@ pub struct TroubleCentralLink<'a, C: Controller, P: PacketPool, const MAX_SERVIC
     conn: &'a Connection<'a, P>,
     characteristic: Characteristic<[u8]>,
     listener: NotificationListener<'a, GATT_CLIENT_NOTIFICATION_MTU>,
+    _pool_reservation: CentralPoolReservation,
 }
 
 impl<'a, C: Controller, P: PacketPool, const MAX_SERVICES: usize>
@@ -150,19 +259,16 @@ impl<'a, C: Controller, P: PacketPool, const MAX_SERVICES: usize>
     /// Discover the `0x2446` OpenDisplay primary service and command characteristic,
     /// enable CCCD notifications, and bind the active [`Connection`].
     ///
-    /// Rejects packet pools with fewer than [`MIN_CENTRAL_PACKET_POOL_SIZE`] (64) slots
-    /// so `Host::handle_acl()` cannot drop notifications mid-burst; use
-    /// [`CentralPacketPool`] for BLE central stacks.
+    /// Acquires a [`CentralPoolReservation`] requiring
+    /// `(active_links + 1) * MIN_CENTRAL_PACKET_POOL_SIZE <= P::capacity()` so
+    /// concurrent links cannot oversubscribe the global packet pool and drop
+    /// notifications mid-burst; use [`CentralPacketPool`] for single-link BLE
+    /// central stacks (or a larger `PacketPool` for concurrent central links).
     pub async fn discover_and_subscribe(
         client: &'a GattClient<'a, C, P, MAX_SERVICES>,
         conn: &'a Connection<'a, P>,
     ) -> Result<Self, TroubleCentralError<C::Error>> {
-        if P::capacity() < MIN_CENTRAL_PACKET_POOL_SIZE {
-            return Err(TroubleCentralError::PacketPoolTooSmall {
-                cap: P::capacity(),
-                min: MIN_CENTRAL_PACKET_POOL_SIZE,
-            });
-        }
+        let pool_reservation = CentralPoolReservation::try_acquire_for_pool::<P, C::Error>()?;
         let uuid = Uuid::new_short(OPENDISPLAY_BLE_SERVICE_UUID_16);
         let services = client.services_by_uuid(&uuid).await?;
         let service = services
@@ -183,6 +289,7 @@ impl<'a, C: Controller, P: PacketPool, const MAX_SERVICES: usize>
             conn,
             characteristic,
             listener,
+            _pool_reservation: pool_reservation,
         })
     }
 }
