@@ -14,7 +14,7 @@ use od_device::config::MAX_DIGITAL_INPUTS;
 use od_device::power::{
     encode_msd_button_byte, AdaptivePollCadence, AdcLadderBand, AdcLadderDebouncer,
     BatteryAutoCalibrator, BoardInputPoller, IdleSleepTracker, PowerButtonAction, PowerLatchButton,
-    ScalingUnit, SleepPinPlan, MSD_BUTTON_PRESS_COUNT_MASK,
+    PowerOffReason, ScalingUnit, SleepPinPlan, MSD_BUTTON_PRESS_COUNT_MASK,
 };
 use od_esp32::hypnos::runner::{
     run_adc_guarded, run_battery_ocv_guarded, wait_for_wake_or_opportunity, WakeTrigger,
@@ -283,11 +283,6 @@ struct MonitorState {
     sleep_reporter: sleep_diagnostics::Reporter,
     #[cfg(feature = "margin-shadow")]
     previous_usb: bool,
-}
-
-enum PowerOffReason {
-    LongPress,
-    Command,
 }
 
 struct PollSnapshot {
@@ -610,18 +605,11 @@ async fn poll_buttons_and_ladders(
     state
         .sleep_reporter
         .record(sleep_diagnostics::Probe::Button, probe_start);
-    let shutdown_req = !(app::TELEMETRY.is_ble_connected()
-        || app::TELEMETRY.is_heavy_load_active())
-        && app::TELEMETRY.take_power_off_requested();
-    match outcome.power_action {
-        PowerButtonAction::ShortPress => esp_println::println!("btn=Power(short)"),
-        PowerButtonAction::LongPressShutdown if app::TELEMETRY.has_pwr_latch() => {
-            return PollOutcome::PowerOff(PowerOffReason::LongPress);
-        }
-        _ if shutdown_req && app::TELEMETRY.has_pwr_latch() => {
-            return PollOutcome::PowerOff(PowerOffReason::Command);
-        }
-        _ => {}
+    if outcome.power_action == PowerButtonAction::ShortPress {
+        esp_println::println!("btn=Power(short)");
+    }
+    if let Some(reason) = app::TELEMETRY.resolve_power_off(outcome.power_action) {
+        return PollOutcome::PowerOff(reason);
     }
 
     handle_ladder_edges(outcome.ladder_edges, l1_raw, l2_raw);

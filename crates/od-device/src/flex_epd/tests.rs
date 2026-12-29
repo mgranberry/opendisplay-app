@@ -1953,3 +1953,75 @@ fn compressed_zero_len_lut_slice_and_empty_stage_fill_preflight() {
     ));
     assert!(fsink.spi.writes.is_empty());
 }
+
+#[test]
+fn find_panel_in_preserves_oversized_zero_length_envelope_sleep_offset() {
+    use od_proto::config::{config_crc, CONFIG_FORMAT_VERSION};
+    use od_proto::generated::tlv_schema::DisplayPanel;
+
+    // Build a CRC-valid zero-length-header Flex envelope (> 65,535 B) whose
+    // DisplayPanel sleep_sequence starts at offset 65,559 — an unchecked
+    // `offset as u16` would silently wrap 65,559 -> 23 and execute padding bytes,
+    // while rejecting > u16::MAX would silently drop BUSY polarity / timeouts and
+    // emit SSD16xx fallback 0x10/0x01 instead of the panel's configured sleep sequence.
+    let mut blob = std::vec![0x00, 0x00, CONFIG_FORMAT_VERSION];
+
+    // Opaque extended padding packet (ID 0xF1 >= 0x80, 2-byte LE length).
+    // Header (3) + pad header (4) + pad body (65,535) + DisplayPanel header (4) + head (13)
+    // = 65,559 -> `65_559u32 as u16 == 23`.
+    let pad_len: u16 = 65_535;
+    blob.extend_from_slice(&[0x00, 0xF1]);
+    blob.extend_from_slice(&pad_len.to_le_bytes());
+    let pad_body_start = blob.len();
+    blob.resize(pad_body_start + usize::from(pad_len), 0x00);
+    // Plant a distinctive command byte at wrapped offset 23 (count=1, cmd=`0xEE`, END)
+    // so a silent truncation would unmistakably transmit `0xEE` on SPI.
+    blob[23] = 1;
+    blob[24] = 0xEE;
+    blob[25] = 0x00;
+    blob[26] = wire::DriveSeqEscape::End as u8;
+
+    let custom_sleep_seq: &[u8] = &[1, 0xAA, 0x00, wire::DriveSeqEscape::End as u8];
+    let mut panel_body = std::vec![0u8; DisplayPanel::HEAD_LEN];
+    panel_body[1] = 0x01; // PANEL_FLAG_BUSY_USABLE
+    panel_body[2] = 0x01; // busy_idle_level = high
+    panel_body[3..5].copy_from_slice(&1234u16.to_le_bytes());
+    panel_body[5..7].copy_from_slice(&56u16.to_le_bytes());
+    panel_body[12] = custom_sleep_seq.len() as u8;
+    panel_body.extend_from_slice(custom_sleep_seq);
+    blob.extend_from_slice(&[0x00, DisplayPanel::ID]);
+    blob.extend_from_slice(&(panel_body.len() as u16).to_le_bytes());
+    let sleep_seq_offset = blob.len() + DisplayPanel::HEAD_LEN;
+    assert_eq!(sleep_seq_offset, 65_559);
+    assert_eq!(sleep_seq_offset as u16, 23);
+    blob.extend_from_slice(&panel_body);
+
+    let crc = config_crc(&blob).unwrap();
+    blob.extend_from_slice(&crc.to_le_bytes());
+
+    // Envelope parses cleanly with zero outer length and valid CRC.
+    assert!(od_proto::config::FlexEnvelope::parse(&blob).is_ok());
+
+    // `PanelInfo` retains full `usize` offset/len and all panel settings.
+    let panel = sequence::find_panel_in(&blob).expect("oversized zero-length envelope panel");
+    assert!(panel.busy_usable);
+    assert!(panel.busy_idle_high);
+    assert_eq!(panel.busy_timeout_ms, 1234);
+    assert_eq!(panel.busy_fixed_delay_ms, 56);
+    assert_eq!(panel.sleep_offset, 65_559);
+    assert_eq!(panel.sleep_len, custom_sleep_seq.len());
+
+    // FlexDisplaySink::run_sleep_sequence() must execute the actual `[0xAA]` sequence
+    // rather than wrapped offset-23 `[0xEE]` or SSD16xx fallback `[0x10], [0x01]`.
+    let mut stage = [0u8; 64];
+    let mut sink = FlexDisplaySink::new(
+        MockSpi::default(),
+        MockPin,
+        MockPin,
+        MockPin,
+        &mut stage,
+        &blob,
+    );
+    block_on_ready(sink.run_sleep_sequence());
+    assert_eq!(sink.spi.writes, std::vec![std::vec![0xAA]]);
+}

@@ -354,6 +354,39 @@ fn init_zeroed_array<const N: usize>(cell: &'static StaticCell<[u8; N]>) -> &'st
     }
 }
 
+/// Complete the post-`drain_disconnect` lifecycle boundary for a BLE serving loop.
+///
+/// Only a confirmed `GattConnectionEvent::Disconnected` (`confirmed_offline == true`)
+/// may clear `on_ble_connected(false)` (releasing sleep and `CMD_POWER_OFF` shutdown
+/// guards) and authorize `on_ble_offline()` flash maintenance. When `drain_disconnect()`
+/// exceeds its 35 s BLE supervision-timeout budget (`confirmed_offline == false`), the
+/// controller slot may be wedged and link state is unconfirmed: fail closed by keeping
+/// `ble_connected` latched, skipping `on_ble_offline()`, and reporting a fatal BLE error
+/// (`on_ble_fatal`) so production boards reboot out of the wedged controller state.
+async fn finish_ble_session<P, DrainFut>(persistence: &mut P, drain: DrainFut) -> ReadyToAdvertise
+where
+    P: ConfigPersistence,
+    DrainFut: core::future::Future<Output = ReadyToAdvertise>,
+{
+    let ready = drain.await;
+    if ready.confirmed_offline {
+        persistence.on_ble_connected(false);
+        persistence.on_ble_offline().await;
+    } else {
+        persistence.on_ble_fatal(format_args!(
+            "disconnect drain timed out without HCI DisconnectionComplete"
+        ));
+    }
+    ready
+}
+
+fn select_tuned_disconnect_state(outcome: Either<DisconnectState, ()>) -> DisconnectState {
+    match outcome {
+        Either::First(state) => state,
+        Either::Second(()) => DisconnectState::Pending,
+    }
+}
+
 async fn run_with_sink_impl<
     const FRAME: usize,
     C: Controller,
@@ -448,11 +481,11 @@ async fn run_with_sink_impl<
                 wire_stage,
             )
             .await;
-            ready = drain_disconnect(connection, active, disconnect_state).await;
-            persistence.on_ble_connected(false);
-            if ready.confirmed_offline {
-                persistence.on_ble_offline().await;
-            }
+            ready = finish_ble_session(
+                &mut persistence,
+                drain_disconnect(connection, active, disconnect_state),
+            )
+            .await;
         }
     })
     .await;
@@ -611,40 +644,38 @@ async fn run_peripheral_loop<
         let _ = connection.raw().set_bondable(true);
         persistence.on_ble_connected(true);
         let monitor = LinkMonitor::new(Instant::now());
-        let disconnect_state = match select(
-            serve_client::<_, _, _, FRAME>(
-                &connection,
-                &server.display.command,
-                #[cfg(feature = "ota-smp")]
-                &server.smp.characteristic,
-                config,
-                device,
-                &mut sink,
-                &mut persistence,
-                &mut ota_sink,
-                #[cfg(feature = "ota-rodie")]
-                ota_rx,
-                #[cfg(feature = "ota-smp")]
-                smp_rx,
-                #[cfg(feature = "ota-smp")]
-                smp_reassembler,
-                &monitor,
-                &mut startup,
-                session_scratch,
-                wire_stage,
-            ),
-            tune_link(connection.raw(), stack, &monitor),
+        let disconnect_state = select_tuned_disconnect_state(
+            select(
+                serve_client::<_, _, _, FRAME>(
+                    &connection,
+                    &server.display.command,
+                    #[cfg(feature = "ota-smp")]
+                    &server.smp.characteristic,
+                    config,
+                    device,
+                    &mut sink,
+                    &mut persistence,
+                    &mut ota_sink,
+                    #[cfg(feature = "ota-rodie")]
+                    ota_rx,
+                    #[cfg(feature = "ota-smp")]
+                    smp_rx,
+                    #[cfg(feature = "ota-smp")]
+                    smp_reassembler,
+                    &monitor,
+                    &mut startup,
+                    session_scratch,
+                    wire_stage,
+                ),
+                tune_link(connection.raw(), stack, &monitor),
+            )
+            .await,
+        );
+        ready = finish_ble_session(
+            &mut persistence,
+            drain_disconnect(connection, active, disconnect_state),
         )
-        .await
-        {
-            Either::First(state) => state,
-            Either::Second(()) => DisconnectState::Pending,
-        };
-        ready = drain_disconnect(connection, active, disconnect_state).await;
-        persistence.on_ble_connected(false);
-        if ready.confirmed_offline {
-            persistence.on_ble_offline().await;
-        }
+        .await;
     }
 }
 
@@ -873,5 +904,209 @@ mod tests {
             tail.escapes,
             (wire::OD_IDENT_ESC_WINDOW | wire::OD_IDENT_ESC_FILL) as u8
         );
+    }
+
+    #[test]
+    fn disconnect_drain_timeout_keeps_connected_guard_latched_on_both_serving_paths() {
+        use core::future::Future;
+        use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+        use od_device::control::NoopBoardCrypto;
+        use od_device::power::{BoardTelemetry, LatchedSleepLock, SleepLevel, SleepLock};
+
+        fn block_on<F: Future>(fut: F) -> F::Output {
+            const VTABLE: RawWakerVTable =
+                RawWakerVTable::new(|d| RawWaker::new(d, &VTABLE), |_| {}, |_| {}, |_| {});
+            let waker = unsafe { Waker::from_raw(RawWaker::new(core::ptr::null(), &VTABLE)) };
+            let mut cx = Context::from_waker(&waker);
+            let mut fut = core::pin::pin!(fut);
+            loop {
+                if let Poll::Ready(v) = fut.as_mut().poll(&mut cx) {
+                    return v;
+                }
+                core::hint::spin_loop();
+            }
+        }
+
+        struct RecordingPersistence<'a> {
+            crypto: NoopBoardCrypto,
+            telemetry: BoardTelemetry,
+            ble_connected_guard: LatchedSleepLock<'a>,
+            connected_events: [bool; 8],
+            connected_event_len: usize,
+            offline_calls: usize,
+            fatal_calls: usize,
+        }
+
+        impl<'a> RecordingPersistence<'a> {
+            fn new(sleep_lock: &'a SleepLock) -> Self {
+                Self {
+                    crypto: NoopBoardCrypto,
+                    telemetry: BoardTelemetry::new(),
+                    ble_connected_guard: LatchedSleepLock::new(sleep_lock, SleepLevel::Deep),
+                    connected_events: [false; 8],
+                    connected_event_len: 0,
+                    offline_calls: 0,
+                    fatal_calls: 0,
+                }
+            }
+
+            fn events(&self) -> &[bool] {
+                &self.connected_events[..self.connected_event_len]
+            }
+        }
+
+        impl BleRuntimeHooks for RecordingPersistence<'_> {
+            type Crypto = NoopBoardCrypto;
+
+            fn board_crypto(&self) -> &Self::Crypto {
+                &self.crypto
+            }
+
+            fn board_crypto_mut(&mut self) -> &mut Self::Crypto {
+                &mut self.crypto
+            }
+
+            fn current_config(&self) -> &[u8] {
+                &[]
+            }
+
+            fn reboot(&mut self) -> ! {
+                unreachable!("reboot not expected in disconnect drain test")
+            }
+
+            fn on_ble_connected(&mut self, connected: bool) {
+                self.connected_events[self.connected_event_len] = connected;
+                self.connected_event_len += 1;
+                self.telemetry.set_ble_connected(connected);
+                let _ = self.ble_connected_guard.sync(connected);
+            }
+
+            fn reboot_flag(&self) -> bool {
+                false
+            }
+
+            fn clear_reboot_flag(&mut self) {}
+
+            fn on_ble_fatal(&mut self, _msg: core::fmt::Arguments<'_>) {
+                self.fatal_calls += 1;
+            }
+        }
+
+        impl ConfigPersistence for RecordingPersistence<'_> {
+            async fn commit_config(&mut self, _blob: &[u8]) -> Result<(), ConfigCommitError> {
+                Ok(())
+            }
+
+            async fn mark_healthy(&mut self) {}
+
+            async fn on_ble_offline(&mut self) {
+                assert!(
+                    !self.telemetry.is_ble_connected(),
+                    "on_ble_connected(false) must run before on_ble_offline()"
+                );
+                self.offline_calls += 1;
+            }
+
+            #[cfg(feature = "bonding")]
+            async fn load_bonds(&mut self) -> BondList {
+                BondList::new()
+            }
+
+            #[cfg(feature = "bonding")]
+            async fn save_bond(&mut self, _bond: &trouble_host::BondInformation) -> bool {
+                true
+            }
+        }
+
+        // 1. Untuned serving path (`run_with_sink_impl`): drain timeout (`confirmed_offline == false`)
+        //    must fail closed — invoke `on_ble_fatal`, keep nRF52 sleep guard held and X4 telemetry
+        //    connected, skip `on_ble_offline()`, and block `confirm_advertising_healthy()` even if
+        //    advertising restarts for > 3 s.
+        let sleep_lock = SleepLock::new();
+        let mut untuned = RecordingPersistence::new(&sleep_lock);
+        untuned.on_ble_connected(true);
+        assert!(!sleep_lock.can_deep_sleep());
+        assert!(untuned.telemetry.is_ble_connected());
+
+        let ready = block_on(finish_ble_session(&mut untuned, async {
+            ReadyToAdvertise {
+                confirmed_offline: false,
+            }
+        }));
+        assert!(!ready.confirmed_offline);
+        assert_eq!(untuned.events(), &[true]);
+        assert_eq!(untuned.offline_calls, 0);
+        assert_eq!(untuned.fatal_calls, 1);
+        assert!(
+            !sleep_lock.can_deep_sleep(),
+            "drain timeout must keep connected sleep guard latched"
+        );
+        assert!(
+            untuned.telemetry.is_ble_connected(),
+            "drain timeout must keep connected telemetry latched"
+        );
+        let t0 = Instant::from_secs(100);
+        let mut startup = AdvStartupSupervisor::new(t0);
+        startup.on_advertise_ok(t0);
+        ready.prepare_advertising(&mut startup);
+        startup.on_advertise_ok(t0 + embassy_time::Duration::from_secs(1));
+        assert!(
+            !startup.confirm_due(t0 + embassy_time::Duration::from_secs(10)),
+            "confirm_advertising_healthy must stay blocked after unconfirmed disconnect"
+        );
+        // Explicitly release the linear sleep-lock guard before dropping the test harness.
+        untuned.ble_connected_guard.release();
+
+        // 2. Tuned serving path (`run_peripheral_loop`): `select(serve_client, tune_link)`
+        //    exiting via `tune_link` maps to `DisconnectState::Pending`; a subsequent drain
+        //    timeout (`confirmed_offline == false`) must likewise fail closed.
+        assert_eq!(
+            select_tuned_disconnect_state(Either::Second(())),
+            DisconnectState::Pending
+        );
+        assert_eq!(
+            select_tuned_disconnect_state(Either::First(DisconnectState::Observed)),
+            DisconnectState::Observed
+        );
+
+        let sleep_lock_tuned = SleepLock::new();
+        let mut tuned = RecordingPersistence::new(&sleep_lock_tuned);
+        tuned.on_ble_connected(true);
+        let ready = block_on(finish_ble_session(&mut tuned, async {
+            ReadyToAdvertise {
+                confirmed_offline: false,
+            }
+        }));
+        assert!(!ready.confirmed_offline);
+        assert_eq!(tuned.events(), &[true]);
+        assert_eq!(tuned.offline_calls, 0);
+        assert_eq!(tuned.fatal_calls, 1);
+        assert!(!sleep_lock_tuned.can_deep_sleep());
+        assert!(tuned.telemetry.is_ble_connected());
+        let mut startup_tuned = AdvStartupSupervisor::new(t0);
+        startup_tuned.on_advertise_ok(t0);
+        ready.prepare_advertising(&mut startup_tuned);
+        startup_tuned.on_advertise_ok(t0 + embassy_time::Duration::from_secs(1));
+        assert!(!startup_tuned.confirm_due(t0 + embassy_time::Duration::from_secs(10)));
+
+        // 3. Once a subsequent disconnect IS explicitly confirmed (`confirmed_offline == true`),
+        //    `on_ble_connected(false)` releases the sleep guard before `on_ble_offline()` runs,
+        //    and `prepare_advertising` clears the unconfirmed-disconnect latch.
+        tuned.on_ble_connected(true);
+        let ready = block_on(finish_ble_session(&mut tuned, async {
+            ReadyToAdvertise {
+                confirmed_offline: true,
+            }
+        }));
+        assert!(ready.confirmed_offline);
+        assert_eq!(tuned.events(), &[true, true, false]);
+        assert_eq!(tuned.offline_calls, 1);
+        assert_eq!(tuned.fatal_calls, 1);
+        assert!(sleep_lock_tuned.can_deep_sleep());
+        assert!(!tuned.telemetry.is_ble_connected());
+        ready.prepare_advertising(&mut startup_tuned);
+        let t_recover = t0 + embassy_time::Duration::from_secs(20);
+        startup_tuned.on_advertise_ok(t_recover);
+        assert!(startup_tuned.confirm_due(t_recover + embassy_time::Duration::from_secs(5)));
     }
 }

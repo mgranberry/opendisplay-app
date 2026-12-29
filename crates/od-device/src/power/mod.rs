@@ -53,7 +53,7 @@ pub use sleep_plan::{
     AdaptivePollCadence, AnalogWakeTrigger, IdleSleepTracker, SleepPinPlan, SleepPinPlanConfigExt,
     WakePinKind,
 };
-pub use telemetry::{BoardTelemetry, BoardTelemetrySnapshot};
+pub use telemetry::{BoardTelemetry, BoardTelemetrySnapshot, PowerOffReason};
 
 #[cfg(test)]
 mod tests {
@@ -700,5 +700,56 @@ mod tests {
             assert!(!p2.inner_ref().awake);
         }
         assert_eq!(DROPPED_AWAKE.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn resolve_power_off_preserves_pending_command_across_simultaneous_short_press() {
+        let with_latch = crate::config::DevicePowerConfig {
+            device_flags: od_proto::generated::wire_constants::OD_DEVICE_FLAG_PWR_LATCH as u8,
+            ..Default::default()
+        };
+        let without_latch = crate::config::DevicePowerConfig::default();
+
+        let telemetry = BoardTelemetry::new();
+        telemetry.apply_config(&with_latch);
+        telemetry.request_power_off();
+
+        // Simultaneous ShortPress must NOT consume or discard pending CMD_POWER_OFF.
+        assert_eq!(
+            telemetry.resolve_power_off(PowerButtonAction::ShortPress),
+            None
+        );
+        assert!(telemetry.is_power_off_requested());
+
+        // Active BLE connection or heavy load must likewise preserve pending CMD_POWER_OFF.
+        telemetry.set_ble_connected(true);
+        assert_eq!(telemetry.resolve_power_off(PowerButtonAction::None), None);
+        assert!(telemetry.is_power_off_requested());
+        telemetry.set_ble_connected(false);
+
+        telemetry.set_ble_transfer_active(true);
+        assert_eq!(telemetry.resolve_power_off(PowerButtonAction::None), None);
+        assert!(telemetry.is_power_off_requested());
+        telemetry.set_ble_transfer_active(false);
+
+        // Missing power latch must not consume pending CMD_POWER_OFF either.
+        telemetry.apply_config(&without_latch);
+        assert_eq!(telemetry.resolve_power_off(PowerButtonAction::None), None);
+        assert!(telemetry.is_power_off_requested());
+        telemetry.apply_config(&with_latch);
+
+        // Once idle on a subsequent tick, CMD_POWER_OFF is consumed and fires exactly once.
+        assert_eq!(
+            telemetry.resolve_power_off(PowerButtonAction::None),
+            Some(PowerOffReason::Command)
+        );
+        assert!(!telemetry.is_power_off_requested());
+        assert_eq!(telemetry.resolve_power_off(PowerButtonAction::None), None);
+
+        // LongPressShutdown takes precedence when power latch is present.
+        assert_eq!(
+            telemetry.resolve_power_off(PowerButtonAction::LongPressShutdown),
+            Some(PowerOffReason::LongPress)
+        );
     }
 }

@@ -11,6 +11,14 @@ use crate::control::{
 };
 
 use super::battery::{is_battery_safe_for_write_for, BatterySamplerPolicy};
+use super::buttons::PowerButtonAction;
+
+/// Reason a board monitor tick transitions into latched power-off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PowerOffReason {
+    LongPress,
+    Command,
+}
 
 /// Snapshot of live board power and button telemetry.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -157,6 +165,27 @@ impl BoardTelemetry {
             self.power_off_requested.store(false, Ordering::Relaxed);
         }
         val
+    }
+
+    /// Resolve whether the current board-monitor tick should enter latched power-off.
+    ///
+    /// Consumes a pending `CMD_POWER_OFF` request *only* when actually selecting
+    /// [`PowerOffReason::Command`]: a simultaneous [`PowerButtonAction::ShortPress`],
+    /// missing power latch, active BLE connection, or active heavy load leaves the
+    /// pending command request intact for a subsequent tick.
+    pub fn resolve_power_off(&self, power_action: PowerButtonAction) -> Option<PowerOffReason> {
+        if !self.has_pwr_latch() {
+            return None;
+        }
+        match power_action {
+            PowerButtonAction::ShortPress => None,
+            PowerButtonAction::LongPressShutdown => Some(PowerOffReason::LongPress),
+            PowerButtonAction::None => {
+                let idle_for_command = !(self.is_ble_connected() || self.is_heavy_load_active());
+                (idle_for_command && self.take_power_off_requested())
+                    .then_some(PowerOffReason::Command)
+            }
+        }
     }
 
     pub fn set_ble_connected(&self, connected: bool) {

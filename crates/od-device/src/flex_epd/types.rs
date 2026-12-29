@@ -26,8 +26,8 @@ pub(super) const fn compressed_stage_partition(stage_len: usize) -> Option<usize
 pub(super) struct PanelInfo {
     pub(super) busy_timeout_ms: u32,
     pub(super) busy_fixed_delay_ms: u32,
-    pub(super) sleep_offset: u16,
-    pub(super) sleep_len: u16,
+    pub(super) sleep_offset: usize,
+    pub(super) sleep_len: usize,
     pub(super) busy_usable: bool,
     pub(super) busy_idle_high: bool,
 }

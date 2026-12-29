@@ -173,9 +173,10 @@ impl ReadyToAdvertise {
     pub(crate) fn prepare_advertising(self, startup: &mut AdvStartupSupervisor) {
         // An overdue confirmation may otherwise run before the first new
         // advertise attempt, even though we skipped on_ble_offline().
-        if !self.confirmed_offline {
-            startup.invalidate_stable_window();
-        }
+        // Latch `unconfirmed_disconnect` on timeout so `on_advertise_ok`
+        // cannot re-arm `confirm_advertising_healthy()` until a subsequent
+        // disconnect is explicitly confirmed.
+        startup.on_disconnect_outcome(self.confirmed_offline);
     }
 }
 
@@ -217,6 +218,7 @@ where
 pub(crate) struct AdvStartupSupervisor {
     ever_advertised: bool,
     last_adv_ok: bool,
+    unconfirmed_disconnect: bool,
     next_confirm_at: Option<Instant>,
     confirmed: bool,
     consecutive_failures: u8,
@@ -228,6 +230,7 @@ impl AdvStartupSupervisor {
         Self {
             ever_advertised: false,
             last_adv_ok: false,
+            unconfirmed_disconnect: false,
             next_confirm_at: None,
             confirmed: false,
             consecutive_failures: 0,
@@ -248,23 +251,33 @@ impl AdvStartupSupervisor {
         self.next_confirm_at
     }
 
-    /// Returns `true` when advertising succeeded on the last cycle and the stable
-    /// runtime (or retry backoff) deadline has elapsed, ready to confirm offline
-    /// before starting the next advertising window.
+    /// Returns `true` when advertising succeeded on the last cycle, no disconnect
+    /// remains unconfirmed, and the stable runtime (or retry backoff) deadline has
+    /// elapsed, ready to confirm offline before starting the next advertising window.
     pub(crate) fn confirm_due(&self, now: Instant) -> bool {
         !self.confirmed
+            && !self.unconfirmed_disconnect
             && self.last_adv_ok
             && self.next_confirm_at.is_some_and(|target| now >= target)
     }
 
-    fn on_advertise_ok(&mut self, now: Instant) {
+    pub(crate) fn on_advertise_ok(&mut self, now: Instant) {
         self.ever_advertised = true;
         self.last_adv_ok = true;
         self.consecutive_failures = 0;
-        if !self.confirmed {
+        if !self.confirmed && !self.unconfirmed_disconnect {
             let _ = self
                 .next_confirm_at
                 .get_or_insert(now + HEALTHY_STABLE_WINDOW);
+        }
+    }
+
+    fn on_disconnect_outcome(&mut self, confirmed_offline: bool) {
+        if confirmed_offline {
+            self.unconfirmed_disconnect = false;
+        } else {
+            self.unconfirmed_disconnect = true;
+            self.invalidate_stable_window();
         }
     }
 
@@ -554,17 +567,24 @@ pub(crate) async fn disconnect_and_confirm_before_reboot<'stack, 'server, P: Con
     }
 }
 
-/// Consume an active [`GattConnection`] and wait briefly for
-/// `GattConnectionEvent::Disconnected` (unless already observed) so
-/// single-connection controllers free the connection slot and callers know
-/// whether offline flash maintenance is safe to run.
+/// Upper bound for waiting on `HCI_Disconnection_Complete` during session teardown:
+/// BLE 5.x Core Spec Vol 6 Part B §4.5.2 allows `connSupervisionTimeout` up to `32 s`,
+/// plus a `3 s` HCI scheduling margin so RF link-loss disconnects complete cleanly.
+const DRAIN_DISCONNECT_TIMEOUT: Duration = Duration::from_secs(35);
+
+/// Consume an active [`GattConnection`] and wait for `GattConnectionEvent::Disconnected`
+/// (unless already observed) so single-connection controllers free the connection slot
+/// and callers know whether offline flash maintenance and sleep/shutdown release are safe.
 pub(crate) async fn drain_disconnect<'stack, 'server>(
     connection: GattConnection<'stack, 'server, DefaultPacketPool>,
     _active: ActiveConnection,
     disconnect_state: DisconnectState,
 ) -> ReadyToAdvertise {
+    if disconnect_state == DisconnectState::Pending {
+        connection.raw().disconnect();
+    }
     let confirmed =
-        wait_for_disconnect(&connection, disconnect_state, Duration::from_secs(2)).await;
+        wait_for_disconnect(&connection, disconnect_state, DRAIN_DISCONNECT_TIMEOUT).await;
     drop(connection);
     ReadyToAdvertise {
         confirmed_offline: confirmed,
@@ -784,9 +804,23 @@ mod tests {
         .prepare_advertising(&mut startup);
         assert!(!startup.confirm_due(due));
         assert_eq!(startup.confirm_deadline(), None);
+        // Even if advertising restarts and runs past the stable window, an unconfirmed
+        // disconnect must keep `confirm_advertising_healthy()` blocked until a subsequent
+        // disconnect is explicitly confirmed.
         startup.on_advertise_ok(due);
+        assert_eq!(startup.confirm_deadline(), None);
         assert!(!startup.confirm_due(due));
-        assert!(startup.confirm_due(due + HEALTHY_STABLE_WINDOW));
+        assert!(!startup.confirm_due(due + HEALTHY_STABLE_WINDOW));
+
+        // Once a subsequent disconnect IS confirmed, a fresh stable window can arm again.
+        let later = due + HEALTHY_STABLE_WINDOW;
+        ReadyToAdvertise {
+            confirmed_offline: true,
+        }
+        .prepare_advertising(&mut startup);
+        startup.on_advertise_ok(later);
+        assert!(!startup.confirm_due(later));
+        assert!(startup.confirm_due(later + HEALTHY_STABLE_WINDOW));
     }
 
     #[test]

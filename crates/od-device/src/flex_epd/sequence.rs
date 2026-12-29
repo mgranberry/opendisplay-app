@@ -97,16 +97,14 @@ pub(super) fn find_panel_in(config_blob: &[u8]) -> Option<PanelInfo> {
     let panel = env.tlvs().get::<DisplayPanel<'_>>().ok().flatten()?;
     let sleep_seq = panel.sleep_sequence();
     let base_ptr = config_blob.as_ptr() as usize;
-    let offset = (sleep_seq.as_ptr() as usize).checked_sub(base_ptr)?;
-    let sleep_offset = u16::try_from(offset).ok()?;
-    let sleep_len = u16::try_from(sleep_seq.len()).ok()?;
+    let sleep_offset = (sleep_seq.as_ptr() as usize).checked_sub(base_ptr)?;
     Some(PanelInfo {
         busy_usable: (panel.panel_flags() & PANEL_FLAG_BUSY_USABLE) != 0,
         busy_idle_high: panel.busy_idle_level() != 0,
         busy_timeout_ms: u32::from(panel.busy_timeout_ms()),
         busy_fixed_delay_ms: u32::from(panel.busy_fixed_delay_ms()),
         sleep_offset,
-        sleep_len,
+        sleep_len: sleep_seq.len(),
     })
 }
 

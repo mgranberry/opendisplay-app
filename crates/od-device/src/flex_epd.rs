@@ -877,8 +877,8 @@ where
         self.busy_idle_high = panel.busy_idle_high;
         self.busy_timeout_ms = panel.busy_timeout_ms;
         self.busy_fixed_delay_ms = panel.busy_fixed_delay_ms;
-        self.active_mode_offset = usize::from(panel.sleep_offset);
-        self.active_mode_len = usize::from(panel.sleep_len);
+        self.active_mode_offset = panel.sleep_offset;
+        self.active_mode_len = panel.sleep_len;
         self.seq_cursor = 0;
         let _ = self.step_until_image_or_end().await;
         let _ = self.rst.set_high();
