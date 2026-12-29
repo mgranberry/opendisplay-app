@@ -93,44 +93,111 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
     };
     // Reuse `epd_stage` as boot-only scratch to encode the default X4 config before panel init.
     let boot_cfg = app::boot_config(flash_region, epd_stage, crypto);
-    let power_cfg = DevicePowerConfig::from_blob(boot_cfg.current_config());
-    app::TELEMETRY.apply_config(&power_cfg);
+    let panel = {
+        let power_cfg = DevicePowerConfig::from_blob(boot_cfg.current_config());
+        app::TELEMETRY.apply_config(&power_cfg);
 
-    let mut board = app::board_hw::wire_board_hardware(
-        boot_cfg.current_config(),
-        &power_cfg,
-        app::board_hw::x4_gpio_bank!(peripherals),
-        peripherals.SPI2,
-        peripherals.DMA_CH0,
-        dma_rx_buf,
-        dma_tx_buf,
-    );
-    let mut tsens = peripherals.TSENS;
-    let initial = app::board_hw::sample_initial_telemetry(
-        peripherals.ADC1,
-        board.adc1_cfg,
-        &mut board.batt_pin,
-        &mut board.batt_en,
-        board.batt_inverted,
-        &mut board.l1_pin,
-        &mut board.l2_pin,
-        board.usb_sense.as_ref(),
-        board.charger_cfg,
-        &mut tsens,
+        let mut board = app::board_hw::wire_board_hardware(
+            boot_cfg.current_config(),
+            &power_cfg,
+            app::board_hw::x4_gpio_bank!(peripherals),
+            peripherals.SPI2,
+            peripherals.DMA_CH0,
+            dma_rx_buf,
+            dma_tx_buf,
+        );
+        let mut tsens = peripherals.TSENS;
+        let initial = app::board_hw::sample_initial_telemetry(
+            peripherals.ADC1,
+            board.adc1_cfg,
+            &mut board.batt_pin,
+            &mut board.batt_en,
+            board.batt_inverted,
+            &mut board.l1_pin,
+            &mut board.l2_pin,
+            board.usb_sense.as_ref(),
+            board.charger_cfg,
+            &mut tsens,
+        )
+        .await;
+
+        log_boot_banner(
+            board.display_bus,
+            cpu_pd,
+            initial.batt_mv,
+            initial.temp_half_c,
+            initial.usb,
+            initial.l1_idle,
+            initial.l2_idle,
+            board.extra_button_count,
+        );
+        match board_monitor_task(BoardMonitorInputs {
+            adc1: initial.adc1,
+            batt_pin: board.batt_pin,
+            batt_en: board.batt_en,
+            batt_inverted: board.batt_inverted,
+            l1_pin: board.l1_pin,
+            l2_pin: board.l2_pin,
+            usb_sense: board.usb_sense,
+            usb_wake_lock: board.usb_wake_lock,
+            pwr_btn: board.pwr_btn,
+            pwr_latch: board.pwr_latch,
+            sd_cs: board.sd_cs,
+            epd_sleep_hold_pins: board.epd_sleep_hold_pins,
+            epd_sleep_hold_len: board.epd_sleep_hold_len,
+            extra_buttons: board.extra_buttons,
+            extra_button_count: board.extra_button_count,
+            sleep_plan: board.sleep_plan,
+            #[cfg(feature = "calibrated-guard")]
+            sleep_clock: _sleep_clock,
+            deep_sleep,
+            tsens,
+            wdt,
+        }) {
+            Ok(token) => spawner.spawn(token),
+            Err(err) => esp_println::println!("board_monitor_task spawn failed: {:?}", err),
+        }
+        (board.panel, power_cfg.tx_power_dbm())
+    };
+    let (panel, tx_power_dbm) = panel;
+    let controller =
+        match od_esp32::ble::init_ble_controller_with_tx_power(peripherals.BT, tx_power_dbm) {
+            Ok(controller) => controller,
+            Err(err) => {
+                esp_println::println!("BLE controller init failed: {:?}, rebooting", err);
+                od_esp32::power::reboot();
+            }
+        };
+    app::run(
+        spawner,
+        controller,
+        #[cfg(feature = "wifi")]
+        peripherals.WIFI,
+        panel.epd_spi,
+        panel.epd_spi2,
+        panel.epd_dc,
+        panel.epd_rst,
+        panel.epd_busy,
+        panel.power_gate,
+        epd_stage,
+        boot_cfg,
     )
     .await;
+    core::future::pending::<!>().await;
+}
 
-    let controller = match od_esp32::ble::init_ble_controller_with_tx_power(
-        peripherals.BT,
-        power_cfg.tx_power_dbm(),
-    ) {
-        Ok(controller) => controller,
-        Err(err) => {
-            esp_println::println!("BLE controller init failed: {:?}, rebooting", err);
-            od_esp32::power::reboot();
-        }
-    };
-    let display_bus = board.display_bus;
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn log_boot_banner(
+    display_bus: od_device::config::ResolvedDisplayBus,
+    cpu_pd: bool,
+    batt_mv: u16,
+    temp_half_c: i16,
+    usb: bool,
+    l1_idle: u16,
+    l2_idle: u16,
+    extra_button_count: usize,
+) {
     esp_println::println!(
         "OD-X4 boot ok cfg_pins={} sck={} mosi={} miso={:?} cs={} cs2={:?} dc={} rst={} busy={} cpu_pd={} modem_sleep=true spi_hz={} heap_free={} batt={}mV temp_half_c={} usb={} l1={} l2={} extra_btns={}",
         display_bus.from_config,
@@ -145,53 +212,11 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
         cpu_pd,
         display_bus.speed_hz,
         esp_alloc::HEAP.free(),
-        initial.batt_mv,
-        initial.temp_half_c,
-        initial.usb,
-        initial.l1_idle,
-        initial.l2_idle,
-        board.extra_button_count
+        batt_mv,
+        temp_half_c,
+        usb,
+        l1_idle,
+        l2_idle,
+        extra_button_count
     );
-    match board_monitor_task(BoardMonitorInputs {
-        adc1: initial.adc1,
-        batt_pin: board.batt_pin,
-        batt_en: board.batt_en,
-        batt_inverted: board.batt_inverted,
-        l1_pin: board.l1_pin,
-        l2_pin: board.l2_pin,
-        usb_sense: board.usb_sense,
-        usb_wake_lock: board.usb_wake_lock,
-        pwr_btn: board.pwr_btn,
-        pwr_latch: board.pwr_latch,
-        sd_cs: board.sd_cs,
-        epd_sleep_hold_pins: board.epd_sleep_hold_pins,
-        epd_sleep_hold_len: board.epd_sleep_hold_len,
-        extra_buttons: board.extra_buttons,
-        extra_button_count: board.extra_button_count,
-        sleep_plan: board.sleep_plan,
-        #[cfg(feature = "calibrated-guard")]
-        sleep_clock: _sleep_clock,
-        deep_sleep,
-        tsens,
-        wdt,
-    }) {
-        Ok(token) => spawner.spawn(token),
-        Err(err) => esp_println::println!("board_monitor_task spawn failed: {:?}", err),
-    }
-    app::run(
-        spawner,
-        controller,
-        #[cfg(feature = "wifi")]
-        peripherals.WIFI,
-        board.panel.epd_spi,
-        board.panel.epd_spi2,
-        board.panel.epd_dc,
-        board.panel.epd_rst,
-        board.panel.epd_busy,
-        board.panel.power_gate,
-        epd_stage,
-        boot_cfg,
-    )
-    .await;
-    core::future::pending::<!>().await;
 }

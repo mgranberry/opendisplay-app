@@ -406,20 +406,20 @@ impl From<EncodeError> for DirectReceiveError {
 /// Allocation-free, zero-lifetime sans-I/O receiver for Direct and 1-bpp partial uploads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DirectReceiver {
-    panel_width: u16,
-    panel_height: u16,
     expected_frame_bytes: u32,
     expected_bytes: u32,
     received_bytes: u32,
     pending_etag: Option<u32>,
     committed_etag: Option<u32>,
+    active_partial_rect: Option<PartialRect>,
+    panel_width: u16,
+    panel_height: u16,
+    phase: DirectReceivePhase,
+    mode: DirectReceiveMode,
     supports_compression: bool,
     supports_partial: bool,
     is_1bpp: bool,
     compressed: bool,
-    active_partial_rect: Option<PartialRect>,
-    phase: DirectReceivePhase,
-    mode: DirectReceiveMode,
 }
 
 impl DirectReceiver {

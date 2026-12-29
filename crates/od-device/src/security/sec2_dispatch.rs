@@ -276,7 +276,7 @@ pub struct Sec2SessionDispatcher {
     reassembler: Sec2Reassembler,
     claim: Sec2ClaimDevice,
     auth: Option<Sec2AuthDevice>,
-    frag_max: usize,
+    frag_max: u16,
 }
 
 impl Sec2SessionDispatcher {
@@ -296,7 +296,7 @@ impl Sec2SessionDispatcher {
             auth: existing_k_dev.map(|k| {
                 Sec2AuthDevice::new_with_engine(engine, uid, dflags, k, session_timeout_s)
             }),
-            frag_max,
+            frag_max: frag_max.min(u16::MAX as usize) as u16,
         }
     }
 
@@ -307,6 +307,11 @@ impl Sec2SessionDispatcher {
         session_timeout_s: u16,
         frag_max: usize,
     ) -> Self {
+        let frag_max = if frag_max > u16::MAX as usize {
+            u16::MAX
+        } else {
+            frag_max as u16
+        };
         Self {
             reassembler: Sec2Reassembler::new(),
             claim: Sec2ClaimDevice::new(uid, dflags, session_timeout_s),
@@ -322,7 +327,7 @@ impl Sec2SessionDispatcher {
 
     /// Updates the outbound fragment ceiling (e.g. after a BLE ATT MTU exchange, `A12`).
     pub fn set_frag_max(&mut self, frag_max: usize) {
-        self.frag_max = frag_max;
+        self.frag_max = frag_max.min(u16::MAX as usize) as u16;
     }
 
     /// Resets any pending claim state and partial fragments (e.g. on window expiry/replacement).
@@ -368,7 +373,7 @@ impl Sec2SessionDispatcher {
         match u32::from(msg.cmd_lo) {
             wire::CMD_SEC_CLAIM => Self::dispatch_claim(
                 &mut self.claim,
-                self.frag_max,
+                usize::from(self.frag_max),
                 aes_engine,
                 msg,
                 qd,
@@ -380,7 +385,7 @@ impl Sec2SessionDispatcher {
             ),
             wire::CMD_SEC_AUTH => Self::dispatch_auth(
                 self.auth.as_mut(),
-                self.frag_max,
+                usize::from(self.frag_max),
                 aes_engine,
                 msg,
                 qd,

@@ -52,10 +52,10 @@ pub enum FrameOutcome {
 /// path as BLE.
 #[derive(Clone, Copy, Debug)]
 pub struct NetTransferTracker {
-    transport: TransferTransport,
-    active: bool,
     start_ms: u64,
     timings: TransferTimings,
+    transport: TransferTransport,
+    active: bool,
 }
 
 impl NetTransferTracker {

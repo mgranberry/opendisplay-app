@@ -180,6 +180,7 @@ pub(super) struct X4ConfigPersistence<'d> {
 }
 
 impl<'d> X4ConfigPersistence<'d> {
+    #[inline(never)]
     fn init_in_place(
         &mut self,
         flash: Option<EspFlashRegion<'d>>,

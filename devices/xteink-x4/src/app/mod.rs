@@ -173,6 +173,7 @@ const DISPLAY_CONFIG: DisplayConfiguration = DisplayConfiguration {
     supports_partial: true,
 };
 
+#[inline(never)]
 pub(super) fn build_x4_config(out: &mut [u8]) -> Result<usize, ConfigError> {
     let mut sys = SystemConfig::zeroed();
     sys.set_ic_type(wire::OD_IC_TYPE_ESP32C3 as u16);
@@ -355,7 +356,10 @@ struct WifiServerInputs {
 
 #[cfg(feature = "wifi")]
 #[embassy_executor::task]
-async fn wifi_server_task(mut inputs: WifiServerInputs) {
+async fn wifi_server_task(inputs: &'static mut Option<WifiServerInputs>) {
+    let Some(mut inputs) = inputs.take() else {
+        return;
+    };
     crate::wifi::run_wifi_server(
         inputs.wifi,
         inputs.creds,
@@ -385,7 +389,10 @@ struct BlePeripheralInputs {
 }
 
 #[embassy_executor::task]
-async fn ble_peripheral_task(inputs: BlePeripheralInputs) {
+async fn ble_peripheral_task(inputs: &'static mut Option<BlePeripheralInputs>) {
+    let Some(inputs) = inputs.take() else {
+        od_esp32::power::reboot();
+    };
     od_device_ble::run_peripheral_with_device_and_ota::<FRAME_CAPACITY, _, _, _, _>(
         inputs.stack,
         inputs.app_cfg,
@@ -560,42 +567,49 @@ pub async fn run(
         ));
         if let Some(creds) = crate::wifi::extract_wifi_config(active_slice) {
             if let Some(wifi_device) = init_wifi_device(app_cfg.display) {
-                let wifi_inputs = WifiServerInputs {
-                    wifi: wifi_periph,
-                    creds,
-                    ble_mac: mac,
-                    display: app_cfg.display,
-                    device: wifi_device,
-                    sink: wifi_sink,
-                    control: SharedWifiControl {
-                        mutex: persistence_mutex,
-                        hooks: X4BleHooks {
-                            active_config: active_slice,
-                            crypto,
+                static WIFI_INPUTS: StaticCell<Option<WifiServerInputs>> = StaticCell::new();
+                let wifi_inputs = WIFI_INPUTS.init_with(|| {
+                    Some(WifiServerInputs {
+                        wifi: wifi_periph,
+                        creds,
+                        ble_mac: mac,
+                        display: app_cfg.display,
+                        device: wifi_device,
+                        sink: wifi_sink,
+                        control: SharedWifiControl {
+                            mutex: persistence_mutex,
+                            hooks: X4BleHooks {
+                                active_config: active_slice,
+                                crypto,
+                            },
+                            ident: od_device::control::DeviceIdentConfig {
+                                display: app_cfg.display,
+                                target: app_cfg.target,
+                                panel_ic_type: app_cfg.panel_ic_type,
+                                board: app_cfg.board,
+                            },
                         },
-                        ident: od_device::control::DeviceIdentConfig {
-                            display: app_cfg.display,
-                            target: app_cfg.target,
-                            panel_ic_type: app_cfg.panel_ic_type,
-                            board: app_cfg.board,
-                        },
-                    },
-                    ota_sink: crate::ota::EspOtaSink::probe_for_transport(ota_slot, 2, hw_sha),
-                };
+                        ota_sink: crate::ota::EspOtaSink::probe_for_transport(ota_slot, 2, hw_sha),
+                    })
+                });
                 match wifi_server_task(wifi_inputs) {
                     Ok(token) => spawner.spawn(token),
                     Err(err) => esp_println::println!("wifi: task spawn failed: {:?}", err),
                 }
             }
         }
-        match ble_peripheral_task(BlePeripheralInputs {
-            stack,
-            app_cfg,
-            device,
-            sink: ble_sink,
-            persistence: ble_persistence,
-            ota_sink: crate::ota::EspOtaSink::probe_for_transport(ota_slot, 1, hw_sha),
-        }) {
+        static BLE_INPUTS: StaticCell<Option<BlePeripheralInputs>> = StaticCell::new();
+        let ble_inputs = BLE_INPUTS.init_with(|| {
+            Some(BlePeripheralInputs {
+                stack,
+                app_cfg,
+                device,
+                sink: ble_sink,
+                persistence: ble_persistence,
+                ota_sink: crate::ota::EspOtaSink::probe_for_transport(ota_slot, 1, hw_sha),
+            })
+        });
+        match ble_peripheral_task(ble_inputs) {
             Ok(token) => spawner.spawn(token),
             Err(err) => {
                 esp_println::println!("ble: peripheral task spawn failed: {:?}, rebooting", err);
@@ -604,18 +618,24 @@ pub async fn run(
         }
     }
     #[cfg(not(feature = "wifi"))]
-    match ble_peripheral_task(BlePeripheralInputs {
-        stack,
-        app_cfg,
-        device,
-        sink,
-        persistence: &mut boot.persistence,
-        ota_sink: crate::ota::EspOtaSink::probe_for_transport(ota_slot, 1, hw_sha),
-    }) {
-        Ok(token) => spawner.spawn(token),
-        Err(err) => {
-            esp_println::println!("ble: peripheral task spawn failed: {:?}, rebooting", err);
-            od_esp32::power::reboot();
+    {
+        static BLE_INPUTS: StaticCell<Option<BlePeripheralInputs>> = StaticCell::new();
+        let ble_inputs = BLE_INPUTS.init_with(|| {
+            Some(BlePeripheralInputs {
+                stack,
+                app_cfg,
+                device,
+                sink,
+                persistence: &mut boot.persistence,
+                ota_sink: crate::ota::EspOtaSink::probe_for_transport(ota_slot, 1, hw_sha),
+            })
+        });
+        match ble_peripheral_task(ble_inputs) {
+            Ok(token) => spawner.spawn(token),
+            Err(err) => {
+                esp_println::println!("ble: peripheral task spawn failed: {:?}, rebooting", err);
+                od_esp32::power::reboot();
+            }
         }
     }
 }

@@ -560,19 +560,24 @@ impl BootConfig<'_> {
     }
 }
 
+#[inline(never)]
+fn encode_default_en04_config(default_scratch: &mut [u8]) -> usize {
+    match build_en04_config(default_scratch) {
+        Ok(len) => len,
+        Err(_) => {
+            defmt::warn!("default EN04 config encode error");
+            0
+        }
+    }
+}
+
 pub async fn boot_config_async<'d>(
     flash: Option<NrfFlashRegion<'d>>,
     default_scratch: &mut [u8],
     crypto: &'static od_nrf::crypto::NrfCrypto,
     sleep_lock: &'d od_device::power::SleepLock,
 ) -> BootConfig<'d> {
-    let default_len = match build_en04_config(default_scratch) {
-        Ok(len) => len,
-        Err(_) => {
-            defmt::warn!("default EN04 config encode error");
-            0
-        }
-    };
+    let default_len = encode_default_en04_config(default_scratch);
     let persistence =
         NrfConfigPersistence::boot(flash, &default_scratch[..default_len], crypto, sleep_lock)
             .await;

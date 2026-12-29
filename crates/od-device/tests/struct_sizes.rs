@@ -19,9 +19,16 @@ fn core_device_struct_size_ceilings() {
         "DisplayConfiguration grew to {} B (ceiling 16 B)",
         size_of::<DisplayConfiguration>()
     );
+    #[cfg(target_pointer_width = "64")]
     assert!(
-        size_of::<DeviceReply>() <= 64,
-        "DeviceReply grew to {} B (ceiling 64 B)",
+        size_of::<DeviceReply>() <= 56,
+        "DeviceReply grew to {} B (ceiling 56 B)",
+        size_of::<DeviceReply>()
+    );
+    #[cfg(target_pointer_width = "32")]
+    assert!(
+        size_of::<DeviceReply>() <= 44,
+        "DeviceReply grew to {} B (ceiling 44 B)",
         size_of::<DeviceReply>()
     );
     #[cfg(not(feature = "sec2-ecdh"))]

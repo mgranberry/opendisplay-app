@@ -18,13 +18,13 @@ fn core_proto_struct_size_ceilings() {
         size_of::<Command<'_>>()
     );
     assert!(
-        size_of::<DirectReceiver>() <= 128,
-        "DirectReceiver grew to {} B (ceiling 128 B)",
+        size_of::<DirectReceiver>() <= 48,
+        "DirectReceiver grew to {} B (ceiling 48 B)",
         size_of::<DirectReceiver>()
     );
     assert!(
-        size_of::<PipeReceiver>() <= 256,
-        "PipeReceiver grew to {} B (ceiling 256 B)",
+        size_of::<PipeReceiver>() <= 132,
+        "PipeReceiver grew to {} B (ceiling 132 B)",
         size_of::<PipeReceiver>()
     );
     assert!(

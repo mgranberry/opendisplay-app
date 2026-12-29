@@ -27,10 +27,10 @@ pub enum Error<E> {
 pub struct OfflineEraseFlash<F> {
     flash: F,
     blank: Option<u32>,
+    backup_sector: Option<u32>,
     recency: BondRecency,
     pending_bond: Option<Record>,
-    next: usize,
-    backup_sector: Option<u32>,
+    next: u8,
 }
 
 impl<F: BondSector> OfflineEraseFlash<F> {
@@ -48,16 +48,17 @@ impl<F: BondSector> OfflineEraseFlash<F> {
 
     /// The first journal entry is also a valid legacy single-record sector.
     /// A torn entry consumes its slot but does not replace previously committed bonds.
+    #[inline(never)]
     pub fn open(mut flash: F, store: &PersistentConfigStore) -> Result<Self, F::Error> {
         let mut bonds = BondList::new();
-        let mut next = 0;
+        let mut next: u8 = 0;
         for i in 0..RECORDS {
             let mut record = [0; BOND_RECORD_LEN];
             flash.read_bond(i * BOND_RECORD_LEN, &mut record)?;
             if record == [0xff; BOND_RECORD_LEN] {
                 continue;
             }
-            next = i + 1;
+            next = (i + 1) as u8;
             if let Some(bond) = decode_bond_record(&record) {
                 merge_bond(&mut bonds, bond);
             }
@@ -131,7 +132,7 @@ impl<F: BondSector> OfflineEraseFlash<F> {
             }
             return Ok(bonds);
         }
-        for i in 0..self.next {
+        for i in 0..usize::from(self.next) {
             let mut record = [0; BOND_RECORD_LEN];
             self.flash.read_bond(i * BOND_RECORD_LEN, &mut record)?;
             if record == [0xff; BOND_RECORD_LEN] {
@@ -194,7 +195,10 @@ impl<F: BondSector> OfflineEraseFlash<F> {
             .map_err(Error::Boot)?;
         let sector = store.inactive_sector();
         let base = sector * SECTOR_SIZE as u32;
-        if self.backup_sector.is_some() || self.next == RECORDS || self.pending_bond.is_some() {
+        if self.backup_sector.is_some()
+            || usize::from(self.next) == RECORDS
+            || self.pending_bond.is_some()
+        {
             let mut target_bonds = self.read_live_bonds().map_err(Error::Flash)?;
             apply_recency(&mut target_bonds, &self.recency);
             if let Some(pending) = self.pending_bond.and_then(|r| decode_bond_record(&r)) {
@@ -238,7 +242,7 @@ impl<F: BondSector> OfflineEraseFlash<F> {
                     return Err(Error::Verification);
                 }
             }
-            self.next = target_bonds.len();
+            self.next = target_bonds.len() as u8;
             self.recency.seed_from(&target_bonds);
             if self.backup_sector.is_some() {
                 self.flash.erase_sector(backup_sec).map_err(Error::Flash)?;
@@ -260,20 +264,20 @@ impl<F: BondSector> OfflineEraseFlash<F> {
             let mut last = [0; BOND_RECORD_LEN];
             if self
                 .flash
-                .read_bond((self.next - 1) * BOND_RECORD_LEN, &mut last)
+                .read_bond((usize::from(self.next) - 1) * BOND_RECORD_LEN, &mut last)
                 .is_ok()
                 && last == record
             {
                 return Ok(());
             }
         }
-        if self.backup_sector.is_some() || self.next == RECORDS {
+        if self.backup_sector.is_some() || usize::from(self.next) == RECORDS {
             // Queue the updated bond so the next offline `prepare()` compacts
             // and flushes it rather than silently dropping the pairing.
             self.pending_bond = Some(record);
             return Err(Error::NotPrepared);
         }
-        let offset = self.next * BOND_RECORD_LEN;
+        let offset = usize::from(self.next) * BOND_RECORD_LEN;
         self.next += 1;
         let mut written = 0;
         while written < record.len() {

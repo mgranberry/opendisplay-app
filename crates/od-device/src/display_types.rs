@@ -172,20 +172,20 @@ pub const MAX_DEVICE_REPLY_LEN: usize = 12;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeviceReply {
-    response: [u8; MAX_DEVICE_REPLY_LEN],
-    response_len: u8,
-    pub begin_frame_pending: bool,
-    pub refresh_pending: bool,
-    pub refresh_mode: RefreshMode,
-    pub partial_rect: Option<PartialRect>,
-    pub abort_pending: bool,
-    pub image_complete: bool,
     /// Offset of accepted DATA within the packed frame.
     pub data_offset: Option<usize>,
+    pub active_display: Option<DisplayConfiguration>,
+    pub partial_rect: Option<PartialRect>,
+    response: [u8; MAX_DEVICE_REPLY_LEN],
+    response_len: u8,
+    pub refresh_mode: RefreshMode,
+    pub drive_mode: Option<u8>,
+    pub begin_frame_pending: bool,
+    pub refresh_pending: bool,
+    pub abort_pending: bool,
+    pub image_complete: bool,
     pub pipe_ooo: bool,
     pub pipe_dup: bool,
-    pub drive_mode: Option<u8>,
-    pub active_display: Option<DisplayConfiguration>,
     /// When `true`, a 1-plane `CMD_DRIVE_WRITE_START` (`0x0085`) was accepted for a
     /// 2-plane differential partial bytecode (`0x26` OLD + `0x24` NEW); the sink skips
     /// `0x26` OLD and writes the single incoming plane into `0x24` NEW.
