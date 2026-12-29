@@ -433,5 +433,381 @@ void main() {
         expect(errText.data, contains('timed out'));
       },
     );
+
+    test(
+      'rebindDurableDataDir migrates pre-rebind photos and edits without loss '
+      'to both empty and pre-populated durable directories',
+      () async {
+        final tempRoot = Directory.systemTemp.createTempSync('od_pl_temp_');
+        final durableEmpty = Directory.systemTemp.createTempSync('od_pl_dur1_');
+        final durableExisting = Directory.systemTemp.createTempSync(
+          'od_pl_dur2_',
+        );
+        addTearDown(() {
+          for (final d in [tempRoot, durableEmpty, durableExisting]) {
+            if (d.existsSync()) d.deleteSync(recursive: true);
+          }
+        });
+
+        final driver = _FakeIntakeDriver();
+        addTearDown(driver.dispose);
+        final intake = ImageIntakeController(driver: driver);
+        addTearDown(intake.dispose);
+        final ble = BleBridgeController(
+          driver: UniversalBlePlatformDriver(),
+          simulated: true,
+        );
+        addTearDown(ble.dispose);
+
+        // Case A: Rebind from tempRoot -> empty durable directory after user
+        // already picked a photo and changed cadence before rebind finished.
+        final hostA = StudioPlaylistHost(
+          platformConfig: StudioPlatformConfig.forPlatform(
+            StudioRuntimePlatform.linux,
+            playlistStatePath: '${tempRoot.path}/playlist_schedule_v1.json',
+          ),
+          ble: ble,
+          intake: intake,
+          useInMemoryStoresOverride: false,
+        );
+        addTearDown(hostA.dispose);
+        final runtimeA = hostA.ensureRuntime();
+        driver.nextBatch = ImageIntakeBatch(
+          source: ImageIntakeSource.localPicker,
+          retention: ImageRetentionMode.playlist,
+          items: [
+            IntakeItem(
+              id: 'pre-rebind-photo',
+              orderIndex: 0,
+              source: ImageIntakeSource.localPicker,
+              retention: ImageRetentionMode.playlist,
+              mimeType: 'image/png',
+              cachedPath: null,
+              byteLength: _valid1x1Png.length,
+              inlineBytes: _valid1x1Png,
+              errorCode: null,
+              errorMessage: null,
+            ),
+          ],
+        );
+        expect(await hostA.pickAndAddPhotos(), 1);
+        final preId = runtimeA.scheduler
+            .playlistOf(StudioPlaylistHost.defaultPlaylistId)!
+            .assetIds
+            .single;
+        runtimeA.updatePlaylist(
+          runtimeA.scheduler
+              .playlistOf(StudioPlaylistHost.defaultPlaylistId)!
+              .copyWith(interval: const Duration(hours: 1)),
+        );
+
+        await hostA.rebindDurableDataDirForTest(durableEmpty.path);
+        hostA.dispose();
+
+        // Cold restart directly on durableEmpty -> photo blob + 1h interval intact!
+        final hostARestart = StudioPlaylistHost(
+          platformConfig: StudioPlatformConfig.forPlatform(
+            StudioRuntimePlatform.linux,
+            playlistStatePath:
+                '${durableEmpty.path}/playlist_schedule_v1.json',
+          ),
+          ble: ble,
+          intake: intake,
+          useInMemoryStoresOverride: false,
+        );
+        addTearDown(hostARestart.dispose);
+        final rtARestart = hostARestart.ensureRuntime();
+        final restoredA = rtARestart.scheduler.playlistOf(
+          StudioPlaylistHost.defaultPlaylistId,
+        )!;
+        expect(restoredA.assetIds, [preId]);
+        expect(restoredA.interval, const Duration(hours: 1));
+        final loadedA = await rtARestart.scheduler.assetStore.loadAsset(preId);
+        expect(loadedA.isAvailable, isTrue);
+        expect(loadedA.bytes, _valid1x1Png);
+
+        // Case B: Rebind into a durable directory that ALREADY has a saved
+        // playlist photo -> both durable AND pre-rebind photos are preserved!
+        final seedHost = StudioPlaylistHost(
+          platformConfig: StudioPlatformConfig.forPlatform(
+            StudioRuntimePlatform.linux,
+            playlistStatePath:
+                '${durableExisting.path}/playlist_schedule_v1.json',
+          ),
+          ble: ble,
+          intake: intake,
+          useInMemoryStoresOverride: false,
+        );
+        final seedRt = seedHost.ensureRuntime();
+        seedRt.scheduler.assetStore.retainBytes(
+          assetId: 'existing-durable-photo',
+          bytes: _valid1x1Png,
+          playlistId: StudioPlaylistHost.defaultPlaylistId,
+        );
+        seedRt.updatePlaylist(
+          seedRt.scheduler
+              .playlistOf(StudioPlaylistHost.defaultPlaylistId)!
+              .copyWith(assetIds: ['existing-durable-photo']),
+        );
+        seedHost.dispose();
+
+        final tempRoot2 = Directory.systemTemp.createTempSync('od_pl_temp2_');
+        addTearDown(() {
+          if (tempRoot2.existsSync()) tempRoot2.deleteSync(recursive: true);
+        });
+        final hostB = StudioPlaylistHost(
+          platformConfig: StudioPlatformConfig.forPlatform(
+            StudioRuntimePlatform.linux,
+            playlistStatePath: '${tempRoot2.path}/playlist_schedule_v1.json',
+          ),
+          ble: ble,
+          intake: intake,
+          useInMemoryStoresOverride: false,
+        );
+        addTearDown(hostB.dispose);
+        final rtB = hostB.ensureRuntime();
+        expect(await hostB.pickAndAddPhotos(), 1);
+        final newTempId = rtB.scheduler
+            .playlistOf(StudioPlaylistHost.defaultPlaylistId)!
+            .assetIds
+            .single;
+        await hostB.rebindDurableDataDirForTest(durableExisting.path);
+
+        final merged = rtB.scheduler.playlistOf(
+          StudioPlaylistHost.defaultPlaylistId,
+        )!;
+        expect(merged.assetIds, ['existing-durable-photo', newTempId]);
+        expect(
+          (await rtB.scheduler.assetStore.loadAsset(
+            'existing-durable-photo',
+          )).isAvailable,
+          isTrue,
+        );
+        expect(
+          (await rtB.scheduler.assetStore.loadAsset(newTempId)).isAvailable,
+          isTrue,
+        );
+      },
+    );
+
+    test(
+      'legacy v1 snapshot without playlists key restores cleanly, reconciles '
+      'lanes, and live reloadFromStore cancels active in-flight attempts',
+      () async {
+        final legacyJson = '''
+{
+  "schemaVersion": 1,
+  "nextSlotId": 4,
+  "nextAttemptId": 9,
+  "lanes": {
+    "studio-default": {
+      "laneId": "studio-default",
+      "playlistId": "studio-default",
+      "targetIds": ["tag-1"],
+      "status": "paused",
+      "orderedCursor": 99,
+      "shuffleBag": ["stale-asset", "img-a"],
+      "shuffleCycleCount": 1,
+      "perTargetHistory": {}
+    }
+  }
+}
+''';
+        final decoded = PlaylistSchedulerSnapshot.decodeJson(legacyJson);
+        expect(decoded.playlists, isEmpty);
+        expect(decoded.lanes.containsKey('studio-default'), isTrue);
+
+        final tmpDir = Directory.systemTemp.createTempSync('od_pl_legacy_');
+        addTearDown(() {
+          if (tmpDir.existsSync()) tmpDir.deleteSync(recursive: true);
+        });
+        final stateFile = File('${tmpDir.path}/state.json')
+          ..writeAsStringSync(legacyJson);
+
+        final completer = Completer<TransportSendOutcome>();
+        final cancelled = <int>[];
+        final slowTransport = _HangingTransport(
+          completer: completer,
+          onCancel: cancelled.add,
+        );
+        final assets = InMemoryGalleryAssetStore()
+          ..retainBytes(
+            assetId: 'img-a',
+            bytes: _valid1x1Png,
+            playlistId: 'studio-default',
+          );
+        final gate = RustTargetLeaseAdmissionGate();
+        addTearDown(gate.dispose);
+        final clock = FakePlaylistClock(DateTime.utc(2026, 7, 1, 12, 0));
+
+        final scheduler = PlaylistScheduler(
+          clock: clock,
+          assetStore: assets,
+          transport: slowTransport,
+          stateStore: FilePlaylistStateStore(filePath: stateFile.path),
+          admissionGate: gate,
+          targetProfiles: const {
+            'tag-1': TargetDisplayProfile(
+              targetId: 'tag-1',
+              width: 400,
+              height: 300,
+              colorSchemeWire: 0,
+            ),
+          },
+        );
+        final runtime = PlaylistRuntime(
+          scheduler: scheduler,
+          clock: clock,
+          capabilities: StudioPlatformConfig.forPlatform(
+            StudioRuntimePlatform.linux,
+          ),
+        );
+        addTearDown(runtime.dispose);
+
+        runtime.registerPlaylist(
+          const PlaylistDefinition(
+            id: 'studio-default',
+            name: 'Legacy Restored',
+            assetIds: ['img-a'],
+            targetIds: ['tag-1'],
+            interval: Duration(minutes: 10),
+            playbackMode: PlaylistPlaybackMode.ordered,
+          ),
+        );
+
+        // Start an in-flight send that hangs, then trigger live reloadFromStore().
+        final sendFuture = runtime.sendNow('studio-default', assetId: 'img-a');
+        await Future<void>.delayed(Duration.zero);
+        expect(gate.isTargetBusy('tag-1'), isTrue);
+
+        // Write legacy snapshot back and reload live.
+        stateFile.writeAsStringSync(legacyJson);
+        runtime.reloadFromStore();
+
+        // Active in-flight attempt must have been cancelled and its lease released!
+        expect(cancelled, isNotEmpty);
+        expect(gate.isTargetBusy('tag-1'), isFalse);
+
+        // Restored lane cursor & shuffleBag must be reconciled against ['img-a'].
+        final lane = scheduler.laneOf('studio-default')!;
+        expect(lane.orderedCursor, 0);
+        expect(lane.shuffleBag, ['img-a']);
+
+        // Late completion from cancelled attempt is cleanly ignored.
+        completer.complete(TransportSendOutcome.refreshCompleted);
+        await sendFuture;
+      },
+    );
+
+    test(
+      'pickAndAddPhotos returns 0 when ImageIntakeController is busy with a '
+      'concurrent Studio single-pick (never ingests Studio pick into playlist)',
+      () async {
+        final gateCompleter = Completer<ImageIntakeBatch?>();
+        final busyDriver = _ControllableIntakeDriver(
+          onPick: ({required allowMultiple}) => gateCompleter.future,
+        );
+        addTearDown(busyDriver.dispose);
+        final intake = ImageIntakeController(driver: busyDriver);
+        addTearDown(intake.dispose);
+        final ble = BleBridgeController(
+          driver: UniversalBlePlatformDriver(),
+          simulated: true,
+        );
+        addTearDown(ble.dispose);
+        final host = StudioPlaylistHost(
+          platformConfig: StudioPlatformConfig.portable(),
+          ble: ble,
+          intake: intake,
+          useInMemoryStoresOverride: true,
+        );
+        addTearDown(host.dispose);
+        final runtime = host.ensureRuntime();
+
+        // Start a Studio single-pick that is still open.
+        final studioPickFuture = intake.pickSingle();
+        await Future<void>.delayed(Duration.zero);
+
+        // While Studio picker is busy, call pickAndAddPhotos() -> must return 0.
+        final playlistPickFuture = host.pickAndAddPhotos();
+
+        // Now Studio single-pick finishes with a photo.
+        gateCompleter.complete(
+          ImageIntakeBatch(
+            source: ImageIntakeSource.localPicker,
+            retention: ImageRetentionMode.transient,
+            items: [
+              IntakeItem(
+                id: 'studio-only-photo',
+                orderIndex: 0,
+                source: ImageIntakeSource.localPicker,
+                retention: ImageRetentionMode.transient,
+                mimeType: 'image/png',
+                cachedPath: null,
+                byteLength: _valid1x1Png.length,
+                inlineBytes: _valid1x1Png,
+                errorCode: null,
+                errorMessage: null,
+              ),
+            ],
+          ),
+        );
+
+        expect(await playlistPickFuture, 0);
+        await studioPickFuture;
+        expect(
+          runtime.scheduler
+              .playlistOf(StudioPlaylistHost.defaultPlaylistId)!
+              .assetIds,
+          isEmpty,
+        );
+      },
+    );
   });
+}
+
+class _HangingTransport implements PlaylistTransport {
+  _HangingTransport({required this.completer, required this.onCancel});
+
+  final Completer<TransportSendOutcome> completer;
+  final void Function(int attemptId) onCancel;
+
+  @override
+  Future<TransportSendOutcome> send(PlaylistSendRequest request) =>
+      completer.future;
+
+  @override
+  void cancel(int attemptId) => onCancel(attemptId);
+}
+
+class _ControllableIntakeDriver implements ImageIntakeDriver {
+  _ControllableIntakeDriver({required this.onPick});
+
+  final Future<ImageIntakeBatch?> Function({required bool allowMultiple})
+  onPick;
+  final _shareController = StreamController<ImageIntakeBatch>.broadcast();
+
+  @override
+  Stream<ImageIntakeBatch> get incomingShareStream => _shareController.stream;
+
+  @override
+  Future<ImageIntakeBatch?> getInitialSharedBatch() async => null;
+
+  @override
+  Future<ImageIntakeBatch?> pickVisualMedia({
+    required bool allowMultiple,
+    int maxItems = 10,
+    ImageRetentionMode retention = ImageRetentionMode.transient,
+  }) => onPick(allowMultiple: allowMultiple);
+
+  @override
+  Future<Uint8List> readItemBytes(IntakeItem item) async =>
+      item.inlineBytes ?? Uint8List(0);
+
+  @override
+  Future<void> clearTransientIntakeCache() async {}
+
+  void dispose() {
+    _shareController.close();
+  }
 }

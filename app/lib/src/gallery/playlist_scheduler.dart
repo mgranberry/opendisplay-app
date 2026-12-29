@@ -478,12 +478,23 @@ class PlaylistScheduler {
     playlists: Map.unmodifiable(_playlists),
   );
 
-  /// Restores persisted state from [PlaylistStateStore], normalizing any
-  /// pre-restart `inFlight` targets back to `pending` so they resume cleanly
-  /// with the same persisted slot choice.
+  /// Persists the current scheduler snapshot immediately.
+  void persistNow() => _persist();
+
+  /// Restores persisted state from [PlaylistStateStore], cancelling any live
+  /// in-flight attempts, normalizing pre-restart `inFlight` targets back to
+  /// `pending`, and reconciling restored lanes against playlist definitions.
   void restore() {
     final loaded = _stateStore.load();
     if (loaded == null) return;
+
+    // Cancel and release any active in-flight attempts before replacing lanes.
+    for (final attempt in List<_InFlightAttempt>.of(_inFlightAttempts.values)) {
+      _inFlightAttempts.remove(attempt.attemptId);
+      _transport.cancel(attempt.attemptId);
+      attempt.lease.release();
+    }
+
     _nextSlotId = loaded.nextSlotId;
     _nextAttemptId = loaded.nextAttemptId;
     if (loaded.playlists.isNotEmpty) {
@@ -512,6 +523,42 @@ class PlaylistScheduler {
         );
       } else {
         _lanes[entry.key] = lane;
+      }
+    }
+
+    // Reconcile restored lanes against known playlist definitions so cursors,
+    // shuffle bags, and target lists never drift from playlist definitions.
+    for (final playlist in List<PlaylistDefinition>.of(_playlists.values)) {
+      final desiredLaneIds = <String>{};
+      if (playlist.scheduleScope == PlaylistScheduleScope.group) {
+        final laneId = groupLaneId(playlist.id);
+        desiredLaneIds.add(laneId);
+        _upsertLane(
+          laneId: laneId,
+          playlist: playlist,
+          targetIds: List.unmodifiable(playlist.targetIds),
+        );
+      } else {
+        for (final targetId in playlist.targetIds) {
+          final laneId = targetLaneId(playlist.id, targetId);
+          desiredLaneIds.add(laneId);
+          _upsertLane(
+            laneId: laneId,
+            playlist: playlist,
+            targetIds: List.unmodifiable([targetId]),
+          );
+        }
+      }
+      final obsolete = _lanes.values
+          .where(
+            (l) =>
+                l.playlistId == playlist.id &&
+                !desiredLaneIds.contains(l.laneId),
+          )
+          .map((l) => l.laneId)
+          .toList(growable: false);
+      for (final laneId in obsolete) {
+        _lanes.remove(laneId);
       }
     }
   }

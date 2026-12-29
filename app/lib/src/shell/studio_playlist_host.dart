@@ -2,7 +2,7 @@ import 'dart:async' show unawaited;
 import 'dart:typed_data' show Uint8List;
 
 import 'package:flutter/foundation.dart'
-    show TargetPlatform, defaultTargetPlatform, kIsWeb;
+    show TargetPlatform, defaultTargetPlatform, kIsWeb, visibleForTesting;
 import 'package:flutter/services.dart' show MethodChannel;
 import 'package:flutter/widgets.dart' show AppLifecycleState;
 
@@ -76,7 +76,7 @@ class StudioPlaylistHost {
           final durableDir =
               '${mirrorPath.substring(0, idx)}/opendisplay_studio';
           _warmedDataDir = durableDir;
-          _rebindDurableDirIfNeeded(durableDir);
+          await _rebindDurableDirIfNeeded(durableDir);
         }
       }
     } catch (_) {
@@ -84,14 +84,51 @@ class StudioPlaylistHost {
     }
   }
 
-  void _rebindDurableDirIfNeeded(String durableDir) {
+  /// Exposes durable-dir rebinding for deterministic migration tests.
+  @visibleForTesting
+  Future<void> rebindDurableDataDirForTest(String durableDir) async {
+    _warmedDataDir = durableDir;
+    await _rebindDurableDirIfNeeded(durableDir);
+  }
+
+  Future<void> _rebindDurableDirIfNeeded(String durableDir) async {
     final runtime = _runtime;
     if (runtime == null || runtime.isDisposed || _useInMemoryStores) return;
     if (_activeDataDir == durableDir) return;
     _activeDataDir = durableDir;
+
+    // Capture any playlist edits/photos created before warmDurableDataDir()
+    // completed so nothing is ever lost during the directory switch.
+    final preRebindDefault = runtime.scheduler.playlistOf(defaultPlaylistId);
+
     _fileStateStore?.rebindFilePath('$durableDir/playlist_schedule_v1.json');
-    _fileAssetStore?.rebindDirectory('$durableDir/gallery_assets');
-    runtime.reloadFromStore();
+    await _fileAssetStore?.rebindDirectory('$durableDir/gallery_assets');
+    if (runtime.isDisposed) return;
+
+    final durableSnapshot = _fileStateStore?.load();
+    if (durableSnapshot != null) {
+      runtime.reloadFromStore();
+      // Merge any photos added during the pre-rebind window into the restored
+      // durable playlist so user picks are never discarded.
+      final restored = runtime.scheduler.playlistOf(defaultPlaylistId);
+      if (preRebindDefault != null &&
+          preRebindDefault.assetIds.isNotEmpty &&
+          restored != null) {
+        final mergedAssets = <String>[
+          ...restored.assetIds,
+          for (final id in preRebindDefault.assetIds)
+            if (!restored.assetIds.contains(id)) id,
+        ];
+        if (mergedAssets.length != restored.assetIds.length) {
+          runtime.updatePlaylist(restored.copyWith(assetIds: mergedAssets));
+        }
+      }
+    } else {
+      // First run on durable storage: flush current in-memory state + migrated
+      // assets to the newly rebound durable snapshot path.
+      runtime.persistNow();
+    }
+
     _ensureDefaultPlaylist(runtime);
     _syncTargetProfiles();
   }
@@ -263,13 +300,11 @@ class StudioPlaylistHost {
     String playlistId = defaultPlaylistId,
     int maxItems = 50,
   }) async {
-    final prevItems = intake.items;
-    await intake.pickMultiple(
+    final picked = await intake.pickMultiple(
       maxItems: maxItems,
       retention: ImageRetentionMode.playlist,
     );
-    final picked = intake.items;
-    if (identical(picked, prevItems) || picked.isEmpty) {
+    if (picked == null || picked.isEmpty) {
       return 0;
     }
 

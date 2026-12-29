@@ -407,6 +407,12 @@ class PlaylistRuntime extends ChangeNotifier with WidgetsBindingObserver {
     notifyListeners();
   }
 
+  /// Persists the current scheduler snapshot immediately.
+  void persistNow() {
+    if (_disposed) return;
+    scheduler.persistNow();
+  }
+
   void selectAsset(String playlistId, String assetId, {String? targetId}) {
     if (_disposed) return;
     scheduler.selectAsset(playlistId, assetId, targetId: targetId);

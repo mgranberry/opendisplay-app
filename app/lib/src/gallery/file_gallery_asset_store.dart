@@ -21,12 +21,61 @@ class FileGalleryAssetStore implements GalleryAssetStore {
   final Map<String, _FileAssetMeta> _index = {};
 
   /// Rebinds this store to a durable directory (e.g. after Android `filesDir`
-  /// resolves asynchronously) and reloads its persisted asset index.
-  void rebindDirectory(String newDirectoryPath) {
+  /// resolves asynchronously), migrating any blobs + index entries already
+  /// written to the previous fallback directory before reloading.
+  Future<void> rebindDirectory(String newDirectoryPath) async {
     if (newDirectoryPath == _directoryPath) return;
+
+    // 1) Snapshot any assets retained in the old directory before switching.
+    final migrated = <(_FileAssetMeta, Uint8List)>[];
+    final oldBlobPaths = <String>[];
+    for (final meta in _index.values) {
+      if (meta.availability != AssetAvailability.available) continue;
+      final oldPath = _blobPathFor(meta.assetId);
+      if (!localFileExistsSync(oldPath)) continue;
+      try {
+        final bytes = await readLocalFileBytes(oldPath);
+        migrated.add((meta, bytes));
+        oldBlobPaths.add(oldPath);
+      } catch (_) {
+        // Best-effort migration if a temp file disappeared.
+      }
+    }
+
+    // 2) Switch directory and load any existing durable index.
     _directoryPath = newDirectoryPath;
     _index.clear();
     _loadIndexSync();
+
+    // 3) Merge migrated blobs & index metadata into the durable directory.
+    if (migrated.isNotEmpty) {
+      for (final (meta, bytes) in migrated) {
+        final newBlobPath = _blobPathFor(meta.assetId);
+        writeLocalFileBytesAtomicSync(newBlobPath, bytes);
+        final existing = _index[meta.assetId];
+        if (existing != null) {
+          existing.ownerPlaylistIds.addAll(meta.ownerPlaylistIds);
+          existing.availability = AssetAvailability.available;
+          existing.unavailableReason = null;
+          existing.byteLength = bytes.length;
+        } else {
+          _index[meta.assetId] = _FileAssetMeta(
+            assetId: meta.assetId,
+            mimeType: meta.mimeType,
+            availability: AssetAvailability.available,
+            ownerPlaylistIds: Set<String>.of(meta.ownerPlaylistIds),
+            renewableRef: meta.renewableRef,
+            byteLength: bytes.length,
+          );
+        }
+      }
+      _persistIndexSync();
+      for (final oldPath in oldBlobPaths) {
+        try {
+          deleteLocalFileIfExistsSync(oldPath);
+        } catch (_) {}
+      }
+    }
   }
 
   String get _indexPath => '$_directoryPath/index.json';

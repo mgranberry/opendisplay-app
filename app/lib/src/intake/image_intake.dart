@@ -356,11 +356,11 @@ class ImageIntakeController extends ChangeNotifier {
     }
   }
 
-  Future<void> pickMultiple({
+  Future<List<IntakeItem>?> pickMultiple({
     int maxItems = 10,
     ImageRetentionMode retention = ImageRetentionMode.transient,
   }) async {
-    if (_disposed || _picking) return;
+    if (_disposed || _picking) return null;
     _picking = true;
     try {
       final batch = await _driver.pickVisualMedia(
@@ -368,9 +368,9 @@ class ImageIntakeController extends ChangeNotifier {
         maxItems: maxItems,
         retention: retention,
       );
-      if (!_disposed && batch != null) {
-        await _applyBatch(batch);
-      }
+      if (_disposed || batch == null) return null;
+      await _applyBatch(batch);
+      return batch.items;
     } finally {
       _picking = false;
     }
