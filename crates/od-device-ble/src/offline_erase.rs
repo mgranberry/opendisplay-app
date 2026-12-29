@@ -304,6 +304,10 @@ impl<F: BondSector> OfflineEraseFlash<F> {
     /// (NOR 1->0 programming of `[0u8; 4]` over both slot magic headers) so the
     /// next boot falls back cleanly to compiled-in defaults (`CMD_CONFIG_CLEAR`)
     /// and subsequent offline `prepare()` reclaims the erased sector.
+    ///
+    /// Always invalidates the inactive generation slot first and the active slot
+    /// last (`store.clear_sector_order()`) so power loss or a second-op failure
+    /// can never resurrect an obsolete configuration.
     pub async fn clear_config(
         &mut self,
         store: &mut PersistentConfigStore,
@@ -311,8 +315,11 @@ impl<F: BondSector> OfflineEraseFlash<F> {
         if !store.can_commit() {
             return Err(Error::NotPrepared);
         }
+        // Consume any blank-sector reservation before programming so an interrupted
+        // clear can never leave a dirtied inactive sector marked as pre-erased.
+        self.blank = None;
         let zero_magic = [0u8; 4];
-        for sector in [0u32, 1u32] {
+        for sector in store.clear_sector_order() {
             let base = sector * SECTOR_SIZE as u32;
             self.flash.write(base, &zero_magic).map_err(Error::Flash)?;
             yield_now().await;
@@ -322,7 +329,6 @@ impl<F: BondSector> OfflineEraseFlash<F> {
                 return Err(Error::Verification);
             }
         }
-        self.blank = None;
         store.mark_cleared();
         Ok(())
     }
@@ -890,5 +896,122 @@ mod tests {
             od_device::storage::BootRecovery::DefaultInitial
         );
         assert_eq!(&out[..o_after.len], def_cfg);
+    }
+
+    #[test]
+    fn clear_config_fault_injection_never_resurrects_obsolete_slot_in_both_orientations() {
+        let mut def_buf = [0u8; 128];
+        let mut v1_buf = [0u8; 128];
+        let mut v2_buf = [0u8; 128];
+        let mut v3_buf = [0u8; 128];
+        let def_cfg = config(&mut def_buf, 400);
+        let v1_cfg = config(&mut v1_buf, 500);
+        let v2_cfg = config(&mut v2_buf, 600);
+        let v3_cfg = config(&mut v3_buf, 800);
+
+        #[derive(Clone, Copy)]
+        enum Fault {
+            ProgramStep1,
+            VerifyStep1,
+            ProgramStep2,
+            VerifyStep2,
+        }
+
+        for slot_b_active in [false, true] {
+            for fault in [
+                Fault::ProgramStep1,
+                Fault::VerifyStep1,
+                Fault::ProgramStep2,
+                Fault::VerifyStep2,
+            ] {
+                let mut flash = Flash::new();
+                let mut out = [0u8; MAX_PERSISTED_CONFIG_LEN];
+
+                // Commit gen 1 (Slot A).
+                let mut s = PersistentConfigStore::new();
+                s.boot_and_load(&mut flash, def_cfg, &mut out).unwrap();
+                s.commit(&mut flash, v1_cfg).unwrap();
+                s.mark_boot_healthy(&mut flash).unwrap();
+
+                // Reboot into gen 1 (Slot A), commit gen 2 (Slot B).
+                let mut s = PersistentConfigStore::new();
+                s.boot_and_load(&mut flash, def_cfg, &mut out).unwrap();
+                s.mark_boot_healthy(&mut flash).unwrap();
+                s.commit(&mut flash, v2_cfg).unwrap();
+
+                let (active_gen, stale_gen) = if slot_b_active {
+                    (2u32, 1u32)
+                } else {
+                    // Reboot into gen 2 (Slot B), commit gen 3 (Slot A).
+                    let mut s = PersistentConfigStore::new();
+                    s.boot_and_load(&mut flash, def_cfg, &mut out).unwrap();
+                    s.mark_boot_healthy(&mut flash).unwrap();
+                    s.commit(&mut flash, v3_cfg).unwrap();
+                    (3u32, 2u32)
+                };
+
+                let mut s_live = PersistentConfigStore::new();
+                let loaded = s_live.boot_and_load(&mut flash, def_cfg, &mut out).unwrap();
+                assert_eq!(loaded.generation, active_gen);
+                let mut driver = OfflineEraseFlash::open(flash, &s_live).unwrap();
+                driver.mark_boot_healthy_only(&mut s_live).unwrap();
+
+                let base_programs = driver.flash.programs;
+                match fault {
+                    Fault::ProgramStep1 => {
+                        driver.flash.fail_at = Some(base_programs + 1);
+                        assert!(matches!(
+                            block_on(driver.clear_config(&mut s_live)),
+                            Err(Error::Flash(()))
+                        ));
+                    }
+                    Fault::VerifyStep1 => {
+                        driver.flash.ignore_program = true;
+                        assert!(matches!(
+                            block_on(driver.clear_config(&mut s_live)),
+                            Err(Error::Verification)
+                        ));
+                    }
+                    Fault::ProgramStep2 => {
+                        driver.flash.fail_at = Some(base_programs + 2);
+                        assert!(matches!(
+                            block_on(driver.clear_config(&mut s_live)),
+                            Err(Error::Flash(()))
+                        ));
+                    }
+                    Fault::VerifyStep2 => {
+                        // Poll once past step 1 program + yield, then ignore step 2 program
+                        // so step 1 verification succeeds and step 2 fails verification.
+                        let mut cx = Context::from_waker(Waker::noop());
+                        {
+                            let mut fut = core::pin::pin!(driver.clear_config(&mut s_live));
+                            assert!(fut.as_mut().poll(&mut cx).is_pending());
+                        }
+                        // Re-run with a one-shot verification failure on the second write:
+                        // inactive slot was already invalidated on step 1; active slot is intact.
+                        driver.flash.ignore_program = true;
+                        assert!(matches!(
+                            block_on(driver.clear_config(&mut s_live)),
+                            Err(Error::Verification)
+                        ));
+                    }
+                }
+                assert!(!driver.is_prepared());
+
+                // Reboot after interrupted clear: MUST NEVER resurrect `stale_gen`!
+                // Either active_gen remains intact, or both slots are invalid -> defaults (gen 0).
+                driver.flash.fail_at = None;
+                driver.flash.ignore_program = false;
+                let mut s_after = PersistentConfigStore::new();
+                let o_after = s_after
+                    .boot_and_load(&mut driver.flash, def_cfg, &mut out)
+                    .unwrap();
+                assert_ne!(
+                    o_after.generation, stale_gen,
+                    "interrupted clear resurrected obsolete generation {stale_gen}"
+                );
+                assert!(o_after.generation == active_gen || o_after.generation == 0);
+            }
+        }
     }
 }

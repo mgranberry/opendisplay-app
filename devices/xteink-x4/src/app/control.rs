@@ -10,19 +10,88 @@ use od_device::config::{build_factory_config_preserving_security, DevicePowerCon
 #[cfg(feature = "wifi")]
 use od_device::control::MSD_PAYLOAD_LEN;
 use od_device::control::{
-    BoardCrypto, DeepSleepAck, DeepSleepCycleStatus, DeepSleepError, DeepSleepRequest,
-    MsdTelemetry, TransferTimings,
+    BoardCrypto, DeepSleepAck, DeepSleepError, DeepSleepRequest, MsdTelemetry, TransferTimings,
 };
 use od_device::security::{BoardClaimWindow, ClaimWindow};
 use od_device::storage::{BootRecovery, PersistentConfigStore, MAX_PERSISTED_CONFIG_LEN};
 use od_device_ble::offline_erase::OfflineEraseFlash;
 use od_device_ble::{BleRuntimeHooks, ConfigCommitError, ConfigPersistence};
 use od_esp32::storage::EspFlashRegion;
+use od_proto::generated::wire_constants as wire;
 use static_cell::StaticCell;
 
 use super::{
     build_x4_config, current_msd_telemetry, notify_msd_changed, FRAME_CAPACITY, TELEMETRY,
 };
+
+/// Torn-write-safe `RTC_FAST` slot retaining the recurring `CMD_DEEP_SLEEP`
+/// cycle across timed `CoreDeepSleep` wakeups (`OD-199`, `opendisplay_protocol.h:966-970`).
+const RTC_CYCLE_MAGIC: u32 = 0x4F44_5343; // "ODSC"
+
+#[esp_hal::ram(unstable(rtc_fast, persistent))]
+static mut RTC_DEEP_SLEEP_CYCLE: [u32; 3] = [0; 3];
+
+#[inline]
+fn read_rtc_cycle_word(idx: usize) -> u32 {
+    // SAFETY: `idx < 3`; single-core RISC-V volatile word read without forming a Rust reference.
+    unsafe {
+        core::ptr::addr_of!(RTC_DEEP_SLEEP_CYCLE)
+            .cast::<u32>()
+            .add(idx)
+            .read_volatile()
+    }
+}
+
+#[inline]
+fn write_rtc_cycle_word(idx: usize, val: u32) {
+    // SAFETY: `idx < 3`; single-core RISC-V volatile word write without forming a Rust reference.
+    unsafe {
+        core::ptr::addr_of_mut!(RTC_DEEP_SLEEP_CYCLE)
+            .cast::<u32>()
+            .add(idx)
+            .write_volatile(val);
+    }
+}
+
+/// Persists or clears the RTC-retained recurring deep-sleep cycle using an
+/// invalidate -> payload -> checksum -> commit write order.
+pub(crate) fn store_rtc_deep_sleep_cycle(cycle: Option<NonZeroU32>) {
+    write_rtc_cycle_word(0, 0);
+    if let Some(secs) = cycle {
+        let raw = secs.get();
+        write_rtc_cycle_word(1, raw);
+        write_rtc_cycle_word(2, raw ^ RTC_CYCLE_MAGIC);
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        write_rtc_cycle_word(0, RTC_CYCLE_MAGIC);
+    } else {
+        write_rtc_cycle_word(1, 0);
+        write_rtc_cycle_word(2, 0);
+    }
+}
+
+/// Restores an RTC-retained recurring deep-sleep cycle only after a timed
+/// `CoreDeepSleep` wakeup; clears it on any other reset reason (power-on,
+/// software reset, WDT, brownout) per `opendisplay_protocol.h:966-969`.
+pub(crate) fn load_rtc_deep_sleep_cycle_on_boot() -> Option<NonZeroU32> {
+    if !matches!(
+        esp_hal::system::reset_reason(),
+        Some(esp_hal::rtc_cntl::SocResetReason::CoreDeepSleep)
+    ) {
+        store_rtc_deep_sleep_cycle(None);
+        return None;
+    }
+    let magic = read_rtc_cycle_word(0);
+    let secs = read_rtc_cycle_word(1);
+    let check = read_rtc_cycle_word(2);
+    if magic == RTC_CYCLE_MAGIC
+        && check == (secs ^ RTC_CYCLE_MAGIC)
+        && (wire::OD_DEEP_SLEEP_MIN_SECONDS..=wire::OD_DEEP_SLEEP_MAX_SECONDS).contains(&secs)
+    {
+        return NonZeroU32::new(secs);
+    }
+    store_rtc_deep_sleep_cycle(None);
+    None
+}
 
 static CLAIM_WINDOW_STATE: embassy_sync::blocking_mutex::Mutex<
     CriticalSectionRawMutex,
@@ -121,54 +190,12 @@ impl BleRuntimeHooks for X4BleHooks {
     }
 
     fn deep_sleep(&mut self, req: DeepSleepRequest) -> Result<DeepSleepAck, DeepSleepError> {
-        let configured_cycle = u32::from(TELEMETRY.deep_sleep_time_seconds());
-        // Per `opendisplay_protocol.h:1003,1008`, refuse untimed sleep when
-        // `deep_sleep_time_seconds == 0` (always for extended form; whenever
-        // effective sleep seconds == 0 for short form).
-        match req {
-            DeepSleepRequest::Short { wake_seconds } => {
-                let effective = wake_seconds
-                    .map(|s| u32::from(s.get()))
-                    .unwrap_or(configured_cycle);
-                if effective == 0 {
-                    return Err(DeepSleepError::Disabled);
-                }
-                if TELEMETRY.snapshot().usb_powered {
-                    return Err(DeepSleepError::NotBattery);
-                }
-                TELEMETRY.request_deep_sleep(NonZeroU32::new(effective));
-                crate::notify_wake_opportunity();
-                Ok(DeepSleepAck::Short)
-            }
-            DeepSleepRequest::Extended {
-                first_seconds,
-                cycle_seconds,
-                persist,
-            } => {
-                if configured_cycle == 0 {
-                    return Err(DeepSleepError::Disabled);
-                }
-                if TELEMETRY.snapshot().usb_powered {
-                    return Err(DeepSleepError::NotBattery);
-                }
-                if persist {
-                    return Err(DeepSleepError::PersistFailed);
-                }
-                let effective_cycle = cycle_seconds.map_or(configured_cycle, NonZeroU32::get);
-                let effective_first = first_seconds.map_or(effective_cycle, NonZeroU32::get);
-                let status = if cycle_seconds.is_some() {
-                    DeepSleepCycleStatus::Rtc
-                } else {
-                    DeepSleepCycleStatus::Unchanged
-                };
-                TELEMETRY.request_deep_sleep(NonZeroU32::new(effective_first));
-                crate::notify_wake_opportunity();
-                Ok(DeepSleepAck::Extended {
-                    status,
-                    cycle_seconds: effective_cycle,
-                })
-            }
+        let (ack, rtc_update) = TELEMETRY.evaluate_deep_sleep(req)?;
+        if let Some(next_cycle) = rtc_update {
+            store_rtc_deep_sleep_cycle(next_cycle);
         }
+        crate::notify_wake_opportunity();
+        Ok(ack)
     }
 
     #[cfg(feature = "sleep-diagnostics")]
@@ -382,6 +409,7 @@ impl ConfigPersistence for X4ConfigPersistence<'_> {
         // `CMD_CONFIG_WRITE` always reboots immediately after committing to flash,
         // so `active_config` stays frozen for the rest of this boot.
         self.committed_new_config = true;
+        store_rtc_deep_sleep_cycle(None);
         TELEMETRY.apply_config(&DevicePowerConfig::from_blob(blob));
         Ok(())
     }
@@ -424,6 +452,8 @@ impl ConfigPersistence for X4ConfigPersistence<'_> {
                 })?;
         }
         self.committed_new_config = true;
+        store_rtc_deep_sleep_cycle(None);
+        TELEMETRY.set_rtc_deep_sleep_cycle_seconds(None);
         Ok(())
     }
 

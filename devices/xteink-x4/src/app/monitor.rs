@@ -670,6 +670,7 @@ async fn enter_power_off(
             od_esp32::power::reboot();
         }
     };
+    app::control::store_rtc_deep_sleep_cycle(None);
     match od_esp32::power::power_off_latch(pwr_latch, pwr_btn, prepared, epd_hold_slice, deep_sleep)
     {
         Ok(never) => match never {},
@@ -694,7 +695,7 @@ fn enter_deep_sleep(
     esp_println::println!("entering deep sleep");
     let sleep_secs = override_wake_seconds
         .map(core::num::NonZeroU32::get)
-        .unwrap_or_else(|| u32::from(app::TELEMETRY.deep_sleep_time_seconds()));
+        .unwrap_or_else(|| app::TELEMETRY.effective_deep_sleep_cycle_seconds());
     let wake_after_ms = NonZeroU64::new(u64::from(sleep_secs) * 1_000);
     let ctx = DeepSleepWakeContext::wakeable(
         od_esp32::power::ESP_MAX_RTC_GPIO_PIN,
@@ -784,12 +785,12 @@ async fn sample_battery_hook(
         },
         async {
             let pre_headroom = live_ble_headroom_us();
-            let pre_quiet = !app::TELEMETRY.is_ble_connected()
-                && !app::TELEMETRY.is_heavy_load_active();
+            let pre_quiet =
+                !app::TELEMETRY.is_ble_connected() && !app::TELEMETRY.is_heavy_load_active();
             pin.read_raw_mv(adc).await.map(|mv| {
                 let post_headroom = live_ble_headroom_us();
-                let post_quiet = !app::TELEMETRY.is_ble_connected()
-                    && !app::TELEMETRY.is_heavy_load_active();
+                let post_quiet =
+                    !app::TELEMETRY.is_ble_connected() && !app::TELEMETRY.is_heavy_load_active();
                 raw_adc_mv = Some(mv);
                 radio_silent = pre_quiet
                     && post_quiet

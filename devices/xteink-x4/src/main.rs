@@ -96,6 +96,13 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
     let panel = {
         let power_cfg = DevicePowerConfig::from_blob(boot_cfg.current_config());
         app::TELEMETRY.apply_config(&power_cfg);
+        if let Some(cycle) = app::control::load_rtc_deep_sleep_cycle_on_boot() {
+            if power_cfg.deep_sleep_time_seconds != 0 {
+                app::TELEMETRY.set_rtc_deep_sleep_cycle_seconds(Some(cycle));
+            } else {
+                app::control::store_rtc_deep_sleep_cycle(None);
+            }
+        }
 
         let mut board = app::board_hw::wire_board_hardware(
             boot_cfg.current_config(),

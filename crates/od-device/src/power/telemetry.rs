@@ -4,11 +4,12 @@ use core::num::NonZeroU32;
 use core::sync::atomic::{AtomicBool, AtomicI16, AtomicU16, AtomicU32, AtomicU8, Ordering};
 
 use od_proto::battery::{capacity_estimator_or_default, power_mode_or_default};
-use od_proto::generated::wire_constants::{CapacityEstimator, PowerMode};
+use od_proto::generated::wire_constants::{self as wire, CapacityEstimator, PowerMode};
 
 use crate::config::DevicePowerConfig;
 use crate::control::{
-    build_msd_payload_from, MsdTelemetry, MSD_EXTRA_DYNAMIC_LEN, MSD_PAYLOAD_LEN,
+    build_msd_payload_from, DeepSleepAck, DeepSleepCycleStatus, DeepSleepError, DeepSleepRequest,
+    MsdTelemetry, MSD_EXTRA_DYNAMIC_LEN, MSD_PAYLOAD_LEN,
 };
 
 use super::battery::{is_battery_safe_for_write_for, BatterySamplerPolicy};
@@ -52,6 +53,7 @@ pub struct BoardTelemetry {
     power_off_requested: AtomicBool,
     deep_sleep_requested: AtomicBool,
     deep_sleep_wake_seconds: AtomicU32,
+    rtc_deep_sleep_cycle_seconds: AtomicU32,
     ble_connected: AtomicBool,
     ble_transfer_active: AtomicBool,
     ip_transfer_active: AtomicBool,
@@ -87,6 +89,7 @@ impl BoardTelemetry {
             power_off_requested: AtomicBool::new(false),
             deep_sleep_requested: AtomicBool::new(false),
             deep_sleep_wake_seconds: AtomicU32::new(0),
+            rtc_deep_sleep_cycle_seconds: AtomicU32::new(0),
             ble_connected: AtomicBool::new(false),
             ble_transfer_active: AtomicBool::new(false),
             ip_transfer_active: AtomicBool::new(false),
@@ -111,6 +114,8 @@ impl BoardTelemetry {
             .store(cfg.deep_sleep_time_seconds, Ordering::Relaxed);
         self.min_wake_time_seconds
             .store(cfg.min_wake_time_seconds, Ordering::Relaxed);
+        self.rtc_deep_sleep_cycle_seconds
+            .store(0, Ordering::Relaxed);
         self.adc_ceiling_clip_warning
             .store(false, Ordering::Relaxed);
     }
@@ -199,6 +204,105 @@ impl BoardTelemetry {
         self.deep_sleep_requested.store(false, Ordering::Release);
         self.deep_sleep_wake_seconds.store(0, Ordering::Relaxed);
         Some(secs)
+    }
+
+    /// Returns the active RTC-retained recurring deep-sleep cycle override, if any.
+    pub fn rtc_deep_sleep_cycle_seconds(&self) -> Option<NonZeroU32> {
+        NonZeroU32::new(self.rtc_deep_sleep_cycle_seconds.load(Ordering::Relaxed))
+    }
+
+    /// Updates the in-RAM mirror of the RTC-retained recurring deep-sleep cycle.
+    pub fn set_rtc_deep_sleep_cycle_seconds(&self, cycle: Option<NonZeroU32>) {
+        self.rtc_deep_sleep_cycle_seconds
+            .store(cycle.map_or(0, NonZeroU32::get), Ordering::Relaxed);
+    }
+
+    /// Returns the recurring deep-sleep cycle currently in force: `0` when deep sleep
+    /// is disabled in config (`deep_sleep_time_seconds == 0`), otherwise the active
+    /// RTC-retained cycle if set, or the configured `deep_sleep_time_seconds`.
+    pub fn effective_deep_sleep_cycle_seconds(&self) -> u32 {
+        let configured = u32::from(self.deep_sleep_time_seconds());
+        if configured == 0 {
+            return 0;
+        }
+        self.rtc_deep_sleep_cycle_seconds()
+            .map_or(configured, NonZeroU32::get)
+    }
+
+    /// Evaluates and latches a `CMD_DEEP_SLEEP` request for timed-RTC targets
+    /// (e.g. ESP32-C3 / Xteink X4) per `opendisplay_protocol.h:955-1008`.
+    ///
+    /// Returns `(ack, rtc_update)` where `rtc_update` is `Some(next)` whenever the
+    /// board must mirror `next` (`Some(cycle)` to retain, `None` to clear) into
+    /// hardware RTC memory.
+    pub fn evaluate_deep_sleep(
+        &self,
+        req: DeepSleepRequest,
+    ) -> Result<(DeepSleepAck, Option<Option<NonZeroU32>>), DeepSleepError> {
+        let configured_cycle = u32::from(self.deep_sleep_time_seconds());
+        if configured_cycle == 0 {
+            return Err(DeepSleepError::Disabled);
+        }
+        if self.power_mode() != PowerMode::Battery || self.snapshot().usb_powered {
+            return Err(DeepSleepError::NotBattery);
+        }
+        match req {
+            DeepSleepRequest::Short { wake_seconds } => {
+                let wake = wake_seconds
+                    .map(|s| {
+                        u32::from(s.get()).clamp(
+                            wire::OD_DEEP_SLEEP_MIN_SECONDS,
+                            wire::OD_DEEP_SLEEP_MAX_SECONDS,
+                        )
+                    })
+                    .unwrap_or_else(|| self.effective_deep_sleep_cycle_seconds());
+                self.request_deep_sleep(NonZeroU32::new(wake));
+                Ok((DeepSleepAck::Short, None))
+            }
+            DeepSleepRequest::Extended {
+                first_seconds,
+                cycle_seconds,
+                persist,
+            } => {
+                if persist {
+                    let Some(cycle) = cycle_seconds else {
+                        return Err(DeepSleepError::BadArgs);
+                    };
+                    if cycle.get() != configured_cycle {
+                        return Err(DeepSleepError::PersistFailed);
+                    }
+                    // Equal stored value: no flash write required; drop any prior RTC
+                    // override so the configured cycle is cleanly in force.
+                    self.set_rtc_deep_sleep_cycle_seconds(None);
+                    let effective_first = first_seconds.map_or(configured_cycle, NonZeroU32::get);
+                    self.request_deep_sleep(NonZeroU32::new(effective_first));
+                    return Ok((
+                        DeepSleepAck::Extended {
+                            status: DeepSleepCycleStatus::Unchanged,
+                            cycle_seconds: configured_cycle,
+                        },
+                        Some(None),
+                    ));
+                }
+
+                let (effective_cycle, rtc_update) = match cycle_seconds {
+                    Some(cycle) => {
+                        self.set_rtc_deep_sleep_cycle_seconds(Some(cycle));
+                        (cycle.get(), Some(Some(cycle)))
+                    }
+                    None => (self.effective_deep_sleep_cycle_seconds(), None),
+                };
+                let effective_first = first_seconds.map_or(effective_cycle, NonZeroU32::get);
+                self.request_deep_sleep(NonZeroU32::new(effective_first));
+                Ok((
+                    DeepSleepAck::Extended {
+                        status: DeepSleepCycleStatus::Rtc,
+                        cycle_seconds: effective_cycle,
+                    },
+                    rtc_update,
+                ))
+            }
+        }
     }
 
     /// Resolve whether the current board-monitor tick should enter latched power-off.

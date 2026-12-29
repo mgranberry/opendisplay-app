@@ -594,6 +594,10 @@ impl PersistentConfigStore {
     /// Erase both persisted config slots (`SECTOR_SLOT_A` and `SECTOR_SLOT_B`) so the
     /// next boot falls back cleanly to compiled-in factory defaults (`CMD_CONFIG_CLEAR`).
     ///
+    /// Always invalidates the inactive generation slot first and the active generation
+    /// slot last so power loss or a second-operation flash failure can never resurrect
+    /// an obsolete configuration.
+    ///
     /// Rejected with [`StorageError::Busy`] while the current boot is unconfirmed or a
     /// config mutation has already been committed during this boot.
     pub fn clear<F: NorFlashRegion>(
@@ -603,7 +607,7 @@ impl PersistentConfigStore {
         if !self.can_commit() {
             return Err(StorageError::Busy);
         }
-        for sector in [SECTOR_SLOT_A, SECTOR_SLOT_B] {
+        for sector in self.clear_sector_order() {
             flash.erase_sector(sector).map_err(StorageError::Flash)?;
         }
         self.mark_cleared();
@@ -618,7 +622,7 @@ impl PersistentConfigStore {
         if !self.can_commit() {
             return Err(StorageError::Busy);
         }
-        for sector in [SECTOR_SLOT_A, SECTOR_SLOT_B] {
+        for sector in self.clear_sector_order() {
             flash
                 .erase_sector(sector)
                 .await
@@ -626,6 +630,17 @@ impl PersistentConfigStore {
         }
         self.mark_cleared();
         Ok(())
+    }
+
+    /// Slot invalidation order for [`Self::clear`], [`Self::clear_async`], and
+    /// external clear drivers (`OfflineEraseFlash::clear_config`): always invalidates
+    /// the inactive generation slot first and the active generation slot last so
+    /// interrupted flash operations can never resurrect an obsolete configuration.
+    pub const fn clear_sector_order(&self) -> [u32; 2] {
+        match self.active_slot {
+            Some(0) => [SECTOR_SLOT_B, SECTOR_SLOT_A],
+            _ => [SECTOR_SLOT_A, SECTOR_SLOT_B],
+        }
     }
 
     /// Marks both persisted slots as cleared after an external driver (such as

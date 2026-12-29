@@ -3,27 +3,115 @@
 //! (`DeviceControl`) (`OD-181`).
 
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
-use embassy_time::Instant;
+use embassy_sync::signal::Signal;
+use embassy_time::{Duration, Instant, Timer};
 use od_device::config::{
     build_factory_config_preserving_security, DevicePowerConfig, ResolvedLedConfig, PIN_UNUSED,
 };
 #[cfg(feature = "thread")]
 use od_device::control::MSD_PAYLOAD_LEN;
 use od_device::control::{
-    BoardCrypto, DeepSleepAck, DeepSleepError, DeepSleepRequest, FeedbackOutcome, MsdTelemetry,
-    TransferTimings,
+    BoardCrypto, DeepSleepAck, DeepSleepError, DeepSleepRequest, FeedbackOutcome, LedFlashStepper,
+    LedPatternDecision, MsdTelemetry, TransferTimings,
 };
-use od_proto::generated::wire_constants as wire;
-use od_proto::lifecycle::LedFlashPattern;
 use od_device::security::{BoardClaimWindow, ClaimWindow};
 use od_device::storage::{BootRecovery, PersistentConfigStore, MAX_PERSISTED_CONFIG_LEN};
 use od_device_ble::bond::{load_bond_records, save_bond_record, BondList, BondRecency};
 use od_device_ble::{BleRuntimeHooks, ConfigCommitError, ConfigPersistence};
 use od_nrf::storage::{NrfFlashRegion, SharedFlash};
+use od_proto::generated::wire_constants as wire;
+use od_proto::lifecycle::LedFlashPattern;
 use static_cell::StaticCell;
 
 use super::{current_msd_telemetry, notify_msd_changed, FRAME_CAPACITY, TELEMETRY};
 use crate::en04::build_en04_config;
+
+struct ActiveLedProgram {
+    cfg: ResolvedLedConfig,
+    stepper: LedFlashStepper,
+    next_deadline: Instant,
+}
+
+static LED_PROGRAMS: embassy_sync::blocking_mutex::Mutex<
+    CriticalSectionRawMutex,
+    core::cell::RefCell<[Option<ActiveLedProgram>; 4]>,
+> = embassy_sync::blocking_mutex::Mutex::new(core::cell::RefCell::new([None, None, None, None]));
+
+static LED_WAKE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+
+fn drive_led_color(cfg: ResolvedLedConfig, color: u8) {
+    let is_single = cfg.led_type == wire::OD_LED_TYPE_SINGLE as u8;
+    for (idx, &pin) in cfg.pins.iter().enumerate() {
+        if pin == PIN_UNUSED {
+            continue;
+        }
+        let active = if is_single {
+            idx == 0 && color != 0
+        } else {
+            (color & (1u8 << idx)) != 0
+        };
+        od_nrf::power::drive_pin_level(pin, active ^ cfg.is_inverted(idx));
+        if !active {
+            od_nrf::power::disconnect_pin_input(pin);
+        }
+    }
+}
+
+/// Immediately stops all active LED programs and drives every active LED pin
+/// to its inactive state with input buffer disconnected (called before System OFF).
+pub(crate) fn stop_all_leds() {
+    LED_PROGRAMS.lock(|slots| {
+        for slot in slots.borrow_mut().iter_mut() {
+            if let Some(active) = slot.take() {
+                drive_led_color(active.cfg, 0);
+            }
+        }
+    });
+    LED_WAKE.signal(());
+}
+
+/// Runs bounded `CMD_LED_ACTIVATE` flash programs (`mode == 1`) until completion
+/// or explicit `CMD_LED_STOP` / OFF mode, turning pins off and disconnecting
+/// input buffers when each finite program ends.
+pub(crate) async fn run_led_patterns() {
+    loop {
+        let next_deadline: Option<Instant> = LED_PROGRAMS.lock(|slots| {
+            let now = Instant::now();
+            let mut earliest: Option<Instant> = None;
+            let mut guard = slots.borrow_mut();
+            for slot in guard.iter_mut() {
+                let Some(prog) = slot.as_mut() else {
+                    continue;
+                };
+                if now >= prog.next_deadline {
+                    if let Some(step) = prog.stepper.next_step() {
+                        drive_led_color(prog.cfg, step.color);
+                        prog.next_deadline =
+                            now + Duration::from_millis(u64::from(step.duration_ms));
+                    } else {
+                        drive_led_color(prog.cfg, 0);
+                        *slot = None;
+                        continue;
+                    }
+                }
+                earliest = match earliest {
+                    Some(cur) if cur <= prog.next_deadline => Some(cur),
+                    _ => Some(prog.next_deadline),
+                };
+            }
+            earliest
+        });
+
+        match next_deadline {
+            Some(deadline) => {
+                let _ = embassy_futures::select::select(Timer::at(deadline), LED_WAKE.wait()).await;
+            }
+            None => {
+                LED_WAKE.wait().await;
+            }
+        }
+    }
+}
 
 static CLAIM_WINDOW_STATE: embassy_sync::blocking_mutex::Mutex<
     CriticalSectionRawMutex,
@@ -183,21 +271,11 @@ impl BleRuntimeHooks for NrfBleHooks<'_> {
         true
     }
 
-    fn deep_sleep(&mut self, req: DeepSleepRequest) -> Result<DeepSleepAck, DeepSleepError> {
-        // Capability precedence (`opendisplay_protocol.h:1005-1008`): check
-        // `Unsupported` before `NotBattery` so timed/extended deep sleep on
-        // nRF52840 (System OFF has no RTC wake) never masquerades as `NotBattery`.
-        if !self.has_wake_source
-            || !matches!(req, DeepSleepRequest::Short { wake_seconds: None })
-        {
-            return Err(DeepSleepError::Unsupported);
-        }
-        if od_nrf::power::usb_vbus_present() {
-            return Err(DeepSleepError::NotBattery);
-        }
-        TELEMETRY.request_deep_sleep(None);
-        crate::POWER_OFF_WAKE.signal(());
-        Ok(DeepSleepAck::Short)
+    fn deep_sleep(&mut self, _req: DeepSleepRequest) -> Result<DeepSleepAck, DeepSleepError> {
+        // Per `opendisplay_protocol.h:1019-1023`, nRF52 targets do not support
+        // `CMD_DEEP_SLEEP` (System OFF has no timed RTC wake). Indefinite
+        // physical-wake shutdown is explicitly gated behind `CMD_POWER_OFF`.
+        Err(DeepSleepError::Unsupported)
     }
 
     fn supports_dfu(&self) -> bool {
@@ -217,22 +295,29 @@ impl BleRuntimeHooks for NrfBleHooks<'_> {
         else {
             return FeedbackOutcome::Unsupported;
         };
-        let is_single = cfg.led_type == wire::OD_LED_TYPE_SINGLE as u8;
-        for (idx, &pin) in cfg.pins.iter().enumerate() {
-            if pin == PIN_UNUSED {
-                continue;
+        let idx = usize::from(instance);
+        match LedFlashStepper::classify(pattern) {
+            LedPatternDecision::Off => {
+                LED_PROGRAMS.lock(|slots| {
+                    slots.borrow_mut()[idx] = None;
+                });
+                drive_led_color(cfg, 0);
+                LED_WAKE.signal(());
+                FeedbackOutcome::Accepted
             }
-            let active = if is_single {
-                idx == 0 && pattern.color1 != 0
-            } else {
-                (pattern.color1 & (1u8 << idx)) != 0
-            };
-            od_nrf::power::drive_pin_level(pin, active ^ cfg.is_inverted(idx));
-            if !active {
-                od_nrf::power::disconnect_pin_input(pin);
+            LedPatternDecision::Flash(stepper) => {
+                LED_PROGRAMS.lock(|slots| {
+                    slots.borrow_mut()[idx] = Some(ActiveLedProgram {
+                        cfg,
+                        stepper,
+                        next_deadline: Instant::now(),
+                    });
+                });
+                LED_WAKE.signal(());
+                FeedbackOutcome::Accepted
             }
+            LedPatternDecision::Unsupported => FeedbackOutcome::Unsupported,
         }
-        FeedbackOutcome::Accepted
     }
 
     fn led_stop(&mut self, instance: u8) -> FeedbackOutcome {
@@ -244,13 +329,11 @@ impl BleRuntimeHooks for NrfBleHooks<'_> {
         else {
             return FeedbackOutcome::Unsupported;
         };
-        for (idx, &pin) in cfg.pins.iter().enumerate() {
-            if pin == PIN_UNUSED {
-                continue;
-            }
-            od_nrf::power::drive_pin_level(pin, cfg.is_inverted(idx));
-            od_nrf::power::disconnect_pin_input(pin);
-        }
+        LED_PROGRAMS.lock(|slots| {
+            slots.borrow_mut()[usize::from(instance)] = None;
+        });
+        drive_led_color(cfg, 0);
+        LED_WAKE.signal(());
         FeedbackOutcome::Accepted
     }
 

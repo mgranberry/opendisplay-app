@@ -471,3 +471,136 @@ fn enter_dfu_deep_sleep_and_feedback_happy_paths_through_dispatch_frame() {
     );
     assert_eq!(control.buzzer_plays, vec![(0, 2, vec![1, 80, 15])]);
 }
+
+#[test]
+fn unsupported_deep_sleep_and_led_modes_return_exact_nack_frames() {
+    struct UnsupportedControl {
+        crypto: NoopBoardCrypto,
+    }
+    impl DeviceControl for UnsupportedControl {
+        type Crypto = NoopBoardCrypto;
+        fn board_crypto(&self) -> &Self::Crypto {
+            &self.crypto
+        }
+        fn board_crypto_mut(&mut self) -> &mut Self::Crypto {
+            &mut self.crypto
+        }
+        fn ident(&self) -> DeviceIdentConfig {
+            DeviceIdentConfig {
+                display: TEST_DISPLAY,
+                target: FirmwareTarget::Nrf52840,
+                panel_ic_type: 1,
+                board: Some("nrf52-test"),
+            }
+        }
+        fn current_config(&self) -> &[u8] {
+            &[]
+        }
+        async fn commit_config(&mut self, _blob: &[u8]) -> Result<(), ControlCommitError> {
+            Ok(())
+        }
+        fn deep_sleep(&mut self, _req: DeepSleepRequest) -> Result<DeepSleepAck, DeepSleepError> {
+            Err(DeepSleepError::Unsupported)
+        }
+        fn led_activate(&mut self, _instance: u8, pattern: LedFlashPattern) -> FeedbackOutcome {
+            match od_device::control::LedFlashStepper::classify(pattern) {
+                od_device::control::LedPatternDecision::Off
+                | od_device::control::LedPatternDecision::Flash(_) => FeedbackOutcome::Accepted,
+                od_device::control::LedPatternDecision::Unsupported => FeedbackOutcome::Unsupported,
+            }
+        }
+        fn reboot(&mut self) -> ! {
+            unreachable!("reboot")
+        }
+    }
+
+    let mut device = SharedDevice::<256>::new(TEST_DISPLAY).expect("device");
+    let gen = device.connect().expect("connect");
+    let mut sec = ConnectionSecurity::new(DeviceSecurityConfig::default());
+    let mut ctrl = UnsupportedControl {
+        crypto: NoopBoardCrypto,
+    };
+
+    let run = |frame: &[u8],
+               device: &mut SharedDevice<256>,
+               ctrl: &mut UnsupportedControl,
+               sec: &mut ConnectionSecurity| {
+        let mut sink = NoopSink;
+        let mut ota_sink = NoopOtaSink;
+        let mut config_writer = ConfigWriteReassembler::new();
+        let mut ota_rx = OtaReceiver::default();
+        let mut cadence = RadioCadence::new(RadioCadenceConfig::default());
+        let mut tracker = NetTransferTracker::new(od_device::control::TransferTransport::Tcp);
+        let mut chunk_buf = [0u8; 64];
+        let mut config_scratch = [0u8; 256];
+        let mut replies = Vec::new();
+        let outcome = block_on(dispatch_frame(
+            gen,
+            frame,
+            1_000,
+            device,
+            &mut sink,
+            ctrl,
+            &mut ota_sink,
+            &mut config_writer,
+            &mut ota_rx,
+            sec,
+            &mut cadence,
+            &mut tracker,
+            &mut chunk_buf,
+            &mut config_scratch,
+            || 1_000,
+            async |reply| -> Result<(), StreamFrameError<()>> {
+                replies.push(reply.to_vec());
+                Ok(())
+            },
+        ))
+        .expect("dispatch_frame");
+        (outcome, replies)
+    };
+
+    // P1-4: Every nRF52 deep-sleep form (empty, 1-byte malformed, 0x0000, timed) -> [0xFF, 0x53, 0x00, 0x00].
+    for frame in [
+        &[0x00u8, wire::CMD_DEEP_SLEEP as u8][..],
+        &[0x00u8, wire::CMD_DEEP_SLEEP as u8, 0x01][..],
+        &[0x00u8, wire::CMD_DEEP_SLEEP as u8, 0x00, 0x00][..],
+        &[0x00u8, wire::CMD_DEEP_SLEEP as u8, 0x00, 0x3C][..],
+    ] {
+        let (out, rep) = run(frame, &mut device, &mut ctrl, &mut sec);
+        assert_eq!(out, FrameOutcome::Continue);
+        assert_eq!(
+            rep,
+            vec![vec![
+                wire::RESP_NACK as u8,
+                wire::CMD_DEEP_SLEEP as u8,
+                wire::OD_ERR_DEEP_SLEEP_UNSUPPORTED as u8,
+                0x00,
+            ]]
+        );
+    }
+
+    // P1-5: Unsupported LED mode (mode == 2) -> NACK [0xFF, 0x73, 0x00].
+    let mut led_frame = [0u8; 32];
+    let len = encode_lifecycle_command(
+        LifecycleCommand::LedActivate {
+            instance: 0,
+            pattern: LedFlashPattern {
+                mode_brightness: 0x02,
+                color1: 0x01,
+                ..LedFlashPattern::default()
+            },
+        },
+        &mut led_frame,
+    )
+    .expect("encode");
+    let (out, rep) = run(&led_frame[..len], &mut device, &mut ctrl, &mut sec);
+    assert_eq!(out, FrameOutcome::Continue);
+    assert_eq!(
+        rep,
+        vec![vec![
+            wire::RESP_NACK as u8,
+            wire::CMD_LED_ACTIVATE as u8,
+            0x00,
+        ]]
+    );
+}

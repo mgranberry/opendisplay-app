@@ -1069,3 +1069,82 @@ fn clear_erases_both_slots_and_reboots_into_defaults() {
     assert_eq!(after_clear.recovery, BootRecovery::DefaultInitial);
     assert_eq!(&out[..after_clear.len], default_cfg);
 }
+
+#[test]
+fn clear_invalidates_inactive_slot_first_in_both_orientations_and_never_resurrects_stale_config() {
+    let (def_cfg, def_len) = make_config(1, 0);
+    let (v1_cfg, v1_len) = make_config(10, 0);
+    let (v2_cfg, v2_len) = make_config(20, 0);
+    let (v3_cfg, v3_len) = make_config(30, 0);
+
+    // Build two orientations:
+    // - `slot_b_active = false`: Slot A active (gen 3, v3), Slot B obsolete (gen 2, v2)
+    // - `slot_b_active = true`:  Slot B active (gen 2, v2), Slot A obsolete (gen 1, v1)
+    for slot_b_active in [false, true] {
+        for fail_step in [1usize, 2usize] {
+            let mut flash = MockFlash::new();
+            let mut out = [0u8; 256];
+
+            // Commit gen 1 (Slot A).
+            let mut s = PersistentConfigStore::new();
+            s.boot_and_load(&mut flash, &def_cfg[..def_len], &mut out)
+                .unwrap();
+            s.commit(&mut flash, &v1_cfg[..v1_len]).unwrap();
+            s.mark_boot_healthy(&mut flash).unwrap();
+
+            // Reboot into gen 1 (Slot A), commit gen 2 (Slot B).
+            let mut s = PersistentConfigStore::new();
+            s.boot_and_load(&mut flash, &def_cfg[..def_len], &mut out)
+                .unwrap();
+            s.mark_boot_healthy(&mut flash).unwrap();
+            s.commit(&mut flash, &v2_cfg[..v2_len]).unwrap();
+
+            let (expected_active_slot, expected_inactive_slot, expected_gen, expected_blob) =
+                if slot_b_active {
+                    (SECTOR_SLOT_B, SECTOR_SLOT_A, 2u32, &v2_cfg[..v2_len])
+                } else {
+                    // Reboot into gen 2 (Slot B), commit gen 3 (Slot A).
+                    let mut s = PersistentConfigStore::new();
+                    s.boot_and_load(&mut flash, &def_cfg[..def_len], &mut out)
+                        .unwrap();
+                    s.mark_boot_healthy(&mut flash).unwrap();
+                    s.commit(&mut flash, &v3_cfg[..v3_len]).unwrap();
+                    (SECTOR_SLOT_A, SECTOR_SLOT_B, 3u32, &v3_cfg[..v3_len])
+                };
+
+            // Boot into active slot and confirm healthy.
+            let mut live = PersistentConfigStore::new();
+            let loaded = live
+                .boot_and_load(&mut flash, &def_cfg[..def_len], &mut out)
+                .unwrap();
+            assert_eq!(loaded.generation, expected_gen);
+            assert_eq!(live.active_slot(), Some(expected_active_slot));
+            assert_eq!(
+                live.clear_sector_order(),
+                [expected_inactive_slot, expected_active_slot]
+            );
+            live.mark_boot_healthy(&mut flash).unwrap();
+
+            // Inject erase failure on step 1 (inactive slot) or step 2 (active slot).
+            flash.fail_on = Some(FaultAction::Erase(if fail_step == 1 {
+                expected_inactive_slot
+            } else {
+                expected_active_slot
+            }));
+            assert!(matches!(
+                live.clear(&mut flash),
+                Err(StorageError::Flash(_))
+            ));
+            flash.fail_on = None;
+
+            // Next boot MUST load the active generation (never resurrect the obsolete slot!).
+            let mut reboot = PersistentConfigStore::new();
+            let after = reboot
+                .boot_and_load(&mut flash, &def_cfg[..def_len], &mut out)
+                .unwrap();
+            assert_eq!(after.generation, expected_gen);
+            assert_eq!(after.recovery, BootRecovery::None);
+            assert_eq!(&out[..after.len], expected_blob);
+        }
+    }
+}

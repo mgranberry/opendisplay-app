@@ -774,4 +774,171 @@ mod tests {
         telemetry.clear_deep_sleep_requested();
         assert!(!telemetry.is_deep_sleep_requested());
     }
+
+    #[test]
+    fn evaluate_deep_sleep_enforces_disabled_power_mode_short_floor_and_rtc_cycle_retention() {
+        use crate::control::{
+            DeepSleepAck, DeepSleepCycleStatus, DeepSleepError, DeepSleepRequest,
+        };
+        use core::num::{NonZeroU16, NonZeroU32};
+        use od_proto::generated::wire_constants::PowerMode;
+
+        let telemetry = BoardTelemetry::new();
+        let mut cfg = DevicePowerConfig {
+            power_mode: PowerMode::Battery as u8,
+            deep_sleep_time_seconds: 0,
+            ..DevicePowerConfig::default()
+        };
+        telemetry.apply_config(&cfg);
+        telemetry.update_usb_powered(false);
+
+        // P1-3: deep_sleep_time_seconds == 0 must reject BOTH short (even with override)
+        // and extended forms with Disabled.
+        assert_eq!(
+            telemetry.evaluate_deep_sleep(DeepSleepRequest::Short {
+                wake_seconds: NonZeroU16::new(1),
+            }),
+            Err(DeepSleepError::Disabled)
+        );
+        assert_eq!(
+            telemetry.evaluate_deep_sleep(DeepSleepRequest::Short { wake_seconds: None }),
+            Err(DeepSleepError::Disabled)
+        );
+        assert_eq!(
+            telemetry.evaluate_deep_sleep(DeepSleepRequest::Extended {
+                first_seconds: NonZeroU32::new(600),
+                cycle_seconds: NonZeroU32::new(3600),
+                persist: false,
+            }),
+            Err(DeepSleepError::Disabled)
+        );
+        assert!(!telemetry.is_deep_sleep_requested());
+
+        // P1-3: non-Battery power_mode must reject with NotBattery even when USB is absent.
+        cfg.deep_sleep_time_seconds = 300;
+        cfg.power_mode = PowerMode::Usb as u8;
+        telemetry.apply_config(&cfg);
+        assert_eq!(
+            telemetry.evaluate_deep_sleep(DeepSleepRequest::Short {
+                wake_seconds: NonZeroU16::new(120),
+            }),
+            Err(DeepSleepError::NotBattery)
+        );
+        cfg.power_mode = PowerMode::Solar as u8;
+        telemetry.apply_config(&cfg);
+        assert_eq!(
+            telemetry.evaluate_deep_sleep(DeepSleepRequest::Short { wake_seconds: None }),
+            Err(DeepSleepError::NotBattery)
+        );
+
+        // P1-3: Battery mode with USB present rejects with NotBattery.
+        cfg.power_mode = PowerMode::Battery as u8;
+        telemetry.apply_config(&cfg);
+        telemetry.update_usb_powered(true);
+        assert_eq!(
+            telemetry.evaluate_deep_sleep(DeepSleepRequest::Short {
+                wake_seconds: NonZeroU16::new(120),
+            }),
+            Err(DeepSleepError::NotBattery)
+        );
+        telemetry.update_usb_powered(false);
+
+        // P1-3: Short-form wake_seconds < 60 is clamped to the 60 s floor.
+        assert_eq!(
+            telemetry.evaluate_deep_sleep(DeepSleepRequest::Short {
+                wake_seconds: NonZeroU16::new(1),
+            }),
+            Ok((DeepSleepAck::Short, None))
+        );
+        assert_eq!(
+            telemetry.take_deep_sleep_requested(),
+            Some(NonZeroU32::new(60))
+        );
+        assert_eq!(
+            telemetry.evaluate_deep_sleep(DeepSleepRequest::Short {
+                wake_seconds: NonZeroU16::new(59),
+            }),
+            Ok((DeepSleepAck::Short, None))
+        );
+        assert_eq!(
+            telemetry.take_deep_sleep_requested(),
+            Some(NonZeroU32::new(60))
+        );
+
+        // P1-2: Extended non-persist retains recurring cycle (3600) while sleeping first (600).
+        assert_eq!(
+            telemetry.evaluate_deep_sleep(DeepSleepRequest::Extended {
+                first_seconds: NonZeroU32::new(600),
+                cycle_seconds: NonZeroU32::new(3600),
+                persist: false,
+            }),
+            Ok((
+                DeepSleepAck::Extended {
+                    status: DeepSleepCycleStatus::Rtc,
+                    cycle_seconds: 3600,
+                },
+                Some(NonZeroU32::new(3600)),
+            ))
+        );
+        assert_eq!(
+            telemetry.take_deep_sleep_requested(),
+            Some(NonZeroU32::new(600))
+        );
+        assert_eq!(telemetry.effective_deep_sleep_cycle_seconds(), 3600);
+
+        // P1-2: Extended non-persist with cycle == 0 keeps current RTC cycle (3600) and
+        // returns `Rtc` (NOT `Unchanged`, which upstream reserves for equal-value PERSIST).
+        assert_eq!(
+            telemetry.evaluate_deep_sleep(DeepSleepRequest::Extended {
+                first_seconds: NonZeroU32::new(120),
+                cycle_seconds: None,
+                persist: false,
+            }),
+            Ok((
+                DeepSleepAck::Extended {
+                    status: DeepSleepCycleStatus::Rtc,
+                    cycle_seconds: 3600,
+                },
+                None,
+            ))
+        );
+        assert_eq!(
+            telemetry.take_deep_sleep_requested(),
+            Some(NonZeroU32::new(120))
+        );
+
+        // P1-2: PERSIST with a different cycle returns PersistFailed and leaves state untouched.
+        assert_eq!(
+            telemetry.evaluate_deep_sleep(DeepSleepRequest::Extended {
+                first_seconds: NonZeroU32::new(600),
+                cycle_seconds: NonZeroU32::new(900),
+                persist: true,
+            }),
+            Err(DeepSleepError::PersistFailed)
+        );
+        assert!(!telemetry.is_deep_sleep_requested());
+        assert_eq!(telemetry.effective_deep_sleep_cycle_seconds(), 3600);
+
+        // P1-2: PERSIST with an equal cycle (300 == configured) returns Unchanged without
+        // writing flash and clears the prior RTC override.
+        assert_eq!(
+            telemetry.evaluate_deep_sleep(DeepSleepRequest::Extended {
+                first_seconds: None,
+                cycle_seconds: NonZeroU32::new(300),
+                persist: true,
+            }),
+            Ok((
+                DeepSleepAck::Extended {
+                    status: DeepSleepCycleStatus::Unchanged,
+                    cycle_seconds: 300,
+                },
+                Some(None),
+            ))
+        );
+        assert_eq!(
+            telemetry.take_deep_sleep_requested(),
+            Some(NonZeroU32::new(300))
+        );
+        assert_eq!(telemetry.effective_deep_sleep_cycle_seconds(), 300);
+    }
 }

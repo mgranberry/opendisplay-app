@@ -96,7 +96,8 @@ mod usb_serial;
 
 pub(crate) use app::monitor::POWER_OFF_WAKE;
 use app::monitor::{
-    run_board_monitor, usb_console_task, watchdog_task, BoardMonitorHw, VbusInterruptHandler,
+    led_pattern_task, run_board_monitor, usb_console_task, watchdog_task, BoardMonitorHw,
+    VbusInterruptHandler,
 };
 
 // Linker symbols are addresses, never dereferenced.
@@ -299,6 +300,7 @@ async fn main(spawner: Spawner) {
             if let Ok((_wdt, [wdt_handle])) = watchdog {
                 spawner.spawn(watchdog_task(wdt_handle).unwrap());
             }
+            spawner.spawn(led_pattern_task().unwrap());
             app::board_hw::finish_boot_usb_leds(
                 boot_usb,
                 power_cfg.has_xiao_init(),

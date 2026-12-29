@@ -685,6 +685,159 @@ pub enum FeedbackOutcome {
     InvalidArgs,
 }
 
+/// One timed phase emitted by [`LedFlashStepper`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LedFlashStep {
+    /// Channel/color bitmask to drive (`0` = LED off).
+    pub color: u8,
+    /// Duration to hold `color` before advancing, in milliseconds.
+    pub duration_ms: u32,
+}
+
+/// Classification of a [`LedFlashPattern`] per `opendisplay_structs.h:1848-1870`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LedPatternDecision {
+    /// Explicit OFF (`mode == 0`) or a zero-flash program: turn LED off immediately.
+    Off,
+    /// Supported flash mode (`mode == 1`) with at least one non-empty stage.
+    Flash(LedFlashStepper),
+    /// Unsupported mode (`mode > 1`, e.g. PWM/breathing) — reject without touching GPIO.
+    Unsupported,
+}
+
+/// Deterministic, allocation-free stepper for a `LedFlashPattern` (`mode == 1`).
+///
+/// Executes stages 1..=3 with their loop counts, flash delays (`x100 ms`),
+/// inter-loop delays (`x100 ms`), and `group_repeats` (`0..=254` => `N + 1` groups;
+/// `255` => repeat until explicitly stopped).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LedFlashStepper {
+    stages: [(u8, u8, u8, u8); 3], // (color, delay_100ms, loop_count, inter_delay_100ms)
+    group_repeats: u8,
+    completed_groups: u8,
+    stage: u8,
+    flash_idx: u8,
+    phase: LedStagePhase,
+    done: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LedStagePhase {
+    On,
+    Off,
+    InterDelay,
+}
+
+impl LedFlashStepper {
+    /// Classifies `pattern` into [`LedPatternDecision`] per `opendisplay_structs.h:1848-1870`.
+    pub const fn classify(pattern: LedFlashPattern) -> LedPatternDecision {
+        let mode = pattern.mode_brightness & 0x0F;
+        match mode {
+            0 => LedPatternDecision::Off,
+            1 => {
+                let stages = [
+                    (
+                        pattern.color1,
+                        (pattern.loop1_delay_count >> 4) & 0x0F,
+                        pattern.loop1_delay_count & 0x0F,
+                        pattern.inter_loop_delay1,
+                    ),
+                    (
+                        pattern.color2,
+                        (pattern.loop2_delay_count >> 4) & 0x0F,
+                        pattern.loop2_delay_count & 0x0F,
+                        pattern.inter_loop_delay2,
+                    ),
+                    (
+                        pattern.color3,
+                        (pattern.loop3_delay_count >> 4) & 0x0F,
+                        pattern.loop3_delay_count & 0x0F,
+                        pattern.inter_loop_delay3,
+                    ),
+                ];
+                if stages[0].2 == 0 && stages[1].2 == 0 && stages[2].2 == 0 {
+                    return LedPatternDecision::Off;
+                }
+                LedPatternDecision::Flash(Self {
+                    stages,
+                    group_repeats: pattern.group_repeats,
+                    completed_groups: 0,
+                    stage: 0,
+                    flash_idx: 0,
+                    phase: LedStagePhase::On,
+                    done: false,
+                })
+            }
+            _ => LedPatternDecision::Unsupported,
+        }
+    }
+
+    /// Advances the program and returns the next `(color, duration_ms)` phase,
+    /// or `None` once a finite program has completed.
+    pub fn next_step(&mut self) -> Option<LedFlashStep> {
+        if self.done {
+            return None;
+        }
+        loop {
+            if usize::from(self.stage) >= self.stages.len() {
+                if self.group_repeats != u8::MAX {
+                    if self.completed_groups >= self.group_repeats {
+                        self.done = true;
+                        return None;
+                    }
+                    self.completed_groups = self.completed_groups.saturating_add(1);
+                }
+                self.stage = 0;
+                self.flash_idx = 0;
+                self.phase = LedStagePhase::On;
+            }
+            let (color, delay_100ms, loop_count, inter_delay_100ms) =
+                self.stages[usize::from(self.stage)];
+            if loop_count == 0 {
+                self.stage += 1;
+                self.flash_idx = 0;
+                self.phase = LedStagePhase::On;
+                continue;
+            }
+            let pulse_ms = u32::from(delay_100ms.max(1)) * 100;
+            match self.phase {
+                LedStagePhase::On => {
+                    self.phase = LedStagePhase::Off;
+                    return Some(LedFlashStep {
+                        color,
+                        duration_ms: pulse_ms,
+                    });
+                }
+                LedStagePhase::Off => {
+                    self.flash_idx += 1;
+                    if self.flash_idx < loop_count {
+                        self.phase = LedStagePhase::On;
+                    } else if inter_delay_100ms > 0 {
+                        self.phase = LedStagePhase::InterDelay;
+                    } else {
+                        self.stage += 1;
+                        self.flash_idx = 0;
+                        self.phase = LedStagePhase::On;
+                    }
+                    return Some(LedFlashStep {
+                        color: 0,
+                        duration_ms: pulse_ms,
+                    });
+                }
+                LedStagePhase::InterDelay => {
+                    self.stage += 1;
+                    self.flash_idx = 0;
+                    self.phase = LedStagePhase::On;
+                    return Some(LedFlashStep {
+                        color: 0,
+                        duration_ms: u32::from(inter_delay_100ms) * 100,
+                    });
+                }
+            }
+        }
+    }
+}
+
 /// Transport-neutral platform control hook shared by BLE, Thread, and Wi-Fi.
 #[allow(async_fn_in_trait)]
 pub trait DeviceControl {
@@ -1757,6 +1910,111 @@ mod tests {
         buz_frame[4] = 9;
         let (rep, _) = run_cmd(&buz_frame[..buz_len], false, &mut ctrl, false);
         assert_eq!(rep, [wire::RESP_NACK as u8, wire::CMD_BUZZER as u8]);
+    }
+
+    #[test]
+    fn led_flash_stepper_handles_off_unsupported_finite_and_infinite_programs() {
+        // Explicit OFF mode (mode == 0) with nonzero color1 MUST classify as Off (never turn on!).
+        let off_pat = LedFlashPattern {
+            mode_brightness: 0xF0, // mode = 0, brightness = 16
+            color1: 0x07,
+            loop1_delay_count: 0x23,
+            ..LedFlashPattern::default()
+        };
+        assert_eq!(LedFlashStepper::classify(off_pat), LedPatternDecision::Off);
+
+        // Unsupported mode (mode > 1) MUST classify as Unsupported.
+        let pwm_pat = LedFlashPattern {
+            mode_brightness: 0x02,
+            color1: 0x01,
+            ..LedFlashPattern::default()
+        };
+        assert_eq!(
+            LedFlashStepper::classify(pwm_pat),
+            LedPatternDecision::Unsupported
+        );
+
+        // Flash mode with zero loop counts across all 3 stages classifies as Off (never latches).
+        let empty_flash = LedFlashPattern {
+            mode_brightness: 0x01,
+            color1: 0x01,
+            ..LedFlashPattern::default()
+        };
+        assert_eq!(
+            LedFlashStepper::classify(empty_flash),
+            LedPatternDecision::Off
+        );
+
+        // Finite 2-stage program with group_repeats = 1 (2 groups total) terminates cleanly.
+        let finite = LedFlashPattern {
+            mode_brightness: 0x01,
+            color1: 0x01,
+            loop1_delay_count: 0x22, // delay = 200ms, count = 2
+            inter_loop_delay1: 3,    // 300ms inter-stage pause
+            color2: 0x04,
+            loop2_delay_count: 0x11, // delay = 100ms, count = 1
+            inter_loop_delay2: 0,
+            color3: 0x02,
+            loop3_delay_count: 0x00, // skipped
+            inter_loop_delay3: 0,
+            group_repeats: 1, // 2 groups
+        };
+        let LedPatternDecision::Flash(mut stepper) = LedFlashStepper::classify(finite) else {
+            panic!("expected Flash");
+        };
+        let mut steps = std::vec::Vec::new();
+        while let Some(step) = stepper.next_step() {
+            steps.push(step);
+        }
+        let one_group = [
+            LedFlashStep {
+                color: 0x01,
+                duration_ms: 200,
+            },
+            LedFlashStep {
+                color: 0x00,
+                duration_ms: 200,
+            },
+            LedFlashStep {
+                color: 0x01,
+                duration_ms: 200,
+            },
+            LedFlashStep {
+                color: 0x00,
+                duration_ms: 200,
+            },
+            LedFlashStep {
+                color: 0x00,
+                duration_ms: 300,
+            },
+            LedFlashStep {
+                color: 0x04,
+                duration_ms: 100,
+            },
+            LedFlashStep {
+                color: 0x00,
+                duration_ms: 100,
+            },
+        ];
+        let mut expected = one_group.to_vec();
+        expected.extend_from_slice(&one_group);
+        assert_eq!(steps, expected);
+        assert_eq!(stepper.next_step(), None);
+
+        // group_repeats == 255 repeats continuously without terminating.
+        let forever = LedFlashPattern {
+            mode_brightness: 0x01,
+            color1: 0x02,
+            loop1_delay_count: 0x11,
+            group_repeats: 255,
+            ..LedFlashPattern::default()
+        };
+        let LedPatternDecision::Flash(mut inf) = LedFlashStepper::classify(forever) else {
+            panic!("expected Flash");
+        };
+        for _ in 0..20 {
+            assert!(inf.next_step().is_some());
+        }
     }
 }
 
