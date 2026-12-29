@@ -12,6 +12,7 @@ use od_proto::direct::TransferCapabilities;
 use od_proto::direct::{DirectError, PartialNack};
 #[cfg(test)]
 use od_proto::drive_modes::PartialState;
+use od_proto::generated::wire_constants as wire;
 use od_proto::image_upload::{
     ImageUpload, ImageUploadContext, ImageUploadError, ImageUploadFailure, ImageUploadInitError,
     ImageUploadRequest, NotificationGate, PhaseTimerEffect, RandomAccessSourceState,
@@ -56,6 +57,11 @@ fn classify_upload_error<E: core::fmt::Debug>(err: ImageUploadError<E>) -> Failu
         | ImageUploadError::Init(ImageUploadInitError::Policy(
             UploadPolicyError::MissingBaseline,
         )) => FailureReason::StaleEtag,
+        ImageUploadError::Direct(DirectError::DriveRejected { err, .. })
+            if u32::from(err) == wire::OD_ERR_DRIVE_ETAG_MISMATCH =>
+        {
+            FailureReason::StaleEtag
+        }
         ImageUploadError::Pipe(PipeError::Sack(SackError::RetryBudgetExceeded)) => {
             FailureReason::RetryBudgetExceeded
         }

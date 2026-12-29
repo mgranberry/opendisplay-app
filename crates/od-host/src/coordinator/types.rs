@@ -951,6 +951,15 @@ impl CachedTagSnapshot {
     }
 }
 
+/// Device identity and configuration-hash snapshot bound to a confirmed display
+/// baseline (`OD-203` §5.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeviceBaselineContext {
+    pub target: Option<FirmwareTarget>,
+    pub panel: Option<(u16, u16)>,
+    pub config_hash: Option<[u8; 32]>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeviceSnapshot {
     pub device_id: DeviceId,

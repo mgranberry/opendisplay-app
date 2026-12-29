@@ -300,10 +300,53 @@ impl<S: Storage> Coordinator<S> {
         self.devices.get(&device_id).map(|dev| dev.partial_state)
     }
 
+    /// Returns the `(target, panel, config_hash)` context bound to a device's
+    /// displayed baseline (`OD-203` §5.1).
+    pub fn device_baseline_context(
+        &self,
+        device_id: DeviceId,
+    ) -> Option<types::DeviceBaselineContext> {
+        let dev = self.devices.get(&device_id)?;
+        Some(types::DeviceBaselineContext {
+            target: dev.target,
+            panel: dev.panel,
+            config_hash: dev.config_hash,
+        })
+    }
+
     /// Seeds a previously committed ETag into a device's `PartialState`.
     pub fn seed_verified_etag(&mut self, device_id: DeviceId, etag: u32) {
         if let Some(dev) = self.devices.get_mut(&device_id) {
             dev.partial_state.record_full_refresh(Some(etag));
+            self.bump_revision();
+        }
+        self.check_invariants_if_debug();
+    }
+
+    /// Invalidates a device's cached `PartialState` and persists the invalidation.
+    pub fn invalidate_partial_state(
+        &mut self,
+        device_id: DeviceId,
+        reason: od_proto::drive_modes::InvalidationReason,
+    ) {
+        let storage_key = self.storage_key_for(device_id);
+        if let Some(dev) = self.devices.get_mut(&device_id) {
+            dev.partial_state.invalidate(reason);
+            self.storage
+                .save_partial_state(&storage_key, dev.partial_state);
+            self.bump_revision();
+        }
+        self.check_invariants_if_debug();
+    }
+
+    /// Positively confirms (or revokes) peer compatibility with pipelined
+    /// configured-drive (`0x0085` + `DRIVE_WRITE_FLAG_PIPELINED`) transfers (`OD-203` `R12`).
+    ///
+    /// Devices default to `false` (Direct `0x0085`) so stock firmware targets that
+    /// reject pipelined `0x0085` are never sent unconfirmed pipelined drive starts.
+    pub fn set_drive_pipe_confirmed(&mut self, device_id: DeviceId, confirmed: bool) {
+        if let Some(dev) = self.devices.get_mut(&device_id) {
+            dev.drive_pipe_confirmed = confirmed;
             self.bump_revision();
         }
         self.check_invariants_if_debug();

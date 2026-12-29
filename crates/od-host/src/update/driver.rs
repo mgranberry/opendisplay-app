@@ -1,3 +1,4 @@
+use core::num::NonZeroU32;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::{pin, Pin};
@@ -5,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
-use od_proto::drive_modes::PartialRect;
+use od_proto::drive_modes::{InvalidationReason, PartialRect};
 use od_proto::upload_policy::{
     plan_upload, UpdateKind, UploadBaseline, UploadEncoding, UploadPolicyError, UploadPolicyRequest,
 };
@@ -21,8 +22,9 @@ use crate::coordinator::{Coordinator, WakePlan};
 use super::{
     map_drive_mode_error, pack_configured_drive_partial, pack_multipass_full,
     pack_two_plane_partial, patch_frame_rect, validate_frame_scheme_for_mode,
-    validate_matching_frame, IndexedFrame, MultipassEncoding, UpdateError, UpdateEvent,
-    UpdateEventKind, UpdateJob, UpdateOptions, UpdateOutcome, UpdateRunId, UpdateSource,
+    validate_matching_frame, ConfirmedBaseline, DisplayBaselineIdentity, EtagSource, IndexedFrame,
+    MultipassEncoding, OsRandomEtagSource, UpdateError, UpdateEvent, UpdateEventKind, UpdateJob,
+    UpdateOptions, UpdateOutcome, UpdateRunId, UpdateSource,
 };
 
 const MAX_COMMAND_QUEUE: usize = 64;
@@ -525,7 +527,8 @@ pub struct Display {
 }
 
 impl Display {
-    /// Creates a `(Display, DisplayDriver)` pair.
+    /// Creates a `(Display, DisplayDriver)` pair using the production OS CSPRNG
+    /// [`OsRandomEtagSource`].
     ///
     /// Spawn or poll [`DisplayDriver::run`] on your async runtime so [`Display::update`]
     /// and [`Display::cancel`] can make progress concurrently.
@@ -536,12 +539,41 @@ impl Display {
         auth: A,
         transport: T,
         clock: C,
-    ) -> (Self, DisplayDriver<T, C, A, S>)
+    ) -> (Self, DisplayDriver<T, C, A, S, OsRandomEtagSource>)
     where
         T: AsyncTransport,
         C: AsyncClock,
         A: Authenticator,
         S: Storage,
+    {
+        Self::new_with_etag_source(
+            device_id,
+            caller,
+            coordinator,
+            auth,
+            transport,
+            clock,
+            OsRandomEtagSource,
+        )
+    }
+
+    /// Creates a `(Display, DisplayDriver)` pair with an explicit [`EtagSource`]
+    /// (for deterministic unit/vector tests or custom platform CSPRNGs such as Web Crypto on `wasm32`).
+    pub fn new_with_etag_source<T, C, A, S, E>(
+        device_id: DeviceId,
+        caller: CallerId,
+        coordinator: Coordinator<S>,
+        auth: A,
+        transport: T,
+        clock: C,
+        etag_source: E,
+    ) -> (Self, DisplayDriver<T, C, A, S, E>)
+    where
+        T: AsyncTransport,
+        C: AsyncClock,
+        A: Authenticator,
+        S: Storage,
+        E: EtagSource,
     {
         let session_id = NEXT_DISPLAY_SESSION_ID.fetch_add(1, Ordering::Relaxed);
         let (cmd_tx, cmd_rx) = async_queue(MAX_COMMAND_QUEUE);
@@ -567,8 +599,8 @@ impl Display {
             cancel_mailbox,
             events,
             next_run: 1,
-            etag_counter: 0x1000_0001,
-            baseline_frame: None,
+            etag_source,
+            confirmed_baseline: None,
             pending_submissions: VecDeque::new(),
             cancelled_requests: HashSet::new(),
             request_to_job: HashMap::new(),
@@ -758,14 +790,13 @@ struct ActiveRunMeta {
     fixture_id: Option<String>,
     start_ms: u64,
     sub_id: Option<SubscriptionId>,
-    pending_after: IndexedFrame,
-    applied_rects: Vec<PartialRect>,
+    expected_after: IndexedFrame,
     kind: UpdateKind,
     affected_bounds: Option<PartialRect>,
 }
 
 /// Owned async event loop driving [`Coordinator`], [`AsyncTransport`], and [`AsyncClock`].
-pub struct DisplayDriver<T, C, A, S: Storage> {
+pub struct DisplayDriver<T, C, A, S: Storage, E: EtagSource = OsRandomEtagSource> {
     session_id: u64,
     device_id: DeviceId,
     caller: CallerId,
@@ -778,8 +809,8 @@ pub struct DisplayDriver<T, C, A, S: Storage> {
     cancel_mailbox: Arc<Mutex<CancelMailboxState>>,
     events: Arc<Mutex<VecDeque<UpdateEvent>>>,
     next_run: u64,
-    etag_counter: u32,
-    baseline_frame: Option<IndexedFrame>,
+    etag_source: E,
+    confirmed_baseline: Option<ConfirmedBaseline>,
     pending_submissions: VecDeque<PendingSubmit>,
     cancelled_requests: HashSet<u64>,
     request_to_job: HashMap<u64, JobId>,
@@ -789,7 +820,7 @@ pub struct DisplayDriver<T, C, A, S: Storage> {
     completed_order: VecDeque<JobId>,
 }
 
-impl<T, C, A, S: Storage> Drop for DisplayDriver<T, C, A, S> {
+impl<T, C, A, S: Storage, E: EtagSource> Drop for DisplayDriver<T, C, A, S, E> {
     fn drop(&mut self) {
         let mut mailbox = self
             .cancel_mailbox
@@ -801,12 +832,13 @@ impl<T, C, A, S: Storage> Drop for DisplayDriver<T, C, A, S> {
     }
 }
 
-impl<T, C, A, S> DisplayDriver<T, C, A, S>
+impl<T, C, A, S, E> DisplayDriver<T, C, A, S, E>
 where
     T: AsyncTransport,
     C: AsyncClock,
     A: Authenticator,
     S: Storage,
+    E: EtagSource,
 {
     pub fn transport(&self) -> &T {
         &self.transport
@@ -818,6 +850,44 @@ where
 
     pub fn coordinator_mut(&mut self) -> &mut Coordinator<S> {
         &mut self.coordinator
+    }
+
+    /// Returns the single atomic [`ConfirmedBaseline`] currently believed to be
+    /// displayed on the panel, if any.
+    pub fn confirmed_baseline(&self) -> Option<&ConfirmedBaseline> {
+        self.confirmed_baseline.as_ref()
+    }
+
+    fn current_baseline_context(&self) -> (DisplayBaselineIdentity, Option<[u8; 32]>) {
+        let ctx = self.coordinator.device_baseline_context(self.device_id);
+        (
+            DisplayBaselineIdentity {
+                device_id: self.device_id,
+                target: ctx.and_then(|c| c.target),
+                panel: ctx.and_then(|c| c.panel),
+            },
+            ctx.and_then(|c| c.config_hash),
+        )
+    }
+
+    fn reconcile_confirmed_baseline(&mut self) {
+        let Some(base) = self.confirmed_baseline.as_ref() else {
+            return;
+        };
+        let coordinator_etag = self
+            .coordinator
+            .partial_state(self.device_id)
+            .and_then(|ps| ps.displayed_etag());
+        let (identity, config_hash) = self.current_baseline_context();
+        if !base.matches_context(coordinator_etag, identity, config_hash) {
+            self.confirmed_baseline = None;
+        }
+    }
+
+    fn invalidate_confirmed_baseline(&mut self, reason: InvalidationReason) {
+        self.confirmed_baseline = None;
+        self.coordinator
+            .invalidate_partial_state(self.device_id, reason);
     }
 
     fn push_event(&self, ev: UpdateEvent) {
@@ -839,13 +909,21 @@ where
         }
     }
 
-    /// Seeds a previously committed `(etag, frame)` baseline into both the
-    /// coordinator's `PartialState` and this driver's `baseline_frame` so
+    /// Atomically seeds a previously confirmed `(etag, frame)` baseline into both
+    /// the coordinator's `PartialState` and this driver's [`ConfirmedBaseline`] so
     /// `UpdateKind::Partial` can resume across reconnects.
+    ///
+    /// A zero `etag` invalidates any existing baseline. Never mutates the
+    /// [`EtagSource`] or derives future ETags from the restored value (`OD-203` `R01`).
     pub fn seed_verified_baseline(&mut self, etag: u32, frame: IndexedFrame) {
-        self.coordinator.seed_verified_etag(self.device_id, etag);
-        self.baseline_frame = Some(frame);
-        self.etag_counter = etag.wrapping_add(1).max(1);
+        let Some(nz) = NonZeroU32::new(etag) else {
+            self.invalidate_confirmed_baseline(InvalidationReason::StaleEtag);
+            return;
+        };
+        self.coordinator
+            .seed_verified_etag(self.device_id, nz.get());
+        let (identity, config_hash) = self.current_baseline_context();
+        self.confirmed_baseline = Some(ConfirmedBaseline::new(nz, frame, identity, config_hash));
     }
 
     /// Configures whether jobs submitted by this driver require session
@@ -864,6 +942,7 @@ where
             let turn = self
                 .coordinator
                 .step_turn(now_ms, pending_event.take(), &mut self.auth);
+            self.reconcile_confirmed_baseline();
             let eff = turn.effects.into_vec();
             if !eff.is_empty() {
                 self.transport.dispatch(eff, now_ms).await;
@@ -874,6 +953,7 @@ where
                 let retry_ms = self.clock.now_ms();
                 self.pump_pending_submissions(retry_ms);
                 let turn2 = self.coordinator.step_turn(retry_ms, None, &mut self.auth);
+                self.reconcile_confirmed_baseline();
                 let eff2 = turn2.effects.into_vec();
                 if !eff2.is_empty() {
                     self.transport.dispatch(eff2, retry_ms).await;
@@ -1057,22 +1137,16 @@ where
         pending.reply.send(res);
     }
 
-    fn validate_diff_prior(
-        &self,
-        before: &IndexedFrame,
-        partial_state: &od_proto::drive_modes::PartialState,
-    ) -> Result<(), UpdateError> {
-        if partial_state.displayed_etag().is_none() {
-            return Err(UpdateError::MissingBaseline);
-        }
-        let Some(base) = self.baseline_frame.as_ref() else {
+    fn validate_diff_prior(&self, before: &IndexedFrame) -> Result<(), UpdateError> {
+        let Some(base) = self.confirmed_baseline.as_ref() else {
             return Err(UpdateError::MissingBaseline);
         };
-        if base.width != before.width
-            || base.height != before.height
-            || base.scheme != before.scheme
-            || base.layout != before.layout
-            || base.pixels != before.pixels
+        let frame = base.frame();
+        if frame.width != before.width
+            || frame.height != before.height
+            || frame.scheme != before.scheme
+            || frame.layout != before.layout
+            || frame.pixels != before.pixels
         {
             return Err(UpdateError::StaleBaseline);
         }
@@ -1086,6 +1160,7 @@ where
         source: PreparedSource,
         options: UpdateOptions,
     ) -> Result<SubmitAck, UpdateError> {
+        self.reconcile_confirmed_baseline();
         let effective_caps = self
             .coordinator
             .effective_upload_capabilities(self.device_id, options.drive_mode)
@@ -1099,10 +1174,6 @@ where
                     .drive_mode_summary(self.device_id, mode_idx)
             })
             .cloned();
-        let partial_state = self
-            .coordinator
-            .partial_state(self.device_id)
-            .ok_or_else(|| UpdateError::Unsupported("unknown device".into()))?;
         let supports_fast_refresh = self.coordinator.supports_fast_refresh(self.device_id);
         let max_payload = self
             .coordinator
@@ -1115,14 +1186,15 @@ where
 
         if kind == UpdateKind::Partial {
             if let Some(before) = source.before.as_ref() {
-                self.validate_diff_prior(before, &partial_state)?;
+                self.validate_diff_prior(before)?;
             }
         }
 
-        let baseline = partial_state
-            .displayed_etag()
-            .map_or(UploadBaseline::None, |etag| UploadBaseline::Verified {
-                etag,
+        let baseline = self
+            .confirmed_baseline
+            .as_ref()
+            .map_or(UploadBaseline::None, |b| UploadBaseline::Verified {
+                etag: b.etag().get(),
             });
 
         if source.is_unchanged && kind == UpdateKind::Partial {
@@ -1190,7 +1262,7 @@ where
         let has_full_frame_hold_baseline = drive_mode_summary
             .as_ref()
             .is_some_and(|m| m.hold_spec().is_some())
-            && (source.before.is_some() || self.baseline_frame.is_some());
+            && (source.before.is_some() || self.confirmed_baseline.is_some());
         let effective_partial_rect = if kind == UpdateKind::Partial {
             source.effective_partial_rect(partial_requires_full_frame, has_full_frame_hold_baseline)
         } else {
@@ -1211,9 +1283,13 @@ where
             require_auth: options.require_auth,
         };
         let plan = plan_upload(&caps, &policy_req).map_err(map_policy_error)?;
+        let baseline_frame_ref = self
+            .confirmed_baseline
+            .as_ref()
+            .map(ConfirmedBaseline::frame);
         let frame_bytes = source.pack_for_kind(
             kind,
-            self.baseline_frame.as_ref(),
+            baseline_frame_ref,
             partial_requires_full_frame,
             drive_mode_summary.as_ref(),
         )?;
@@ -1222,13 +1298,25 @@ where
             partial_requires_full_frame,
             has_full_frame_hold_baseline,
         );
+        let expected_after = if kind == UpdateKind::Partial {
+            let mut composite = self
+                .confirmed_baseline
+                .as_ref()
+                .ok_or(UpdateError::MissingBaseline)?
+                .frame()
+                .clone();
+            for &r in &applied_rects {
+                let _ = patch_frame_rect(&mut composite, &source.after, r);
+            }
+            composite
+        } else {
+            source.after
+        };
 
         let new_etag = if plan.can_commit_etag
             && (kind == UpdateKind::Partial || options.establish_baseline)
         {
-            let tag = self.etag_counter;
-            self.etag_counter = self.etag_counter.wrapping_add(1).max(1);
-            Some(tag)
+            Some(self.etag_source.next_etag().get())
         } else {
             None
         };
@@ -1280,8 +1368,7 @@ where
                 fixture_id: options.fixture_id,
                 start_ms: now_ms,
                 sub_id,
-                pending_after: source.after,
-                applied_rects,
+                expected_after,
                 kind,
                 affected_bounds: plan.partial_rect,
             },
@@ -1388,18 +1475,16 @@ where
                         unchanged: false,
                         retransmissions,
                     };
-                    if outcome.committed_etag.is_some() {
-                        if meta.kind == UpdateKind::Partial {
-                            if let Some(base) = self.baseline_frame.as_mut() {
-                                for &r in &meta.applied_rects {
-                                    let _ = patch_frame_rect(base, &meta.pending_after, r);
-                                }
-                            }
-                        } else {
-                            self.baseline_frame = Some(meta.pending_after);
-                        }
-                    } else if meta.kind != UpdateKind::Partial {
-                        self.baseline_frame = None;
+                    if let Some(nz_etag) = outcome.committed_etag.and_then(NonZeroU32::new) {
+                        let (identity, config_hash) = self.current_baseline_context();
+                        self.confirmed_baseline = Some(ConfirmedBaseline::new(
+                            nz_etag,
+                            meta.expected_after,
+                            identity,
+                            config_hash,
+                        ));
+                    } else {
+                        self.confirmed_baseline = None;
                     }
                     self.push_event(UpdateEvent {
                         run_id,
@@ -1425,7 +1510,7 @@ where
                         let err = UpdateError::UncertainOutcome(
                             "cancelled after commit may have started".into(),
                         );
-                        self.baseline_frame = None;
+                        self.invalidate_confirmed_baseline(InvalidationReason::DeviceChanged);
                         self.push_event(UpdateEvent {
                             run_id,
                             offset_us,
@@ -1434,6 +1519,7 @@ where
                         });
                         Err(err)
                     } else {
+                        self.reconcile_confirmed_baseline();
                         self.push_event(UpdateEvent {
                             run_id,
                             offset_us,
@@ -1444,6 +1530,7 @@ where
                     }
                 }
                 TerminalOutcome::Rejected(reason) => {
+                    self.reconcile_confirmed_baseline();
                     let err = map_reject_reason(reason);
                     self.push_event(UpdateEvent {
                         run_id,
@@ -1457,9 +1544,10 @@ where
                     outcome_uncertain, ..
                 } => {
                     let err = if outcome_uncertain {
-                        self.baseline_frame = None;
+                        self.invalidate_confirmed_baseline(InvalidationReason::DeviceChanged);
                         UpdateError::UncertainOutcome("refresh or transfer timed out".into())
                     } else {
+                        self.reconcile_confirmed_baseline();
                         UpdateError::Timeout
                     };
                     self.push_event(UpdateEvent {
@@ -1474,9 +1562,10 @@ where
                     outcome_uncertain, ..
                 } => {
                     let err = if outcome_uncertain {
-                        self.baseline_frame = None;
+                        self.invalidate_confirmed_baseline(InvalidationReason::Reconnect);
                         UpdateError::UncertainOutcome("disconnected during commit".into())
                     } else {
+                        self.reconcile_confirmed_baseline();
                         UpdateError::Transport("disconnected".into())
                     };
                     self.push_event(UpdateEvent {
@@ -1493,13 +1582,15 @@ where
                     ..
                 } => {
                     let err = if outcome_uncertain {
-                        self.baseline_frame = None;
+                        self.invalidate_confirmed_baseline(InvalidationReason::DeviceChanged);
                         UpdateError::UncertainOutcome(format!("{reason:?}"))
                     } else {
                         map_failure_reason(reason)
                     };
                     if matches!(err, UpdateError::StaleBaseline) {
-                        self.baseline_frame = None;
+                        self.invalidate_confirmed_baseline(InvalidationReason::StaleEtag);
+                    } else {
+                        self.reconcile_confirmed_baseline();
                     }
                     self.push_event(UpdateEvent {
                         run_id,
@@ -1510,7 +1601,7 @@ where
                     Err(err)
                 }
                 TerminalOutcome::UnknownDeviceOutcome { reason, .. } => {
-                    self.baseline_frame = None;
+                    self.invalidate_confirmed_baseline(InvalidationReason::DeviceChanged);
                     let err = UpdateError::UncertainOutcome(reason);
                     self.push_event(UpdateEvent {
                         run_id,

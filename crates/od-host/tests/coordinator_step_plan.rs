@@ -302,6 +302,7 @@ fn od168_drive_pipe_fallback_matches_direct_wire_bytes_and_preserves_absolute_de
         },
         mono_drive_caps(false),
     );
+    coord.set_drive_pipe_confirmed(dev, true);
     let caller = CallerId::new("od168-fb");
 
     let j_fb = coord
@@ -617,6 +618,7 @@ fn od168_fallback_expires_at_original_absolute_deadline() {
         },
         mono_drive_caps(false),
     );
+    coord.set_drive_pipe_confirmed(dev, true);
     let caller = CallerId::new("od168-dl");
 
     let j = coord

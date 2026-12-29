@@ -2,6 +2,8 @@
 
 use od_proto::direct::TransferCapabilities;
 use od_proto::drive_modes::InvalidationReason;
+use od_proto::generated::wire_constants as wire;
+use sha2::{Digest, Sha256};
 
 use super::driver::{
     ConfigWriteDriver, DriverDeadlineKind, DriverProgress, DriverStep, ReadIdentDriver,
@@ -31,6 +33,20 @@ enum StepStartAction {
     DisconnectForReconnect(ConnectionHandle, ConnectionGeneration),
     Fail(FailureReason, bool),
     NotConnected,
+}
+
+fn is_destructive_image_start(frame: &[u8]) -> bool {
+    if frame.len() < 2 {
+        return false;
+    }
+    let opcode = u32::from(u16::from_be_bytes([frame[0], frame[1]]));
+    matches!(
+        opcode,
+        wire::CMD_DIRECT_WRITE_START
+            | wire::CMD_PARTIAL_WRITE_START
+            | wire::CMD_PIPE_WRITE_START
+            | wire::CMD_DRIVE_WRITE_START
+    )
 }
 
 fn perform_direct_fallback(
@@ -122,7 +138,7 @@ fn perform_direct_fallback(
             false,
         ));
     };
-    dev.drive_pipe_unsupported = true;
+    dev.drive_pipe_confirmed = false;
     let input = step_plan::upload_plan_input_from_spec(
         active.job_id.0,
         now_ms,
@@ -160,7 +176,8 @@ fn apply_config_read_state<S: Storage>(
         dev.calibrations.clear();
         dev.gray4_code_map = None;
         dev.config_metadata = None;
-        dev.drive_pipe_unsupported = false;
+        dev.config_hash = None;
+        dev.drive_pipe_confirmed = false;
         dev.transfer_caps = super::state::DEFAULT_TRANSFER_CAPS;
         dev.partial_state
             .invalidate(InvalidationReason::DeviceChanged);
@@ -170,17 +187,19 @@ fn apply_config_read_state<S: Storage>(
 
     let mut next_tc = config_transfer_caps.unwrap_or(super::state::DEFAULT_TRANSFER_CAPS);
     dev.config_metadata = parse_config_device_metadata(raw_config);
+    dev.config_hash = Some(Sha256::digest(raw_config).into());
     if let Some(caps) = capabilities {
         dev.drive_caps = Some(caps);
         dev.drive_modes = parse_drive_mode_summaries(raw_config, caps.color_scheme());
         dev.calibrations = parse_calibration_summaries(raw_config);
         dev.gray4_code_map = parse_gray4_code_map(raw_config);
-        dev.drive_pipe_unsupported = false;
+        dev.drive_pipe_confirmed = false;
     } else {
         dev.drive_caps = None;
         dev.drive_modes.clear();
         dev.calibrations.clear();
         dev.gray4_code_map = None;
+        dev.drive_pipe_confirmed = false;
         next_tc.supports_partial = false;
         dev.partial_state
             .invalidate(InvalidationReason::DeviceChanged);
@@ -336,7 +355,7 @@ impl<S: Storage> Coordinator<S> {
             .chosen_route
             .and_then(|rid| dev.routes.iter().find(|r| r.route_id == rid))
             .map_or(DEFAULT_ROUTE_MAX_PAYLOAD, |r| r.capabilities.max_payload);
-        let drive_pipe_unsupported = dev.drive_pipe_unsupported;
+        let drive_pipe_unsupported = !dev.drive_pipe_confirmed;
         let partial_state = dev.partial_state;
         let LinkState::Connected {
             handle, generation, ..
@@ -612,6 +631,7 @@ impl<S: Storage> Coordinator<S> {
             }
         }
         let write_dl = now_ms.saturating_add(self.config.write_timeout_ms);
+        let mut emitted_image_start = false;
         if let Some(active) = self
             .devices
             .get_mut(&device_id)
@@ -621,13 +641,18 @@ impl<S: Storage> Coordinator<S> {
                 active.route_pinned = true;
             }
             if let ActivePhase::RunningDriver {
+                driver,
                 in_flight_writes,
                 driver_deadline,
                 ..
             } = &mut active.phase
             {
+                let is_image_upload = matches!(driver, DriverStep::ImageUpload(_));
                 *driver_deadline = poll.next_deadline;
                 for (write_id, tx) in write_ids.into_iter().zip(poll.transmits) {
+                    if is_image_upload && is_destructive_image_start(&tx.frame) {
+                        emitted_image_start = true;
+                    }
                     in_flight_writes.push_back(InFlightWrite {
                         id: write_id,
                         deadline_ms: write_dl,
@@ -640,6 +665,17 @@ impl<S: Storage> Coordinator<S> {
                         write_id,
                         frame: tx.frame,
                     });
+                }
+            }
+        }
+        if emitted_image_start {
+            let storage_key = self.storage_key_for(device_id);
+            if let Some(dev) = self.devices.get_mut(&device_id) {
+                if dev.partial_state.displayed_etag().is_some() {
+                    dev.partial_state
+                        .invalidate(InvalidationReason::DeviceChanged);
+                    self.storage
+                        .save_partial_state(&storage_key, dev.partial_state);
                 }
             }
         }
