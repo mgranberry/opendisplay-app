@@ -15,8 +15,8 @@ use esp_hal::spi::Mode as SpiMode;
 use esp_hal::time::Rate;
 use esp_hal::{dma_rx_buffer, dma_tx_buffer};
 use od_device::config::{
-    BatterySenseSource, ChargerConfig, DevicePowerConfig, PinReservationSet, PowerLatchMode,
-    PowerRailConfig, ResolvedDisplayBus, MAX_DIGITAL_INPUTS,
+    BatterySenseSource, ChargerConfig, DevicePowerConfig, PinReservationSet, PowerRailConfig,
+    ResolvedDisplayBus, MAX_DIGITAL_INPUTS,
 };
 use od_device::epd::WRITE_STAGE_LEN;
 use od_device::power::{SleepPinPlan, SleepPinPlanConfigExt};
@@ -161,6 +161,7 @@ pub(crate) struct WiredBoard {
     pub(crate) panel: WiredPanel,
     pub(crate) display_bus: ResolvedDisplayBus,
     pub(crate) charger_cfg: ChargerConfig,
+    pub(crate) internal_vdd: bool,
     pub(crate) adc1_cfg: AdcConfig<ADC1<'static>>,
     pub(crate) batt_pin: Option<Esp32c3BattAdcPin>,
     pub(crate) batt_en: Option<Output<'static>>,
@@ -199,52 +200,20 @@ pub(crate) fn resolve_power_and_latch(
     Option<miser::pins::PinNumber>,
     Option<miser::pins::PinNumber>,
 ) {
-    let rail_cfg = power_cfg
-        .power_rail(ESP32C3_MAX_PIN)
-        .filter(|r| !reserved_pins.contains(r.pin));
-    if let Some(rail) = rail_cfg {
-        od_esp32::power::drive_pin_level(rail.pin, rail.active_low);
-        reserved_pins.reserve(rail.pin);
-    }
-    let charger_cfg = power_cfg.charger_config(reserved_pins.as_slice(), ESP32C3_MAX_PIN);
-    if let Some(en) = charger_cfg.enable {
-        reserved_pins.reserve(en.pin);
-    }
-    if let Some(st) = charger_cfg.state {
-        reserved_pins.reserve(st.pin);
-    }
-    od_esp32::power::apply_charger_enable(charger_cfg);
-
-    let latch_mode = power_cfg.power_latch_mode(ESP32C3_MAX_PIN);
-    let (pwr_latch_pin_num, pwr_btn_pin_num) = match latch_mode {
-        PowerLatchMode::HoldPin {
-            enable_pin,
-            button_pin,
-        } => {
-            let latch = reserved_pins
-                .try_claim(enable_pin)
-                .then_some(enable_pin)
-                .and_then(miser::pins::PinNumber::new);
-            let btn = button_pin
-                .filter(|&p| reserved_pins.try_claim(p))
-                .and_then(miser::pins::PinNumber::new);
-            (latch, btn)
-        }
-        PowerLatchMode::Dff {
-            data_pin,
-            clock_pin,
-        } => {
-            if reserved_pins.try_claim(data_pin) {
-                od_esp32::power::drive_pin_level(data_pin, true);
-            }
-            if reserved_pins.try_claim(clock_pin) {
-                od_esp32::power::drive_pin_level(clock_pin, false);
-            }
-            (None, None)
-        }
-        PowerLatchMode::None => (None, None),
-    };
-    (rail_cfg, charger_cfg, pwr_latch_pin_num, pwr_btn_pin_num)
+    let resolved = power_cfg.resolve_power_pins(
+        reserved_pins,
+        ESP32C3_MAX_PIN,
+        od_esp32::power::drive_pin_level,
+    );
+    od_esp32::power::apply_charger_enable(resolved.charger_cfg);
+    (
+        resolved.rail_cfg,
+        resolved.charger_cfg,
+        resolved.hold_latch_pin.and_then(miser::pins::PinNumber::new),
+        resolved
+            .hold_button_pin
+            .and_then(miser::pins::PinNumber::new),
+    )
 }
 
 pub(crate) struct ResolvedBattAdc {
@@ -253,22 +222,6 @@ pub(crate) struct ResolvedBattAdc {
     pub(crate) batt_inverted: bool,
     pub(crate) l1_pin: Option<AdcPin<GPIO1<'static>, ADC1<'static>>>,
     pub(crate) l2_pin: Option<AdcPin<GPIO2<'static>, ADC1<'static>>>,
-}
-
-static RESOLVED_POWER_META: embassy_sync::blocking_mutex::Mutex<
-    embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex,
-    core::cell::Cell<(ChargerConfig, bool)>,
-> = embassy_sync::blocking_mutex::Mutex::new(core::cell::Cell::new((
-    ChargerConfig {
-        enable: None,
-        state: None,
-    },
-    false,
-)));
-
-/// Return `(charger_cfg, internal_vdd)` resolved during `wire_board_hardware` (`OD-187`).
-pub(crate) fn resolved_charger_and_vdd() -> (ChargerConfig, bool) {
-    RESOLVED_POWER_META.lock(|cell| cell.get())
 }
 
 /// Resolve calibrated `ADC1` battery-sense pin (`GPIO0..=GPIO4`, falling back to X4 `GPIO0`)
@@ -534,7 +487,6 @@ pub(crate) fn wire_board_hardware(
         power_cfg.battery_sense_source(reserved_pins.as_slice(), ESP32C3_MAX_PIN),
         BatterySenseSource::InternalVdd
     );
-    RESOLVED_POWER_META.lock(|cell| cell.set((charger_cfg, internal_vdd)));
 
     let mut gpio0 = Some(gpios.gpio0);
     let mut gpio1 = Some(gpios.gpio1);
@@ -631,6 +583,7 @@ pub(crate) fn wire_board_hardware(
         panel,
         display_bus,
         charger_cfg,
+        internal_vdd,
         adc1_cfg,
         batt_pin,
         batt_en,
@@ -663,6 +616,7 @@ pub(crate) async fn sample_initial_telemetry(
     l2_pin: &mut Option<AdcPin<GPIO2<'static>, ADC1<'static>>>,
     usb_sense: Option<&Input<'static>>,
     charger_cfg: ChargerConfig,
+    internal_vdd: bool,
     tsens: &mut TSENS<'static>,
 ) -> InitialTelemetry {
     let usb = usb_sense.is_some_and(Input::is_high);
@@ -674,7 +628,12 @@ pub(crate) async fn sample_initial_telemetry(
                     .read_mv(&mut adc1, batt_en.as_mut(), batt_inverted)
                     .await
                     .unwrap_or(0);
-                app::TELEMETRY.update_power_from_adc_mv(adc_mv, usb)
+                if internal_vdd {
+                    app::TELEMETRY.update_power_direct_mv(adc_mv, usb);
+                    adc_mv
+                } else {
+                    app::TELEMETRY.update_power_from_adc_mv(adc_mv, usb)
+                }
             } else {
                 app::TELEMETRY.update_usb_powered(usb);
                 0

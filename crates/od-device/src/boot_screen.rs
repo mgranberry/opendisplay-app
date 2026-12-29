@@ -302,106 +302,6 @@ const SPHERE_WARP: [u16; 64] = [
 /// 4×4 Bayer ordered dithering threshold matrix (`0..16`).
 const BAYER4: [[u8; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
 
-/// Compact 5×7 ASCII bitmap font (`0x20..=0x7E`, column-major, bit 0 = top row).
-#[rustfmt::skip]
-const FONT5X7: [[u8; 5]; 95] = [
-    [0x00, 0x00, 0x00, 0x00, 0x00], // ' '
-    [0x00, 0x00, 0x5F, 0x00, 0x00], // '!'
-    [0x00, 0x07, 0x00, 0x07, 0x00], // '"'
-    [0x14, 0x7F, 0x14, 0x7F, 0x14], // '#'
-    [0x24, 0x2A, 0x7F, 0x2A, 0x12], // '$'
-    [0x23, 0x13, 0x08, 0x64, 0x62], // '%'
-    [0x36, 0x49, 0x55, 0x22, 0x50], // '&'
-    [0x00, 0x05, 0x03, 0x00, 0x00], // '''
-    [0x00, 0x1C, 0x22, 0x41, 0x00], // '('
-    [0x00, 0x41, 0x22, 0x1C, 0x00], // ')'
-    [0x14, 0x08, 0x3E, 0x08, 0x14], // '*'
-    [0x08, 0x08, 0x3E, 0x08, 0x08], // '+'
-    [0x00, 0x50, 0x30, 0x00, 0x00], // ','
-    [0x08, 0x08, 0x08, 0x08, 0x08], // '-'
-    [0x00, 0x60, 0x60, 0x00, 0x00], // '.'
-    [0x20, 0x10, 0x08, 0x04, 0x02], // '/'
-    [0x3E, 0x51, 0x49, 0x45, 0x3E], // '0'
-    [0x00, 0x42, 0x7F, 0x40, 0x00], // '1'
-    [0x42, 0x61, 0x51, 0x49, 0x46], // '2'
-    [0x21, 0x41, 0x45, 0x4B, 0x31], // '3'
-    [0x18, 0x14, 0x12, 0x7F, 0x10], // '4'
-    [0x27, 0x45, 0x45, 0x45, 0x39], // '5'
-    [0x3C, 0x4A, 0x49, 0x49, 0x30], // '6'
-    [0x01, 0x71, 0x09, 0x05, 0x03], // '7'
-    [0x36, 0x49, 0x49, 0x49, 0x36], // '8'
-    [0x06, 0x49, 0x49, 0x29, 0x1E], // '9'
-    [0x00, 0x36, 0x36, 0x00, 0x00], // ':'
-    [0x00, 0x56, 0x36, 0x00, 0x00], // ';'
-    [0x08, 0x14, 0x22, 0x41, 0x00], // '<'
-    [0x14, 0x14, 0x14, 0x14, 0x14], // '='
-    [0x00, 0x41, 0x22, 0x14, 0x08], // '>'
-    [0x02, 0x01, 0x51, 0x09, 0x06], // '?'
-    [0x32, 0x49, 0x79, 0x41, 0x3E], // '@'
-    [0x7E, 0x11, 0x11, 0x11, 0x7E], // 'A'
-    [0x7F, 0x49, 0x49, 0x49, 0x36], // 'B'
-    [0x3E, 0x41, 0x41, 0x41, 0x22], // 'C'
-    [0x7F, 0x41, 0x41, 0x22, 0x1C], // 'D'
-    [0x7F, 0x49, 0x49, 0x49, 0x41], // 'E'
-    [0x7F, 0x09, 0x09, 0x09, 0x01], // 'F'
-    [0x3E, 0x41, 0x49, 0x49, 0x7A], // 'G'
-    [0x7F, 0x08, 0x08, 0x08, 0x7F], // 'H'
-    [0x00, 0x41, 0x7F, 0x41, 0x00], // 'I'
-    [0x20, 0x40, 0x41, 0x3F, 0x01], // 'J'
-    [0x7F, 0x08, 0x14, 0x22, 0x41], // 'K'
-    [0x7F, 0x40, 0x40, 0x40, 0x40], // 'L'
-    [0x7F, 0x02, 0x0C, 0x02, 0x7F], // 'M'
-    [0x7F, 0x04, 0x08, 0x10, 0x7F], // 'N'
-    [0x3E, 0x41, 0x41, 0x41, 0x3E], // 'O'
-    [0x7F, 0x09, 0x09, 0x09, 0x06], // 'P'
-    [0x3E, 0x41, 0x51, 0x21, 0x5E], // 'Q'
-    [0x7F, 0x09, 0x19, 0x29, 0x46], // 'R'
-    [0x46, 0x49, 0x49, 0x49, 0x31], // 'S'
-    [0x01, 0x01, 0x7F, 0x01, 0x01], // 'T'
-    [0x3F, 0x40, 0x40, 0x40, 0x3F], // 'U'
-    [0x1F, 0x20, 0x40, 0x20, 0x1F], // 'V'
-    [0x3F, 0x40, 0x38, 0x40, 0x3F], // 'W'
-    [0x63, 0x14, 0x08, 0x14, 0x63], // 'X'
-    [0x07, 0x08, 0x70, 0x08, 0x07], // 'Y'
-    [0x61, 0x51, 0x49, 0x45, 0x43], // 'Z'
-    [0x00, 0x7F, 0x41, 0x41, 0x00], // '['
-    [0x02, 0x04, 0x08, 0x10, 0x20], // '\'
-    [0x00, 0x41, 0x41, 0x7F, 0x00], // ']'
-    [0x04, 0x02, 0x01, 0x02, 0x04], // '^'
-    [0x40, 0x40, 0x40, 0x40, 0x40], // '_'
-    [0x00, 0x01, 0x02, 0x04, 0x00], // '`'
-    [0x20, 0x54, 0x54, 0x54, 0x78], // 'a'
-    [0x7F, 0x48, 0x44, 0x44, 0x38], // 'b'
-    [0x38, 0x44, 0x44, 0x44, 0x20], // 'c'
-    [0x38, 0x44, 0x44, 0x48, 0x7F], // 'd'
-    [0x38, 0x54, 0x54, 0x54, 0x18], // 'e'
-    [0x08, 0x7E, 0x09, 0x01, 0x02], // 'f'
-    [0x0C, 0x52, 0x52, 0x52, 0x3E], // 'g'
-    [0x7F, 0x08, 0x04, 0x04, 0x78], // 'h'
-    [0x00, 0x44, 0x7D, 0x40, 0x00], // 'i'
-    [0x20, 0x40, 0x44, 0x3D, 0x00], // 'j'
-    [0x7F, 0x10, 0x28, 0x44, 0x00], // 'k'
-    [0x00, 0x41, 0x7F, 0x40, 0x00], // 'l'
-    [0x7C, 0x04, 0x18, 0x04, 0x78], // 'm'
-    [0x7C, 0x08, 0x04, 0x04, 0x78], // 'n'
-    [0x38, 0x44, 0x44, 0x44, 0x38], // 'o'
-    [0x7C, 0x14, 0x14, 0x14, 0x08], // 'p'
-    [0x08, 0x14, 0x14, 0x18, 0x7C], // 'q'
-    [0x7C, 0x08, 0x04, 0x04, 0x08], // 'r'
-    [0x48, 0x54, 0x54, 0x54, 0x20], // 's'
-    [0x04, 0x3F, 0x44, 0x40, 0x20], // 't'
-    [0x3C, 0x40, 0x40, 0x20, 0x7C], // 'u'
-    [0x1C, 0x20, 0x40, 0x20, 0x1C], // 'v'
-    [0x3C, 0x40, 0x30, 0x40, 0x3C], // 'w'
-    [0x44, 0x28, 0x10, 0x28, 0x44], // 'x'
-    [0x0C, 0x50, 0x50, 0x50, 0x3C], // 'y'
-    [0x44, 0x64, 0x54, 0x4C, 0x44], // 'z'
-    [0x00, 0x08, 0x36, 0x41, 0x00], // '{'
-    [0x00, 0x00, 0x7F, 0x00, 0x00], // '|'
-    [0x00, 0x41, 0x36, 0x08, 0x00], // '}'
-    [0x10, 0x08, 0x08, 0x10, 0x08], // '~'
-];
-
 fn text_width(text: &str, scale: u16) -> u16 {
     let chars = text.len() as u16;
     if chars == 0 {
@@ -628,14 +528,14 @@ fn draw_text_row(
         if cx >= limit {
             break;
         }
-        let idx = if (0x20..=0x7E).contains(&ch) {
-            usize::from(ch - 0x20)
+        let glyph_ch = if (0x20..=0x7E).contains(&ch) {
+            ch as char
         } else {
-            usize::from(b'?' - 0x20)
+            '?'
         };
-        let glyph = FONT5X7[idx];
-        for (col, &bits) in glyph.iter().enumerate() {
-            if ((bits >> dy) & 1) != 0 {
+        let row_bits = od_imaging::odl::font::glyph_rows(glyph_ch)[usize::from(dy)];
+        for col in 0..5usize {
+            if ((row_bits >> (4 - col)) & 1) != 0 {
                 let x0 = cx + col * s_usize;
                 let x1 = (x0 + s_usize).min(limit);
                 if x0 < x1 {
@@ -677,10 +577,10 @@ fn draw_wave_text_row(
         if rel_y >= 0 {
             let dy = (rel_y as u16) / scale;
             if dy < 7 {
-                let idx = if (0x20..=0x7E).contains(&ch) {
-                    usize::from(ch - 0x20)
+                let glyph_ch = if (0x20..=0x7E).contains(&ch) {
+                    ch as char
                 } else {
-                    usize::from(b'?' - 0x20)
+                    '?'
                 };
                 let ink = match tier {
                     PaletteTier::Spectra6 => match (char_idx + usize::from(phase)) % 4 {
@@ -698,9 +598,9 @@ fn draw_wave_text_row(
                     }
                     _ => Color::Black,
                 };
-                let glyph = FONT5X7[idx];
-                for (col, &bits) in glyph.iter().enumerate() {
-                    if ((bits >> dy) & 1) != 0 {
+                let row_bits = od_imaging::odl::font::glyph_rows(glyph_ch)[usize::from(dy)];
+                for col in 0..5usize {
+                    if ((row_bits >> (4 - col)) & 1) != 0 {
                         let x0 = cx + col * s_usize;
                         let x1 = (x0 + s_usize).min(limit);
                         if x0 < x1 {
@@ -1318,76 +1218,21 @@ fn render_semantic_row(
     }
 }
 
-/// Canonical white palette index used to pad trailing sub-byte slots in `od_imaging`.
-#[inline(always)]
-const fn white_pad_index(scheme: ColorScheme) -> u8 {
-    match scheme {
-        ColorScheme::Gray4Bpp2 => 0,
-        ColorScheme::Gray16Bpp4 => 15,
-        _ => 1,
-    }
-}
-
 /// Map a semantic boot-screen [`Color`] at `(x, y)` to its canonical `od-imaging` palette index.
 #[inline(always)]
 const fn semantic_palette_index(scheme: ColorScheme, color: Color, x: usize, y: u16) -> u8 {
-    let dither_white = ((x ^ (y as usize)) & 1) != 0;
-    match scheme {
-        ColorScheme::Mono1Bpp => match color {
-            Color::White => 1,
-            Color::Gray => dither_white as u8,
-            _ => 0,
-        },
-        ColorScheme::BwrDualPlane => match color {
-            Color::Black => 0,
-            Color::Red => 2,
-            Color::Gray => dither_white as u8,
-            _ => 1,
-        },
-        ColorScheme::BwyDualPlane => match color {
-            Color::White => 1,
-            Color::Yellow => 2,
-            Color::Gray => dither_white as u8,
-            _ => 0,
-        },
-        ColorScheme::Bwry2Bpp => match color {
-            Color::Black => 0,
-            Color::White => 1,
-            Color::Yellow => 2,
-            Color::Red => 3,
-            Color::Gray => dither_white as u8,
-            _ => 0,
-        },
-        ColorScheme::Spectra6Nibble => match color {
-            Color::Black => 0,
-            Color::White => 1,
-            Color::Yellow => 2,
-            Color::Red => 3,
-            Color::Blue => 4,
-            Color::Green => 5,
-            Color::Gray => dither_white as u8,
-        },
-        ColorScheme::SevenColor => match color {
-            Color::Black => 0,
-            Color::White => 1,
-            Color::Green => 2,
-            Color::Blue => 3,
-            Color::Red => 4,
-            Color::Yellow => 5,
-            Color::Gray => dither_white as u8,
-        },
-        ColorScheme::Gray4Bpp2 => match color {
-            Color::White => 0,
-            Color::Gray => 1,
-            Color::Black => 3,
-            _ => 2,
-        },
-        ColorScheme::Gray16Bpp4 => match color {
-            Color::Black => 0,
-            Color::Gray => 8,
-            Color::White => 15,
-            _ => 4,
-        },
+    let odl = match color {
+        Color::Black => od_imaging::odl::OdlColor::Black,
+        Color::White => od_imaging::odl::OdlColor::White,
+        Color::Red => od_imaging::odl::OdlColor::Red,
+        Color::Yellow => od_imaging::odl::OdlColor::Yellow,
+        Color::Blue => od_imaging::odl::OdlColor::Blue,
+        Color::Green => od_imaging::odl::OdlColor::Green,
+        Color::Gray => od_imaging::odl::OdlColor::Gray,
+    };
+    match odl.to_palette_index(scheme, x as u16, y) {
+        Some(idx) => idx,
+        None => scheme.white_index(),
     }
 }
 
@@ -1399,7 +1244,7 @@ fn pack_semantic_row(
     pixels: &[Color],
     out: &mut [u8],
 ) -> usize {
-    scheme.pack_row_plane_by(plane, pixels.len(), white_pad_index(scheme), out, |x| {
+    scheme.pack_row_plane_by(plane, pixels.len(), scheme.white_index(), out, |x| {
         semantic_palette_index(scheme, pixels[x], x, y)
     })
 }

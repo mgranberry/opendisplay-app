@@ -117,6 +117,7 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
             &mut board.l2_pin,
             board.usb_sense.as_ref(),
             board.charger_cfg,
+            board.internal_vdd,
             &mut tsens,
         )
         .await;
@@ -133,6 +134,8 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
         );
         match board_monitor_task(BoardMonitorInputs {
             adc1: initial.adc1,
+            charger_cfg: board.charger_cfg,
+            internal_vdd: board.internal_vdd,
             batt_pin: board.batt_pin,
             batt_en: board.batt_en,
             batt_inverted: board.batt_inverted,

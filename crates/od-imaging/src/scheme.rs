@@ -72,7 +72,8 @@ impl ColorScheme {
         }
     }
 
-    pub(crate) const fn white_index(self) -> u8 {
+    /// Canonical white palette index for this color scheme.
+    pub const fn white_index(self) -> u8 {
         match self {
             Self::Gray16Bpp4 => 15,
             Self::Gray4Bpp2 => 3,

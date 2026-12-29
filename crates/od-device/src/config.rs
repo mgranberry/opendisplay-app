@@ -402,6 +402,17 @@ pub use miser::sleep_plan::{
     PowerRailConfig, ResolvedDigitalInput, SleepHoldPin, WakePinKind,
 };
 
+/// Result of atomically resolving and reserving power rail, charger, and power-latch pins.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResolvedPowerPins {
+    pub rail_cfg: Option<PowerRailConfig>,
+    pub charger_cfg: ChargerConfig,
+    /// Claimed `HoldPin` enable pin (if `PowerLatchMode::HoldPin` was configured and unclaimed).
+    pub hold_latch_pin: Option<u8>,
+    /// Claimed `HoldPin` button pin (if `PowerLatchMode::HoldPin` was configured and unclaimed).
+    pub hold_button_pin: Option<u8>,
+}
+
 /// Hardware-agnostic power, battery, USB-sense, and binary-input settings
 /// extracted from the active OpenDisplay Flex config blob.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -667,6 +678,63 @@ impl DevicePowerConfig {
             };
         }
         PowerLatchMode::None
+    }
+
+    /// Atomically resolve and reserve power rail, charger, and power-latch pins,
+    /// invoking `drive_pin(pin, high)` to park switched power rails inactive and
+    /// initialize D-flip-flop latch pins only when both `data_pin` and `clock_pin`
+    /// are unreserved.
+    pub fn resolve_power_pins<const N: usize>(
+        &self,
+        reserved_pins: &mut PinReservationSet<N>,
+        max_pin: u8,
+        mut drive_pin: impl FnMut(u8, bool),
+    ) -> ResolvedPowerPins {
+        let rail_cfg = self
+            .power_rail(max_pin)
+            .filter(|r| !reserved_pins.contains(r.pin));
+        if let Some(rail) = rail_cfg {
+            drive_pin(rail.pin, rail.active_low);
+            reserved_pins.reserve(rail.pin);
+        }
+        let charger_cfg = self.charger_config(reserved_pins.as_slice(), max_pin);
+        if let Some(en) = charger_cfg.enable {
+            reserved_pins.reserve(en.pin);
+        }
+        if let Some(st) = charger_cfg.state {
+            reserved_pins.reserve(st.pin);
+        }
+
+        let (hold_latch_pin, hold_button_pin) = match self.power_latch_mode(max_pin) {
+            PowerLatchMode::None => (None, None),
+            PowerLatchMode::HoldPin {
+                enable_pin,
+                button_pin,
+            } => {
+                let latch = reserved_pins.try_claim(enable_pin).then_some(enable_pin);
+                let btn = button_pin.filter(|&p| reserved_pins.try_claim(p));
+                (latch, btn)
+            }
+            PowerLatchMode::Dff {
+                data_pin,
+                clock_pin,
+            } => {
+                if !reserved_pins.contains(data_pin) && !reserved_pins.contains(clock_pin) {
+                    drive_pin(data_pin, true);
+                    drive_pin(clock_pin, false);
+                    reserved_pins.reserve(data_pin);
+                    reserved_pins.reserve(clock_pin);
+                }
+                (None, None)
+            }
+        };
+
+        ResolvedPowerPins {
+            rail_cfg,
+            charger_cfg,
+            hold_latch_pin,
+            hold_button_pin,
+        }
     }
 
     /// Resolve the battery sense source (`ExternalPin` or `InternalVdd`), skipping

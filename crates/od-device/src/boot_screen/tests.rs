@@ -214,14 +214,16 @@ fn render_boot_screen_emits_full_then_two_partial_planes() {
 
 #[test]
 fn render_boot_screen_emits_two_distinct_gray4_planes() {
-    let pixels = [Color::White, Color::Gray, Color::Red, Color::Black];
+    let pixels = [Color::White, Color::Gray, Color::Yellow, Color::Black];
     let mut p0 = [0u8; 1];
     let mut p1 = [0u8; 1];
     pack_semantic_row(ColorScheme::Gray4Bpp2, 0, 0, &pixels, &mut p0);
     pack_semantic_row(ColorScheme::Gray4Bpp2, 1, 0, &pixels, &mut p1);
-    // White=0b11, Gray=0b01, Accent=0b10, Black=0b00 (trailing bits remain 1).
-    assert_eq!(p0[0] & 0xF0, 0b1100_0000);
-    assert_eq!(p1[0] & 0xF0, 0b1010_0000);
+    // Canonical Gray4Bpp2 (GRAY4_DEFAULT_CODE_MAP = [3, 1, 2, 0]):
+    // White=idx 3 -> code 0b00 (p0=0, p1=0), Gray=idx 1 -> code 0b01 (p0=1, p1=0),
+    // Yellow=idx 2 -> code 0b10 (p0=0, p1=1), Black=idx 0 -> code 0b11 (p0=1, p1=1).
+    assert_eq!(p0[0] & 0xF0, 0b0101_0000);
+    assert_eq!(p1[0] & 0xF0, 0b0011_0000);
 
     let info = BootScreenInfo {
         name: "OD-G4",
@@ -442,33 +444,33 @@ fn golden_boot_screen_bytes_across_all_eight_schemes() {
         manufacturer_id: 2,
     };
     let cases: &[(wire::ColorScheme, u16, u16, usize, u64)] = &[
-        (wire::ColorScheme::Mono, 128, 64, 1024, 0x49745f9df756f525),
-        (wire::ColorScheme::Mono, 133, 41, 697, 0x66e0743fde147f30),
-        (wire::ColorScheme::Bwr, 128, 64, 2048, 0xfde3c13145a6c6d1),
-        (wire::ColorScheme::Bwr, 133, 41, 1394, 0x8d7c73ff6b333e9e),
-        (wire::ColorScheme::Bwy, 128, 64, 2048, 0x55a4be5041017cbf),
-        (wire::ColorScheme::Bwy, 133, 41, 1394, 0x971ebee3d1895e71),
-        (wire::ColorScheme::Bwry, 128, 64, 2048, 0x92014f34d4c3f8b7),
-        (wire::ColorScheme::Bwry, 133, 41, 1394, 0x0d4f01b4c3dc5fe6),
-        (wire::ColorScheme::Bwgbry, 128, 64, 4096, 0xab595a4e3ca74e57),
-        (wire::ColorScheme::Bwgbry, 133, 41, 2747, 0x3bc4ab9a59422897),
-        (wire::ColorScheme::Gray4, 128, 64, 2048, 0xb099c7cc197329ea),
-        (wire::ColorScheme::Gray4, 133, 41, 1394, 0xfb2fc53e686d2749),
-        (wire::ColorScheme::Gray16, 128, 64, 4096, 0x161ec806aa986f34),
-        (wire::ColorScheme::Gray16, 133, 41, 2747, 0x55aa916d34301d5e),
+        (wire::ColorScheme::Mono, 128, 64, 1024, 0xdad268a8ae23ed59),
+        (wire::ColorScheme::Mono, 133, 41, 697, 0x7f85a64e2dd8e882),
+        (wire::ColorScheme::Bwr, 128, 64, 2048, 0xa64593cebdd7878d),
+        (wire::ColorScheme::Bwr, 133, 41, 1394, 0xa71cfd5e90443658),
+        (wire::ColorScheme::Bwy, 128, 64, 2048, 0x48a7841376e53d6b),
+        (wire::ColorScheme::Bwy, 133, 41, 1394, 0x64cbb26f707bc077),
+        (wire::ColorScheme::Bwry, 128, 64, 2048, 0x751c170d5d721757),
+        (wire::ColorScheme::Bwry, 133, 41, 1394, 0x03cf2f9aff310a92),
+        (wire::ColorScheme::Bwgbry, 128, 64, 4096, 0x9c5d9dcccebd5fc3),
+        (wire::ColorScheme::Bwgbry, 133, 41, 2747, 0xdf99f4b9b9e611ab),
+        (wire::ColorScheme::Gray4, 128, 64, 2048, 0x851def0d9d2b685e),
+        (wire::ColorScheme::Gray4, 133, 41, 1394, 0xfed95fe9acc82587),
+        (wire::ColorScheme::Gray16, 128, 64, 4096, 0xa9445e95e0a38834),
+        (wire::ColorScheme::Gray16, 133, 41, 2747, 0x6838abcb40d4a442),
         (
             wire::ColorScheme::SevenColor,
             128,
             64,
             4096,
-            0x8dd6fbde2af8bab1,
+            0xb6e94529c3ec453f,
         ),
         (
             wire::ColorScheme::SevenColor,
             133,
             41,
             2747,
-            0x87c921443c04e283,
+            0xdded5a4e71cc65e0,
         ),
     ];
     for &(scheme, w, h, expected_bytes, expected_hash) in cases {
@@ -500,7 +502,7 @@ fn golden_boot_screen_bytes_across_all_eight_schemes() {
     let mut sink = HashingSink::new();
     block_on_ready(render_boot_screen(&mut sink, display, &info_anim)).unwrap();
     assert_eq!(sink.bytes, 5120);
-    assert_eq!(sink.hash, 0xc309236db41cc36d);
+    assert_eq!(sink.hash, 0xd848d8665cbad46d);
 }
 
 #[test]

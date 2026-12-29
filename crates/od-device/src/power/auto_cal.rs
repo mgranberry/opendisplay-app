@@ -167,6 +167,51 @@ impl BatteryAutoCalibrator {
         }
         outcome
     }
+
+    /// Scale a raw ADC pin reading (mV) using this calibrator's configured [`ScalingUnit`]
+    /// and `internal_vdd` bypass flag.
+    pub fn scale_pin_mv(&self, telemetry: &BoardTelemetry, pin_mv: u16) -> u16 {
+        telemetry.scale_pin_mv(pin_mv, self.scaling_unit, self.internal_vdd)
+    }
+
+    /// Authoritative post-ADC OCV commit path shared across sibling board monitors:
+    /// 1. Updates `telemetry` charging state when `charge_state` is `Some(c)`.
+    /// 2. On `Ok(Some(settled_mv))`, feeds `raw_pin_mv` into [`Self::observe`]; when a new
+    ///    divider scale is committed (`CommitScale`) and `!internal_vdd`, re-scales `raw_pin_mv`
+    ///    with the updated factor and re-seeds `policy` via `seed_idle_sample`.
+    /// 3. Commits `final_mv` and `usb_powered` to `telemetry` (or updates `usb_powered` only
+    ///    on skipped/failed ADC reads) and returns `Some(final_mv)` when a sample was committed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_ocv_sample(
+        &mut self,
+        telemetry: &BoardTelemetry,
+        policy: &mut super::battery::BatterySamplerPolicy,
+        now_secs: u32,
+        raw_pin_mv: Option<u16>,
+        settled_result: Result<Option<u16>, ()>,
+        usb_powered: bool,
+        charge_state: Option<bool>,
+        radio_silent: bool,
+    ) -> Option<u16> {
+        if let Some(c) = charge_state {
+            telemetry.update_charging(c);
+        }
+        let charging = charge_state.unwrap_or(false);
+        let Ok(Some(settled_mv)) = settled_result else {
+            telemetry.update_usb_powered(usb_powered);
+            return None;
+        };
+        let mut final_mv = settled_mv;
+        if let Some(pin_mv) = raw_pin_mv {
+            let outcome = self.observe(telemetry, now_secs, pin_mv, charging, true, radio_silent);
+            if matches!(outcome, CalibrationOutcome::CommitScale { .. }) && !self.internal_vdd {
+                final_mv = self.scale_pin_mv(telemetry, pin_mv);
+                policy.seed_idle_sample(final_mv, telemetry.heavy_load_seq());
+            }
+        }
+        telemetry.update_power_direct_mv(final_mv, usb_powered);
+        Some(final_mv)
+    }
 }
 
 #[cfg(test)]
@@ -237,6 +282,53 @@ mod tests {
         );
         assert_eq!(tel.voltage_scaling_factor(), 706);
         assert!(!tel.adc_ceiling_clip_warning());
+    }
+
+    #[test]
+    fn commit_ocv_sample_handles_internal_vdd_and_skip_and_commit_scale() {
+        let tel = BoardTelemetry::new();
+        tel.apply_config(&DevicePowerConfig {
+            voltage_scaling_factor: 2000,
+            capacity_estimator: CapacityEstimator::LiIon as u8,
+            power_mode: PowerMode::Battery as u8,
+            ..Default::default()
+        });
+        let mut policy = super::super::battery::BatterySamplerPolicy::new(0, 0, 2);
+
+        // internal_vdd == true bypasses external divider scaling.
+        let mut cal_vdd = BatteryAutoCalibrator::new(&tel, ScalingUnit::StandardMilli, true);
+        assert_eq!(cal_vdd.scale_pin_mv(&tel, 3300), 3300);
+        assert_eq!(
+            cal_vdd.commit_ocv_sample(
+                &tel,
+                &mut policy,
+                10,
+                Some(3300),
+                Ok(Some(3300)),
+                false,
+                Some(false),
+                true,
+            ),
+            Some(3300)
+        );
+        assert_eq!(tel.msd_telemetry([0; 10]).battery_mv, 3300);
+
+        // Skipped/errored read updates usb_powered only and returns None.
+        assert_eq!(
+            cal_vdd.commit_ocv_sample(
+                &tel,
+                &mut policy,
+                20,
+                None,
+                Ok(None),
+                true,
+                Some(true),
+                true
+            ),
+            None
+        );
+        assert!(tel.is_safe_for_write());
+        assert_eq!(tel.msd_telemetry([0; 10]).battery_mv, 3300);
     }
 
     #[test]

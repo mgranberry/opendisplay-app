@@ -286,6 +286,23 @@ impl BoardTelemetry {
         u16::try_from(raw10 * factor / 100).unwrap_or(u16::MAX)
     }
 
+    /// Scale a raw ADC pin reading (mV) according to `unit`, bypassing external divider
+    /// scaling when `internal_vdd == true`.
+    pub fn scale_pin_mv(
+        &self,
+        pin_mv: u16,
+        unit: super::auto_cal::ScalingUnit,
+        internal_vdd: bool,
+    ) -> u16 {
+        if internal_vdd {
+            return pin_mv;
+        }
+        match unit {
+            super::auto_cal::ScalingUnit::StandardMilli => self.scale_adc_mv(pin_mv),
+            super::auto_cal::ScalingUnit::NordicRaw10 => self.scale_nordic_adc_mv(pin_mv),
+        }
+    }
+
     pub fn update_power_from_adc_mv(&self, adc_mv: u16, usb_powered: bool) -> u16 {
         let scaled = self.scale_adc_mv(adc_mv);
         self.update_battery_mv(scaled, usb_powered);

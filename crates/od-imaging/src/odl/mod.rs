@@ -17,7 +17,7 @@ pub mod coords;
 mod draw_media;
 mod draw_shapes;
 mod draw_text;
-mod font;
+pub mod font;
 pub mod render;
 pub mod types;
 

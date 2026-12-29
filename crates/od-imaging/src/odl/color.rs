@@ -188,10 +188,10 @@ impl OdlColor {
             ColorScheme::SevenColor => match resolved {
                 Self::Black => 0,
                 Self::White => 1,
-                Self::Green => 2,
-                Self::Blue => 3,
-                Self::Red | Self::Accent => 4,
-                Self::Yellow => 5,
+                Self::Yellow => 2,
+                Self::Red | Self::Accent => 3,
+                Self::Blue => 4,
+                Self::Green => 5,
                 Self::Gray => {
                     if checker {
                         0
@@ -256,10 +256,10 @@ impl OdlColor {
             ColorScheme::SevenColor => match index {
                 0 => [0x17, 0x16, 0x15, 0xFF],
                 1 => [0xF8, 0xF6, 0xF1, 0xFF],
-                2 => [0x24, 0x7A, 0x45, 0xFF],
-                3 => [0x1D, 0x5B, 0xB5, 0xFF],
-                4 => [0xC8, 0x28, 0x29, 0xFF],
-                5 => [0xE6, 0xB8, 0x00, 0xFF],
+                2 => [0xE6, 0xB8, 0x00, 0xFF],
+                3 => [0xC8, 0x28, 0x29, 0xFF],
+                4 => [0x1D, 0x5B, 0xB5, 0xFF],
+                5 => [0x24, 0x7A, 0x45, 0xFF],
                 _ => [0xE0, 0x6C, 0x1F, 0xFF],
             },
         }
@@ -324,10 +324,10 @@ const fn nearest_seven_color(r: u8, g: u8, b: u8) -> u8 {
     let palette = [
         (0, 0, 0),
         (255, 255, 255),
-        (36, 122, 69),
-        (30, 90, 180),
-        (210, 35, 35),
         (235, 200, 0),
+        (210, 35, 35),
+        (30, 90, 180),
+        (36, 122, 69),
         (224, 108, 31),
     ];
     nearest_in_palette(r, g, b, &palette)
@@ -374,5 +374,76 @@ const fn hex_nibble(b: u8) -> Option<u8> {
         b'a'..=b'f' => Some(b - b'a' + 10),
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seven_color_matches_canonical_palette_order() {
+        // Canonical SevenColor order (matching od-photo/palettes/ideal_seven_color.json):
+        // 0=Black, 1=White, 2=Yellow, 3=Red, 4=Blue, 5=Green, 6=Orange.
+        assert_eq!(
+            OdlColor::Black.to_palette_index(ColorScheme::SevenColor, 0, 0),
+            Some(0)
+        );
+        assert_eq!(
+            OdlColor::White.to_palette_index(ColorScheme::SevenColor, 0, 0),
+            Some(1)
+        );
+        assert_eq!(
+            OdlColor::Yellow.to_palette_index(ColorScheme::SevenColor, 0, 0),
+            Some(2)
+        );
+        assert_eq!(
+            OdlColor::Red.to_palette_index(ColorScheme::SevenColor, 0, 0),
+            Some(3)
+        );
+        assert_eq!(
+            OdlColor::Blue.to_palette_index(ColorScheme::SevenColor, 0, 0),
+            Some(4)
+        );
+        assert_eq!(
+            OdlColor::Green.to_palette_index(ColorScheme::SevenColor, 0, 0),
+            Some(5)
+        );
+        assert_eq!(
+            OdlColor::Rgb(224, 108, 31).to_palette_index(ColorScheme::SevenColor, 0, 0),
+            Some(6)
+        );
+        assert_eq!(
+            OdlColor::Rgb(255, 255, 0).to_palette_index(ColorScheme::SevenColor, 0, 0),
+            Some(2)
+        );
+        assert_eq!(
+            OdlColor::Rgb(255, 0, 0).to_palette_index(ColorScheme::SevenColor, 0, 0),
+            Some(3)
+        );
+        assert_eq!(
+            OdlColor::Rgb(0, 0, 255).to_palette_index(ColorScheme::SevenColor, 0, 0),
+            Some(4)
+        );
+        assert_eq!(
+            OdlColor::Rgb(0, 255, 0).to_palette_index(ColorScheme::SevenColor, 0, 0),
+            Some(5)
+        );
+        assert_eq!(
+            OdlColor::palette_index_to_rgba(ColorScheme::SevenColor, 2),
+            [0xE6, 0xB8, 0x00, 0xFF]
+        );
+        assert_eq!(
+            OdlColor::palette_index_to_rgba(ColorScheme::SevenColor, 3),
+            [0xC8, 0x28, 0x29, 0xFF]
+        );
+        assert_eq!(
+            OdlColor::palette_index_to_rgba(ColorScheme::SevenColor, 4),
+            [0x1D, 0x5B, 0xB5, 0xFF]
+        );
+        assert_eq!(
+            OdlColor::palette_index_to_rgba(ColorScheme::SevenColor, 5),
+            [0x24, 0x7A, 0x45, 0xFF]
+        );
     }
 }

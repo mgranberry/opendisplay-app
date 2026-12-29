@@ -36,7 +36,7 @@ use nrf_sdc as sdc;
 use nrf_sdc::mpsl;
 use od_device::config::{
     BatterySenseSource, ChargerConfig, DevicePowerConfig, InputPull, PinReservationSet,
-    PowerLatchMode, PowerRailConfig, ResolvedDisplayBus,
+    PowerRailConfig, ResolvedDisplayBus,
 };
 use od_device::epd::WRITE_STAGE_LEN;
 use od_device::power::{SleepClockPlan, SleepPinPlan, SleepPinPlanConfigExt};
@@ -276,48 +276,16 @@ pub(crate) fn resolve_power_and_latch(
     power_cfg: &DevicePowerConfig,
     reserved_pins: &mut PinReservationSet<32>,
 ) -> (Option<PowerRailConfig>, ChargerConfig) {
-    let rail_cfg = power_cfg
-        .power_rail(NRF52840_MAX_PIN)
-        .filter(|r| !reserved_pins.contains(r.pin));
-    if let Some(rail) = rail_cfg {
-        od_nrf::power::drive_pin_level(rail.pin, rail.active_low);
-        reserved_pins.reserve(rail.pin);
+    let resolved = power_cfg.resolve_power_pins(
+        reserved_pins,
+        NRF52840_MAX_PIN,
+        od_nrf::power::drive_pin_level,
+    );
+    od_nrf::power::apply_charger_enable(resolved.charger_cfg);
+    if let Some(enable_pin) = resolved.hold_latch_pin {
+        od_nrf::power::drive_pin_level(enable_pin, true);
     }
-    let charger_cfg = power_cfg.charger_config(reserved_pins.as_slice(), NRF52840_MAX_PIN);
-    if let Some(en) = charger_cfg.enable {
-        reserved_pins.reserve(en.pin);
-    }
-    if let Some(st) = charger_cfg.state {
-        reserved_pins.reserve(st.pin);
-    }
-    od_nrf::power::apply_charger_enable(charger_cfg);
-
-    match power_cfg.power_latch_mode(NRF52840_MAX_PIN) {
-        PowerLatchMode::None => {}
-        PowerLatchMode::HoldPin {
-            enable_pin,
-            button_pin,
-        } => {
-            if reserved_pins.try_claim(enable_pin) {
-                od_nrf::power::drive_pin_level(enable_pin, true);
-            }
-            if let Some(btn) = button_pin {
-                reserved_pins.try_claim(btn);
-            }
-        }
-        PowerLatchMode::Dff {
-            data_pin,
-            clock_pin,
-        } => {
-            if !reserved_pins.contains(data_pin) && !reserved_pins.contains(clock_pin) {
-                od_nrf::power::drive_pin_level(data_pin, true);
-                od_nrf::power::drive_pin_level(clock_pin, false);
-                reserved_pins.reserve(data_pin);
-                reserved_pins.reserve(clock_pin);
-            }
-        }
-    }
-    (rail_cfg, charger_cfg)
+    (resolved.rail_cfg, resolved.charger_cfg)
 }
 
 /// Park EPD control pins safely: LOW when a switched rail starts OFF (no phantom powering),

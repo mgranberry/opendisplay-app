@@ -5,7 +5,7 @@ pub(crate) const GLYPH_H: i32 = 7;
 pub(crate) const GLYPH_ADVANCE: i32 = 6;
 
 /// Returns the 7-row bitmap for printable ASCII `0x20..=0x7E` (5 LSBs per row, MSB = left pixel).
-pub(crate) fn glyph_rows(ch: char) -> [u8; 7] {
+pub fn glyph_rows(ch: char) -> [u8; 7] {
     let code = ch as u32;
     if !(0x20..=0x7E).contains(&code) {
         return UNKNOWN_GLYPH;
