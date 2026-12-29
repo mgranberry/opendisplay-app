@@ -252,18 +252,18 @@ def fallback_prologue_arm(lines: list[str], func_name: str) -> int:
     sp_alias: dict[str, int] = {}
 
     for line in lines[:32]:
-        if ARM_COND_BX_LR_RE.search(line):
-            if alloc > 0:
-                break
+        # Follow the fall-through path. A predicated epilogue can precede
+        # further allocation even after some registers have been saved.
+        if (
+            ARM_COND_BX_LR_RE.search(line)
+            or ARM_COND_POP_PC_RE.search(line)
+            or ARM_COND_ADD_SP_IMM_RE.search(line)
+        ):
             continue
         if ARM_BRANCH_OR_CALL_RE.search(line):
             break
         if re.search(r"\bpop(?:\.w)?\s+\{[^}]*\bpc\b", line):
             break
-        if ARM_COND_POP_PC_RE.search(line):
-            if alloc > 0:
-                break
-            continue
 
         m = re.search(r"\b(?:push(?:\.w)?|stmdb\s+sp!,)\s*\{([^}]+)\}", line)
         if m:
@@ -289,11 +289,6 @@ def fallback_prologue_arm(lines: list[str], func_name: str) -> int:
 
         if re.search(r"\badd(?:w|\.w)?\s+sp,\s*(?:sp,\s*)?#(0x[0-9a-f]+|\d+)", line):
             break
-
-        if ARM_COND_ADD_SP_IMM_RE.search(line):
-            if alloc > 0:
-                break
-            continue
 
         m = re.search(r"\bmov(?:\.w)?\s+(\w+),\s*sp\b", line)
         if m:

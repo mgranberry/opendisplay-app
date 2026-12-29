@@ -229,6 +229,16 @@ class FallbackPrologueTests(unittest.TestCase):
             24,
         )
 
+        # A conditional return leaves the saved registers on the fall-through path.
+        split_frame = [
+            " 100: push {r7, lr}",
+            " 102: cmp r0, #0",
+            " 104: it eq",
+            " 106: popeq {r7, pc}",
+            " 108: sub.w sp, sp, #0x400",
+        ]
+        self.assertEqual(check_stack.fallback_prologue("arm", split_frame, "split"), 1032)
+
         # Unknown conditional `sub<cond> sp` must still fail loud.
         with self.assertRaises(ValueError):
             check_stack.fallback_prologue("arm", [" 100: subls sp, #0x8"], "bad_cond_sub")
