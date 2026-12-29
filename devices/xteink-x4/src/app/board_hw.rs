@@ -255,6 +255,22 @@ pub(crate) struct ResolvedBattAdc {
     pub(crate) l2_pin: Option<AdcPin<GPIO2<'static>, ADC1<'static>>>,
 }
 
+static RESOLVED_POWER_META: embassy_sync::blocking_mutex::Mutex<
+    embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex,
+    core::cell::Cell<(ChargerConfig, bool)>,
+> = embassy_sync::blocking_mutex::Mutex::new(core::cell::Cell::new((
+    ChargerConfig {
+        enable: None,
+        state: None,
+    },
+    false,
+)));
+
+/// Return `(charger_cfg, internal_vdd)` resolved during `wire_board_hardware` (`OD-187`).
+pub(crate) fn resolved_charger_and_vdd() -> (ChargerConfig, bool) {
+    RESOLVED_POWER_META.lock(|cell| cell.get())
+}
+
 /// Resolve calibrated `ADC1` battery-sense pin (`GPIO0..=GPIO4`, falling back to X4 `GPIO0`)
 /// and optional X4 analog resistor ladders (`GPIO1`/`GPIO2`).
 #[allow(clippy::too_many_arguments)]
@@ -513,6 +529,12 @@ pub(crate) fn wire_board_hardware(
 
     let (rail_cfg, charger_cfg, pwr_latch_pin_num, pwr_btn_pin_num) =
         resolve_power_and_latch(power_cfg, &mut reserved_pins);
+
+    let internal_vdd = matches!(
+        power_cfg.battery_sense_source(reserved_pins.as_slice(), ESP32C3_MAX_PIN),
+        BatterySenseSource::InternalVdd
+    );
+    RESOLVED_POWER_META.lock(|cell| cell.set((charger_cfg, internal_vdd)));
 
     let mut gpio0 = Some(gpios.gpio0);
     let mut gpio1 = Some(gpios.gpio1);

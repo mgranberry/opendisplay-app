@@ -57,6 +57,7 @@ unsafe impl RawMutex for IrqFreeRawMutex {
 struct InnerState {
     in_use: bool,
     active_session: Option<u8>,
+    closing_sessions: u8,
     result: Option<Result<u16, RadioSilentAdcError>>,
     waker: WakerRegistration,
     dma_sample: i16,
@@ -78,6 +79,7 @@ impl State {
             inner: Mutex::new(RefCell::new(InnerState {
                 in_use: false,
                 active_session: None,
+                closing_sessions: 0,
                 result: None,
                 waker: WakerRegistration::new(),
                 dma_sample: 0,
@@ -166,7 +168,8 @@ unsafe extern "C" fn timeslot_adc_callback(
     match signal {
         raw::MPSL_TIMESLOT_SIGNAL_START => {
             let dma_ptr = STATE.with_inner(|state| {
-                if state.active_session != Some(session_id) {
+                if state.active_session != Some(session_id) || !pac::SAADC.enable().read().enable()
+                {
                     state.return_param.callback_action = raw::MPSL_TIMESLOT_SIGNAL_ACTION_END as u8;
                     return Err(&mut state.return_param as *mut _);
                 }
@@ -197,8 +200,12 @@ unsafe extern "C" fn timeslot_adc_callback(
             STATE.with_inner(|state| {
                 if state.active_session == Some(session_id) {
                     state.active_session = None;
-                    state.waker.wake();
                 }
+                state.closing_sessions = state.closing_sessions.saturating_sub(1);
+                if state.closing_sessions == 0 && state.active_session.is_none() {
+                    state.in_use = false;
+                }
+                state.waker.wake();
             });
             core::ptr::null_mut()
         }
@@ -216,7 +223,7 @@ pub async fn try_read_pin_mv_radio_silent(
     saadc: &mut DormantSaadc<'_>,
 ) -> Result<u16, RadioSilentAdcError> {
     let acquired = STATE.with_inner(|state| {
-        if state.in_use {
+        if state.in_use || state.active_session.is_some() || state.closing_sessions > 0 {
             false
         } else {
             state.in_use = true;
@@ -228,6 +235,8 @@ pub async fn try_read_pin_mv_radio_silent(
         return Err(RadioSilentAdcError::Busy);
     }
 
+    // `_active_saadc` is declared before `_close_guard` so `_close_guard` runs first on drop,
+    // clearing `active_session = None` and closing the MPSL session before SAADC goes dormant.
     let _active_saadc = saadc.wake();
 
     let mut session_id: raw::mpsl_timeslot_session_id_t = 0;
@@ -244,13 +253,20 @@ pub async fn try_read_pin_mv_radio_silent(
     });
 
     let _close_guard = OnDrop::new(move || {
-        // SAFETY: `session_id` was opened above and is closed at most once.
-        let _ = unsafe { raw::mpsl_timeslot_session_close(session_id) };
+        // Clear `active_session` first so any racing P0 `SIGNAL_START` aborts immediately.
         STATE.with_inner(|state| {
             if state.active_session == Some(session_id) {
                 state.active_session = None;
             }
-            state.in_use = false;
+        });
+        // SAFETY: `session_id` was opened above and is closed at most once.
+        let close_ret = unsafe { raw::mpsl_timeslot_session_close(session_id) };
+        STATE.with_inner(|state| {
+            if close_ret == 0 {
+                state.closing_sessions = state.closing_sessions.saturating_add(1);
+            } else if state.closing_sessions == 0 {
+                state.in_use = false;
+            }
         });
     });
 

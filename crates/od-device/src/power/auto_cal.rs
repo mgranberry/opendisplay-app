@@ -350,21 +350,33 @@ mod kani_proofs {
     use crate::config::DevicePowerConfig;
     use od_proto::generated::wire_constants::CapacityEstimator;
 
-    /// Prove `internal_vdd` bypass, droop/non-silent sample rejection, and Nordic `706`
-    /// vs standard `2008` scaling equivalence.
+    /// Prove `internal_vdd` & `PowerMode::Usb` bypass, droop/non-silent sample rejection,
+    /// `CommitScale` / `CeilingClipWarning` telemetry updates, and Nordic `706` vs standard
+    /// `2008` scaling equivalence across symbolic `pin_mv <= 3600`.
     #[kani::proof]
     fn proof_battery_auto_cal_bypass_gating_and_nordic_equivalence() {
-        // 1. Nordic 706 <-> standard 2008 exact round-trip & scaling equivalence.
+        // 1. Nordic 706 <-> standard 2008 exact round-trip & scaling equivalence (<= 2 mV).
         let std_from_706 = nordic_factor_to_standard_scale(706);
         assert!(std_from_706 == 2008);
         assert!(standard_scale_to_nordic_factor(std_from_706) == 706);
+
+        let pin_mv: u16 = kani::any();
+        kani::assume(pin_mv <= 3600);
+        let tel_n = BoardTelemetry::new();
+        tel_n.set_voltage_scaling_factor(706);
+        let tel_s = BoardTelemetry::new();
+        tel_s.set_voltage_scaling_factor(std_from_706);
+        let diff = tel_n
+            .scale_nordic_adc_mv(pin_mv)
+            .abs_diff(tel_s.scale_adc_mv(pin_mv));
+        assert!(diff <= 2);
 
         // Symbolic Nordic factor conversion always lands in [1000, 6000].
         let sym_nordic: u16 = kani::any();
         let sym_std = nordic_factor_to_standard_scale(sym_nordic);
         assert!(sym_std >= MIN_VOLTAGE_SCALING_FACTOR && sym_std <= MAX_VOLTAGE_SCALING_FACTOR);
 
-        // 2. internal_vdd strictly bypasses calibration for any observation.
+        // 2. internal_vdd & PowerMode::Usb strictly bypass calibration for any observation.
         let tel_vdd = BoardTelemetry::new();
         tel_vdd.apply_config(&DevicePowerConfig {
             voltage_scaling_factor: 706,
@@ -378,12 +390,23 @@ mod kani_proofs {
         let chg: bool = kani::any();
         let idle: bool = kani::any();
         let silent: bool = kani::any();
-        let out_vdd = cal_vdd.observe(&tel_vdd, t, mv, chg, idle, silent);
-        assert!(out_vdd == CalibrationOutcome::None);
+        assert!(cal_vdd.observe(&tel_vdd, t, mv, chg, idle, silent) == CalibrationOutcome::None);
         assert!(tel_vdd.voltage_scaling_factor() == 706);
         assert!(!tel_vdd.adc_ceiling_clip_warning());
 
-        // 3. Non-silent or droop (idle_ocv=false) samples never commit scale after unplug.
+        let tel_usb = BoardTelemetry::new();
+        tel_usb.apply_config(&DevicePowerConfig {
+            voltage_scaling_factor: 2000,
+            capacity_estimator: CapacityEstimator::LiIon as u8,
+            power_mode: PowerMode::Usb as u8,
+            ..Default::default()
+        });
+        let mut cal_usb = BatteryAutoCalibrator::new(&tel_usb, ScalingUnit::StandardMilli, false);
+        assert!(cal_usb.observe(&tel_usb, t, mv, chg, idle, silent) == CalibrationOutcome::None);
+        assert!(tel_usb.voltage_scaling_factor() == 2000);
+
+        // 3. Non-silent or droop (idle_ocv=false) samples never commit scale after unplug;
+        //    3 settled radio-silent samples commit scale and clear ceiling warning.
         let tel_ext = BoardTelemetry::new();
         tel_ext.apply_config(&DevicePowerConfig {
             voltage_scaling_factor: 2000,
@@ -402,16 +425,44 @@ mod kani_proofs {
         let is_idle: bool = kani::any();
         let is_silent: bool = kani::any();
         kani::assume(!(is_idle && is_silent));
-        let out1 = cal_ext.observe(&tel_ext, 500, sample_mv, false, is_idle, is_silent);
-        let out2 = cal_ext.observe(&tel_ext, 600, sample_mv, false, is_idle, is_silent);
-        let out3 = cal_ext.observe(&tel_ext, 700, sample_mv, false, is_idle, is_silent);
-        assert!(out1 == CalibrationOutcome::None);
-        assert!(out2 == CalibrationOutcome::None);
-        assert!(out3 == CalibrationOutcome::None);
+        assert!(
+            cal_ext.observe(&tel_ext, 500, sample_mv, false, is_idle, is_silent)
+                == CalibrationOutcome::None
+        );
+        assert!(
+            cal_ext.observe(&tel_ext, 600, sample_mv, false, is_idle, is_silent)
+                == CalibrationOutcome::None
+        );
+        assert!(
+            cal_ext.observe(&tel_ext, 700, sample_mv, false, is_idle, is_silent)
+                == CalibrationOutcome::None
+        );
         assert!(tel_ext.voltage_scaling_factor() == 2000);
+
+        // 3 settled radio-silent samples commit scale.
+        let _ = cal_ext.observe(&tel_ext, 800, 2000, false, true, true);
+        let _ = cal_ext.observe(&tel_ext, 900, 2000, false, true, true);
+        let commit_out = cal_ext.observe(&tel_ext, 1000, 2000, false, true, true);
+        assert!(matches!(
+            commit_out,
+            CalibrationOutcome::CommitScale {
+                voltage_scaling_factor: 2075,
+                ..
+            }
+        ));
+        assert!(tel_ext.voltage_scaling_factor() == 2075);
+
+        // 4. Flat-top charging at ADC ceiling latches adc_ceiling_clip_warning without corrupting scale.
+        let _ = cal_ext.observe(&tel_ext, 2000, 3100, true, false, false);
+        let _ = cal_ext.observe(&tel_ext, 2060, 3100, true, false, false);
+        let clip_out = cal_ext.observe(&tel_ext, 2120, 3100, true, false, false);
+        assert!(clip_out == CalibrationOutcome::CeilingClipWarning);
+        assert!(tel_ext.adc_ceiling_clip_warning());
+        assert!(tel_ext.voltage_scaling_factor() == 2075);
 
         kani::cover!(sym_nordic == 0, "zero nordic factor clamps to min scale");
         kani::cover!(!is_idle && is_silent, "droop sample rejected");
         kani::cover!(is_idle && !is_silent, "non-silent sample rejected");
+        kani::cover!(pin_mv == 3600, "full-scale 3600 mV Nordic/standard parity");
     }
 }

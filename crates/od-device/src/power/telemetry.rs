@@ -98,6 +98,8 @@ impl BoardTelemetry {
             .store(cfg.deep_sleep_time_seconds, Ordering::Relaxed);
         self.min_wake_time_seconds
             .store(cfg.min_wake_time_seconds, Ordering::Relaxed);
+        self.adc_ceiling_clip_warning
+            .store(false, Ordering::Relaxed);
     }
 
     pub fn power_mode(&self) -> PowerMode {

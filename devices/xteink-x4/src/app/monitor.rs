@@ -361,7 +361,9 @@ fn build_monitor_state(
     // `min_interval_ms = 0` lets opportunistic wakes sample without being blocked.
     let mut battery_policy = BatterySamplerPolicy::new(DEFAULT_POST_LOAD_HOLDOFF_MS, 0, 2);
     app::TELEMETRY.seed_battery_policy(&mut battery_policy);
-    let auto_cal = BatteryAutoCalibrator::new(&app::TELEMETRY, ScalingUnit::StandardMilli, false);
+    let (_charger_cfg, internal_vdd) = super::board_hw::resolved_charger_and_vdd();
+    let auto_cal =
+        BatteryAutoCalibrator::new(&app::TELEMETRY, ScalingUnit::StandardMilli, internal_vdd);
     let hooks = register_hooks(
         #[cfg(feature = "calibrated-guard")]
         &sleep_clock,
@@ -775,25 +777,41 @@ async fn sample_battery_hook(
         },
     )
     .await;
-    app::TELEMETRY.update_charging(usb_high);
+    let (charger_cfg, internal_vdd) = super::board_hw::resolved_charger_and_vdd();
+    let charge_state = od_esp32::power::read_charge_state(charger_cfg, usb_high);
+    if let Some(c) = charge_state {
+        app::TELEMETRY.update_charging(c);
+    }
+    let charging = charge_state.unwrap_or(false);
     let Ok(Some(mv)) = sampled else {
         app::TELEMETRY.update_usb_powered(usb_high);
         return true;
     };
+    let mut final_mv = mv;
     if let Some(adc_mv) = raw_adc_mv {
         let radio_silent = live_ble_headroom_us().is_none_or(|us| us >= HOOK_HEADROOM_US)
             && !app::TELEMETRY.is_heavy_load_active();
         let now_secs = u32::try_from(Instant::now().as_secs()).unwrap_or(u32::MAX);
-        let _ = state.auto_cal.observe(
+        let outcome = state.auto_cal.observe(
             &app::TELEMETRY,
             now_secs,
             adc_mv,
-            usb_high,
+            charging,
             true,
             radio_silent,
         );
+        if matches!(
+            outcome,
+            od_proto::battery_cal::CalibrationOutcome::CommitScale { .. }
+        ) && !internal_vdd
+        {
+            final_mv = app::TELEMETRY.scale_adc_mv(adc_mv);
+            state
+                .battery_policy
+                .seed_idle_sample(final_mv, app::TELEMETRY.heavy_load_seq());
+        }
     }
-    app::TELEMETRY.update_power_direct_mv(mv, usb_high);
+    app::TELEMETRY.update_power_direct_mv(final_mv, usb_high);
     #[cfg(feature = "sleep-diagnostics")]
     {
         esp_hal::rtc_cntl::sleep::od_trace::battery(mv);

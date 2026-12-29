@@ -295,10 +295,11 @@ pub(crate) async fn run_board_monitor(hw: BoardMonitorHw, access: &WakeAccess<'_
         }
 
         let usb_vbus = od_nrf::power::usb_vbus_present();
-        let charging = od_nrf::power::read_charge_state(charger_cfg, usb_vbus).unwrap_or(false);
-        if od_nrf::power::read_charge_state(charger_cfg, usb_vbus).is_some() {
-            app::TELEMETRY.update_charging(charging);
+        let charge_state = od_nrf::power::read_charge_state(charger_cfg, usb_vbus);
+        if let Some(c) = charge_state {
+            app::TELEMETRY.update_charging(c);
         }
+        let charging = charge_state.unwrap_or(false);
         let prev_msd = od_device::control::build_msd_payload_from(app::current_msd_telemetry());
 
         let mut raw_sample: Option<od_nrf::radio_silent_adc::RadioSilentSample> = None;
@@ -329,9 +330,10 @@ pub(crate) async fn run_board_monitor(hw: BoardMonitorHw, access: &WakeAccess<'_
         .await
         {
             Ok(Some(settled_mv)) => {
+                let mut final_mv = settled_mv;
                 if let Some(sample) = raw_sample {
                     let now_secs = u32::try_from(Instant::now().as_secs()).unwrap_or(u32::MAX);
-                    let _ = auto_cal.observe(
+                    let outcome = auto_cal.observe(
                         &app::TELEMETRY,
                         now_secs,
                         sample.pin_mv,
@@ -339,8 +341,16 @@ pub(crate) async fn run_board_monitor(hw: BoardMonitorHw, access: &WakeAccess<'_
                         true,
                         sample.radio_silent,
                     );
+                    if matches!(
+                        outcome,
+                        od_proto::battery_cal::CalibrationOutcome::CommitScale { .. }
+                    ) && !internal_vdd
+                    {
+                        final_mv = app::TELEMETRY.scale_nordic_adc_mv(sample.pin_mv);
+                        battery_policy.seed_idle_sample(final_mv, app::TELEMETRY.heavy_load_seq());
+                    }
                 }
-                app::TELEMETRY.update_power_direct_mv(settled_mv, usb_vbus);
+                app::TELEMETRY.update_power_direct_mv(final_mv, usb_vbus);
             }
             Ok(None) | Err(_) => {
                 app::TELEMETRY.update_usb_powered(usb_vbus);
