@@ -35,6 +35,13 @@ use rand_core::{CryptoRng, RngCore};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroize;
 
+/// Volatile-zeroizes every byte in `buf` using [`zeroize::Zeroize`] so the compiler
+/// cannot dead-store-eliminate secret scrubbing (usable from `#![forbid(unsafe_code)]` crates).
+#[inline]
+pub fn zeroize_bytes(buf: &mut [u8]) {
+    buf.zeroize();
+}
+
 /// Pluggable AES-128 single-block encryptor (software default or hardware peripheral adapter).
 pub trait BlockCipher128 {
     /// Encrypts a single 16-byte block in place under `key`.

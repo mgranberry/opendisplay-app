@@ -53,6 +53,15 @@ pub const ESP_APP_DESC_MIN_IMAGE_LEN: usize =
 
 /// Minimum Cortex-M core vector table length (16 entries * 4 bytes).
 pub const CORTEX_M_VECTOR_TABLE_MIN_LEN: usize = 64;
+/// Positive Rodie firmware marker embedded in `.rodata` of every Rodie nRF raw app
+/// (`od_device::ota::build_identity_hash_with_header_using`).
+///
+/// Generic Cortex-M vector tables lacking this marker are rejected as
+/// [`ImageClassificationError::UnrecognizedFormat`].
+pub const RODIE_NRF_IMAGE_MARKER: &[u8] = b"rodie-active:";
+/// Minimum length of a valid Rodie nRF raw app image (64 B vector table + marker).
+pub const RODIE_NRF_RAW_MIN_LEN: usize =
+    CORTEX_M_VECTOR_TABLE_MIN_LEN + RODIE_NRF_IMAGE_MARKER.len();
 /// Base of Cortex-M internal SRAM on nRF52840 / nRF54L15.
 pub const NRF_SRAM_BASE: u32 = 0x2000_0000;
 /// Upper bound of Cortex-M internal SRAM accepted for Rodie nRF raw app images.
@@ -163,6 +172,9 @@ pub enum ImageClassificationError {
 pub enum FamilyDetectionError {
     /// `CMD_FIRMWARE_VERSION` (`0x0043`) contained an empty or whitespace-only build tag.
     MissingVersionTag,
+    /// `CMD_FIRMWARE_VERSION` (`0x0043`) build tag did not positively identify either
+    /// [`FirmwareFamily::Rodie`] or [`FirmwareFamily::StockOpenDisplay`].
+    UnrecognizedVersionTag,
 }
 
 /// Fail-closed rejection returned when target device and image belong to different families.
@@ -306,8 +318,14 @@ pub fn classify_device_family_from_version(
 /// Classifies a target device's [`FirmwareFamily`] from its `CMD_FIRMWARE_VERSION`
 /// commit/build tag string.
 ///
-/// Fails closed with [`FamilyDetectionError::MissingVersionTag`] if `commit` is empty
-/// or contains only ASCII whitespace.
+/// Requires positive identification for both families:
+/// - [`FirmwareFamily::Rodie`]: `"rodie"` or `"rodie-<tag>"` (case-insensitive).
+/// - [`FirmwareFamily::StockOpenDisplay`]: `"opendisplay"` / `"opendisplay-<tag>"`
+///   (case-insensitive), or a 7..=40 ASCII hex git commit SHA (optionally suffixed
+///   with `"-dirty"`).
+///
+/// Fails closed with [`FamilyDetectionError::MissingVersionTag`] on empty/whitespace
+/// tags or [`FamilyDetectionError::UnrecognizedVersionTag`] on ambiguous identifiers.
 pub fn classify_device_family_from_commit(
     commit: &str,
 ) -> Result<FirmwareFamily, FamilyDetectionError> {
@@ -317,8 +335,10 @@ pub fn classify_device_family_from_commit(
     }
     if is_rodie_identifier(bytes) {
         Ok(FirmwareFamily::Rodie)
-    } else {
+    } else if is_stock_opendisplay_identifier(bytes) {
         Ok(FirmwareFamily::StockOpenDisplay)
+    } else {
+        Err(FamilyDetectionError::UnrecognizedVersionTag)
     }
 }
 
@@ -399,10 +419,16 @@ pub fn classify_ota_image(bytes: &[u8]) -> Result<OtaImageFormat, ImageClassific
         if is_rodie_project_name(name) {
             return Ok(OtaImageFormat::RodieEsp32App);
         }
-        return Ok(OtaImageFormat::StockEsp32App);
+        if is_stock_opendisplay_project_name(name) {
+            return Ok(OtaImageFormat::StockEsp32App);
+        }
+        return Err(ImageClassificationError::UnrecognizedFormat);
     }
 
     // 6. Rodie Cortex-M raw application binary (`embassy-boot`, nRF52840 / nRF54L15).
+    // Requires BOTH a valid nRF Cortex-M vector table AND the positive Rodie `.rodata`
+    // identity marker (`RODIE_NRF_IMAGE_MARKER`) after the 64-byte vector table so
+    // generic/foreign Cortex-M binaries fail closed.
     if bytes.len() >= 8 {
         let initial_sp = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
         let reset_pc = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
@@ -414,7 +440,13 @@ pub fn classify_ota_image(bytes: &[u8]) -> Result<OtaImageFormat, ImageClassific
             if bytes.len() < CORTEX_M_VECTOR_TABLE_MIN_LEN {
                 return Err(ImageClassificationError::TruncatedHeader);
             }
-            return Ok(OtaImageFormat::RodieNrfRawApp);
+            if contains_bytes(
+                &bytes[CORTEX_M_VECTOR_TABLE_MIN_LEN..],
+                RODIE_NRF_IMAGE_MARKER,
+            ) {
+                return Ok(OtaImageFormat::RodieNrfRawApp);
+            }
+            return Err(ImageClassificationError::UnrecognizedFormat);
         }
     }
 
@@ -472,11 +504,68 @@ fn starts_with_ascii_ignore_case(haystack: &[u8], prefix: &[u8]) -> bool {
 }
 
 fn is_rodie_identifier(bytes: &[u8]) -> bool {
-    eq_ascii_ignore_case(bytes, b"rodie") || starts_with_ascii_ignore_case(bytes, b"rodie-")
+    eq_ascii_ignore_case(bytes, b"rodie")
+        || (starts_with_ascii_ignore_case(bytes, b"rodie-") && bytes.len() > b"rodie-".len())
+}
+
+fn is_stock_opendisplay_project_name(bytes: &[u8]) -> bool {
+    eq_ascii_ignore_case(bytes, b"opendisplay")
+        || (starts_with_ascii_ignore_case(bytes, b"opendisplay-")
+            && bytes.len() > b"opendisplay-".len())
+}
+
+fn is_stock_opendisplay_identifier(bytes: &[u8]) -> bool {
+    if is_stock_opendisplay_project_name(bytes) {
+        return true;
+    }
+    let sha = if bytes.len() > b"-dirty".len()
+        && eq_ascii_ignore_case(&bytes[bytes.len() - b"-dirty".len()..], b"-dirty")
+    {
+        &bytes[..bytes.len() - b"-dirty".len()]
+    } else {
+        bytes
+    };
+    if sha.len() < 7 || sha.len() > 40 {
+        return false;
+    }
+    let mut i = 0;
+    while i < sha.len() {
+        if !sha[i].is_ascii_hexdigit() {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 fn is_rodie_project_name(bytes: &[u8]) -> bool {
-    is_rodie_identifier(bytes) || starts_with_ascii_ignore_case(bytes, b"od-device-")
+    is_rodie_identifier(bytes)
+        || (starts_with_ascii_ignore_case(bytes, b"od-device-")
+            && bytes.len() > b"od-device-".len())
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    let limit = haystack.len() - needle.len();
+    let mut i = 0;
+    while i <= limit {
+        let mut j = 0;
+        let mut matched = true;
+        while j < needle.len() {
+            if haystack[i + j] != needle[j] {
+                matched = false;
+                break;
+            }
+            j += 1;
+        }
+        if matched {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 fn extract_cstr_ascii_printable(field: &[u8]) -> Option<&[u8]> {
@@ -498,9 +587,17 @@ fn extract_cstr_ascii_printable(field: &[u8]) -> Option<&[u8]> {
 mod tests {
     use super::*;
 
-    fn make_rodie_nrf_image(len: usize) -> [u8; 64] {
-        assert!(len <= 64);
-        let mut buf = [0u8; 64];
+    fn make_rodie_nrf_image() -> [u8; RODIE_NRF_RAW_MIN_LEN] {
+        let mut buf = [0u8; RODIE_NRF_RAW_MIN_LEN];
+        buf[0..4].copy_from_slice(&0x2004_0000u32.to_le_bytes());
+        buf[4..8].copy_from_slice(&0x0000_3101u32.to_le_bytes());
+        buf[CORTEX_M_VECTOR_TABLE_MIN_LEN..RODIE_NRF_RAW_MIN_LEN]
+            .copy_from_slice(RODIE_NRF_IMAGE_MARKER);
+        buf
+    }
+
+    fn make_generic_cortex_m_image() -> [u8; RODIE_NRF_RAW_MIN_LEN] {
+        let mut buf = [0u8; RODIE_NRF_RAW_MIN_LEN];
         buf[0..4].copy_from_slice(&0x2004_0000u32.to_le_bytes());
         buf[4..8].copy_from_slice(&0x0000_3101u32.to_le_bytes());
         buf
@@ -538,9 +635,24 @@ mod tests {
 
     #[test]
     fn classify_rodie_and_stock_images() {
-        let nrf = make_rodie_nrf_image(64);
+        let nrf = make_rodie_nrf_image();
         assert_eq!(classify_ota_image(&nrf), Ok(OtaImageFormat::RodieNrfRawApp));
         assert!(!is_stock_ota_image(&nrf));
+
+        // Generic Cortex-M vector table without positive Rodie marker must fail closed.
+        let generic_cm = make_generic_cortex_m_image();
+        assert_eq!(
+            classify_ota_image(&generic_cm),
+            Err(ImageClassificationError::UnrecognizedFormat)
+        );
+        assert_eq!(
+            classify_ota_image(&generic_cm[..CORTEX_M_VECTOR_TABLE_MIN_LEN]),
+            Err(ImageClassificationError::UnrecognizedFormat)
+        );
+        assert_eq!(
+            classify_ota_image(&generic_cm[..16]),
+            Err(ImageClassificationError::TruncatedHeader)
+        );
 
         let rodie_esp = make_esp32_image(b"od-device-xteink-x4");
         assert_eq!(
@@ -561,6 +673,19 @@ mod tests {
             Ok(OtaImageFormat::StockEsp32App)
         );
         assert!(is_stock_ota_image(&stock_esp));
+
+        let stock_esp_tagged = make_esp32_image(b"OpenDisplay-esp32c3");
+        assert_eq!(
+            classify_ota_image(&stock_esp_tagged),
+            Ok(OtaImageFormat::StockEsp32App)
+        );
+
+        // Foreign ESP-IDF binary lacking positive Rodie or OpenDisplay identity fails closed.
+        let foreign_esp = make_esp32_image(b"esp-idf-blink");
+        assert_eq!(
+            classify_ota_image(&foreign_esp),
+            Err(ImageClassificationError::UnrecognizedFormat)
+        );
 
         let mcuboot = make_mcuboot_image();
         assert_eq!(
@@ -671,6 +796,14 @@ mod tests {
             classify_device_family_from_version(&stock),
             Ok(FirmwareFamily::StockOpenDisplay)
         );
+        assert_eq!(
+            classify_device_family_from_commit("deadbeef-dirty"),
+            Ok(FirmwareFamily::StockOpenDisplay)
+        );
+        assert_eq!(
+            classify_device_family_from_commit("OpenDisplay-3.7.1"),
+            Ok(FirmwareFamily::StockOpenDisplay)
+        );
 
         assert_eq!(
             classify_device_family_from_commit(""),
@@ -680,6 +813,24 @@ mod tests {
             classify_device_family_from_commit("   "),
             Err(FamilyDetectionError::MissingVersionTag)
         );
+
+        // Ambiguous or unrecognized identifiers must fail closed rather than defaulting to Stock.
+        for bad in [
+            "unknown",
+            "custom-fw",
+            "v1.2.3",
+            "1234",
+            "rodie-",
+            "opendisplay-",
+            "deadbeef-custom",
+            "0123456789abcdef0123456789abcdef012345678", // 41 hex chars (> 40)
+        ] {
+            assert_eq!(
+                classify_device_family_from_commit(bad),
+                Err(FamilyDetectionError::UnrecognizedVersionTag),
+                "expected UnrecognizedVersionTag for {bad:?}"
+            );
+        }
     }
 
     #[test]
@@ -878,9 +1029,10 @@ mod kani_proofs {
         assert!(zip_fmt == OtaImageFormat::StockNordicLegacyDfuZip);
         assert!(validate_ota_compatibility(FirmwareFamily::Rodie, zip_fmt).is_err());
 
-        // Verify valid Rodie Cortex-M header never classifies as Stock and is always
-        // rejected for StockOpenDisplay targets.
-        let mut nrf = [0u8; CORTEX_M_VECTOR_TABLE_MIN_LEN];
+        // Verify valid Rodie Cortex-M header (vector table + positive Rodie marker)
+        // never classifies as Stock and is always rejected for StockOpenDisplay targets,
+        // while a generic Cortex-M vector table without the Rodie marker fails closed.
+        let mut nrf = [0u8; RODIE_NRF_RAW_MIN_LEN];
         let sp: u32 = kani::any();
         kani::assume(sp > NRF_SRAM_BASE && sp <= NRF_SRAM_END && (sp & 0x3) == 0);
         let pc: u32 = kani::any();
@@ -895,6 +1047,14 @@ mod kani_proofs {
         nrf[5] = pc_b[1];
         nrf[6] = pc_b[2];
         nrf[7] = pc_b[3];
+        // Without positive Rodie marker: must fail closed as UnrecognizedFormat.
+        assert!(classify_ota_image(&nrf) == Err(ImageClassificationError::UnrecognizedFormat));
+        // With positive Rodie marker: classifies as RodieNrfRawApp.
+        let mut m = 0;
+        while m < RODIE_NRF_IMAGE_MARKER.len() {
+            nrf[CORTEX_M_VECTOR_TABLE_MIN_LEN + m] = RODIE_NRF_IMAGE_MARKER[m];
+            m += 1;
+        }
         let Ok(nrf_fmt) = classify_ota_image(&nrf) else {
             panic!("valid Rodie nRF header must classify");
         };

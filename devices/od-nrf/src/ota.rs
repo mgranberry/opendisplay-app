@@ -120,6 +120,24 @@ where
     .await
 }
 
+/// Exclusive OTA slot ownership state coupling the RAII [`OtaSlotLease`] to both
+/// active reception and staged-awaiting-activation phases so no sibling transport
+/// can overwrite the DFU slot before [`OtaSink::mark_staged_pending`].
+enum OtaSlotState {
+    Idle,
+    Receiving { lease: OtaSlotLease<'static> },
+    Staged { lease: OtaSlotLease<'static> },
+}
+
+impl OtaSlotState {
+    fn active_lease(&self) -> Option<&OtaSlotLease<'static>> {
+        match self {
+            Self::Receiving { lease } | Self::Staged { lease } => Some(lease),
+            Self::Idle => None,
+        }
+    }
+}
+
 /// Shared `embassy-boot` OTA sink parameterized over DFU flash (`SharedFlash` on
 /// `nrf52`, `SharedQspiDfu` on `xiao-nrf52`), `BOOTLOADER_STATE` flash, and
 /// zero-sized progress hooks.
@@ -130,14 +148,13 @@ pub struct NrfOtaSink<'a, DFU, STATE, H> {
     slot_size: u32,
     build_identity: &'static [u8],
     transport_tag: u8,
-    active_lease: Option<OtaSlotLease<'static>>,
+    slot_state: OtaSlotState,
     stage_len: usize,
     stage_base: u32,
     image_len: u32,
     /// First DFU byte offset that has not been erased yet (always sector aligned).
     next_erase: u32,
     erase_pending: bool,
-    staged_ready: bool,
     sha256: Sha256,
     _hooks: PhantomData<H>,
 }
@@ -163,13 +180,12 @@ where
             slot_size,
             build_identity,
             transport_tag,
-            active_lease: None,
+            slot_state: OtaSlotState::Idle,
             stage_len: 0,
             stage_base: 0,
             image_len: 0,
             next_erase: 0,
             erase_pending: false,
-            staged_ready: false,
             sha256: Sha256::new(),
             _hooks: PhantomData,
         }
@@ -180,7 +196,7 @@ where
     }
 
     fn schedule_erase(&mut self) {
-        if let Some(lease) = self.active_lease.as_ref() {
+        if let Some(lease) = self.slot_state.active_lease() {
             if self.next_erase < self.image_len && !self.erase_pending {
                 self.erase_pending = true;
                 self.channel
@@ -192,7 +208,10 @@ where
 
     async fn wait_for_erase(&mut self) -> Result<(), OtaErrorCode> {
         if self.erase_pending {
-            let lease = self.active_lease.as_ref().ok_or(OtaErrorCode::BadState)?;
+            let lease = self
+                .slot_state
+                .active_lease()
+                .ok_or(OtaErrorCode::BadState)?;
             let expected_offset = self.next_erase;
             let result = loop {
                 let resp = self.channel.erase_result.wait().await;
@@ -278,11 +297,18 @@ where
         if total_len == 0 {
             return Err(OtaErrorCode::LengthMismatch);
         }
-        let lease = self
-            .channel
-            .slot
-            .try_acquire_lease(self.transport_tag)
-            .ok_or(OtaErrorCode::Busy)?;
+        let lease = match core::mem::replace(&mut self.slot_state, OtaSlotState::Idle) {
+            OtaSlotState::Idle => self
+                .channel
+                .slot
+                .try_acquire_lease(self.transport_tag)
+                .ok_or(OtaErrorCode::Busy)?,
+            OtaSlotState::Staged { lease } => lease,
+            OtaSlotState::Receiving { lease } => {
+                self.slot_state = OtaSlotState::Receiving { lease };
+                return Err(OtaErrorCode::Busy);
+            }
+        };
         // A trial image still needs the previous image in DFU for rollback.
         // Any early `?` return or cancellation drops `lease` and releases `OTA_SLOT`.
         let dfu_flash = self.dfu_flash()?;
@@ -296,11 +322,10 @@ where
         if state != State::Boot {
             return Err(OtaErrorCode::BadState);
         }
-        self.active_lease = Some(lease);
+        self.slot_state = OtaSlotState::Receiving { lease };
         self.stage_len = 0;
         self.stage_base = 0;
         self.image_len = total_len;
-        self.staged_ready = false;
         H::progress(OtaProgressPhase::Receiving, 0);
         self.next_erase = 0;
         self.schedule_erase();
@@ -349,21 +374,36 @@ where
     }
 
     async fn finish_staged(&mut self, stage: &mut [u8]) -> Result<(), OtaErrorCode> {
+        if !matches!(self.slot_state, OtaSlotState::Receiving { .. }) {
+            return Err(OtaErrorCode::BadState);
+        }
         if self.image_len == 0 || self.stage_base + self.stage_len as u32 != self.image_len {
             return Err(OtaErrorCode::LengthMismatch);
         }
         self.flush_stage(stage).await?;
         let _ = self.wait_for_erase().await;
+        let lease = match core::mem::replace(&mut self.slot_state, OtaSlotState::Idle) {
+            OtaSlotState::Receiving { lease } => lease,
+            other => {
+                self.slot_state = other;
+                return Err(OtaErrorCode::BadState);
+            }
+        };
         self.image_len = 0;
-        self.staged_ready = true;
-        self.active_lease = None;
+        // Retain the exclusive `OtaSlotLease` across staging until `mark_staged_pending`,
+        // `erase_staged`, `abort`, or a replacement `begin` on this same transport.
+        self.slot_state = OtaSlotState::Staged { lease };
         Ok(())
     }
 
     async fn mark_staged_pending(&mut self) -> Result<(), OtaErrorCode> {
-        if !self.staged_ready {
-            return Err(OtaErrorCode::BadState);
-        }
+        let _lease = match core::mem::replace(&mut self.slot_state, OtaSlotState::Idle) {
+            OtaSlotState::Staged { lease } => lease,
+            other => {
+                self.slot_state = other;
+                return Err(OtaErrorCode::BadState);
+            }
+        };
         let dfu_flash = self.dfu_flash()?;
         let config = FirmwareUpdaterConfig::from_linkerfile(dfu_flash, self.state_flash);
         let mut aligned = AlignedBuffer([0u8; 4]);
@@ -410,16 +450,14 @@ where
     async fn erase_staged(&mut self) -> Result<(), OtaErrorCode> {
         // Drain any in-flight background erase before touching DFU flash or state.
         let _ = self.wait_for_erase().await;
-        // Acquire exclusive OTA slot ownership if we do not already hold a lease.
-        let _temp_lease = if self.active_lease.is_none() {
-            Some(
-                self.channel
-                    .slot
-                    .try_acquire_lease(self.transport_tag)
-                    .ok_or(OtaErrorCode::Busy)?,
-            )
-        } else {
-            None
+        // Take any held lease (Receiving/Staged) or acquire a temporary lease if Idle.
+        let _lease = match core::mem::replace(&mut self.slot_state, OtaSlotState::Idle) {
+            OtaSlotState::Receiving { lease } | OtaSlotState::Staged { lease } => lease,
+            OtaSlotState::Idle => self
+                .channel
+                .slot
+                .try_acquire_lease(self.transport_tag)
+                .ok_or(OtaErrorCode::Busy)?,
         };
 
         let dfu_flash = self.dfu_flash()?;
@@ -461,8 +499,6 @@ where
         self.stage_base = 0;
         self.image_len = 0;
         self.next_erase = 0;
-        self.staged_ready = false;
-        self.active_lease = None;
         Ok(())
     }
 
@@ -472,8 +508,7 @@ where
         self.stage_len = 0;
         self.stage_base = 0;
         self.image_len = 0;
-        self.staged_ready = false;
         // Release `OTA_SLOT` only after draining any in-flight erase above.
-        self.active_lease = None;
+        self.slot_state = OtaSlotState::Idle;
     }
 }

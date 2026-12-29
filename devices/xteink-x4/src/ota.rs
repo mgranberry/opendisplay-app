@@ -223,6 +223,15 @@ fn erase_staged_sync(stage_base: u32) -> Result<(), OtaErrorCode> {
     Ok(())
 }
 
+/// Exclusive OTA slot ownership state coupling the RAII [`OtaSlotLease`] to both
+/// active reception and staged-awaiting-activation phases so no sibling transport
+/// can overwrite the inactive partition before [`OtaSink::mark_staged_pending`].
+enum OtaSlotState {
+    Idle,
+    Receiving { lease: OtaSlotLease<'static> },
+    Staged { lease: OtaSlotLease<'static> },
+}
+
 /// Unified BLE OTA sink for ESP32-C3 (`ota_0` / `ota_1` dual-slot with rollback).
 ///
 /// Write staging uses the caller-provided shared session scratch buffer
@@ -232,11 +241,10 @@ pub struct EspOtaSink {
     slot_size: u32,
     running_hash: [u8; SHA256_LEN],
     transport_tag: u8,
-    active_lease: Option<OtaSlotLease<'static>>,
+    slot_state: OtaSlotState,
     next_erase_offset: u32,
     stage_len: usize,
     stage_base: u32,
-    staged_ready: bool,
     hw_sha: od_esp32::crypto::EspHwSha256Ref<'static, 'static>,
 }
 
@@ -262,11 +270,10 @@ impl EspOtaSink {
             slot_size,
             running_hash,
             transport_tag,
-            active_lease: None,
+            slot_state: OtaSlotState::Idle,
             next_erase_offset: 0,
             stage_len: 0,
             stage_base: 0,
-            staged_ready: false,
             hw_sha,
         }
     }
@@ -339,19 +346,25 @@ impl OtaSink for EspOtaSink {
         if total_len > self.slot_size {
             return Err(OtaErrorCode::ImageTooLarge);
         }
-        let lease = self
-            .slot_guard
-            .try_acquire_lease(self.transport_tag)
-            .ok_or(OtaErrorCode::Busy)?;
+        let lease = match core::mem::replace(&mut self.slot_state, OtaSlotState::Idle) {
+            OtaSlotState::Idle => self
+                .slot_guard
+                .try_acquire_lease(self.transport_tag)
+                .ok_or(OtaErrorCode::Busy)?,
+            OtaSlotState::Staged { lease } => lease,
+            OtaSlotState::Receiving { lease } => {
+                self.slot_state = OtaSlotState::Receiving { lease };
+                return Err(OtaErrorCode::Busy);
+            }
+        };
         // Refuse to erase the inactive rollback slot while the currently booted
         // image is still an unconfirmed trial (`PendingVerify` / `New`). Any
-        // early `?` drops `lease` automatically (`C3`).
+        // early `?` drops `lease` automatically (`C3`), leaving `slot_state = Idle`.
         check_begin_ota_state()?;
-        self.active_lease = Some(lease);
+        self.slot_state = OtaSlotState::Receiving { lease };
         self.next_erase_offset = 0;
         self.stage_len = 0;
         self.stage_base = 0;
-        self.staged_ready = false;
         reset_log::erase(None);
         reset_log::progress(Phase::Receiving, 0);
         Ok(())
@@ -363,7 +376,7 @@ impl OtaSink for EspOtaSink {
         mut data: &[u8],
         stage: &mut [u8],
     ) -> Result<(), OtaErrorCode> {
-        if self.active_lease.is_none() || stage.len() < STAGE_LEN {
+        if !matches!(self.slot_state, OtaSlotState::Receiving { .. }) || stage.len() < STAGE_LEN {
             return Err(OtaErrorCode::BadState);
         }
         if offset != self.stage_base + self.stage_len as u32 {
@@ -387,22 +400,31 @@ impl OtaSink for EspOtaSink {
     }
 
     async fn finish_staged(&mut self, stage: &mut [u8]) -> Result<(), OtaErrorCode> {
-        if self.active_lease.is_none() {
-            return Err(OtaErrorCode::BadState);
-        }
+        let lease = match core::mem::replace(&mut self.slot_state, OtaSlotState::Idle) {
+            OtaSlotState::Receiving { lease } => lease,
+            other => {
+                self.slot_state = other;
+                return Err(OtaErrorCode::BadState);
+            }
+        };
         let res = self.flush_stage(stage);
         self.stage_len = 0;
         self.next_erase_offset = 0;
-        self.active_lease = None;
         res?;
-        self.staged_ready = true;
+        // Retain the exclusive `OtaSlotLease` across staging until `mark_staged_pending`,
+        // `erase_staged`, `abort`, or a replacement `begin` on this same transport.
+        self.slot_state = OtaSlotState::Staged { lease };
         Ok(())
     }
 
     async fn mark_staged_pending(&mut self) -> Result<(), OtaErrorCode> {
-        if !self.staged_ready {
-            return Err(OtaErrorCode::BadState);
-        }
+        let _lease = match core::mem::replace(&mut self.slot_state, OtaSlotState::Idle) {
+            OtaSlotState::Staged { lease } => lease,
+            other => {
+                self.slot_state = other;
+                return Err(OtaErrorCode::BadState);
+            }
+        };
         reset_log::progress(Phase::MarkingUpdated, self.stage_base);
         activate_next_ota_partition()?;
         reset_log::progress(Phase::UpdateReady, self.stage_base);
@@ -421,14 +443,12 @@ impl OtaSink for EspOtaSink {
         if self.slot_size == 0 {
             return Err(OtaErrorCode::Unsupported);
         }
-        let _temp_lease = if self.active_lease.is_none() {
-            Some(
-                self.slot_guard
-                    .try_acquire_lease(self.transport_tag)
-                    .ok_or(OtaErrorCode::Busy)?,
-            )
-        } else {
-            None
+        let _lease = match core::mem::replace(&mut self.slot_state, OtaSlotState::Idle) {
+            OtaSlotState::Receiving { lease } | OtaSlotState::Staged { lease } => lease,
+            OtaSlotState::Idle => self
+                .slot_guard
+                .try_acquire_lease(self.transport_tag)
+                .ok_or(OtaErrorCode::Busy)?,
         };
 
         erase_staged_sync(self.stage_base)?;
@@ -436,16 +456,13 @@ impl OtaSink for EspOtaSink {
         self.stage_len = 0;
         self.stage_base = 0;
         self.next_erase_offset = 0;
-        self.staged_ready = false;
-        self.active_lease = None;
         Ok(())
     }
 
     async fn abort(&mut self) {
         self.stage_len = 0;
         self.next_erase_offset = 0;
-        self.staged_ready = false;
-        self.active_lease = None;
+        self.slot_state = OtaSlotState::Idle;
         reset_log::erase(None);
         reset_log::progress(Phase::Idle, 0);
     }

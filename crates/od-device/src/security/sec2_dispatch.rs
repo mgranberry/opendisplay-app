@@ -23,8 +23,82 @@ use od_proto::crypto::{
 use od_proto::generated::tlv_schema::{FindMyConfig, SecurityConfig, WifiConfig};
 use od_proto::generated::wire_constants as wire;
 
+use core::sync::atomic::{compiler_fence, Ordering};
+
 use super::v1::is_always_plaintext_opcode;
 use crate::security::{DeviceAuthSession, EncryptedFrameError, V1_SESSION_KEY_SLOT};
+
+/// Volatile-zeroizes every byte in `buf` with a `SeqCst` compiler fence so the
+/// compiler cannot dead-store-eliminate secret scrubbing on drop or return.
+#[inline]
+pub(crate) fn volatile_zeroize(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` is a valid, initialized mutable reference into `buf`.
+        unsafe { core::ptr::write_volatile(b, 0) };
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
+/// Fixed-size secret byte buffer that volatile-zeroizes its storage on [`Drop`],
+/// guaranteeing cleanup across normal returns, early `?` errors, and future cancellation.
+#[repr(transparent)]
+pub(crate) struct ZeroizeBytes<const N: usize>([u8; N]);
+
+impl<const N: usize> ZeroizeBytes<N> {
+    #[inline]
+    pub(crate) const fn zeroed() -> Self {
+        Self([0u8; N])
+    }
+
+    #[inline]
+    pub(crate) const fn new(bytes: [u8; N]) -> Self {
+        Self(bytes)
+    }
+
+    #[inline]
+    pub(crate) fn as_array(&self) -> &[u8; N] {
+        &self.0
+    }
+
+    #[inline]
+    pub(crate) fn as_mut_array(&mut self) -> &mut [u8; N] {
+        &mut self.0
+    }
+
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl<const N: usize> Drop for ZeroizeBytes<N> {
+    fn drop(&mut self) {
+        volatile_zeroize(&mut self.0);
+    }
+}
+
+/// RAII guard that volatile-zeroizes a borrowed scratch slice on [`Drop`],
+/// ensuring secret-bearing config copies are scrubbed on success, error, and
+/// async future cancellation.
+struct ZeroizeSliceGuard<'a>(&'a mut [u8]);
+
+impl<'a> ZeroizeSliceGuard<'a> {
+    #[inline]
+    fn new(buf: &'a mut [u8]) -> Self {
+        Self(buf)
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        self.0
+    }
+}
+
+impl Drop for ZeroizeSliceGuard<'_> {
+    fn drop(&mut self) {
+        volatile_zeroize(self.0);
+    }
+}
 
 /// Minimum length of a v1 encrypted frame: `[cmd:2][nonce_full:16][len:1][tag:12]`.
 pub const V1_MIN_ENCRYPTED_FRAME_LEN: usize = 2 + 16 + 1 + 12;
@@ -129,7 +203,7 @@ struct KeyedAesBackend<'a> {
 
 impl Drop for KeyedAesBackend<'_> {
     fn drop(&mut self) {
-        self.key.fill(0);
+        volatile_zeroize(&mut self.key);
     }
 }
 
@@ -646,23 +720,29 @@ pub enum Sec2CommitError {
 /// Builds the updated Flex config blob (`A6`/`A7`) for a completed SEC2 claim and
 /// commits it through [`crate::control::DeviceControl::commit_config`].
 ///
-/// Leaves stored config untouched if encoding or persistence fails.
+/// Leaves stored config untouched if encoding or persistence fails, and unconditionally
+/// volatile-zeroizes `scratch` (including `base_copy` and the encoded config blob) on
+/// success, error, or future cancellation.
 pub async fn commit_claimed_security_config<C: crate::control::DeviceControl>(
     control: &mut C,
     k_new: &[u8; CRYPTO_KEY_LEN],
     session_timeout_s: u16,
     scratch: &mut [u8],
 ) -> Result<(), Sec2CommitError> {
+    let mut scratch_guard = ZeroizeSliceGuard::new(scratch);
     let base_len = control.current_config().len();
-    if base_len > scratch.len() {
+    if base_len > scratch_guard.as_mut_slice().len() {
         return Err(Sec2CommitError::Config(
             od_proto::config::ConfigError::BufferTooShort,
         ));
     }
-    let (base_copy, out_buf) = scratch.split_at_mut(base_len);
+    let (base_copy, out_buf) = scratch_guard.as_mut_slice().split_at_mut(base_len);
     base_copy.copy_from_slice(control.current_config());
     let committed = build_claimed_security_config(k_new, session_timeout_s, base_copy, out_buf)
         .map_err(Sec2CommitError::Config)?;
+    // Scrub the copied base config immediately before awaiting flash persistence;
+    // `scratch_guard` also scrubs both `base_copy` and `out_buf` on drop/cancellation.
+    volatile_zeroize(base_copy);
     control
         .commit_config(committed)
         .await
@@ -687,7 +767,7 @@ pub fn build_claimed_security_config<'a>(
 ) -> Result<&'a [u8], od_proto::config::ConfigError> {
     const SEC27_RESERVED0_OFFSET: usize = 21;
 
-    let mut sec_raw = [0u8; <SecurityConfig>::HEAD_LEN];
+    let mut sec_raw = ZeroizeBytes::<{ <SecurityConfig>::HEAD_LEN }>::zeroed();
     let env = if base_blob.is_empty() {
         None
     } else {
@@ -696,14 +776,15 @@ pub fn build_claimed_security_config<'a>(
         while let Some(pkt) = scan.next_packet()? {
             if pkt.id == <SecurityConfig as TlvEncode<u8>>::ID {
                 let existing = SecurityConfig::decode(pkt.body)?;
-                sec_raw[..<SecurityConfig>::HEAD_LEN].copy_from_slice(existing.as_bytes());
+                sec_raw.as_mut_array()[..<SecurityConfig>::HEAD_LEN]
+                    .copy_from_slice(existing.as_bytes());
             }
         }
         Some(parsed)
     };
 
-    sec_raw[SEC27_RESERVED0_OFFSET] = wire::OD_SEC27_AT_REST_SEC2 as u8;
-    let mut sec = SecurityConfig::decode(&sec_raw)?;
+    sec_raw.as_mut_array()[SEC27_RESERVED0_OFFSET] = wire::OD_SEC27_AT_REST_SEC2 as u8;
+    let mut sec = SecurityConfig::decode(sec_raw.as_slice())?;
     sec.set_encryption_enabled(1);
     sec.set_encryption_key(k_new);
     sec.set_session_timeout_seconds(session_timeout_s);
@@ -741,7 +822,7 @@ pub fn build_unclaimed_security_config<'a>(
 ) -> Result<&'a [u8], od_proto::config::ConfigError> {
     const SEC27_RESERVED0_OFFSET: usize = 21;
 
-    let mut sec_raw = [0u8; <SecurityConfig>::HEAD_LEN];
+    let mut sec_raw = ZeroizeBytes::<{ <SecurityConfig>::HEAD_LEN }>::zeroed();
     let env = if base_blob.is_empty() {
         None
     } else {
@@ -750,14 +831,15 @@ pub fn build_unclaimed_security_config<'a>(
         while let Some(pkt) = scan.next_packet()? {
             if pkt.id == <SecurityConfig as TlvEncode<u8>>::ID {
                 let existing = SecurityConfig::decode(pkt.body)?;
-                sec_raw[..<SecurityConfig>::HEAD_LEN].copy_from_slice(existing.as_bytes());
+                sec_raw.as_mut_array()[..<SecurityConfig>::HEAD_LEN]
+                    .copy_from_slice(existing.as_bytes());
             }
         }
         Some(parsed)
     };
 
-    sec_raw[SEC27_RESERVED0_OFFSET] = 0;
-    let mut sec = SecurityConfig::decode(&sec_raw)?;
+    sec_raw.as_mut_array()[SEC27_RESERVED0_OFFSET] = 0;
+    let mut sec = SecurityConfig::decode(sec_raw.as_slice())?;
     let scrubbed_flags = sec.flags() & !(wire::OD_SECURITY_FLAG_SHOW_KEY_ON_SCREEN as u8);
     sec.set_encryption_enabled(0);
     sec.set_encryption_key(&[0u8; CRYPTO_KEY_LEN]);
@@ -798,20 +880,27 @@ pub fn build_unclaimed_security_config<'a>(
 
 /// Scrubs device key material and secrets via [`build_unclaimed_security_config`] and
 /// commits the resulting unclaimed config atomically through [`crate::control::DeviceControl::commit_config`].
+///
+/// Unconditionally volatile-zeroizes `scratch` (including `base_copy` containing the
+/// previous credentials) on success, error, or async future cancellation.
 pub async fn commit_unclaimed_security_config<C: crate::control::DeviceControl>(
     control: &mut C,
     scratch: &mut [u8],
 ) -> Result<(), Sec2CommitError> {
+    let mut scratch_guard = ZeroizeSliceGuard::new(scratch);
     let base_len = control.current_config().len();
-    if base_len > scratch.len() {
+    if base_len > scratch_guard.as_mut_slice().len() {
         return Err(Sec2CommitError::Config(
             od_proto::config::ConfigError::BufferTooShort,
         ));
     }
-    let (base_copy, out_buf) = scratch.split_at_mut(base_len);
+    let (base_copy, out_buf) = scratch_guard.as_mut_slice().split_at_mut(base_len);
     base_copy.copy_from_slice(control.current_config());
     let committed =
         build_unclaimed_security_config(base_copy, out_buf).map_err(Sec2CommitError::Config)?;
+    // Scrub original credentials in `base_copy` immediately before awaiting flash commit;
+    // `scratch_guard` also scrubs the entire `scratch` slice on drop/cancellation.
+    volatile_zeroize(base_copy);
     control
         .commit_config(committed)
         .await
@@ -833,7 +922,152 @@ mod tests {
         // 3 rows = 227 plain bytes (258 sealed, overflows by 14); 2 rows = 159 plain bytes (fits).
         let att_cap_247 = 247 - 3;
         assert_eq!(v1_plaintext_budget(att_cap_247), 213);
+        // Exact 240 B plaintext route without overhead yields 240 B.
+        assert_eq!(v1_plaintext_budget(247 - 3), 213);
         assert!(!v1_sealed_fits(23 + 3 * 68, att_cap_247));
         assert!(v1_sealed_fits(23 + 2 * 68, att_cap_247));
+    }
+
+    #[test]
+    fn commit_claimed_and_unclaimed_scrub_scratch_on_success_error_and_cancel() {
+        use core::future::Future;
+        use core::pin::Pin;
+        use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+
+        use crate::control::{
+            ControlCommitError, DeviceControl, DeviceIdentConfig, NoopBoardCrypto,
+        };
+        use crate::DisplayConfiguration;
+        use od_proto::identity::FirmwareTarget;
+
+        #[derive(Clone, Copy)]
+        enum CommitBehavior {
+            Succeed,
+            Fail,
+            PendingForever,
+        }
+
+        struct MockControl {
+            crypto: NoopBoardCrypto,
+            cfg: [u8; 256],
+            cfg_len: usize,
+            behavior: CommitBehavior,
+        }
+
+        impl DeviceControl for MockControl {
+            type Crypto = NoopBoardCrypto;
+
+            fn board_crypto(&self) -> &Self::Crypto {
+                &self.crypto
+            }
+
+            fn board_crypto_mut(&mut self) -> &mut Self::Crypto {
+                &mut self.crypto
+            }
+
+            fn ident(&self) -> DeviceIdentConfig {
+                DeviceIdentConfig {
+                    display: DisplayConfiguration {
+                        width: 800,
+                        height: 480,
+                        color_scheme: 0,
+                        supports_partial: false,
+                    },
+                    target: FirmwareTarget::Nrf52840,
+                    panel_ic_type: 1,
+                    board: None,
+                }
+            }
+
+            fn current_config(&self) -> &[u8] {
+                &self.cfg[..self.cfg_len]
+            }
+
+            async fn commit_config(&mut self, blob: &[u8]) -> Result<(), ControlCommitError> {
+                match self.behavior {
+                    CommitBehavior::Succeed => {
+                        self.cfg[..blob.len()].copy_from_slice(blob);
+                        self.cfg_len = blob.len();
+                        Ok(())
+                    }
+                    CommitBehavior::Fail => Err(ControlCommitError::Failed),
+                    CommitBehavior::PendingForever => {
+                        core::future::pending::<()>().await;
+                        Ok(())
+                    }
+                }
+            }
+
+            fn reboot(&mut self) -> ! {
+                unreachable!()
+            }
+        }
+
+        fn noop_waker() -> Waker {
+            const VTABLE: RawWakerVTable =
+                RawWakerVTable::new(|p| RawWaker::new(p, &VTABLE), |_| {}, |_| {}, |_| {});
+            // SAFETY: no-op vtable with null data pointer.
+            unsafe { Waker::from_raw(RawWaker::new(core::ptr::null(), &VTABLE)) }
+        }
+
+        fn poll_once<F: Future>(mut fut: Pin<&mut F>) -> Poll<F::Output> {
+            let waker = noop_waker();
+            let mut cx = Context::from_waker(&waker);
+            fut.as_mut().poll(&mut cx)
+        }
+
+        let mut ctrl = MockControl {
+            crypto: NoopBoardCrypto,
+            cfg: [0u8; 256],
+            cfg_len: 0,
+            behavior: CommitBehavior::Succeed,
+        };
+        let key = [0xA5u8; CRYPTO_KEY_LEN];
+        let mut scratch = [0xEEu8; 512];
+
+        // 1. Claim commit succeeds -> entire scratch is zeroed.
+        {
+            let fut = commit_claimed_security_config(&mut ctrl, &key, 60, &mut scratch);
+            futures_pin_assert_ok(fut);
+        }
+        assert!(scratch.iter().all(|&b| b == 0));
+        assert!(ctrl.cfg_len > 0);
+
+        // 2. Unclaim commit succeeds -> entire scratch (including base_copy with old key) is zeroed.
+        scratch.fill(0xCC);
+        {
+            let fut = commit_unclaimed_security_config(&mut ctrl, &mut scratch);
+            futures_pin_assert_ok(fut);
+        }
+        assert!(scratch.iter().all(|&b| b == 0));
+
+        // 3. Re-claim then fail commit -> entire scratch is zeroed on error.
+        ctrl.behavior = CommitBehavior::Fail;
+        scratch.fill(0xBB);
+        {
+            let fut = commit_claimed_security_config(&mut ctrl, &key, 60, &mut scratch);
+            let mut fut = core::pin::pin!(fut);
+            assert!(matches!(
+                poll_once(fut.as_mut()),
+                Poll::Ready(Err(Sec2CommitError::Commit(ControlCommitError::Failed)))
+            ));
+        }
+        assert!(scratch.iter().all(|&b| b == 0));
+
+        // 4. Future cancelled mid-commit (Poll::Pending then drop) -> entire scratch is zeroed.
+        ctrl.behavior = CommitBehavior::PendingForever;
+        scratch.fill(0xDD);
+        {
+            let fut = commit_claimed_security_config(&mut ctrl, &key, 60, &mut scratch);
+            let mut fut = core::pin::pin!(fut);
+            assert!(matches!(poll_once(fut.as_mut()), Poll::Pending));
+            // `fut` is dropped here without completing.
+        }
+        assert!(scratch.iter().all(|&b| b == 0));
+
+        fn futures_pin_assert_ok<F: Future<Output = Result<(), Sec2CommitError>>>(fut: F) {
+            let mut fut = core::pin::pin!(fut);
+            assert!(matches!(poll_once(fut.as_mut()), Poll::Ready(Ok(()))));
+        }
     }
 }

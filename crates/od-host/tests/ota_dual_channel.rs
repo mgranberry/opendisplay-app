@@ -12,10 +12,11 @@ use od_device::storage::ConfigWriteReassembler;
 use od_device::{DisplayConfiguration, SharedDevice};
 use od_host::lan::encode_lan_frame;
 use od_ota::family::{
-    ESP32_IMAGE_HEADER_MAGIC, ESP_APP_DESC_MAGIC_LE, ESP_APP_DESC_MIN_IMAGE_LEN,
-    ESP_APP_DESC_OFFSET, ESP_APP_DESC_PROJECT_NAME_OFFSET, MCUBOOT_HEADER_MIN_LEN,
-    MCUBOOT_MAGIC_LE, PKZIP_LOCAL_HEADER_MAGIC, PKZIP_LOCAL_HEADER_MIN_LEN, SILABS_GBL_MAGIC_LE,
-    SILABS_GBL_MIN_LEN, UF2_MAGIC_START0_LE, UF2_MAGIC_START1_LE,
+    CORTEX_M_VECTOR_TABLE_MIN_LEN, ESP32_IMAGE_HEADER_MAGIC, ESP_APP_DESC_MAGIC_LE,
+    ESP_APP_DESC_MIN_IMAGE_LEN, ESP_APP_DESC_OFFSET, ESP_APP_DESC_PROJECT_NAME_OFFSET,
+    MCUBOOT_HEADER_MIN_LEN, MCUBOOT_MAGIC_LE, PKZIP_LOCAL_HEADER_MAGIC, PKZIP_LOCAL_HEADER_MIN_LEN,
+    RODIE_NRF_IMAGE_MARKER, RODIE_NRF_RAW_MIN_LEN, SILABS_GBL_MAGIC_LE, SILABS_GBL_MIN_LEN,
+    UF2_MAGIC_START0_LE, UF2_MAGIC_START1_LE,
 };
 use od_ota::wire::{OtaErrorCode, OtaTarget};
 use od_proto::generated::wire_constants::CMD_FIRMWARE_VERSION;
@@ -72,10 +73,12 @@ fn encode_fw_version_frame(commit: &str) -> Vec<u8> {
 }
 
 fn make_rodie_nrf_image(len: usize) -> Vec<u8> {
-    assert!(len >= 64);
+    assert!(len >= RODIE_NRF_RAW_MIN_LEN);
     let mut img = vec![0x2Au8; len];
     img[0..4].copy_from_slice(&0x2004_0000u32.to_le_bytes());
     img[4..8].copy_from_slice(&0x0000_3101u32.to_le_bytes());
+    img[CORTEX_M_VECTOR_TABLE_MIN_LEN..RODIE_NRF_RAW_MIN_LEN]
+        .copy_from_slice(RODIE_NRF_IMAGE_MARKER);
     img
 }
 
@@ -372,9 +375,19 @@ fn cli_ota_rejects_corrupt_and_unsupported_headers_before_connecting() {
     uf2[0..4].copy_from_slice(&UF2_MAGIC_START0_LE);
     uf2[4..8].copy_from_slice(&UF2_MAGIC_START1_LE);
 
+    let mut generic_cm = vec![0x00u8; 128];
+    generic_cm[0..4].copy_from_slice(&0x2004_0000u32.to_le_bytes());
+    generic_cm[4..8].copy_from_slice(&0x0000_3101u32.to_le_bytes());
+
     for (label, bytes, expected_err) in [
         ("empty", Vec::new(), "Empty"),
         ("garbage", vec![0xDEu8; 128], "UnrecognizedFormat"),
+        ("generic-cortex-m", generic_cm, "UnrecognizedFormat"),
+        (
+            "foreign-esp32",
+            make_esp32_image(b"esp-idf-blink", 256),
+            "UnrecognizedFormat",
+        ),
         ("uf2", uf2, "UnsupportedContainer"),
     ] {
         let tmp =

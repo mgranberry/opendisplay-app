@@ -682,6 +682,8 @@ fn cli_tcp_loopback_ota_compressed_and_target_rejection() {
     }
     image[0..4].copy_from_slice(&0x2004_0000u32.to_le_bytes());
     image[4..8].copy_from_slice(&0x0000_3101u32.to_le_bytes());
+    image[od_ota::family::CORTEX_M_VECTOR_TABLE_MIN_LEN..od_ota::family::RODIE_NRF_RAW_MIN_LEN]
+        .copy_from_slice(od_ota::family::RODIE_NRF_IMAGE_MARKER);
     let tmp_path = std::env::temp_dir().join(format!("od-tcp-ota-{}.bin", std::process::id()));
     std::fs::write(&tmp_path, &image).expect("write temp OTA image");
     let mut esp32_image = vec![0x33u8; 256];

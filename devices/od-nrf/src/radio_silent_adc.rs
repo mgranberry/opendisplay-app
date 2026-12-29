@@ -22,6 +22,12 @@ use crate::adc::{raw_12bit_gain1_6_to_mv, DormantSaadc, SAADC_AVG_SAMPLES};
 const TIMESLOT_LENGTH_US: u32 = 1_500;
 /// Normal-priority earliest-timeslot timeout (µs).
 const TIMESLOT_TIMEOUT_US: u32 = 30_000;
+/// Maximum poll iterations per SAADC hardware event inside the P0 timeslot callback.
+///
+/// At 64 MHz (~4–6 cycles per loop), 4,096 iterations is ~250–380 µs — far longer than
+/// a healthy `EVENTS_STARTED` (~2 µs) or `EVENTS_END` (~40 µs) while guaranteed to
+/// terminate well within the 1,500 µs timeslot without hanging P0.
+const SAADC_EVENT_MAX_POLLS: u32 = 4_096;
 
 /// Result of a battery SAADC measurement indicating whether it was taken in a
 /// guaranteed radio-silent MPSL timeslot.
@@ -34,11 +40,13 @@ pub struct RadioSilentSample {
     pub radio_silent: bool,
 }
 
-/// Error returned when an MPSL radio-silent SAADC timeslot could not be granted.
+/// Error returned when an MPSL radio-silent SAADC timeslot could not be granted or completed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RadioSilentAdcError {
     Busy,
     Blocked,
+    SaadcTimeout,
+    SessionCloseFailed,
     Mpsl(MpslError),
 }
 
@@ -58,6 +66,9 @@ struct InnerState {
     in_use: bool,
     active_session: Option<u8>,
     closing_sessions: u8,
+    /// Session ID whose `mpsl_timeslot_session_close` failed; keeps `in_use` latched
+    /// until explicit close recovery succeeds or `MPSL_TIMESLOT_SIGNAL_SESSION_CLOSED` arrives.
+    unclosed_session: Option<u8>,
     result: Option<Result<u16, RadioSilentAdcError>>,
     waker: WakerRegistration,
     dma_sample: i16,
@@ -80,6 +91,7 @@ impl State {
                 in_use: false,
                 active_session: None,
                 closing_sessions: 0,
+                unclosed_session: None,
                 result: None,
                 waker: WakerRegistration::new(),
                 dma_sample: 0,
@@ -135,9 +147,25 @@ impl<F: FnOnce()> Drop for OnDrop<F> {
     }
 }
 
-/// Perform an 8-sample synchronous SAADC EasyDMA burst into `sample_slot` while
+/// Bounded spin-wait for a single SAADC hardware event inside the P0 timeslot callback.
+#[inline]
+fn wait_saadc_event_bounded(mut ready: impl FnMut() -> bool) -> bool {
+    let mut remaining = SAADC_EVENT_MAX_POLLS;
+    while remaining > 0 {
+        if ready() {
+            return true;
+        }
+        remaining -= 1;
+    }
+    false
+}
+
+/// Perform an 8-sample bounded synchronous SAADC EasyDMA burst into `sample_slot` while
 /// `SAADC` is already woken by `DormantSaadc::wake()`.
-fn sample_saadc_burst_mv(sample_slot: *mut i16) -> u16 {
+///
+/// Returns `Err(RadioSilentAdcError::SaadcTimeout)` if any SAADC event fails to assert
+/// within [`SAADC_EVENT_MAX_POLLS`], ensuring the P0 timeslot callback never hangs.
+fn sample_saadc_burst_mv(sample_slot: *mut i16) -> Result<u16, RadioSilentAdcError> {
     let r = pac::SAADC;
     r.result().ptr().write_value(sample_slot as u32);
     r.result().maxcnt().write(|w| w.set_maxcnt(1));
@@ -148,9 +176,19 @@ fn sample_saadc_burst_mv(sample_slot: *mut i16) -> u16 {
         r.events_started().write_value(0);
         compiler_fence(Ordering::SeqCst);
         r.tasks_start().write_value(1);
-        while r.events_started().read() == 0 {}
+        if !wait_saadc_event_bounded(|| r.events_started().read() != 0) {
+            r.tasks_stop().write_value(1);
+            r.events_end().write_value(0);
+            r.events_started().write_value(0);
+            return Err(RadioSilentAdcError::SaadcTimeout);
+        }
         r.tasks_sample().write_value(1);
-        while r.events_end().read() == 0 {}
+        if !wait_saadc_event_bounded(|| r.events_end().read() != 0) {
+            r.tasks_stop().write_value(1);
+            r.events_end().write_value(0);
+            r.events_started().write_value(0);
+            return Err(RadioSilentAdcError::SaadcTimeout);
+        }
         compiler_fence(Ordering::SeqCst);
         // SAFETY: `sample_slot` points into static `STATE.inner.dma_sample`, written by SAADC EasyDMA.
         let raw = unsafe { core::ptr::read_volatile(sample_slot) };
@@ -158,7 +196,9 @@ fn sample_saadc_burst_mv(sample_slot: *mut i16) -> u16 {
     }
     r.events_end().write_value(0);
     r.events_started().write_value(0);
-    raw_12bit_gain1_6_to_mv((sum / SAADC_AVG_SAMPLES as i32) as i16)
+    Ok(raw_12bit_gain1_6_to_mv(
+        (sum / SAADC_AVG_SAMPLES as i32) as i16,
+    ))
 }
 
 unsafe extern "C" fn timeslot_adc_callback(
@@ -179,9 +219,9 @@ unsafe extern "C" fn timeslot_adc_callback(
                 Ok(p) => p,
                 Err(ret) => return ret,
             };
-            let pin_mv = sample_saadc_burst_mv(dma_ptr);
+            let sample_res = sample_saadc_burst_mv(dma_ptr);
             STATE.with_inner(|state| {
-                state.result = Some(Ok(pin_mv));
+                state.result = Some(sample_res);
                 state.return_param.callback_action = raw::MPSL_TIMESLOT_SIGNAL_ACTION_END as u8;
                 state.waker.wake();
                 &mut state.return_param as *mut _
@@ -201,8 +241,14 @@ unsafe extern "C" fn timeslot_adc_callback(
                 if state.active_session == Some(session_id) {
                     state.active_session = None;
                 }
+                if state.unclosed_session == Some(session_id) {
+                    state.unclosed_session = None;
+                }
                 state.closing_sessions = state.closing_sessions.saturating_sub(1);
-                if state.closing_sessions == 0 && state.active_session.is_none() {
+                if state.closing_sessions == 0
+                    && state.active_session.is_none()
+                    && state.unclosed_session.is_none()
+                {
                     state.in_use = false;
                 }
                 state.waker.wake();
@@ -211,6 +257,37 @@ unsafe extern "C" fn timeslot_adc_callback(
         }
         _ => core::ptr::null_mut(),
     }
+}
+
+/// Attempts explicit close recovery for a previously unclosed MPSL timeslot session.
+///
+/// Keeps `in_use` latched while recovery is pending or if `mpsl_timeslot_session_close`
+/// still returns non-zero so software exclusion is never released while MPSL may still
+/// hold the hardware session.
+fn try_recover_unclosed_session() -> Result<(), RadioSilentAdcError> {
+    let stale_id = STATE.with_inner(|state| {
+        if let Some(id) = state.unclosed_session.take() {
+            state.closing_sessions = state.closing_sessions.saturating_add(1);
+            Some(id)
+        } else {
+            None
+        }
+    });
+    let Some(stale_id) = stale_id else {
+        return Ok(());
+    };
+    // SAFETY: `stale_id` is a live session whose prior close call failed; invoked outside
+    // `STATE.with_inner` so a synchronous `SIGNAL_SESSION_CLOSED` never re-borrows `RefCell`.
+    let close_ret = unsafe { raw::mpsl_timeslot_session_close(stale_id) };
+    if close_ret != 0 {
+        STATE.with_inner(|state| {
+            state.closing_sessions = state.closing_sessions.saturating_sub(1);
+            state.unclosed_session = Some(stale_id);
+            state.in_use = true;
+        });
+        return Err(RadioSilentAdcError::SessionCloseFailed);
+    }
+    Ok(())
 }
 
 /// Attempt to sample `saadc` inside a guaranteed radio-silent MPSL timeslot.
@@ -222,8 +299,14 @@ pub async fn try_read_pin_mv_radio_silent(
     _mpsl: &MultiprotocolServiceLayer<'_>,
     saadc: &mut DormantSaadc<'_>,
 ) -> Result<u16, RadioSilentAdcError> {
+    try_recover_unclosed_session()?;
+
     let acquired = STATE.with_inner(|state| {
-        if state.in_use || state.active_session.is_some() || state.closing_sessions > 0 {
+        if state.in_use
+            || state.active_session.is_some()
+            || state.closing_sessions > 0
+            || state.unclosed_session.is_some()
+        {
             false
         } else {
             state.in_use = true;
@@ -267,11 +350,13 @@ pub async fn try_read_pin_mv_radio_silent(
         // `STATE.with_inner` so synchronous `SIGNAL_SESSION_CLOSED` never re-borrows `RefCell`.
         let close_ret = unsafe { raw::mpsl_timeslot_session_close(session_id) };
         if close_ret != 0 {
+            // Do NOT release `in_use` when session close fails: MPSL may still hold the
+            // hardware session. Latch `unclosed_session` so subsequent calls retry close
+            // explicitly before ever opening a new session.
             STATE.with_inner(|state| {
                 state.closing_sessions = state.closing_sessions.saturating_sub(1);
-                if state.closing_sessions == 0 && state.active_session.is_none() {
-                    state.in_use = false;
-                }
+                state.unclosed_session = Some(session_id);
+                state.in_use = true;
             });
         }
     });

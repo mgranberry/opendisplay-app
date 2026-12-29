@@ -7,10 +7,54 @@
 
 use std::fmt;
 
-use od_crypto_rust::{ccm_open_in_place, ccm_seal_in_place, SoftwareAes128};
+use od_crypto_rust::{ccm_open_in_place, ccm_seal_in_place, zeroize_bytes, SoftwareAes128};
 use od_proto::crypto::{CRYPTO_KEY_LEN, CRYPTO_NONCE_LEN, CRYPTO_TAG_LEN};
 
 use super::{KeyKind, KeyMaterial, KeySlot, VaultError};
+
+/// Fixed-size secret array that volatile-zeroizes its bytes on [`Drop`].
+struct ZeroizingArray<const N: usize>([u8; N]);
+
+impl<const N: usize> ZeroizingArray<N> {
+    fn zeroed() -> Self {
+        Self([0u8; N])
+    }
+
+    fn new(bytes: [u8; N]) -> Self {
+        Self(bytes)
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        &self.0
+    }
+
+    fn as_mut_array(&mut self) -> &mut [u8; N] {
+        &mut self.0
+    }
+
+    fn take(mut self) -> [u8; N] {
+        let out = self.0;
+        zeroize_bytes(&mut self.0);
+        out
+    }
+}
+
+impl<const N: usize> Drop for ZeroizingArray<N> {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.0);
+    }
+}
+
+/// Heap byte buffer that volatile-zeroizes its contents on [`Drop`].
+#[cfg(not(target_arch = "wasm32"))]
+struct ZeroizingBytesVec(Vec<u8>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for ZeroizingBytesVec {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.0);
+    }
+}
 
 pub(crate) const BLOB_FORMAT_PLAINTEXT: u8 = 0x00;
 const BLOB_FORMAT_AEAD_CCM_V1: u8 = 0x01;
@@ -83,7 +127,7 @@ pub struct AeadKeyProtector {
 
 impl Drop for AeadKeyProtector {
     fn drop(&mut self) {
-        self.master_key.fill(0);
+        zeroize_bytes(&mut self.master_key);
     }
 }
 
@@ -138,14 +182,14 @@ impl KeyProtector for AeadKeyProtector {
     ) -> Result<Vec<u8>, VaultError> {
         let nonce = Self::random_nonce()?;
         let aad = Self::build_aad(hardware_key, slot, kind);
-        let mut buf = *plaintext.expose_bytes();
+        let mut buf = ZeroizingArray::new(*plaintext.expose_bytes());
         let mut tag = [0u8; CRYPTO_TAG_LEN];
         ccm_seal_in_place(
             &SoftwareAes128,
             &self.master_key,
             &nonce,
             &aad,
-            &mut buf,
+            buf.as_mut_array(),
             &mut tag,
         )
         .map_err(|_| VaultError::KeyProtection("AEAD seal failed".into()))?;
@@ -153,9 +197,8 @@ impl KeyProtector for AeadKeyProtector {
         let mut out = Vec::with_capacity(AEAD_BLOB_LEN);
         out.push(BLOB_FORMAT_AEAD_CCM_V1);
         out.extend_from_slice(&nonce);
-        out.extend_from_slice(&buf);
+        out.extend_from_slice(buf.as_slice());
         out.extend_from_slice(&tag);
-        buf.fill(0);
         Ok(out)
     }
 
@@ -175,8 +218,9 @@ impl KeyProtector for AeadKeyProtector {
         nonce.copy_from_slice(&blob[1..1 + CRYPTO_NONCE_LEN]);
         let ct_start = 1 + CRYPTO_NONCE_LEN;
         let tag_start = ct_start + CRYPTO_KEY_LEN;
-        let mut buf = [0u8; CRYPTO_KEY_LEN];
-        buf.copy_from_slice(&blob[ct_start..tag_start]);
+        let mut buf = ZeroizingArray::<CRYPTO_KEY_LEN>::zeroed();
+        buf.as_mut_array()
+            .copy_from_slice(&blob[ct_start..tag_start]);
         let mut tag = [0u8; CRYPTO_TAG_LEN];
         tag.copy_from_slice(&blob[tag_start..]);
 
@@ -186,11 +230,11 @@ impl KeyProtector for AeadKeyProtector {
             &self.master_key,
             &nonce,
             &aad,
-            &mut buf,
+            buf.as_mut_array(),
             &tag,
         )
         .map_err(|_| VaultError::KeyProtection("AEAD authentication failed".into()))?;
-        Ok(KeyMaterial::from_bytes(buf))
+        Ok(KeyMaterial::from_bytes(buf.take()))
     }
 }
 
@@ -214,19 +258,18 @@ pub(crate) fn load_or_create_local_master_key(
     use std::io::Write as _;
 
     let key_path = local_master_key_path(vault_path);
-    let mut raw_key = [0u8; LOCAL_MASTER_KEY_FILE_LEN];
+    let mut raw_key = ZeroizingArray::<LOCAL_MASTER_KEY_FILE_LEN>::zeroed();
 
     match std::fs::read(&key_path) {
-        Ok(mut bytes) => {
-            if bytes.len() != LOCAL_MASTER_KEY_FILE_LEN {
-                let actual = bytes.len();
-                bytes.fill(0);
+        Ok(bytes) => {
+            let bytes = ZeroizingBytesVec(bytes);
+            if bytes.0.len() != LOCAL_MASTER_KEY_FILE_LEN {
+                let actual = bytes.0.len();
                 return Err(VaultError::KeyProtection(format!(
                     "invalid master key file length {actual} (expected {LOCAL_MASTER_KEY_FILE_LEN})"
                 )));
             }
-            raw_key.copy_from_slice(&bytes);
-            bytes.fill(0);
+            raw_key.as_mut_array().copy_from_slice(&bytes.0);
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             if let Some(parent) = key_path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -234,7 +277,7 @@ pub(crate) fn load_or_create_local_master_key(
                     .map_err(|e| VaultError::Io(format!("create vault key dir: {e}")))?;
             }
             let mut rng = crate::sec2_client::OsRandomSource;
-            rng.fill_random(&mut raw_key).map_err(|e| {
+            rng.fill_random(raw_key.as_mut_array()).map_err(|e| {
                 VaultError::KeyProtection(format!("master key generation failed: {e}"))
             })?;
 
@@ -254,18 +297,16 @@ pub(crate) fn load_or_create_local_master_key(
             }
             let write_res = (|| -> Result<(), std::io::Error> {
                 let mut file = opts.open(&tmp_path)?;
-                file.write_all(&raw_key)?;
+                file.write_all(raw_key.as_slice())?;
                 file.sync_all()?;
                 Ok(())
             })();
             if let Err(e) = write_res {
                 let _ = std::fs::remove_file(&tmp_path);
-                raw_key.fill(0);
                 return Err(VaultError::Io(format!("write vault master key: {e}")));
             }
             if let Err(e) = std::fs::rename(&tmp_path, &key_path) {
                 let _ = std::fs::remove_file(&tmp_path);
-                raw_key.fill(0);
                 return Err(VaultError::Io(format!("commit vault master key: {e}")));
             }
         }
@@ -276,13 +317,13 @@ pub(crate) fn load_or_create_local_master_key(
 
     let mut hasher = Sha256::new();
     hasher.update(b"od-vault-master-v1:");
-    hasher.update(raw_key);
-    raw_key.fill(0);
-    let mut digest = hasher.finalize();
-    let mut derived = [0u8; CRYPTO_KEY_LEN];
-    derived.copy_from_slice(&digest[..CRYPTO_KEY_LEN]);
-    digest.fill(0);
-    let protector = AeadKeyProtector::new(derived);
-    derived.fill(0);
-    Ok(protector)
+    hasher.update(raw_key.as_slice());
+    drop(raw_key);
+    let mut digest = ZeroizingArray::<32>::zeroed();
+    digest.as_mut_array().copy_from_slice(&hasher.finalize());
+    let mut derived = ZeroizingArray::<CRYPTO_KEY_LEN>::zeroed();
+    derived
+        .as_mut_array()
+        .copy_from_slice(&digest.as_slice()[..CRYPTO_KEY_LEN]);
+    Ok(AeadKeyProtector::new(derived.take()))
 }

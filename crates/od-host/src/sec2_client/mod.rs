@@ -18,7 +18,9 @@ use od_crypto_rust::handshake::{
 };
 use od_crypto_rust::sec2::ecdh::EphemeralKeyPair;
 use od_crypto_rust::sec2::UID_LEN;
-use od_crypto_rust::{ccm_open_in_place, ccm_seal_in_place, RandomSource, SoftwareAes128};
+use od_crypto_rust::{
+    ccm_open_in_place, ccm_seal_in_place, zeroize_bytes, RandomSource, SoftwareAes128,
+};
 pub use od_proto::crypto::is_always_plaintext_opcode;
 use od_proto::crypto::{
     classify_sec2_d2h_frame, open_sec2_d2h_with, seal_sec2_h2d_with, CryptoOpenError,
@@ -33,6 +35,58 @@ pub use transport::Sec2AsyncTransport;
 use crate::coordinator::types::{CoordinatorEffect, CoordinatorEvent, WriteId};
 #[cfg(test)]
 use crate::update::AsyncTransport;
+
+/// RAII key buffer that volatile-zeroizes its key material on [`Drop`], ensuring
+/// host staging failures, confirm failures, and future cancellations never leave
+/// temporary rotation keys unzeroized.
+struct ZeroizingKey([u8; CRYPTO_KEY_LEN]);
+
+impl ZeroizingKey {
+    #[inline]
+    fn new(key: [u8; CRYPTO_KEY_LEN]) -> Self {
+        Self(key)
+    }
+
+    #[inline]
+    fn as_array(&self) -> &[u8; CRYPTO_KEY_LEN] {
+        &self.0
+    }
+
+    /// Extracts the key on successful completion and scrubs the guard's slot.
+    #[inline]
+    fn take(mut self) -> [u8; CRYPTO_KEY_LEN] {
+        let out = self.0;
+        zeroize_bytes(&mut self.0);
+        out
+    }
+}
+
+impl Drop for ZeroizingKey {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.0);
+    }
+}
+
+/// RAII wrapper that volatile-zeroizes a heap `Vec<u8>` buffer on [`Drop`].
+struct ZeroizingVec(Vec<u8>);
+
+impl ZeroizingVec {
+    #[inline]
+    fn new(buf: Vec<u8>) -> Self {
+        Self(buf)
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Drop for ZeroizingVec {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.0);
+    }
+}
 
 /// Per-frame H->D SEC2 sealing overhead (`2B opcode + 4B ctr + 12B tag`).
 pub const SEC2_H2D_OVERHEAD: usize = wire::OD_SEC2_SEALED_OVERHEAD_H2D as usize;
@@ -120,13 +174,13 @@ pub struct Sec2ClientSession {
 
 impl Drop for Sec2ClientSession {
     fn drop(&mut self) {
-        self.k_h2d.fill(0);
-        self.k_d2h.fill(0);
+        zeroize_bytes(&mut self.k_h2d);
+        zeroize_bytes(&mut self.k_d2h);
         if let Some(ref mut uid) = self.uid {
-            uid.fill(0);
+            zeroize_bytes(uid);
         }
         if let Some(ref mut sid) = self.sid {
-            sid.fill(0);
+            zeroize_bytes(sid);
         }
         self.tx_counter = 0;
         self.rx_counter = 0;
@@ -570,8 +624,8 @@ pub async fn sec2_rotate_key_begin_async<L: Sec2FrameLink>(
     link: &mut L,
 ) -> Result<[u8; CRYPTO_KEY_LEN], Sec2KeyError> {
     let req = encode_sec2_key_rotate_req();
-    let plain_reply = send_sealed_sec2_key(session, link, &req).await?;
-    decode_sec2_key_rotate_reply(&plain_reply).map_err(|err| match err {
+    let plain_reply = ZeroizingVec::new(send_sealed_sec2_key(session, link, &req).await?);
+    decode_sec2_key_rotate_reply(plain_reply.as_slice()).map_err(|err| match err {
         HandshakeError::Rejected(code) => Sec2KeyError::DeviceRejected {
             sub_op: wire::OD_SEC2_KEY_ROTATE as u8,
             code,
@@ -621,10 +675,10 @@ pub async fn sec2_rotate_key_async<L: Sec2FrameLink>(
     if session.uid().is_none() || session.sid().is_none() {
         return Err(Sec2KeyError::MissingSessionBinding);
     }
-    let k_new = sec2_rotate_key_begin_async(session, link).await?;
-    on_staged(&k_new).map_err(Sec2KeyError::StageFailed)?;
-    sec2_rotate_key_confirm_async(session, &k_new, link).await?;
-    Ok(k_new)
+    let k_new = ZeroizingKey::new(sec2_rotate_key_begin_async(session, link).await?);
+    on_staged(k_new.as_array()).map_err(Sec2KeyError::StageFailed)?;
+    sec2_rotate_key_confirm_async(session, k_new.as_array(), link).await?;
+    Ok(k_new.take())
 }
 
 /// Executes `CMD_SEC_KEY` `0x03` `KEY_UNCLAIM` (with guard bytes `[0xA5, 0x5A]`) over an

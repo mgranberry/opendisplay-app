@@ -1634,6 +1634,24 @@ mod tests {
         assert!(err.1.contains("MissingVersionTag"), "msg: {}", err.1);
         assert!(!link.sent_ota_start());
         assert!(stock.dispatched.is_empty());
+
+        let mut bad_link = DualChannelScriptedLink::with_fw_version("custom-fw", vec![]);
+        let bad_err = poll_ready(run_dual_channel_ota_session(
+            &mut bad_link,
+            OtaImageFormat::RodieNrfRawApp,
+            &req,
+            &payload,
+            &mut stock,
+        ))
+        .expect_err("unrecognized commit tag must fail closed");
+        assert_eq!(bad_err.0, EXIT_RUNTIME);
+        assert!(
+            bad_err.1.contains("UnrecognizedVersionTag"),
+            "msg: {}",
+            bad_err.1
+        );
+        assert!(!bad_link.sent_ota_start());
+        assert!(stock.dispatched.is_empty());
     }
 
     #[test]

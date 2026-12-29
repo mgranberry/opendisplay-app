@@ -93,7 +93,7 @@ impl KeyMaterial {
 
 impl Drop for KeyMaterial {
     fn drop(&mut self) {
-        self.0.fill(0);
+        od_crypto_rust::zeroize_bytes(&mut self.0);
     }
 }
 
