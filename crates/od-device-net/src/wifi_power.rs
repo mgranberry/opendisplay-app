@@ -68,16 +68,16 @@ impl Default for WifiTwtParams {
 /// Static configuration for [`WifiPowerPolicy`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WifiPowerConfig {
+    /// Post-transfer high-power grace period before stepping down on battery (ms).
+    pub grace_ms: u32,
+    /// Wi-Fi 6 Individual TWT parameters used when hardware + AP support TWT.
+    pub twt: WifiTwtParams,
     /// Beacon listen interval used by `WIFI_PS_MAX_MODEM` (10 beacons ≈ 1.024 s).
     pub listen_interval: u16,
-    /// Post-transfer high-power grace period before stepping down on battery (ms).
-    pub grace_ms: u64,
     /// Max Wi-Fi TX power in 0.25 dBm units when USB-powered (`78` = 19.5 dBm).
     pub usb_tx_power_qdbm: i8,
     /// Max Wi-Fi TX power in 0.25 dBm units on battery (`40` = 10.0 dBm).
     pub battery_tx_power_qdbm: i8,
-    /// Wi-Fi 6 Individual TWT parameters used when hardware + AP support TWT.
-    pub twt: WifiTwtParams,
 }
 
 impl Default for WifiPowerConfig {
@@ -142,7 +142,7 @@ impl WifiPowerPolicy {
             return WifiPowerState::HighPerformance;
         }
         if let Some(last) = self.last_activity_ms {
-            if now_ms.saturating_sub(last) < self.cfg.grace_ms {
+            if now_ms.saturating_sub(last) < u64::from(self.cfg.grace_ms) {
                 return WifiPowerState::HighPerformance;
             }
         }
@@ -175,8 +175,9 @@ impl WifiPowerPolicy {
         }
         let last = self.last_activity_ms?;
         let elapsed = now_ms.saturating_sub(last);
-        if elapsed < self.cfg.grace_ms {
-            Some(self.cfg.grace_ms - elapsed)
+        let grace = u64::from(self.cfg.grace_ms);
+        if elapsed < grace {
+            Some(grace - elapsed)
         } else {
             None
         }
@@ -252,8 +253,9 @@ mod kani_proofs {
     /// - `on_twt_rejected()` forces `ModemSleepMax` and `on_disconnected()` clears rejection.
     #[kani::proof]
     fn proof_wifi_power_policy_states_grace_and_twt_recovery() {
-        let grace_ms: u64 = kani::any();
+        let grace_ms: u32 = kani::any();
         kani::assume(grace_ms > 0 && grace_ms <= 60_000);
+        let grace_u64 = u64::from(grace_ms);
         let hw_twt: bool = kani::any();
         let cfg = WifiPowerConfig {
             grace_ms,
@@ -281,17 +283,17 @@ mod kani_proofs {
 
         // Activity arms grace window.
         let t_act: u64 = kani::any();
-        kani::assume(t_act <= u64::MAX - grace_ms);
+        kani::assume(t_act <= u64::MAX - grace_u64);
         policy.on_activity(t_act);
 
         let dt: u64 = kani::any();
-        kani::assume(dt <= grace_ms.saturating_add(100));
+        kani::assume(dt <= grace_u64.saturating_add(100));
         let now = t_act.saturating_add(dt);
         let st = policy.target_state(false, false, now);
         let rem = policy.grace_remaining_ms(false, false, now);
-        if dt < grace_ms {
+        if dt < grace_u64 {
             assert!(st == WifiPowerState::HighPerformance);
-            assert!(rem == Some(grace_ms - dt));
+            assert!(rem == Some(grace_u64 - dt));
         } else {
             assert!(st == expected_idle);
             assert!(rem.is_none());
@@ -300,13 +302,13 @@ mod kani_proofs {
         // TWT rejection falls back to ModemSleepMax; disconnect restores TWT eligibility.
         policy.on_twt_rejected();
         assert!(
-            policy.target_state(false, false, t_act + grace_ms) == WifiPowerState::ModemSleepMax
+            policy.target_state(false, false, t_act + grace_u64) == WifiPowerState::ModemSleepMax
         );
         policy.on_disconnected();
-        assert!(policy.target_state(false, false, t_act + grace_ms) == expected_idle);
+        assert!(policy.target_state(false, false, t_act + grace_u64) == expected_idle);
 
-        kani::cover!(hw_twt && dt >= grace_ms, "TwtSleep after grace");
-        kani::cover!(!hw_twt && dt >= grace_ms, "ModemSleepMax after grace");
-        kani::cover!(dt + 1 == grace_ms, "1ms before grace expiry");
+        kani::cover!(hw_twt && dt >= grace_u64, "TwtSleep after grace");
+        kani::cover!(!hw_twt && dt >= grace_u64, "ModemSleepMax after grace");
+        kani::cover!(dt + 1 == grace_u64, "1ms before grace expiry");
     }
 }

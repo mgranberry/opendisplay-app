@@ -255,7 +255,7 @@ pub struct BootLoadOutcome {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SlotMeta {
     generation: u32,
-    payload_len: usize,
+    payload_len: u16,
     payload_crc: u16,
 }
 
@@ -286,9 +286,9 @@ impl FailedSectors {
 }
 
 pub struct PersistentConfigStore {
-    active_slot: Option<u8>,
     active_generation: u32,
-    current_boot_index: Option<usize>,
+    current_boot_index: Option<u16>,
+    active_slot: Option<u8>,
     /// Bitmask of sectors holding crashing configurations skipped during boot-loop recovery,
     /// erased on [`Self::mark_boot_healthy`] before clearing the boot counter so subsequent
     /// reboots never re-enter the same crash loop.
@@ -341,7 +341,7 @@ impl PersistentConfigStore {
         FlexEnvelope::parse_validated(default_blob).map_err(|_| StorageError::InvalidConfig)?;
 
         let (unconfirmed_boots, boot_index) = self.record_boot_attempt(flash)?;
-        self.current_boot_index = Some(boot_index);
+        self.current_boot_index = Some(boot_index as u16);
 
         let slot_a = read_valid_slot_with(|o, b| flash.read(o, b), SECTOR_SLOT_A, out)?;
         let slot_b = read_valid_slot_with(|o, b| flash.read(o, b), SECTOR_SLOT_B, out)?;
@@ -370,7 +370,7 @@ impl PersistentConfigStore {
         FlexEnvelope::parse_validated(default_blob).map_err(|_| StorageError::InvalidConfig)?;
 
         let (unconfirmed_boots, boot_index) = self.record_boot_attempt_async(flash).await?;
-        self.current_boot_index = Some(boot_index);
+        self.current_boot_index = Some(boot_index as u16);
 
         let slot_a = read_valid_slot_with(|o, b| flash.read(o, b), SECTOR_SLOT_A, out)?;
         let slot_b = read_valid_slot_with(|o, b| flash.read(o, b), SECTOR_SLOT_B, out)?;
@@ -398,15 +398,16 @@ impl PersistentConfigStore {
         self.last_recovery = choice.recovery;
         self.committed_this_boot = false;
         if let (Some(slot), Some(meta)) = (choice.chosen_slot, choice.chosen_meta) {
-            if out.len() < meta.payload_len {
+            let payload_len = usize::from(meta.payload_len);
+            if out.len() < payload_len {
                 return Err(StorageError::BufferTooShort);
             }
             let payload_offset = u32::from(slot) * (SECTOR_SIZE as u32) + (SLOT_HEADER_LEN as u32);
-            read_fn(payload_offset, &mut out[..meta.payload_len]).map_err(StorageError::Flash)?;
+            read_fn(payload_offset, &mut out[..payload_len]).map_err(StorageError::Flash)?;
             self.active_slot = Some(slot);
             self.active_generation = meta.generation;
             Ok(BootLoadOutcome {
-                len: meta.payload_len,
+                len: payload_len,
                 generation: meta.generation,
                 recovery: choice.recovery,
                 unconfirmed_boots,
@@ -905,9 +906,9 @@ fn decode_slot_header(header: &[u8; SLOT_HEADER_LEN]) -> Option<SlotMeta> {
     }
 
     let generation = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
-    let payload_len = usize::from(u16::from_le_bytes([header[8], header[9]]));
+    let payload_len = u16::from_le_bytes([header[8], header[9]]);
     let payload_crc = u16::from_le_bytes([header[12], header[13]]);
-    if generation == 0 || payload_len == 0 || payload_len > MAX_PERSISTED_CONFIG_LEN {
+    if generation == 0 || payload_len == 0 || usize::from(payload_len) > MAX_PERSISTED_CONFIG_LEN {
         return None;
     }
     Some(SlotMeta {
@@ -929,11 +930,12 @@ fn read_valid_slot_with<E, R: FnMut(u32, &mut [u8]) -> Result<(), E>>(
     let Some(meta) = decode_slot_header(&header) else {
         return Ok(None);
     };
-    if scratch.len() < meta.payload_len {
+    let payload_len = usize::from(meta.payload_len);
+    if scratch.len() < payload_len {
         return Err(StorageError::BufferTooShort);
     }
 
-    let payload = &mut scratch[..meta.payload_len];
+    let payload = &mut scratch[..payload_len];
     read_fn(base + (SLOT_HEADER_LEN as u32), payload).map_err(StorageError::Flash)?;
     let Ok(actual_pcrc) = config_crc(payload) else {
         return Ok(None);
@@ -962,8 +964,8 @@ pub enum ConfigWriteStep<'a> {
 /// transports can share one session scratch buffer across config writes, image
 /// decompression, and OTA staging.
 pub struct ConfigWriteReassembler {
-    expected_len: usize,
-    received: usize,
+    expected_len: u16,
+    received: u16,
     active: bool,
 }
 
@@ -1017,8 +1019,8 @@ impl ConfigWriteReassembler {
                     return ConfigWriteStep::Nack(wire::OD_ERR_CONFIG_WRITE_FAILED as u8);
                 }
                 buf[..data.len()].copy_from_slice(data);
-                self.expected_len = total;
-                self.received = data.len();
+                self.expected_len = total_len;
+                self.received = data.len() as u16;
                 self.active = true;
                 ConfigWriteStep::PendingAck
             }
@@ -1026,25 +1028,26 @@ impl ConfigWriteReassembler {
                 if !self.active {
                     return ConfigWriteStep::Nack(wire::OD_ERR_CONFIG_WRITE_FAILED as u8);
                 }
-                let Some(next) = self.received.checked_add(data.len()) else {
+                let received = usize::from(self.received);
+                let expected = usize::from(self.expected_len);
+                let Some(next) = received.checked_add(data.len()) else {
                     self.reset();
                     return ConfigWriteStep::Nack(wire::OD_ERR_CONFIG_WRITE_FAILED as u8);
                 };
-                if next > self.expected_len || next > buf.len() {
+                if next > expected || next > buf.len() {
                     self.reset();
                     return ConfigWriteStep::Nack(wire::OD_ERR_CONFIG_WRITE_FAILED as u8);
                 }
-                buf[self.received..next].copy_from_slice(data);
-                self.received = next;
-                if self.received == self.expected_len {
+                buf[received..next].copy_from_slice(data);
+                self.received = next as u16;
+                if next == expected {
                     self.active = false;
-                    let total = self.expected_len;
                     self.expected_len = 0;
                     self.received = 0;
-                    if FlexEnvelope::parse_validated(&buf[..total]).is_err() {
+                    if FlexEnvelope::parse_validated(&buf[..expected]).is_err() {
                         return ConfigWriteStep::Nack(wire::OD_ERR_CONFIG_WRITE_FAILED as u8);
                     }
-                    ConfigWriteStep::Complete(&buf[..total])
+                    ConfigWriteStep::Complete(&buf[..expected])
                 } else {
                     ConfigWriteStep::PendingAck
                 }

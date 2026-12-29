@@ -90,7 +90,7 @@ use crate::CHARACTERISTIC_CAPACITY;
 /// packets can be buffered and SACKed live while the panel rail & controller wake.
 struct WireStage<'a> {
     buf: &'a mut [u8],
-    len: usize,
+    len: u16,
 }
 
 impl<'a> WireStage<'a> {
@@ -99,31 +99,33 @@ impl<'a> WireStage<'a> {
     }
 
     fn has_room(&self) -> bool {
-        self.buf.len().saturating_sub(self.len) >= 2 + CHARACTERISTIC_CAPACITY
+        self.buf
+            .len()
+            .min(usize::from(u16::MAX))
+            .saturating_sub(usize::from(self.len))
+            >= 2 + CHARACTERISTIC_CAPACITY
     }
 
     fn push(&mut self, frame: &[u8]) -> bool {
         let Ok(frame_len) = u16::try_from(frame.len()) else {
             return false;
         };
-        let Some(end) = self
-            .len
-            .checked_add(2)
-            .and_then(|n| n.checked_add(frame.len()))
-        else {
+        let cur = usize::from(self.len);
+        let Some(end) = cur.checked_add(2).and_then(|n| n.checked_add(frame.len())) else {
             return false;
         };
-        if end > self.buf.len() {
+        if end > self.buf.len() || end > usize::from(u16::MAX) {
             return false;
         }
-        self.buf[self.len..self.len + 2].copy_from_slice(&frame_len.to_le_bytes());
-        self.buf[self.len + 2..end].copy_from_slice(frame);
-        self.len = end;
+        self.buf[cur..cur + 2].copy_from_slice(&frame_len.to_le_bytes());
+        self.buf[cur + 2..end].copy_from_slice(frame);
+        self.len = end as u16;
         true
     }
 
     fn next_frame(&self, cursor: &mut usize) -> Option<&[u8]> {
-        if *cursor + 2 > self.len {
+        let len = usize::from(self.len);
+        if *cursor + 2 > len {
             return None;
         }
         let n = usize::from(u16::from_le_bytes([
@@ -132,7 +134,7 @@ impl<'a> WireStage<'a> {
         ]));
         let start = *cursor + 2;
         let end = start.checked_add(n)?;
-        if end > self.len {
+        if end > len {
             return None;
         }
         *cursor = end;
@@ -148,15 +150,15 @@ impl<'a> WireStage<'a> {
 #[must_use = "seal and notify a StagedSack via as_prepared() and mark_sack_sent()"]
 #[derive(Debug, PartialEq, Eq)]
 pub struct StagedSack {
-    len: usize,
     protection: ReplyProtection,
+    len: u16,
 }
 
 impl StagedSack {
     /// Length of the encoded SACK payload in the caller's `sack_buf`.
     #[inline]
     pub const fn len(&self) -> usize {
-        self.len
+        self.len as usize
     }
 
     /// Returns `true` when the encoded SACK length is zero.
@@ -180,7 +182,7 @@ impl StagedSack {
         sack_buf: &'a [u8],
     ) -> Option<(ReplyProtection, PreparedReply<'a>)> {
         sack_buf
-            .get(..self.len)
+            .get(..usize::from(self.len))
             .map(|bytes| (self.protection, PreparedReply::new(bytes)))
     }
 }
@@ -203,13 +205,13 @@ pub enum StagedRxAction {
 /// lifetime, deadlines, and teardown ordering.
 pub struct StagedPipeRx<'a> {
     stage: WireStage<'a>,
-    ack_every: Option<u8>,
-    protection: ReplyProtection,
-    next_seq: u8,
-    staged_count: usize,
-    since_ack: u8,
-    acked_count: usize,
     parked_pkt: Option<DevicePacket>,
+    protection: ReplyProtection,
+    staged_count: u16,
+    acked_count: u16,
+    ack_every: Option<u8>,
+    next_seq: u8,
+    since_ack: u8,
 }
 
 impl<'a> StagedPipeRx<'a> {
@@ -261,12 +263,12 @@ impl<'a> StagedPipeRx<'a> {
             self.since_ack = self.since_ack.saturating_add(1);
             if self.since_ack >= self.ack_every.unwrap_or(u8::MAX) {
                 let ack_mask =
-                    od_proto::pipe_receiver::contiguous_sack_mask(self.staged_count as u32);
+                    od_proto::pipe_receiver::contiguous_sack_mask(u32::from(self.staged_count));
                 if let Ok(len) =
                     ResponseEncoder::encode_pipe_data_ack(seq_acked, ack_mask, sack_buf)
                 {
                     return StagedRxAction::SendSack(StagedSack {
-                        len,
+                        len: len as u16,
                         protection: self.protection,
                     });
                 }
@@ -284,7 +286,7 @@ impl<'a> StagedPipeRx<'a> {
     }
 
     pub fn is_already_acked(&self, is_staged_frame: bool, replay_idx: usize) -> bool {
-        is_staged_frame && replay_idx < self.acked_count
+        is_staged_frame && replay_idx < usize::from(self.acked_count)
     }
 
     pub fn next_frame(&self, cursor: &mut usize) -> Option<&[u8]> {

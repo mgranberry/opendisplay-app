@@ -62,6 +62,7 @@ impl WifiActivityTracker {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run_wifi_server<
     const CAPACITY: usize,
     D: DisplaySink,

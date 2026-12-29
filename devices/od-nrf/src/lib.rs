@@ -10,6 +10,8 @@ pub mod ota;
 pub mod qspi;
 pub mod timeslot_flash;
 
+pub use hypnos_nrf::{hypnos, miser};
+
 pub mod power {
     use embassy_nrf::config::{Config, HfclkSource, LfclkSource};
     use embassy_nrf::pac;
@@ -28,9 +30,12 @@ pub mod power {
     pub use hypnos_nrf::gpio::{
         apply_charger_enable, apply_sleep_hold_pins, arm_gpio_sense_wake, connect_pin_input,
         disable_system_off_ram_retention, disconnect_pin_input, disconnect_unused_gpio_buffers,
-        drive_pin_level, enter_system_off, enter_system_off_with_plan, enter_uf2_bootloader,
+        drive_pin_level, enter_system_off_with_plan, enter_uf2_bootloader,
         nrf52840_system_off_context, park_pin_high, park_pin_low, qspi_flash_deep_power_down,
-        read_charge_state, reboot, release_power_latch, usb_vbus_present, NRF52840_MAX_PIN,
+        read_charge_state, reboot, usb_vbus_present, NRF52840_MAX_PIN,
+    };
+    pub use hypnos_nrf::miser::handoff::{
+        Boot, PreparedShutdown, Ready, StatelessReady, WakeAccess,
     };
 
     /// Map an authoritative [`SleepClockPlan`] to `embassy_nrf::config::LfclkSource`.

@@ -37,7 +37,7 @@ use od_proto::inflate::BoundedZlibInflater;
 use crate::epd::{plan_staged_write, EpdError, BUSY_ASSERT_SETTLE_MS, DIRECT_WRITE_MIN_LEN};
 use crate::{DisplayConfiguration, DisplaySink, PartialRect, RefreshMode};
 
-const MIN_BUSY_TIMEOUT_MS: u64 = 1_000;
+const MIN_BUSY_TIMEOUT_MS: u32 = 1_000;
 /// Settle delay (ms) after enabling a switched panel power rail on cold boot before pre-driving signals
 /// (matches `Firmware_Unified` `OD_PANEL_RAIL_SETTLE_MS`).
 pub const PANEL_RAIL_SETTLE_MS: u64 = 800;
@@ -78,8 +78,8 @@ pub struct FlexDisplaySink<'a, SPI, DC, RST, BUSY, PWR = AlwaysOnPowerGate, SPI2
     active_display: DisplayConfiguration,
     busy_usable: bool,
     busy_idle_high: bool,
-    busy_timeout_ms: u64,
-    busy_fixed_delay_ms: u64,
+    busy_timeout_ms: u32,
+    busy_fixed_delay_ms: u32,
     active_lut_slots: [u8; 8],
     active_vsn1: [u8; 8],
     active_passes: u8,
@@ -356,7 +356,7 @@ where
 
     async fn wait_busy_idle(&mut self) -> Result<(), FlexEpdError<SPI::Error, P>> {
         if !self.busy_usable {
-            Timer::after(Duration::from_millis(self.busy_fixed_delay_ms)).await;
+            Timer::after(Duration::from_millis(u64::from(self.busy_fixed_delay_ms))).await;
             return Ok(());
         }
         // Allow the panel controller time to assert BUSY after SPI commands such as
@@ -370,7 +370,8 @@ where
         if is_idle {
             return Ok(());
         }
-        let timeout = Duration::from_millis(self.busy_timeout_ms.max(MIN_BUSY_TIMEOUT_MS));
+        let timeout =
+            Duration::from_millis(u64::from(self.busy_timeout_ms.max(MIN_BUSY_TIMEOUT_MS)));
         let res = if self.busy_idle_high {
             with_timeout(timeout, self.busy.wait_for_high()).await
         } else {
@@ -860,8 +861,8 @@ where
         self.busy_idle_high = panel.busy_idle_high;
         self.busy_timeout_ms = panel.busy_timeout_ms;
         self.busy_fixed_delay_ms = panel.busy_fixed_delay_ms;
-        self.active_mode_offset = panel.sleep_offset;
-        self.active_mode_len = panel.sleep_len;
+        self.active_mode_offset = usize::from(panel.sleep_offset);
+        self.active_mode_len = usize::from(panel.sleep_len);
         self.seq_cursor = 0;
         let _ = self.step_until_image_or_end().await;
         let _ = self.rst.set_high();

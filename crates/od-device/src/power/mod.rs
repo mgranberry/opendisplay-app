@@ -39,8 +39,10 @@ pub use retention::{
     RtcWordBank, RtcWordStorage, RTC_RETENTION_MAGIC,
 };
 pub use sleep_lock::{
-    DeepSleepDenyReason, DeepSleepPermit, DeepSleepWakeContext, LeakageArm, LeakageSchedule,
-    SleepGuard, SleepLevel, SleepLock,
+    DeepSleepDenyReason, DeepSleepPermit, DeepSleepWakeContext, LatchedSleepLock, LeakageArm,
+    LeakageSchedule, PreparedShutdown, PreparedSleep, Ready, ScavengeConfig, ScavengeSession,
+    SleepGuard, SleepHold, SleepLevel, SleepLock, SleepLockCapacityError, SleepLockToken,
+    StatelessReady, VolatileState, WakeAccess,
 };
 pub use sleep_plan::{
     AdaptivePollCadence, AnalogWakeTrigger, IdleSleepTracker, SleepPinPlan, SleepPinPlanConfigExt,
@@ -104,12 +106,12 @@ mod tests {
         assert!(lock.can_light_sleep());
         assert!(lock.can_deep_sleep());
 
-        let g_deep = lock.acquire_no_deep_sleep();
+        let g_deep = lock.acquire_no_deep_sleep().unwrap();
         assert!(lock.can_light_sleep());
         assert!(!lock.can_deep_sleep());
 
         {
-            let _g_light = lock.acquire_no_light_sleep();
+            let _g_light = lock.acquire_no_light_sleep().unwrap();
             assert!(!lock.can_light_sleep());
             assert!(!lock.can_deep_sleep());
         }
@@ -190,37 +192,40 @@ mod tests {
 
     #[test]
     fn battery_sampler_policy_suppresses_load_sag_and_smooths_noise() {
-        let mut policy = BatterySamplerPolicy::new(5_000);
+        let mut policy = BatterySamplerPolicy::new(5_000, 0, 2);
         assert_eq!(policy.seed_idle_sample(3800, 0), 3800);
 
         // During an active EPD refresh / TX burst, sagged reading (3100 mV) is rejected.
         assert!(!policy.can_sample_now(1_000, true, 0));
-        assert_eq!(policy.observe(3100, 1_000, true, 0), Some(3800));
+        assert_eq!(policy.record_sample(1_000, 3100), None);
+        assert_eq!(policy.ema_mv(), Some(3800));
 
         // Immediately after load ends at t=2_000 ms, holdoff lasts until t=7_000 ms.
         assert!(!policy.can_sample_now(2_000, false, 1));
-        assert_eq!(policy.observe(3200, 2_500, false, 1), Some(3800));
-        assert_eq!(policy.observe(3250, 6_999, false, 1), Some(3800));
+        assert_eq!(policy.record_sample(2_500, 3200), None);
+        assert_eq!(policy.record_sample(6_999, 3250), None);
+        assert_eq!(policy.ema_mv(), Some(3800));
 
         // At t=7_000 ms holdoff expires; fresh idle-OCV sample is accepted.
         assert!(policy.can_sample_now(7_000, false, 1));
-        assert_eq!(policy.observe(3796, 7_000, false, 1), Some(3800));
+        assert_eq!(policy.record_sample(7_000, 3796), Some(3800));
 
         // Single-sample ADC spike (3000 mV) is rejected by the 3-point median filter
         // (window [3800, 3796, 3000] -> median 3796, EMA moves 1 mV to 3799 instead of plunging).
-        assert_eq!(policy.observe(3000, 12_000, false, 1), Some(3799));
+        assert_eq!(policy.record_sample(12_000, 3000), Some(3799));
 
         // Steady gradual discharge (3760 mV) converges smoothly via 1/4 EMA without jitter.
-        let s1 = policy.observe(3760, 17_000, false, 1).unwrap();
-        let s2 = policy.observe(3760, 22_000, false, 1).unwrap();
-        let s3 = policy.observe(3760, 27_000, false, 1).unwrap();
+        let s1 = policy.record_sample(17_000, 3760).unwrap();
+        let s2 = policy.record_sample(22_000, 3760).unwrap();
+        let s3 = policy.record_sample(27_000, 3760).unwrap();
         assert!((3760..3800).contains(&s1));
         assert!(s2 <= s1 && s2 >= 3760);
         assert!(s3 <= s2 && s3 >= 3760);
 
         // A load that begins and ends between two ticks (load_seq 1 -> 2) still arms holdoff.
         assert!(!policy.can_sample_now(30_000, false, 2));
-        assert_eq!(policy.observe(3150, 34_999, false, 2), Some(s3));
+        assert_eq!(policy.record_sample(34_999, 3150), None);
+        assert_eq!(policy.ema_mv(), Some(s3));
         assert!(policy.can_sample_now(35_000, false, 2));
     }
 
@@ -582,7 +587,7 @@ mod tests {
         let tel = BoardTelemetry::new();
         tel.update_power_direct_mv(4000, false);
 
-        let mut policy = BatterySamplerPolicy::new(5_000);
+        let mut policy = BatterySamplerPolicy::new(5_000, 0, 2);
         tel.seed_battery_policy(&mut policy);
 
         // Idle initially -> sampling allowed.

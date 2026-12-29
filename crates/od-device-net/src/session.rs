@@ -76,7 +76,7 @@ impl NetTransferTracker {
         self.timings.transport = self.transport;
         self.timings.frames_rx = 1;
         self.timings.bytes_rx = frame_len.min(u32::MAX as usize) as u32;
-        self.timings.begin_frame_us = init_ms.saturating_mul(1000);
+        self.timings.begin_frame_us = init_ms.saturating_mul(1000).min(u64::from(u32::MAX)) as u32;
         self.start_ms = start_ms;
         self.active = true;
     }
@@ -107,13 +107,16 @@ impl NetTransferTracker {
         }
         self.timings.transfer_us = before_refresh_ms
             .saturating_sub(self.start_ms)
-            .saturating_mul(1000);
+            .saturating_mul(1000)
+            .min(u64::from(u32::MAX)) as u32;
         self.timings.refresh_us = after_refresh_ms
             .saturating_sub(before_refresh_ms)
-            .saturating_mul(1000);
+            .saturating_mul(1000)
+            .min(u64::from(u32::MAX)) as u32;
         self.timings.total_us = after_refresh_ms
             .saturating_sub(self.start_ms)
-            .saturating_mul(1000);
+            .saturating_mul(1000)
+            .min(u64::from(u32::MAX)) as u32;
         self.timings.completed = ok;
         self.active = false;
         control.on_transfer_timings(&self.timings);
@@ -123,7 +126,10 @@ impl NetTransferTracker {
         if !self.active {
             return;
         }
-        self.timings.transfer_us = now_ms.saturating_sub(self.start_ms).saturating_mul(1000);
+        self.timings.transfer_us = now_ms
+            .saturating_sub(self.start_ms)
+            .saturating_mul(1000)
+            .min(u64::from(u32::MAX)) as u32;
         self.timings.total_us = self.timings.transfer_us;
         self.timings.completed = false;
         self.active = false;

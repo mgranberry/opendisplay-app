@@ -1350,7 +1350,7 @@ dependencies = [
 [[package]]
 name = "miser"
 version = "0.1.0"
-source = "git+https://github.com/mgranberry/miser.git?branch=main#cd40e31b8cb1a7f51f451f9066e4c106208215d8"
+source = "git+https://github.com/mgranberry/miser.git?branch=main#ed32a34189bcdc013a6c6f91aeadbe75c3032749"
 
 [[package]]
 name = "moxcms"

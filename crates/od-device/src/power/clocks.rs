@@ -16,7 +16,7 @@ use crate::power::retention::{
     BootRetentionStatus, RtcSlotHandle, RtcWordBank, RTC_RETENTION_MAGIC,
 };
 use crate::rtc_margin::{CalibratedGuardState, Estimator, Policy as RtcMarginPolicy};
-use crate::wake_hooks::{HookList, HookOutcome, HookSpec, WakePhase, WakeScheduler};
+use crate::wake_hooks::{HookList, HookSpec, WakePhase, WakeScheduler};
 
 pub use miser::clocks::{
     clamp_sleep_clock_ppm as clamp_ble_sca_ppm, BleCompanionController, BleIdleAction,
@@ -225,37 +225,36 @@ pub trait SleepClockPolicy {
             phase: WakePhase::Overlap,
             interval_ms: 0,
             budget_us,
-            min_ble_headroom_us,
+            min_radio_headroom_us: min_ble_headroom_us,
             max_overruns: 0,
         })
     }
 
-    /// Single authoritative decision owner for enqueuing or cancelling the RC-calibration
-    /// wake hook on a wake tick (`OD-195`).
+    /// Single authoritative decision owner for computing the transient wake-mask bit
+    /// for the RC-calibration wake hook on a wake tick (`OD-195`).
     ///
-    /// Enqueues `hook_id` iff this clock owns an internal-RC [`CalibratedGuardState`],
-    /// `!opportunistic`, `!busy`, `hw_ready`, and `guard.is_measurement_due(now_us)`.
-    /// Otherwise cancels `hook_id` (a no-op on unregistered XTAL clocks).
-    fn sync_rc_cal_hook<const N: usize>(
+    /// Returns `1u32 << hook_id` (when `hook_id < 32`) iff this clock owns an internal-RC
+    /// [`CalibratedGuardState`], `!opportunistic`, `!busy`, `hw_ready`, and
+    /// `guard.is_measurement_due(now_us)`. Otherwise returns `0`, avoiding stale
+    /// `slot.queued` state if a prior wake skipped the hook for tight radio headroom.
+    fn rc_cal_wake_mask(
         &self,
-        scheduler: &mut WakeScheduler<N>,
         hook_id: u8,
         now_us: u64,
         opportunistic: bool,
         busy: bool,
         hw_ready: bool,
-    ) -> bool {
-        let should_run = !opportunistic
-            && !busy
-            && hw_ready
-            && self
-                .calibration_guard()
-                .is_some_and(|guard| guard.is_measurement_due(now_us));
-        if should_run {
-            scheduler.enqueue(hook_id)
+    ) -> u32 {
+        if hook_id >= 32 || opportunistic || busy || !hw_ready {
+            return 0;
+        }
+        if self
+            .calibration_guard()
+            .is_some_and(|guard| guard.is_measurement_due(now_us))
+        {
+            1u32 << hook_id
         } else {
-            let _ = scheduler.cancel(hook_id);
-            false
+            0
         }
     }
 
@@ -266,14 +265,13 @@ pub trait SleepClockPolicy {
         scheduler: &mut WakeScheduler<N>,
         planned_overlap: &HookList<N>,
         hook_id: u8,
-        now_ms: u32,
+        now_ms: u64,
         completed_elapsed_us: Option<u32>,
     ) {
         if let Some(elapsed_us) = completed_elapsed_us {
-            let _ =
-                scheduler.record_completion(hook_id, now_ms, elapsed_us, HookOutcome::Completed);
+            let _ = scheduler.record_completion_with_status(hook_id, now_ms, elapsed_us, true);
         } else if planned_overlap.contains(hook_id) {
-            let _ = scheduler.record_completion(hook_id, now_ms, 0, HookOutcome::Deferred);
+            let _ = scheduler.record_completion_with_status(hook_id, now_ms, 0, false);
         }
     }
 }
@@ -815,51 +813,58 @@ mod kani_proofs {
     fn proof_sleep_clock_wake_scheduler_rc_cal_gating() {
         const HOOK_RC_CAL: u8 = 3;
 
-        // 1. ExternalXtal32k NEVER registers, enqueues, or schedules HOOK_RC_CAL.
+        // 1. ExternalXtal32k NEVER registers or schedules HOOK_RC_CAL.
         let xtal = SleepClockState::ExternalXtal32k(Xtal32kClock::new(kani::any()));
         let mut xtal_sched = WakeScheduler::<1>::new(1_000, 100);
         assert!(!xtal.register_rc_cal_hook(&mut xtal_sched, HOOK_RC_CAL, 200, 200, 500));
-        assert!(!xtal.sync_rc_cal_hook(
-            &mut xtal_sched,
+        let xtal_mask = xtal.rc_cal_wake_mask(
             HOOK_RC_CAL,
             1_000_000,
             kani::any(),
             kani::any(),
             kani::any(),
-        ));
-        let xtal_plan = xtal_sched.plan_wake(1_000, Some(5_000));
+        );
+        assert!(xtal_mask == 0);
+        let xtal_plan = xtal_sched.plan_wake(1_000, xtal_mask, Some(5_000));
         assert!(!xtal_plan.overlap.contains(HOOK_RC_CAL));
         kani::cover!(true, "xtal_never_schedules_rc_cal");
 
-        // 2. InternalRc registers HOOK_RC_CAL, skips when opportunistic/busy/unready,
-        //    and schedules in `overlap` iff idle, ready, and due.
+        // 2. InternalRc: Tick 1 headroom-skip ages priority without sticking `slot.queued`;
+        //    Tick 2 busy/opportunistic/unready suppresses scheduling even with ample headroom;
+        //    Tick 3 idle/ready/due schedules with aged priority.
         let mut rc = SleepClockState::InternalRc(InternalRcClock::new(500, kani::any()));
         let mut rc_sched = WakeScheduler::<1>::new(1_000, 100);
         assert!(rc.register_rc_cal_hook(&mut rc_sched, HOOK_RC_CAL, 200, 200, 500));
         if let Some(g) = rc.calibration_guard_mut() {
             let _ = g.sync(1_000_000, 1, true);
         }
+
+        // Tick 1: eligible, but tight BLE headroom (100 us < 500 us) skips & ages.
+        let m1 = rc.rc_cal_wake_mask(HOOK_RC_CAL, 1_000_000, false, false, true);
+        assert!(m1 == (1u32 << HOOK_RC_CAL));
+        let p1 = rc_sched.plan_wake(1_000, m1, Some(100));
+        assert!(!p1.overlap.contains(HOOK_RC_CAL));
+        assert!(p1.skipped_headroom == 1);
+        assert!(rc_sched.effective_priority(HOOK_RC_CAL) == Some(201));
+
+        // Tick 2: busy / opportunistic / unready suppresses HOOK_RC_CAL even with 5000 us headroom.
         let opportunistic: bool = kani::any();
         let busy: bool = kani::any();
         let hw_ready: bool = kani::any();
-        let enqueued = rc.sync_rc_cal_hook(
-            &mut rc_sched,
-            HOOK_RC_CAL,
-            1_000_000,
-            opportunistic,
-            busy,
-            hw_ready,
-        );
-        let rc_plan = rc_sched.plan_wake(1_000, Some(5_000));
-        if opportunistic || busy || !hw_ready {
-            assert!(!enqueued);
-            assert!(!rc_plan.overlap.contains(HOOK_RC_CAL));
-            kani::cover!(true, "rc_busy_or_unready_skips_rc_cal");
-        } else {
-            assert!(enqueued);
-            assert!(rc_plan.overlap.contains(HOOK_RC_CAL));
-            kani::cover!(true, "rc_idle_ready_schedules_rc_cal");
-        }
+        kani::assume(opportunistic || busy || !hw_ready);
+        let m2 = rc.rc_cal_wake_mask(HOOK_RC_CAL, 1_050_000, opportunistic, busy, hw_ready);
+        assert!(m2 == 0);
+        let p2 = rc_sched.plan_wake(1_050, m2, Some(5_000));
+        assert!(!p2.overlap.contains(HOOK_RC_CAL));
+        kani::cover!(true, "rc_tick2_busy_or_unready_suppresses_after_skip");
+
+        // Tick 3: idle, ready, due -> schedules in `overlap` with aged priority 201.
+        let m3 = rc.rc_cal_wake_mask(HOOK_RC_CAL, 1_100_000, false, false, true);
+        assert!(m3 == (1u32 << HOOK_RC_CAL));
+        assert!(rc_sched.effective_priority(HOOK_RC_CAL) == Some(201));
+        let p3 = rc_sched.plan_wake(1_100, m3, Some(5_000));
+        assert!(p3.overlap.contains(HOOK_RC_CAL));
+        kani::cover!(true, "rc_tick3_idle_ready_schedules_aged");
     }
 }
 

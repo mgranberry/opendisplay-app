@@ -1,6 +1,6 @@
 //! Background tasks, USB VBUS IRQ bridge, watchdog, buttons, and board monitor for nRF52840.
 
-use embassy_nrf::gpio::{Input, Output};
+use embassy_nrf::gpio::{Input, Level, Output};
 use embassy_nrf::interrupt;
 use embassy_nrf::peripherals::USBD;
 use embassy_nrf::usb::{vbus_detect::SoftwareVbusDetect, Driver as UsbDriver};
@@ -9,11 +9,12 @@ use embassy_nrf::Peri;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::signal::Signal;
 use embassy_sync::watch::Watch;
-use embassy_time::{Instant, Timer};
+use embassy_time::{Duration, Instant, Timer};
 use nrf_sdc::mpsl;
 use od_device::config::ChargerConfig;
 use od_device::power::{telemetry_sample_interval_ms, SleepPinPlan};
 use od_nrf::hfclk::SharedHfclk;
+use od_nrf::power::{WakeAccess, NRF52840_MAX_PIN};
 
 use crate::{app, usb_println, usb_serial, Irqs};
 
@@ -188,30 +189,92 @@ pub(crate) async fn button_task(mut pin: Input<'static>, id: u8, inverted: bool)
     }
 }
 
-#[embassy_executor::task]
-pub(crate) async fn board_monitor_task(
-    mpsl: &'static mpsl::MultiprotocolServiceLayer<'static>,
-    mut saadc: od_nrf::adc::DormantSaadc<'static>,
-    mut batt_en: Option<Output<'static>>,
-    batt_inverted: bool,
-    internal_vdd: bool,
-    charger_cfg: ChargerConfig,
-    sleep_plan: SleepPinPlan,
-    preserve_xiao_qspi_csn: bool,
-    sleep_lock: &'static od_device::power::SleepLock,
-) {
+/// Switched battery divider settling delay (`10 ms`) before SAADC burst sampling.
+const BATT_DIVIDER_SETTLE_MS: u64 = 10;
+
+fn set_divider_enabled(batt_en: &mut Option<Output<'static>>, inverted: bool, enable: bool) {
+    let Some(pin) = batt_en.as_mut() else {
+        return;
+    };
+    let level = if enable ^ inverted {
+        Level::High
+    } else {
+        Level::Low
+    };
+    pin.set_level(level);
+}
+
+/// Returns `true` when `CMD_POWER_OFF` is pending, off-USB, wakeable/latchable,
+/// and all `SleepLock` guards have been released so the caller may drop awake
+/// borrows and invoke `Ready::prepare_shutdown`.
+fn check_power_off_ready(sleep_plan: &SleepPinPlan, access: &WakeAccess<'_>) -> bool {
+    if !app::TELEMETRY.is_power_off_requested() {
+        return false;
+    }
+    if od_nrf::power::usb_vbus_present() {
+        app::TELEMETRY.clear_power_off_requested();
+        return false;
+    }
+    let can_shutdown = sleep_plan.has_unconditional_external_wake_up_to(NRF52840_MAX_PIN)
+        || sleep_plan.can_release_power_latch();
+    if !can_shutdown {
+        // Permanent refusal (e.g. NoWakeSource) — clear so we do not spin.
+        app::TELEMETRY.clear_power_off_requested();
+        return false;
+    }
+    if !access.lock().can_deep_sleep() {
+        // Preserve `power_off_requested`: the monitor loop zero-poll awaits
+        // `access.lock().wait_can_deep_sleep()` on the next iteration.
+        return false;
+    }
+    app::TELEMETRY.clear_power_off_requested();
+    true
+}
+
+/// Hardware handles and power policy owned by [`run_board_monitor`].
+pub(crate) struct BoardMonitorHw {
+    pub(crate) mpsl: &'static mpsl::MultiprotocolServiceLayer<'static>,
+    pub(crate) saadc: od_nrf::adc::DormantSaadc<'static>,
+    pub(crate) batt_en: Option<Output<'static>>,
+    pub(crate) batt_inverted: bool,
+    pub(crate) internal_vdd: bool,
+    pub(crate) charger_cfg: ChargerConfig,
+    pub(crate) sleep_plan: SleepPinPlan,
+}
+
+/// Runs periodic battery OCV sampling (via `hypnos::runner::run_battery_ocv_guarded`
+/// over dormant `SAADC`), charger sense, die temperature polling, and `CMD_POWER_OFF`
+/// gating. Returns only when System OFF shutdown is admitted and all `SleepLock` guards
+/// are released, allowing `main()` to drop awake borrows and call `Ready::prepare_shutdown`.
+pub(crate) async fn run_board_monitor(hw: BoardMonitorHw, access: &WakeAccess<'_>) {
+    let BoardMonitorHw {
+        mpsl,
+        mut saadc,
+        mut batt_en,
+        batt_inverted,
+        internal_vdd,
+        charger_cfg,
+        sleep_plan,
+    } = hw;
     let mut vbus_rx = VBUS_PRESENT.receiver().unwrap();
     let mut last_temperature = Instant::now();
-    let mut battery_policy = od_device::power::BatterySamplerPolicy::default();
+    let settle_delay = if batt_en.is_some() {
+        Duration::from_millis(BATT_DIVIDER_SETTLE_MS)
+    } else {
+        Duration::from_millis(0)
+    };
+    let mut battery_policy = miser::battery::BatterySamplerPolicy::new(
+        miser::battery::DEFAULT_POST_LOAD_HOLDOFF_MS,
+        0,
+        2,
+    );
     app::TELEMETRY.seed_battery_policy(&mut battery_policy);
+
     loop {
         let interval_ms = telemetry_sample_interval_ms(od_nrf::power::usb_vbus_present());
-        // Sample on the slow battery cadence, immediately on a VBUS plug/unplug or power-off,
-        // and zero-poll wait on `sleep_lock.wait_can_deep_sleep()` if a prior power-off was
-        // deferred by an active transfer/flash/refresh `SleepGuard`.
         let power_off_ready = async {
             if app::TELEMETRY.is_power_off_requested() {
-                sleep_lock.wait_can_deep_sleep().await;
+                access.lock().wait_can_deep_sleep().await;
             } else {
                 POWER_OFF_WAKE.wait().await;
             }
@@ -223,33 +286,47 @@ pub(crate) async fn board_monitor_task(
         )
         .await;
 
+        if check_power_off_ready(&sleep_plan, access) {
+            return;
+        }
+
         let usb_vbus = od_nrf::power::usb_vbus_present();
         if let Some(charging) = od_nrf::power::read_charge_state(charger_cfg, usb_vbus) {
             app::TELEMETRY.update_charging(charging);
         }
         let prev_msd = od_device::control::build_msd_payload_from(app::current_msd_telemetry());
-        let now_ms = Instant::now().as_millis();
-        if app::TELEMETRY.can_sample_battery_now(&mut battery_policy, now_ms) {
-            let measured_mv = od_nrf::adc::read_pin_mv_with_optional_enable(
-                &mut saadc,
-                batt_en.as_mut(),
-                batt_inverted,
-            )
-            .await;
-            let scaled_mv = if internal_vdd {
-                measured_mv
-            } else {
-                app::TELEMETRY.scale_nordic_adc_mv(measured_mv)
-            };
-            let _ = app::TELEMETRY.record_battery_sample(
-                &mut battery_policy,
-                scaled_mv,
-                now_ms,
-                usb_vbus,
-            );
-        } else {
-            app::TELEMETRY.update_usb_powered(usb_vbus);
+
+        match od_nrf::hypnos::runner::run_battery_ocv_guarded(
+            access,
+            &mut battery_policy,
+            || {
+                (
+                    app::TELEMETRY.is_heavy_load_active(),
+                    app::TELEMETRY.heavy_load_seq(),
+                )
+            },
+            settle_delay,
+            |enable| set_divider_enabled(&mut batt_en, batt_inverted, enable),
+            async {
+                let measured_mv = od_nrf::adc::read_pin_mv(&mut saadc).await;
+                let scaled_mv = if internal_vdd {
+                    measured_mv
+                } else {
+                    app::TELEMETRY.scale_nordic_adc_mv(measured_mv)
+                };
+                Some(scaled_mv)
+            },
+        )
+        .await
+        {
+            Ok(Some(settled_mv)) => {
+                app::TELEMETRY.update_power_direct_mv(settled_mv, usb_vbus);
+            }
+            Ok(None) | Err(_) => {
+                app::TELEMETRY.update_usb_powered(usb_vbus);
+            }
         }
+
         if last_temperature.elapsed().as_secs() >= od_device::power::TEMPERATURE_INTERVAL_SECS {
             app::TELEMETRY.update_temperature_half_c(od_nrf::temp::read_half_c(mpsl));
             last_temperature = Instant::now();
@@ -258,30 +335,8 @@ pub(crate) async fn board_monitor_task(
             app::notify_ble_msd_changed();
         }
 
-        // Idle System OFF is disabled (no RTC timer wake on nRF52840), but explicit
-        // CMD_POWER_OFF is still honored when off USB, no SleepGuard is held, and a
-        // button/analog wake or power latch exists.
-        if app::TELEMETRY.is_power_off_requested() {
-            if od_nrf::power::usb_vbus_present() {
-                app::TELEMETRY.clear_power_off_requested();
-            } else {
-                let ctx = od_nrf::power::nrf52840_system_off_context(false, true);
-                match od_device::power::DeepSleepPermit::try_new(sleep_lock, &sleep_plan, ctx) {
-                    Ok(permit) => {
-                        app::TELEMETRY.clear_power_off_requested();
-                        let extra: &[u8] = if preserve_xiao_qspi_csn { &[25] } else { &[] };
-                        od_nrf::power::enter_system_off_with_plan(permit, &sleep_plan, extra);
-                    }
-                    Err(od_device::power::DeepSleepDenyReason::SleepLocked) => {
-                        // Preserve `power_off_requested`: `power_off_ready` awaits
-                        // `sleep_lock.wait_can_deep_sleep()` on the next loop iteration.
-                    }
-                    Err(_) => {
-                        // Permanent refusal (e.g. NoWakeSource) — clear so we do not spin.
-                        app::TELEMETRY.clear_power_off_requested();
-                    }
-                }
-            }
+        if check_power_off_ready(&sleep_plan, access) {
+            return;
         }
     }
 }

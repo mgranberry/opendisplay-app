@@ -354,7 +354,7 @@ pub const MAX_DEVICE_PACKET_LEN: usize = wire::OD_BLE_MAX_FRAME as usize;
 /// the packet storage with the rest of the client task.
 pub struct DevicePacket {
     bytes: [u8; MAX_DEVICE_PACKET_LEN],
-    len: usize,
+    len: u16,
 }
 
 impl DevicePacket {
@@ -364,14 +364,14 @@ impl DevicePacket {
         }
         let mut owned = Self {
             bytes: [0; MAX_DEVICE_PACKET_LEN],
-            len: packet.len(),
+            len: packet.len() as u16,
         };
         owned.bytes[..packet.len()].copy_from_slice(packet);
         Ok(owned)
     }
 
     pub fn as_slice(&self) -> &[u8] {
-        &self.bytes[..self.len]
+        &self.bytes[..usize::from(self.len)]
     }
 }
 

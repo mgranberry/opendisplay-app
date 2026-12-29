@@ -1,6 +1,12 @@
 //! Battery write-safety thresholds, telemetry cadence, and idle-OCV sampler policy (`OD-185`, `OD-194`).
+//!
+//! [`BatterySamplerPolicy`] is re-exported directly from [`miser::battery`].
 
-use miser::battery::median3_u16;
+pub use miser::battery::{
+    is_battery_safe_for_flash_write, median3_u16, BatteryChemistry, BatterySamplerPolicy,
+    DEFAULT_BATTERY_MIN_INTERVAL_MS, DEFAULT_POST_LOAD_HOLDOFF_MS,
+};
+
 use od_proto::battery::min_safe_write_mv;
 use od_proto::generated::wire_constants::{CapacityEstimator, PowerMode};
 
@@ -10,7 +16,7 @@ pub const LOW_BATTERY_GUARD_MV: u16 =
 
 /// Default post-load settling holdoff (ms) after an EPD refresh or heavy radio TX
 /// before accepting a fresh idle-OCV battery measurement into MSD telemetry.
-pub const DEFAULT_BATTERY_SETTLE_HOLDOFF_MS: u64 = 5_000;
+pub const DEFAULT_BATTERY_SETTLE_HOLDOFF_MS: u32 = DEFAULT_POST_LOAD_HOLDOFF_MS;
 
 /// Telemetry sampling interval (ms) while USB-powered.
 pub const TELEMETRY_ACTIVE_INTERVAL_MS: u32 = 5_000;
@@ -58,185 +64,55 @@ pub const fn is_battery_safe_for_write(battery_mv: u16, usb_powered: bool) -> bo
     )
 }
 
-/// Shared idle-OCV battery sampling policy (`no_std`, integer-only).
-///
-/// Enforces a post-load settling holdoff after EPD refreshes or heavy radio transfers
-/// before accepting fresh ADC samples into MSD telemetry (reusing the last settled
-/// idle-OCV voltage while busy or recovering), and smooths accepted samples with a
-/// 3-sample median filter followed by a 1/4 integer EMA so single-sample ADC spikes
-/// do not jitter MSD `battery_mv` or falsely trip low-battery write guards.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct BatterySamplerPolicy {
-    settle_holdoff_ms: u64,
-    load_busy: bool,
-    last_load_seq: u16,
-    holdoff_until_ms: Option<u64>,
-    window: [u16; 3],
-    window_len: u8,
-    window_idx: u8,
-    settled_mv: Option<u16>,
-}
-
-impl Default for BatterySamplerPolicy {
-    fn default() -> Self {
-        Self::new(DEFAULT_BATTERY_SETTLE_HOLDOFF_MS)
-    }
-}
-
-impl BatterySamplerPolicy {
-    /// Create a new sampler policy with the given post-load settling holdoff in milliseconds.
-    pub const fn new(settle_holdoff_ms: u64) -> Self {
-        Self {
-            settle_holdoff_ms,
-            load_busy: false,
-            last_load_seq: 0,
-            holdoff_until_ms: None,
-            window: [0; 3],
-            window_len: 0,
-            window_idx: 0,
-            settled_mv: None,
-        }
-    }
-
-    /// Seed the policy with a boot-time idle open-circuit voltage sample (before any load).
-    pub fn seed_idle_sample(&mut self, mv: u16, initial_load_seq: u16) -> u16 {
-        self.last_load_seq = initial_load_seq;
-        self.window = [mv; 3];
-        self.window_len = 1;
-        self.window_idx = 1;
-        self.settled_mv = Some(mv);
-        mv
-    }
-
-    /// Return the last settled idle-OCV battery voltage, if any.
-    pub const fn last_settled_mv(&self) -> Option<u16> {
-        self.settled_mv
-    }
-
-    /// Synchronize load state (`load_active` and monotonic `load_seq`) at `now_ms`,
-    /// arming or extending the post-load settling holdoff whenever a load finishes.
-    pub fn sync_load_state(&mut self, load_active: bool, load_seq: u16, now_ms: u64) {
-        let seq_advanced = load_seq != self.last_load_seq;
-        self.last_load_seq = load_seq;
-        let ended_now = (self.load_busy && !load_active) || (!load_active && seq_advanced);
-        self.load_busy = load_active;
-        if ended_now {
-            let until = now_ms.saturating_add(self.settle_holdoff_ms);
-            self.holdoff_until_ms = match self.holdoff_until_ms {
-                Some(prev) if prev > until => Some(prev),
-                _ => Some(until),
-            };
-        } else if !load_active {
-            if let Some(until) = self.holdoff_until_ms {
-                if now_ms >= until {
-                    self.holdoff_until_ms = None;
-                }
-            }
-        }
-    }
-
-    /// Returns `true` if a heavy load is active or the post-load settling holdoff has not expired.
-    pub const fn is_holding_off(&self, now_ms: u64) -> bool {
-        if self.load_busy {
-            return true;
-        }
-        match self.holdoff_until_ms {
-            Some(until) => now_ms < until,
-            None => false,
-        }
-    }
-
-    /// Check whether a fresh idle-OCV ADC sample may be taken at `now_ms`.
-    pub fn can_sample_now(&mut self, now_ms: u64, load_active: bool, load_seq: u16) -> bool {
-        self.sync_load_state(load_active, load_seq, now_ms);
-        !self.is_holding_off(now_ms)
-    }
-
-    /// Observe a calibrated battery voltage sample (`raw_mv`) at `now_ms`.
-    ///
-    /// While a heavy load is active or within `settle_holdoff_ms` after load end,
-    /// `raw_mv` is discarded and the previous settled idle-OCV voltage is returned
-    /// unchanged. Otherwise, `raw_mv` is passed through a 3-sample median filter and
-    /// a 1/4 integer EMA (`(prev * 3 + median + 2) / 4`).
-    pub fn observe(
-        &mut self,
-        raw_mv: u16,
-        now_ms: u64,
-        load_active: bool,
-        load_seq: u16,
-    ) -> Option<u16> {
-        self.sync_load_state(load_active, load_seq, now_ms);
-        if self.is_holding_off(now_ms) {
-            return self.settled_mv;
-        }
-
-        let idx = self.window_idx as usize;
-        self.window[idx] = raw_mv;
-        self.window_idx = ((idx + 1) % 3) as u8;
-        if self.window_len < 3 {
-            self.window_len += 1;
-        }
-
-        let med = match self.window_len {
-            1 => self.window[0],
-            2 => (u32::from(self.window[0]) + u32::from(self.window[1])).div_ceil(2) as u16,
-            _ => median3_u16(self.window[0], self.window[1], self.window[2]),
-        };
-
-        let smoothed = match self.settled_mv {
-            None => med,
-            Some(prev) => ((u32::from(prev) * 3 + u32::from(med) + 2) / 4) as u16,
-        };
-        self.settled_mv = Some(smoothed);
-        Some(smoothed)
-    }
-}
-
 #[cfg(kani)]
 mod kani_proofs {
     use super::*;
 
     /// Prove that `BatterySamplerPolicy` holds off during active heavy loads and across
-    /// `settle_holdoff_ms` after load completion, including when `load_seq` wraps
-    /// `u16::MAX -> 0`, and never mutates `settled_mv` while holding off.
+    /// `post_tx_holdoff_ms` after load completion, including when `load_seq` wraps
+    /// `u16::MAX -> 0`, and never mutates `ema_mv` while holding off.
     #[kani::proof]
     fn proof_battery_sampler_holdoff_and_seq_wraparound() {
-        let holdoff: u64 = kani::any();
+        let holdoff: u32 = kani::any();
         kani::assume(holdoff > 0 && holdoff <= 60_000);
         let init_mv: u16 = kani::any();
         let seq0: u16 = kani::any();
         let t0: u64 = kani::any();
         kani::assume(t0 <= u64::MAX - 120_000);
 
-        let mut policy = BatterySamplerPolicy::new(holdoff);
+        let mut policy = BatterySamplerPolicy::new(holdoff, 0, 2);
         policy.seed_idle_sample(init_mv, seq0);
 
-        // Active load blocks sampling and preserves settled_mv.
+        // Active load blocks sampling and preserves ema_mv.
         let sag_mv: u16 = kani::any();
-        assert!(policy.observe(sag_mv, t0, true, seq0) == Some(init_mv));
-        assert!(policy.is_holding_off(t0));
+        policy.sync_load_state(true, seq0, t0);
+        assert!(policy.record_sample(t0, sag_mv).is_none());
+        assert!(!policy.droop_settled(t0));
+        assert!(policy.ema_mv() == Some(init_mv));
 
         // Load ends with wrapping load_seq (including u16::MAX -> 0).
         let seq1 = seq0.wrapping_add(1);
         let t_end = t0 + 100;
-        assert!(policy.observe(sag_mv, t_end, false, seq1) == Some(init_mv));
-        assert!(policy.is_holding_off(t_end));
+        policy.sync_load_state(false, seq1, t_end);
+        assert!(policy.record_sample(t_end, sag_mv).is_none());
+        assert!(!policy.droop_settled(t_end));
+        assert!(policy.ema_mv() == Some(init_mv));
 
         // Strictly before t_end + holdoff: still holding off.
-        let dt_before: u64 = kani::any();
+        let dt_before: u32 = kani::any();
         kani::assume(dt_before < holdoff);
-        assert!(!policy.can_sample_now(t_end + dt_before, false, seq1));
-        assert!(policy.last_settled_mv() == Some(init_mv));
+        assert!(!policy.can_sample_now(t_end + u64::from(dt_before), false, seq1));
+        assert!(policy.ema_mv() == Some(init_mv));
 
         // At exact boundary t_end + holdoff: holdoff expires and sampling resumes.
-        assert!(policy.can_sample_now(t_end + holdoff, false, seq1));
+        assert!(policy.can_sample_now(t_end + u64::from(holdoff), false, seq1));
 
         // A completed brief load observed only via seq wraparound (without seeing load_active=true)
         // also arms holdoff.
         let seq2 = seq1.wrapping_add(1);
-        let t_brief = t_end + holdoff + 10;
+        let t_brief = t_end + u64::from(holdoff) + 10;
         assert!(!policy.can_sample_now(t_brief, false, seq2));
-        assert!(policy.is_holding_off(t_brief));
+        assert!(!policy.droop_settled(t_brief));
 
         kani::cover!(
             seq0 == u16::MAX && seq1 == 0,
@@ -257,17 +133,17 @@ mod kani_proofs {
         let min_v = s0.min(s1).min(s2).min(s3);
         let max_v = s0.max(s1).max(s2).max(s3);
 
-        let mut policy = BatterySamplerPolicy::new(5_000);
-        let Some(r0) = policy.observe(s0, 10, false, 0) else {
+        let mut policy = BatterySamplerPolicy::new(5_000, 0, 2);
+        let Some(r0) = policy.record_sample(10, s0) else {
             panic!("settled sample 0 must be accepted");
         };
-        let Some(r1) = policy.observe(s1, 20, false, 0) else {
+        let Some(r1) = policy.record_sample(20, s1) else {
             panic!("settled sample 1 must be accepted");
         };
-        let Some(r2) = policy.observe(s2, 30, false, 0) else {
+        let Some(r2) = policy.record_sample(30, s2) else {
             panic!("settled sample 2 must be accepted");
         };
-        let Some(r3) = policy.observe(s3, 40, false, 0) else {
+        let Some(r3) = policy.record_sample(40, s3) else {
             panic!("settled sample 3 must be accepted");
         };
 
@@ -275,7 +151,7 @@ mod kani_proofs {
         assert!(r1 >= min_v && r1 <= max_v);
         assert!(r2 >= min_v && r2 <= max_v);
         assert!(r3 >= min_v && r3 <= max_v);
-        assert!(policy.last_settled_mv() == Some(r3));
+        assert!(policy.ema_mv() == Some(r3));
 
         kani::cover!(s0 == u16::MAX && s1 == u16::MAX, "u16::MAX overflow-free");
         kani::cover!(s0 < s1 && s1 > s2, "spike rejected by median3");

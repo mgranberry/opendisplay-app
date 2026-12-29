@@ -17,7 +17,10 @@ use od_device::{
 use od_proto::generated::wire_constants as wire;
 use trouble_host::prelude::*;
 
-use super::{live_temp_c, record_dispatch_timings, Client, SessionExit, CONNECTION_IDLE_TIMEOUT};
+use super::{
+    live_temp_c, record_dispatch_timings, saturating_us_u32, Client, SessionExit,
+    CONNECTION_IDLE_TIMEOUT,
+};
 use crate::advertising::DisconnectState;
 use crate::gatt_reply::{seal_and_notify, seal_and_notify_or_teardown};
 use crate::link_tuning::{set_transfer_activity, LinkMonitor};
@@ -209,7 +212,7 @@ async fn dispatch_upload_start<'stack, 'server, S, P, const FRAME: usize>(
         timings.start_conn_interval_us = connection.raw().params().conn_interval.as_micros() as u32;
         if step.deferred_begin_frame.is_none() {
             *upload_start = Some(pkt_start);
-            timings.begin_frame_us = pkt_start.elapsed().as_micros();
+            timings.begin_frame_us = saturating_us_u32(pkt_start.elapsed().as_micros());
         }
         timings.frames_rx = timings.frames_rx.saturating_add(1);
         timings.bytes_rx = timings.bytes_rx.saturating_add(pkt_len);
@@ -259,7 +262,7 @@ async fn dispatch_upload_data_or_end<S, P, const FRAME: usize>(
         return;
     };
 
-    let dispatch_us = pkt_start.elapsed().as_micros();
+    let dispatch_us = saturating_us_u32(pkt_start.elapsed().as_micros());
     let reply_bytes = result.response();
     step.response_len = reply_bytes.len();
     response[..step.response_len].copy_from_slice(reply_bytes);
@@ -413,7 +416,7 @@ where
         response,
     )
     .await;
-    timings.begin_frame_us = bf_start.elapsed().as_micros();
+    timings.begin_frame_us = saturating_us_u32(bf_start.elapsed().as_micros());
 
     let bf_ok = match stage_res {
         Err(exit) => return DeferredBeginOutcome::Exit(exit),
@@ -719,7 +722,7 @@ where
             .process_packet_with_timed_sink(&pkt, session_scratch, sink, None, pkt_start)
             .await;
         if let Ok(result) = pkt_res {
-            let dispatch_us = pkt_start.elapsed().as_micros();
+            let dispatch_us = saturating_us_u32(pkt_start.elapsed().as_micros());
             let already_acked = staged_rx.is_already_acked(true, replay_idx);
             let reply_bytes = result.response();
             let mut sack_emitted = false;
@@ -798,12 +801,13 @@ where
     timings.conn_interval_us = connection.raw().params().conn_interval.as_micros() as u32;
     let ref_start = Instant::now();
     if let Some(started) = *upload_start {
-        timings.transfer_us = ref_start.saturating_duration_since(started).as_micros();
+        timings.transfer_us =
+            saturating_us_u32(ref_start.saturating_duration_since(started).as_micros());
     }
     let ok = sink.refresh(refresh_mode).await.is_ok();
-    timings.refresh_us = ref_start.elapsed().as_micros();
+    timings.refresh_us = saturating_us_u32(ref_start.elapsed().as_micros());
     if let Some(started) = *upload_start {
-        timings.total_us = started.elapsed().as_micros();
+        timings.total_us = saturating_us_u32(started.elapsed().as_micros());
     }
     timings.completed = ok;
     let info = monitor.snapshot();

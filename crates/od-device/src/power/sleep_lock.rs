@@ -1,25 +1,32 @@
-//! Cooperative light/deep sleep lock (`SleepLock`/`SleepGuard`, delegated to [`miser::sleep_lock`])
+//! Cooperative light/deep sleep lock (`SleepLock`/`SleepGuard`, delegated to [`miser::sleep_lock`]),
+//! reset-boundary handoff (`PreparedSleep`/`PreparedShutdown`/`Ready`, delegated to [`miser::handoff`]),
+//! quiet-window scavenging (`ScavengeSession`, delegated to [`miser::scavenge`]),
 //! and OD-139 leakage A/B diagnostic schedule (`OD-194`).
 //!
 //! ```compile_fail
 //! use od_device::power::{SleepGuard, SleepLock};
 //! fn require_clone<T: Clone>(_: T) {}
 //! let lock = SleepLock::new();
-//! let g1: SleepGuard<'_> = lock.acquire_no_light_sleep();
+//! let g1: SleepGuard<'_> = lock.acquire_no_light_sleep().unwrap();
 //! require_clone(g1);
 //! ```
 //!
 //! ```
 //! use od_device::power::SleepLock;
 //! let lock = SleepLock::new();
-//! let guard = lock.acquire_no_light_sleep();
+//! let guard = lock.acquire_no_light_sleep().unwrap();
 //! assert!(!lock.can_light_sleep());
 //! drop(guard);
 //! assert!(lock.can_light_sleep());
 //! ```
 
+pub use miser::handoff::{
+    PreparedShutdown, PreparedSleep, Ready, SleepHold, StatelessReady, VolatileState, WakeAccess,
+};
+pub use miser::scavenge::{ScavengeConfig, ScavengeSession};
 pub use miser::sleep_lock::{
-    DeepSleepDenyReason, DeepSleepPermit, DeepSleepWakeContext, SleepGuard, SleepLevel, SleepLock,
+    DeepSleepDenyReason, DeepSleepPermit, DeepSleepWakeContext, LatchedSleepLock, SleepGuard,
+    SleepLevel, SleepLock, SleepLockCapacityError, SleepLockToken,
 };
 
 /// Input-pull configuration arm for the OD-139 GPIO7 (MISO) / GPIO6 (BUSY)
@@ -52,15 +59,15 @@ impl LeakageArm {
 /// then flanks each pull arm with adjacent controls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LeakageSchedule {
-    step_secs: u64,
+    step_secs: u32,
+    transition_uptime_s: u32,
     applied_step: Option<u8>,
-    transition_uptime_s: u64,
 }
 
 impl LeakageSchedule {
     /// 5 hours per arm (`18,000 s`), leaving 60 min of allowance above `leakage.sql`'s
     /// 240-minute (4-hour) minimum for the initial 10-minute boot skip and delayed transitions.
-    pub const DEFAULT_STEP_SECS: u64 = 5 * 3600;
+    pub const DEFAULT_STEP_SECS: u32 = 5 * 3600;
 
     /// Arm order: two controls for repeatability, then MISO, BUSY, and Both each
     /// flanked by adjacent controls (8 steps = 40 h full cycle).
@@ -75,11 +82,11 @@ impl LeakageSchedule {
         LeakageArm::Control,
     ];
 
-    pub const fn new(step_secs: u64) -> Self {
+    pub const fn new(step_secs: u32) -> Self {
         Self {
             step_secs: if step_secs == 0 { 1 } else { step_secs },
-            applied_step: None,
             transition_uptime_s: 0,
+            applied_step: None,
         }
     }
 
@@ -87,7 +94,7 @@ impl LeakageSchedule {
     /// when `idle` is `true` so SPI and panel pins are never modified mid-transfer.
     /// Measures `step_secs` from the actual previous transition time so a delayed
     /// transition never shortens the following arm.
-    pub fn maybe_advance(&mut self, uptime_s: u64, idle: bool) -> Option<(u8, LeakageArm)> {
+    pub fn maybe_advance(&mut self, uptime_s: u32, idle: bool) -> Option<(u8, LeakageArm)> {
         if !idle {
             return None;
         }
@@ -122,7 +129,7 @@ impl LeakageSchedule {
         }
     }
 
-    pub const fn transition_uptime_s(&self) -> u64 {
+    pub const fn transition_uptime_s(&self) -> u32 {
         self.transition_uptime_s
     }
 }
@@ -146,17 +153,26 @@ mod kani_proofs {
         let drop_light_first: bool = kani::any();
 
         let g_l1 = if hold_light_1 {
-            Some(lock.acquire_no_light_sleep())
+            let Ok(g) = lock.acquire_no_light_sleep() else {
+                panic!("empty SleepLock must grant light guard 1");
+            };
+            Some(g)
         } else {
             None
         };
         let g_l2 = if hold_light_2 {
-            Some(lock.acquire_no_light_sleep())
+            let Ok(g) = lock.acquire_no_light_sleep() else {
+                panic!("SleepLock must grant light guard 2");
+            };
+            Some(g)
         } else {
             None
         };
         let g_d1 = if hold_deep_1 {
-            Some(lock.acquire_no_deep_sleep())
+            let Ok(g) = lock.acquire_no_deep_sleep() else {
+                panic!("empty SleepLock must grant deep guard 1");
+            };
+            Some(g)
         } else {
             None
         };

@@ -959,12 +959,12 @@ fn generation_u32_max_fails_closed_and_equal_generations_fall_back_to_defaults()
     let equal_choice = choose_boot_slot(
         Some(SlotMeta {
             generation: 42,
-            payload_len: def_len,
+            payload_len: def_len as u16,
             payload_crc,
         }),
         Some(SlotMeta {
             generation: 42,
-            payload_len: def_len,
+            payload_len: def_len as u16,
             payload_crc,
         }),
         0,

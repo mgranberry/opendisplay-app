@@ -4,6 +4,8 @@
 
 pub mod crypto;
 
+pub use hypnos_esp::{hypnos, miser};
+
 pub mod power {
     use embassy_time::Timer as EmbassyTimer;
     use esp_hal::clock::ClockConfig;
@@ -20,13 +22,18 @@ pub mod power {
     use od_device::rtc_margin::{Estimator, Policy as RtcMarginPolicy, RTC_MARGIN_RETENTION_WORDS};
 
     pub use hypnos_esp::clocks::{init_low_power, low_power_clock_config};
+    pub use hypnos_esp::miser::handoff::{
+        Boot, Clock, PreparedShutdown, PreparedSleep, Ready, StatelessReady,
+    };
+    pub use hypnos_esp::miser::sleep_lock::{
+        DeepSleepWakeContext, LatchedSleepLock, SleepLevel, SleepLock,
+    };
     pub use hypnos_esp::sleep::{
         apply_charger_enable, apply_sleep_hold_pins, detach_pin_to_gpio_output, drive_pin_level,
         enter_timed_deep_sleep, hold_power_latch, park_pin_high, park_pin_low, power_off_latch,
-        pulse_dff_latch, read_charge_state, reboot, release_power_latch, release_sleep_hold_pins,
-        set_pin_input_enable, set_pin_pad_hold, set_power_pin, start_rtos_with_auto_light_sleep,
-        to_esp_pull, EspDeepSleepError, UsbWakeLock, ESP32C3_MAX_PIN, ESP_MAX_PIN,
-        ESP_MAX_RTC_GPIO_PIN,
+        pulse_dff_latch, read_charge_state, reboot, release_sleep_hold_pins, set_pin_input_enable,
+        set_pin_pad_hold, set_power_pin, start_rtos_with_auto_light_sleep, to_esp_pull,
+        EspDeepSleepError, UsbWakeLock, ESP32C3_MAX_PIN, ESP_MAX_PIN, ESP_MAX_RTC_GPIO_PIN,
     };
 
     const RTC_BANK_WORDS: usize = RTC_CLOCK_RETENTION_WORDS + RTC_MARGIN_RETENTION_WORDS;

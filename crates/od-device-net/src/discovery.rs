@@ -14,10 +14,10 @@ pub const OPENDISPLAY_TCP_PORT: u16 = 2446;
 
 /// Periodic SRP / mDNS TXT refresh cadence (4 min) so Home Assistant's 10-minute
 /// `MDNS_FRESHNESS_WINDOW` stays fresh and receives updated `msd=` telemetry.
-pub const DISCOVERY_REFRESH_SECS: u64 = 240;
+pub const DISCOVERY_REFRESH_SECS: u32 = 240;
 
 /// Minimum interval between event-driven SRP / mDNS `msd=` republishes (2 s).
-pub const DISCOVERY_MIN_REPUBLISH_MS: u64 = 2_000;
+pub const DISCOVERY_MIN_REPUBLISH_MS: u32 = 2_000;
 
 /// Optional DNS-SD / Thread SRP TXT `net=` link-class hint (`OD-183`).
 ///
@@ -226,15 +226,15 @@ fn push_txt_kv(
     Ok(())
 }
 
-fn format_u16(mut n: u16, buf: &mut [u8; 5]) -> usize {
+fn format_u16(mut n: u16, buf: &mut [u8; 5]) -> u8 {
     if n == 0 {
         buf[4] = b'0';
         return 4;
     }
-    let mut i = 5usize;
+    let mut i = 5u8;
     while n > 0 {
         i -= 1;
-        buf[i] = b'0' + (n % 10) as u8;
+        buf[usize::from(i)] = b'0' + (n % 10) as u8;
         n /= 10;
     }
     i
@@ -252,23 +252,23 @@ fn encode_hex_lower(src: &[u8; 14], out: &mut [u8; 28]) {
 /// without heap allocation.
 pub struct FormattedTxt<'a> {
     mac: &'a str,
-    tls: bool,
     fw: &'a str,
     id: &'a str,
-    w_buf: [u8; 5],
-    w_start: usize,
-    h_buf: [u8; 5],
-    h_start: usize,
-    cs_buf: [u8; 5],
-    cs_start: usize,
-    pv_buf: [u8; 5],
-    pv_start: usize,
-    supports_pipe: bool,
     msd_buf: [u8; 28],
-    has_msd: bool,
+    w_buf: [u8; 5],
+    h_buf: [u8; 5],
+    cs_buf: [u8; 5],
+    pv_buf: [u8; 5],
     batt_buf: [u8; 5],
-    batt_start: Option<usize>,
+    w_start: u8,
+    h_start: u8,
+    cs_start: u8,
+    pv_start: u8,
+    batt_start: Option<u8>,
     net: Option<NetLinkKind>,
+    tls: bool,
+    supports_pipe: bool,
+    has_msd: bool,
 }
 
 impl<'a> FormattedTxt<'a> {
@@ -332,19 +332,19 @@ impl<'a> FormattedTxt<'a> {
         if !self.fw.is_empty() {
             push("fw", self.fw.as_bytes());
         }
-        push("pv", &self.pv_buf[self.pv_start..]);
+        push("pv", &self.pv_buf[usize::from(self.pv_start)..]);
         if self.has_msd {
             push("msd", &self.msd_buf);
         }
         if !self.id.is_empty() {
             push("id", self.id.as_bytes());
         }
-        push("w", &self.w_buf[self.w_start..]);
-        push("h", &self.h_buf[self.h_start..]);
-        push("cs", &self.cs_buf[self.cs_start..]);
+        push("w", &self.w_buf[usize::from(self.w_start)..]);
+        push("h", &self.h_buf[usize::from(self.h_start)..]);
+        push("cs", &self.cs_buf[usize::from(self.cs_start)..]);
         push("pipe", if self.supports_pipe { b"1" } else { b"0" });
         if let Some(start) = self.batt_start {
-            push("batt", &self.batt_buf[start..]);
+            push("batt", &self.batt_buf[usize::from(start)..]);
         }
         if let Some(net) = self.net {
             push("net", net.as_txt_value());

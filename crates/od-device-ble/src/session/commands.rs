@@ -128,7 +128,7 @@ where
                 if client.is_upload_active() {
                     timings.idle_wait_us = timings
                         .idle_wait_us
-                        .saturating_add(wait_start.elapsed().as_micros());
+                        .saturating_add(super::saturating_us_u32(wait_start.elapsed().as_micros()));
                 }
                 Ok(Some(event))
             }
@@ -147,14 +147,14 @@ where
             if client.is_upload_active() {
                 timings.idle_wait_us = timings
                     .idle_wait_us
-                    .saturating_add(wait_start.elapsed().as_micros());
+                    .saturating_add(super::saturating_us_u32(wait_start.elapsed().as_micros()));
             }
             Ok(Some(event))
         }
         Either3::Second(()) => {
             timings.idle_wait_us = timings
                 .idle_wait_us
-                .saturating_add(wait_start.elapsed().as_micros());
+                .saturating_add(super::saturating_us_u32(wait_start.elapsed().as_micros()));
             send_idle_sack(
                 command,
                 connection,

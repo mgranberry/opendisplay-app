@@ -101,10 +101,10 @@ pub(super) fn find_panel_in(config_blob: &[u8]) -> Option<PanelInfo> {
     Some(PanelInfo {
         busy_usable: (panel.panel_flags() & PANEL_FLAG_BUSY_USABLE) != 0,
         busy_idle_high: panel.busy_idle_level() != 0,
-        busy_timeout_ms: u64::from(panel.busy_timeout_ms()),
-        busy_fixed_delay_ms: u64::from(panel.busy_fixed_delay_ms()),
-        sleep_offset: offset,
-        sleep_len: sleep_seq.len(),
+        busy_timeout_ms: u32::from(panel.busy_timeout_ms()),
+        busy_fixed_delay_ms: u32::from(panel.busy_fixed_delay_ms()),
+        sleep_offset: offset as u16,
+        sleep_len: sleep_seq.len() as u16,
     })
 }
 

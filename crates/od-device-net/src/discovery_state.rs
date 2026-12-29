@@ -20,22 +20,22 @@ use crate::discovery::{DISCOVERY_MIN_REPUBLISH_MS, DISCOVERY_REFRESH_SECS};
 /// Stays safely inside Home Assistant's 10-minute (600 s) freshness budget
 /// (leaving 2 minutes of headroom for 30 s retries if a refresh packet drops)
 /// while halving steady-state SRP radio wakeups compared to 240 s Wi-Fi mDNS.
-pub const THREAD_SRP_REFRESH_SECS: u64 = 480;
+pub const THREAD_SRP_REFRESH_SECS: u32 = 480;
 
 /// Thread SRP registration failure retry floor (`T4` / `OD-160`).
-pub const THREAD_SRP_RETRY_MS: u64 = 30_000;
+pub const THREAD_SRP_RETRY_MS: u32 = 30_000;
 
 /// Timing policy for a [`DiscoveryPublisherState`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DiscoveryPolicy {
     /// Minimum spacing between telemetry-driven publications (rate limit).
-    pub min_interval_ms: u64,
+    pub min_interval_ms: u32,
     /// Periodic refresh interval when steady-state.
-    pub refresh_interval_ms: u64,
+    pub refresh_interval_ms: u32,
     /// Initial retry backoff after an encode/send failure (clamped to `>= 1`).
-    pub initial_backoff_ms: u64,
+    pub initial_backoff_ms: u32,
     /// Maximum retry backoff ceiling (clamped to `>= initial_backoff_ms`).
-    pub max_backoff_ms: u64,
+    pub max_backoff_ms: u32,
 }
 
 impl DiscoveryPolicy {
@@ -111,22 +111,22 @@ impl Default for DiscoveryPolicy {
 #[must_use = "complete every publish attempt with on_publish_ok or on_publish_err"]
 #[derive(Debug, PartialEq, Eq)]
 pub struct PublishToken {
-    attempt_gen: u64,
+    attempt_gen: u32,
     dirty_gen: u32,
 }
 
 /// Pure discovery/announcement scheduler with zero I/O or platform dependencies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DiscoveryPublisherState {
+    last_sent_ms: Option<u64>,
+    retry_after_ms: Option<u64>,
     policy: DiscoveryPolicy,
+    attempt_gen: u32,
+    dirty_gen: u32,
+    backoff_ms: u32,
     bound: bool,
     was_bound: bool,
     dirty: bool,
-    attempt_gen: u64,
-    dirty_gen: u32,
-    last_sent_ms: Option<u64>,
-    retry_after_ms: Option<u64>,
-    backoff_ms: u64,
 }
 
 impl DiscoveryPublisherState {
@@ -178,7 +178,7 @@ impl DiscoveryPublisherState {
                 .policy
                 .initial_backoff_ms
                 .min(self.policy.max_backoff_ms);
-            self.retry_after_ms = Some(now_ms.saturating_add(wait));
+            self.retry_after_ms = Some(now_ms.saturating_add(u64::from(wait)));
             self.backoff_ms = wait.saturating_mul(2).min(self.policy.max_backoff_ms);
         }
     }
@@ -245,9 +245,9 @@ impl DiscoveryPublisherState {
             None => Some(0),
             Some(last) => {
                 if self.dirty {
-                    Some(last.saturating_add(self.policy.min_interval_ms))
+                    Some(last.saturating_add(u64::from(self.policy.min_interval_ms)))
                 } else {
-                    Some(last.saturating_add(self.policy.refresh_interval_ms))
+                    Some(last.saturating_add(u64::from(self.policy.refresh_interval_ms)))
                 }
             }
         }
@@ -303,7 +303,7 @@ impl DiscoveryPublisherState {
         }
         self.dirty = true;
         let wait = self.backoff_ms.min(self.policy.max_backoff_ms);
-        self.retry_after_ms = Some(now_ms.saturating_add(wait));
+        self.retry_after_ms = Some(now_ms.saturating_add(u64::from(wait)));
         self.backoff_ms = wait.saturating_mul(2).min(self.policy.max_backoff_ms);
     }
 }
@@ -588,10 +588,10 @@ mod kani_proofs {
 
     #[kani::proof]
     fn proof_discovery_publisher_state_invariants() {
-        let min_iv: u64 = kani::any();
-        let ref_iv: u64 = kani::any();
-        let init_bo: u64 = kani::any();
-        let max_bo: u64 = kani::any();
+        let min_iv: u32 = kani::any();
+        let ref_iv: u32 = kani::any();
+        let init_bo: u32 = kani::any();
+        let max_bo: u32 = kani::any();
         kani::assume(min_iv <= 60_000);
         kani::assume(ref_iv >= min_iv && ref_iv <= 600_000);
         kani::assume(init_bo >= 1 && init_bo <= max_bo && max_bo <= 120_000);
@@ -621,7 +621,7 @@ mod kani_proofs {
         st.on_publish_err(tok1, t0);
         assert!(st.is_dirty());
         let due1 = st.next_deadline_ms().expect("bound retry has deadline");
-        assert!(due1 == t0 + init_bo);
+        assert!(due1 == t0 + u64::from(init_bo));
         assert!(st.should_publish(due1));
         assert!(!st.should_publish(due1 - 1));
 
@@ -635,7 +635,7 @@ mod kani_proofs {
         assert!(st.is_dirty());
         let due2 = st.next_deadline_ms().expect("second retry has deadline");
         let expected_wait2 = init_bo.saturating_mul(2).min(max_bo);
-        assert!(due2 == due1 + expected_wait2);
+        assert!(due2 == due1 + u64::from(expected_wait2));
 
         // D2: symbolic newer change during in-flight publish survives on_publish_ok.
         let changed_in_flight: bool = kani::any();
@@ -646,10 +646,10 @@ mod kani_proofs {
         st.on_publish_ok(tok3, due2);
         if changed_in_flight {
             assert!(st.is_dirty());
-            assert!(st.next_deadline_ms() == Some(due2 + min_iv));
+            assert!(st.next_deadline_ms() == Some(due2 + u64::from(min_iv)));
         } else {
             assert!(!st.is_dirty());
-            assert!(st.next_deadline_ms() == Some(due2 + ref_iv));
+            assert!(st.next_deadline_ms() == Some(due2 + u64::from(ref_iv)));
         }
 
         // D1: rapid unbind + rebind publishes immediately (even at delta 0..=2000ms),

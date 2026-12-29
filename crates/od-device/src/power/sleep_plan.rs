@@ -39,9 +39,9 @@ impl SleepPinPlanConfigExt for SleepPinPlan {
             power_rail: cfg.power_rail(max_pin),
             power_latch: cfg.power_latch_mode(max_pin),
             sleep_holds,
-            sleep_hold_count,
+            sleep_hold_count: sleep_hold_count as u8,
             wake_inputs,
-            wake_input_count,
+            wake_input_count: wake_input_count as u8,
             has_analog_wake,
         }
     }

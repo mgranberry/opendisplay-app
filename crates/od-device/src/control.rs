@@ -407,30 +407,33 @@ impl TransferTransport {
 
 /// Zero-allocation, RAM-only per-upload timing accumulators shared across BLE
 /// and Thread/Wi-Fi TCP transports.
+///
+/// All microsecond accumulators use `u32` (max ~71.5 minutes per transfer,
+/// saturating) to avoid 64-bit struct bloat and 64-bit divisions on 32-bit MCUs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TransferTimings {
-    pub transport: TransferTransport,
     pub frames_rx: u32,
     pub bytes_rx: u32,
     pub sacks_tx: u32,
     pub ooo_frames: u32,
     pub dup_frames: u32,
-    pub begin_frame_us: u64,
-    pub ble_dispatch_us: u64,
-    pub spi_write_us: u64,
-    pub inflate_us: u64,
-    pub proto_us: u64,
-    pub inflate_and_proto_us: u64,
+    pub begin_frame_us: u32,
+    pub ble_dispatch_us: u32,
+    pub spi_write_us: u32,
+    pub inflate_us: u32,
+    pub proto_us: u32,
+    pub inflate_and_proto_us: u32,
     pub pkt_to_spi_min_us: u32,
     pub pkt_to_spi_max_us: u32,
-    pub pkt_to_spi_sum_us: u64,
+    pub pkt_to_spi_sum_us: u32,
     pub pkt_to_spi_count: u32,
-    pub refresh_us: u64,
-    pub transfer_us: u64,
-    pub total_us: u64,
-    pub idle_wait_us: u64,
+    pub refresh_us: u32,
+    pub transfer_us: u32,
+    pub total_us: u32,
+    pub idle_wait_us: u32,
     pub start_conn_interval_us: u32,
     pub conn_interval_us: u32,
+    pub transport: TransferTransport,
     pub rssi_dbm: i8,
     pub tx_phy: u8,
     pub rx_phy: u8,
@@ -442,23 +445,21 @@ impl TransferTimings {
         *self = Self::default();
     }
 
-    pub fn avg_pkt_to_spi_us(&self) -> u32 {
-        if self.pkt_to_spi_count == 0 {
-            0
-        } else {
-            (self.pkt_to_spi_sum_us / u64::from(self.pkt_to_spi_count)) as u32
+    pub const fn avg_pkt_to_spi_us(&self) -> u32 {
+        match self.pkt_to_spi_sum_us.checked_div(self.pkt_to_spi_count) {
+            Some(avg) => avg,
+            None => 0,
         }
     }
 
-    pub fn record_pkt_to_spi(&mut self, us: u64) {
-        let us32 = us.min(u64::from(u32::MAX)) as u32;
-        if self.pkt_to_spi_count == 0 || us32 < self.pkt_to_spi_min_us {
-            self.pkt_to_spi_min_us = us32;
+    pub fn record_pkt_to_spi(&mut self, us: u32) {
+        if self.pkt_to_spi_count == 0 || us < self.pkt_to_spi_min_us {
+            self.pkt_to_spi_min_us = us;
         }
-        if us32 > self.pkt_to_spi_max_us {
-            self.pkt_to_spi_max_us = us32;
+        if us > self.pkt_to_spi_max_us {
+            self.pkt_to_spi_max_us = us;
         }
-        self.pkt_to_spi_sum_us = self.pkt_to_spi_sum_us.saturating_add(u64::from(us32));
+        self.pkt_to_spi_sum_us = self.pkt_to_spi_sum_us.saturating_add(us);
         self.pkt_to_spi_count = self.pkt_to_spi_count.saturating_add(1);
     }
 
@@ -466,15 +467,34 @@ impl TransferTimings {
         self.frames_rx > 0 || self.begin_frame_us > 0
     }
 
-    /// Effective receive throughput in bytes per second (`0` when `transfer_us == 0`).
-    pub const fn rate_bps(&self) -> u64 {
-        match (self.bytes_rx as u64)
-            .saturating_mul(1_000_000)
-            .checked_div(self.transfer_us)
-        {
-            Some(rate) => rate,
-            None => 0,
+    /// Effective receive throughput in bytes per second (`0` when `transfer_us == 0`,
+    /// saturating at `u32::MAX`). Avoids 64-bit division (`__aeabi_uldivmod` /
+    /// `__udivdi3`) on 32-bit MCUs via 32-bit fast path + exact restoring division.
+    pub const fn rate_bps(&self) -> u32 {
+        if self.transfer_us == 0 {
+            return 0;
         }
+        let num = (self.bytes_rx as u64) * 1_000_000;
+        if num <= u32::MAX as u64 {
+            return (num as u32) / self.transfer_us;
+        }
+        let den = self.transfer_us as u64;
+        if (num >> 32) >= den {
+            return u32::MAX;
+        }
+        let mut rem = num;
+        let mut q: u32 = 0;
+        let mut bit: u32 = 1 << 31;
+        let mut d = den << 31;
+        while bit != 0 {
+            if rem >= d {
+                rem -= d;
+                q |= bit;
+            }
+            d >>= 1;
+            bit >>= 1;
+        }
+        q
     }
 }
 
@@ -839,5 +859,62 @@ mod tests {
 
         t.transfer_us = 0;
         assert_eq!(t.rate_bps(), 0);
+
+        // Large payload (> 4294 B) exercises restoring division slow path.
+        t.bytes_rx = 480_000;
+        t.transfer_us = 3_750_000;
+        assert_eq!(t.rate_bps(), 128_000);
+
+        // Saturates cleanly when rate exceeds u32::MAX.
+        t.bytes_rx = 10_000;
+        t.transfer_us = 1;
+        assert_eq!(t.rate_bps(), u32::MAX);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn proof_transfer_timings_rate_bps_exact_cross_mult() {
+        // Bounded symbolic domain covering all 4 regimes (zero, fast 32-bit path
+        // `<= 4294 B`, 32-step restoring-div path `> 4294 B`, and `u32::MAX` saturation)
+        // so CBMC verifies exact cross-multiplication in < 3 s.
+        let b: u8 = kani::any();
+        kani::assume(b < 16);
+        let bytes_rx = u32::from(b) * 1_000;
+        let u: u8 = kani::any();
+        kani::assume(u < 16);
+        let transfer_us = match u {
+            0 => 0,
+            1 => 1,
+            _ => u32::from(u) * 50_000,
+        };
+        let t = TransferTimings {
+            bytes_rx,
+            transfer_us,
+            ..TransferTimings::default()
+        };
+        let rate = t.rate_bps();
+
+        if transfer_us == 0 {
+            assert!(rate == 0);
+            kani::cover!(true, "zero_transfer_us");
+            return;
+        }
+
+        let num = u64::from(bytes_rx) * 1_000_000;
+        let den = u64::from(transfer_us);
+        if (num >> 32) >= den {
+            assert!(rate == u32::MAX);
+            kani::cover!(true, "saturated_u32_max");
+        } else {
+            let q = u64::from(rate);
+            assert!(q * den <= num);
+            assert!(num < (q + 1) * den);
+            kani::cover!(num <= u64::from(u32::MAX), "fast_32bit_path");
+            kani::cover!(num > u64::from(u32::MAX), "restoring_32bit_path");
+        }
     }
 }

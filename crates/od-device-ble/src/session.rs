@@ -154,12 +154,21 @@ impl<S: DisplaySink, P: ConfigPersistence> od_device::control::DeviceControl
     }
 }
 
+#[inline]
+pub(super) const fn saturating_us_u32(us: u64) -> u32 {
+    if us > u32::MAX as u64 {
+        u32::MAX
+    } else {
+        us as u32
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn record_dispatch_timings(
     timings: &mut TransferTimings,
     pkt_len: u32,
-    dispatch_us: u64,
-    pkt_spi_us: u64,
+    dispatch_us: u32,
+    pkt_spi_us: u32,
     is_data_frame: bool,
     was_compressed: bool,
     sack_emitted: bool,
@@ -694,9 +703,9 @@ impl<'a, const FRAME: usize> Client<'a, FRAME> {
         sink: &mut S,
         mut timings: Option<&mut TransferTimings>,
         pkt_start: Instant,
-    ) -> (Result<DeviceReply, DeviceError>, u64) {
+    ) -> (Result<DeviceReply, DeviceError>, u32) {
         let mut first_spi_chunk = true;
-        let mut pkt_spi_us = 0u64;
+        let mut pkt_spi_us = 0u32;
         let res = self
             .device
             .borrow_mut()
@@ -708,7 +717,7 @@ impl<'a, const FRAME: usize> Client<'a, FRAME> {
                     if first_spi_chunk {
                         first_spi_chunk = false;
                         if let Some(t) = timings.as_deref_mut() {
-                            t.record_pkt_to_spi(pkt_start.elapsed().as_micros());
+                            t.record_pkt_to_spi(saturating_us_u32(pkt_start.elapsed().as_micros()));
                         }
                     }
                     let spi_start = Instant::now();
@@ -716,7 +725,8 @@ impl<'a, const FRAME: usize> Client<'a, FRAME> {
                         .write_chunk(offset as usize, packed)
                         .await
                         .map_err(|_| ());
-                    pkt_spi_us = pkt_spi_us.saturating_add(spi_start.elapsed().as_micros());
+                    pkt_spi_us = pkt_spi_us
+                        .saturating_add(saturating_us_u32(spi_start.elapsed().as_micros()));
                     write_res
                 },
             )

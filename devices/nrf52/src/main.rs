@@ -95,7 +95,9 @@ mod thread;
 mod usb_serial;
 
 pub(crate) use app::monitor::POWER_OFF_WAKE;
-use app::monitor::{board_monitor_task, usb_console_task, watchdog_task, VbusInterruptHandler};
+use app::monitor::{
+    run_board_monitor, usb_console_task, watchdog_task, BoardMonitorHw, VbusInterruptHandler,
+};
 
 // Linker symbols are addresses, never dereferenced.
 extern "C" {
@@ -233,111 +235,134 @@ async fn main(spawner: Spawner) {
         core::ptr::addr_of!(_od_storage_start) as u32..core::ptr::addr_of!(_od_storage_end) as u32,
     )
     .ok();
-    static SLEEP_LOCK: StaticCell<od_device::power::SleepLock> = StaticCell::new();
-    let sleep_lock: &'static od_device::power::SleepLock =
-        SLEEP_LOCK.init(od_device::power::SleepLock::new());
-    let mut boot_cfg = app::boot_config_async(flash_region, epd_stage, crypto, sleep_lock).await;
-    usb_println!("stage 4: gpio+rail");
-    Timer::after_millis(20).await;
-    let power_cfg = DevicePowerConfig::from_blob(boot_cfg.current_config());
-    app::TELEMETRY.apply_config(&power_cfg);
+    let mut sleep_lock = od_device::power::SleepLock::new();
+    let mut ready = od_nrf::power::Ready::boot_stateless(&mut sleep_lock);
 
-    let mut board = app::board_hw::wire_board_hardware(
-        spawner,
-        boot_cfg.current_config(),
-        &power_cfg,
-        app::board_hw::nrf_gpio_bank!(p),
-        p.SPI2,
-        p.SAADC,
-        clock,
-        epd_stage,
-        #[cfg(od_board_qspi_dfu)]
-        qspi_present,
-    );
-    boot_cfg.set_has_wake_source(board.sleep_plan.can_enter_deep_sleep());
-    app::board_hw::sample_initial_telemetry(&mut board, mpsl).await;
+    let (sleep_plan, preserve_xiao_qspi_csn) = {
+        let access = ready.awake();
+        let lock = access.lock();
+        let mut boot_cfg = app::boot_config_async(flash_region, epd_stage, crypto, lock).await;
+        usb_println!("stage 4: gpio+rail");
+        Timer::after_millis(20).await;
+        let power_cfg = DevicePowerConfig::from_blob(boot_cfg.current_config());
+        app::TELEMETRY.apply_config(&power_cfg);
 
-    usb_println!(
-        "stage 6: sdc batt_mv={}",
-        app::TELEMETRY.snapshot().battery_mv
-    );
-    Timer::after_millis(20).await;
-
-    #[cfg(feature = "thread")]
-    let thread_radio = {
-        let radio_p = nrf_802154::RadioPeripherals::new(p.EGU0, p.TIMER2, p.RTC2);
-        let radio = nrf_802154::Radio::new(p.RADIO, radio_p, Irqs, mpsl);
-        (radio, crypto.domain_seed(0x3C))
-    };
-
-    #[cfg(feature = "ble")]
-    let controller = {
-        let sdc_p = sdc::Peripherals::new(
-            p.PPI_CH17, p.PPI_CH18, p.PPI_CH20, p.PPI_CH21, p.PPI_CH22, p.PPI_CH23, p.PPI_CH24,
-            p.PPI_CH25, p.PPI_CH26, p.PPI_CH27, p.PPI_CH28, p.PPI_CH29,
+        let mut board = app::board_hw::wire_board_hardware(
+            spawner,
+            boot_cfg.current_config(),
+            &power_cfg,
+            app::board_hw::nrf_gpio_bank!(p),
+            p.SPI2,
+            p.SAADC,
+            clock,
+            epd_stage,
+            #[cfg(od_board_qspi_dfu)]
+            qspi_present,
         );
-        match app::board_hw::init_ble_sdc(sdc_p, rng, mpsl, power_cfg.tx_power_dbm()) {
-            Ok(c) => c,
-            Err(err) => app::board_hw::report_sdc_failure_and_reboot(boot_usb, &err).await,
+        boot_cfg.set_has_wake_source(board.sleep_plan.can_enter_deep_sleep());
+        app::board_hw::sample_initial_telemetry(&mut board, mpsl).await;
+
+        usb_println!(
+            "stage 6: sdc batt_mv={}",
+            app::TELEMETRY.snapshot().battery_mv
+        );
+        Timer::after_millis(20).await;
+
+        #[cfg(feature = "thread")]
+        let thread_radio = {
+            let radio_p = nrf_802154::RadioPeripherals::new(p.EGU0, p.TIMER2, p.RTC2);
+            let radio = nrf_802154::Radio::new(p.RADIO, radio_p, Irqs, mpsl);
+            (radio, crypto.domain_seed(0x3C))
+        };
+
+        #[cfg(feature = "ble")]
+        let controller = {
+            let sdc_p = sdc::Peripherals::new(
+                p.PPI_CH17, p.PPI_CH18, p.PPI_CH20, p.PPI_CH21, p.PPI_CH22, p.PPI_CH23, p.PPI_CH24,
+                p.PPI_CH25, p.PPI_CH26, p.PPI_CH27, p.PPI_CH28, p.PPI_CH29,
+            );
+            match app::board_hw::init_ble_sdc(sdc_p, rng, mpsl, power_cfg.tx_power_dbm()) {
+                Ok(c) => c,
+                Err(err) => app::board_hw::report_sdc_failure_and_reboot(boot_usb, &err).await,
+            }
+        };
+        if let Ok((_wdt, [wdt_handle])) = watchdog {
+            spawner.spawn(watchdog_task(wdt_handle).unwrap());
         }
-    };
-    if let Ok((_wdt, [wdt_handle])) = watchdog {
-        spawner.spawn(watchdog_task(wdt_handle).unwrap());
-    }
-    app::board_hw::finish_boot_usb_leds(boot_usb, power_cfg.has_xiao_init(), &board.reserved_pins)
+        app::board_hw::finish_boot_usb_leds(
+            boot_usb,
+            power_cfg.has_xiao_init(),
+            &board.reserved_pins,
+        )
         .await;
 
-    spawner.spawn(
-        board_monitor_task(
-            mpsl,
-            board.saadc,
-            board.batt_en,
-            board.batt_inverted,
-            board.internal_vdd,
-            board.charger_cfg,
-            board.sleep_plan,
-            board.preserve_xiao_qspi_csn,
-            sleep_lock,
-        )
-        .unwrap(),
-    );
+        let snap = app::TELEMETRY.snapshot();
+        let display_bus = board.display_bus;
+        defmt::info!("OD-nRF52 boot ok spi_hz={}", display_bus.speed_hz);
+        usb_println!(
+            "OD-nRF52 boot ok cfg_pins={} sck={} mosi={} miso={:?} cs={} cs2={:?} dc={} rst={} busy={} spi_hz={} batt={}mV temp_half_c={} usb={} chg={} rail={:?} inputs={} tx_dbm={}",
+            display_bus.from_config,
+            display_bus.sck,
+            display_bus.mosi,
+            display_bus.miso,
+            display_bus.cs,
+            display_bus.cs2,
+            display_bus.dc,
+            display_bus.rst,
+            display_bus.busy,
+            display_bus.speed_hz,
+            snap.battery_mv,
+            snap.temperature_half_c,
+            snap.usb_powered,
+            snap.charging,
+            board.rail_cfg.map(|r| (r.pin, r.active_low)),
+            board.input_count,
+            power_cfg.tx_power_dbm()
+        );
 
-    let snap = app::TELEMETRY.snapshot();
-    let display_bus = board.display_bus;
-    defmt::info!("OD-nRF52 boot ok spi_hz={}", display_bus.speed_hz);
-    usb_println!(
-        "OD-nRF52 boot ok cfg_pins={} sck={} mosi={} miso={:?} cs={} cs2={:?} dc={} rst={} busy={} spi_hz={} batt={}mV temp_half_c={} usb={} chg={} rail={:?} inputs={} tx_dbm={}",
-        display_bus.from_config,
-        display_bus.sck,
-        display_bus.mosi,
-        display_bus.miso,
-        display_bus.cs,
-        display_bus.cs2,
-        display_bus.dc,
-        display_bus.rst,
-        display_bus.busy,
-        display_bus.speed_hz,
-        snap.battery_mv,
-        snap.temperature_half_c,
-        snap.usb_powered,
-        snap.charging,
-        board.rail_cfg.map(|r| (r.pin, r.active_low)),
-        board.input_count,
-        power_cfg.tx_power_dbm()
-    );
-    #[cfg(all(feature = "ble", not(feature = "thread")))]
-    app::run(controller, board.panel, boot_cfg, shared_flash).await;
-    #[cfg(all(feature = "ble", feature = "thread"))]
-    app::run(
-        controller,
-        Some(thread_radio),
-        board.panel,
-        boot_cfg,
-        shared_flash,
-    )
-    .await;
-    #[cfg(all(feature = "thread", not(feature = "ble")))]
-    app::run_thread_only(thread_radio, board.panel, boot_cfg, shared_flash).await;
-    #[cfg(not(any(feature = "ble", feature = "thread")))]
-    compile_error!("Enable at least one transport feature: `ble` and/or `thread`.");
+        let sleep_plan = board.sleep_plan;
+        let preserve_xiao_qspi_csn = board.preserve_xiao_qspi_csn;
+        let monitor_fut = run_board_monitor(
+            BoardMonitorHw {
+                mpsl,
+                saadc: board.saadc,
+                batt_en: board.batt_en,
+                batt_inverted: board.batt_inverted,
+                internal_vdd: board.internal_vdd,
+                charger_cfg: board.charger_cfg,
+                sleep_plan,
+            },
+            &access,
+        );
+        #[cfg(all(feature = "ble", not(feature = "thread")))]
+        let app_fut = app::run(controller, board.panel, boot_cfg, shared_flash);
+        #[cfg(all(feature = "ble", feature = "thread"))]
+        let app_fut = app::run(
+            controller,
+            Some(thread_radio),
+            board.panel,
+            boot_cfg,
+            shared_flash,
+        );
+        #[cfg(all(feature = "thread", not(feature = "ble")))]
+        let app_fut = app::run_thread_only(thread_radio, board.panel, boot_cfg, shared_flash);
+        #[cfg(not(any(feature = "ble", feature = "thread")))]
+        compile_error!("Enable at least one transport feature: `ble` and/or `thread`.");
+
+        embassy_futures::select::select(app_fut, monitor_fut).await;
+        (sleep_plan, preserve_xiao_qspi_csn)
+    };
+
+    // Awake borrows (`app_fut`, `monitor_fut`, `awake`) have dropped with zero active
+    // `SleepLock` guards; prepare and execute System OFF through `Ready::prepare_shutdown`.
+    let ctx = od_nrf::power::nrf52840_system_off_context(false, true);
+    let extra: &[u8] = if preserve_xiao_qspi_csn { &[25] } else { &[] };
+    match ready.prepare_shutdown(&sleep_plan, ctx, miser::dormant::IdleAuditReport::default()) {
+        Ok(prepared) => {
+            od_nrf::power::enter_system_off_with_plan(prepared, extra);
+            // Returns only if USB VBUS appeared before the System OFF critical section.
+            od_nrf::power::reboot();
+        }
+        Err(_) => od_nrf::power::reboot(),
+    }
 }

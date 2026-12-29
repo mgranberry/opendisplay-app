@@ -20,8 +20,8 @@ fn proof_od162_record_dispatch_timings_accounting_and_no_overflow() {
     let prev_dup = timings.dup_frames;
 
     let pkt_len: u32 = kani::any();
-    let dispatch_us: u64 = kani::any();
-    let pkt_spi_us: u64 = kani::any();
+    let dispatch_us: u32 = kani::any();
+    let pkt_spi_us: u32 = kani::any();
     let is_data_frame: bool = kani::any();
     let was_compressed: bool = kani::any();
     let sack_emitted: bool = kani::any();

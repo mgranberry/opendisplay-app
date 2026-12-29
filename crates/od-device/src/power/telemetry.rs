@@ -317,12 +317,10 @@ impl BoardTelemetry {
         now_ms: u64,
         usb_powered: bool,
     ) -> Option<u16> {
-        let settled = policy.observe(
-            scaled_mv,
-            now_ms,
-            self.is_heavy_load_active(),
-            self.heavy_load_seq(),
-        );
+        policy.sync_load_state(self.is_heavy_load_active(), self.heavy_load_seq(), now_ms);
+        let settled = policy
+            .record_sample(now_ms, scaled_mv)
+            .or_else(|| policy.ema_mv());
         if let Some(mv) = settled {
             self.update_power_direct_mv(mv, usb_powered);
         } else {

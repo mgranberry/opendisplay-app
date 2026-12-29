@@ -49,7 +49,7 @@ pub(super) struct SessionLoopConfig<'a> {
     pub idle_ms: u16,
     pub active_ms: u16,
     pub ready_flag: Option<&'a AtomicBool>,
-    pub sleep_lock: &'static od_device::power::SleepLock,
+    pub sleep_lock: &'a od_device::power::SleepLock,
 }
 
 fn set_radio_sleepy(ot: &OpenThread<'_>, idle_ms: u16) {
@@ -199,7 +199,11 @@ pub(super) async fn run_session_loop<
         match accept_res {
             Ok(()) => {
                 crate::usb_println!("thread: tcp accept");
-                let sleep_guard = cfg.sleep_lock.acquire_linear_no_deep_sleep();
+                let Ok(sleep_guard) = cfg.sleep_lock.acquire_linear_no_deep_sleep() else {
+                    tcp_sock.close();
+                    Timer::after_millis(200).await;
+                    continue;
+                };
                 let _ = device.set_pipe_limits(THREAD_TCP_PIPE_LIMITS);
                 let mut radio_energy = ThreadRadioEnergy::new(ot, cfg.active_ms, cfg.idle_ms);
                 let res = serve_tcp_connection_with_energy(

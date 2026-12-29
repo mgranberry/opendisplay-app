@@ -73,14 +73,14 @@ impl Epoch {
 #[derive(Default)]
 struct FastEnvelope {
     recent: [u16; 8],
-    next: usize,
     ppm: u32,
+    next: u8,
 }
 
 impl FastEnvelope {
     fn push(&mut self, magnitude: u16) {
-        self.recent[self.next] = magnitude;
-        self.next = (self.next + 1) % self.recent.len();
+        self.recent[usize::from(self.next)] = magnitude;
+        self.next = (self.next + 1) & 7;
         let peak = u32::from(self.recent.iter().copied().max().unwrap_or_default());
         // Allow a second step of equal size plus 2,000 ppm for noise.
         let target = (2 * peak + WIDTH).clamp(FLOOR, STOCK);
@@ -88,11 +88,42 @@ impl FastEnvelope {
     }
 }
 
+/// Computes `ceil(delta * 1_000_000 / old)` when the result is `<= 60_000`
+/// (`(LAST - 1) * WIDTH`), or `None` when it exceeds `60_000` (overflow bin `LAST`).
+/// Avoids 64-bit division (`__aeabi_uldivmod` / `__udivdi3`) on 32-bit MCUs.
+#[inline]
+const fn ppm_residual_capped(delta: u32, old: u32) -> Option<u16> {
+    const MAX_IN_RANGE_PPM: u64 = ((LAST - 1) as u64) * (WIDTH as u64);
+    let num = (delta as u64) * 1_000_000;
+    let den = old as u64;
+    if num > MAX_IN_RANGE_PPM * den {
+        return None;
+    }
+    if num <= u32::MAX as u64 {
+        return Some((num as u32).div_ceil(old) as u16);
+    }
+    // `num <= 60_000 * den < (den << 16)` and `den <= u32::MAX`, so `den << 15`
+    // fits in 47 bits and 16-step restoring division computes exact `(q, rem)`.
+    let mut rem = num;
+    let mut q: u16 = 0;
+    let mut bit: u16 = 1 << 15;
+    let mut d = den << 15;
+    while bit != 0 {
+        if rem >= d {
+            rem -= d;
+            q |= bit;
+        }
+        d >>= 1;
+        bit >>= 1;
+    }
+    Some(q + if rem != 0 { 1 } else { 0 })
+}
+
 pub struct Estimate {
     /// Fast experimental alternative. None means use stock.
     pub fast_ppm: Option<u32>,
     pub samples: u16,
-    pub signed_sum_ppm: i64,
+    pub signed_sum_ppm: i32,
     pub sum_squares_ppm2: u64,
     /// None means clear the override, including during warmup.
     pub margin_ppm: Option<u32>,
@@ -147,28 +178,31 @@ impl Estimator {
             self.reset();
             return self.estimate();
         }
-        let magnitude = (u64::from(old.abs_diff(new)) * 1_000_000).div_ceil(u64::from(old));
-        let bin = magnitude.div_ceil(u64::from(WIDTH)).min(LAST as u64) as usize;
-        if self.current.count == EPOCH {
-            self.previous = core::mem::take(&mut self.current);
-        }
-        // Absolute residuals cover both drift directions. Clamp before summing:
-        // 8192 * 60000 fits i32 and 8192 * 60000² fits u64.
-        if bin == LAST {
+        let Some(magnitude) = ppm_residual_capped(old.abs_diff(new), old) else {
+            if self.current.count == EPOCH {
+                self.previous = core::mem::take(&mut self.current);
+            }
             self.reset();
             self.current.bin_inc(LAST);
             return self.estimate();
+        };
+        let bin = usize::from(magnitude.div_ceil(WIDTH as u16));
+        if self.current.count == EPOCH {
+            self.previous = core::mem::take(&mut self.current);
         }
-        self.fast.push(magnitude as u16);
+        // Absolute residuals cover both drift directions. Bounded to <= 60_000 ppm:
+        // 8192 * 60000 fits i32 and 60000² fits u32 (8192 * 60000² fits u64).
+        self.fast.push(magnitude);
         let epoch = &mut self.current;
         epoch.bin_inc(bin);
         epoch.count += 1;
         epoch.sum += if new < old {
-            -(magnitude as i32)
+            -i32::from(magnitude)
         } else {
-            magnitude as i32
+            i32::from(magnitude)
         };
-        epoch.squares += magnitude * magnitude;
+        let mag_u32 = u32::from(magnitude);
+        epoch.squares += u64::from(mag_u32 * mag_u32);
 
         let n = epoch.count + self.previous.count;
         let [first, second] = self.policy.thresholds();
@@ -207,7 +241,7 @@ impl Estimator {
         Estimate {
             fast_ppm: (samples >= 4 && self.fast.ppm < STOCK).then_some(self.fast.ppm),
             samples,
-            signed_sum_ppm: i64::from(self.current.sum) + i64::from(self.previous.sum),
+            signed_sum_ppm: self.current.sum + self.previous.sum,
             sum_squares_ppm2: self.current.squares.saturating_add(self.previous.squares),
             margin_ppm: (self.margin < STOCK).then_some(self.margin),
         }
@@ -539,7 +573,7 @@ impl RtcStorable for Estimator {
     fn payload_word(&self, idx: usize) -> u32 {
         match idx {
             0 => {
-                let fast_next = (self.fast.next & 0x07) as u8;
+                let fast_next = self.fast.next & 0x07;
                 u32::from(encode_policy_bits(self.policy))
                     | (u32::from(self.quiet) << 8)
                     | (u32::from(fast_next) << 16)
@@ -562,7 +596,7 @@ impl RtcStorable for Estimator {
         let meta = read_word(0);
         let policy_bits = (meta & 0xFF) as u8;
         let quiet = ((meta >> 8) & 0xFF) as u8;
-        let fast_next = ((meta >> 16) & 0xFF) as usize;
+        let fast_next = ((meta >> 16) & 0xFF) as u8;
         let Some(policy) = decode_policy_bits(policy_bits) else {
             return Err(RetentionError::InvalidPayload);
         };
@@ -613,6 +647,43 @@ mod kani_proofs {
     use crate::power::retention::{RtcAllocator, RTC_RETENTION_MAGIC};
 
     #[kani::proof]
+    fn proof_ppm_residual_capped_exact_cross_mult() {
+        // Bounded symbolic domain covering all 5 regimes (zero, fast 32-bit path,
+        // 16-step restoring-div path `delta > 4294`, exact 60,000 boundary, and
+        // overflow) so CBMC verifies exact cross-multiplication in < 3 s.
+        let d: u8 = kani::any();
+        kani::assume(d < 16);
+        let delta = u32::from(d) * 1_000;
+        let o: u8 = kani::any();
+        kani::assume(o > 0 && o < 16);
+        let old = u32::from(o) * 25_000;
+        let num = u64::from(delta) * 1_000_000;
+        let den = u64::from(old);
+
+        match ppm_residual_capped(delta, old) {
+            None => {
+                assert!(num > 60_000 * den);
+                kani::cover!(true, "overflow_above_60000_ppm");
+            }
+            Some(q) => {
+                assert!(q <= 60_000);
+                if num == 0 {
+                    assert!(q == 0);
+                    kani::cover!(true, "zero_delta");
+                } else {
+                    let q_u64 = u64::from(q);
+                    assert!(q > 0);
+                    assert!((q_u64 - 1) * den < num);
+                    assert!(num <= q_u64 * den);
+                    kani::cover!(num <= u64::from(u32::MAX), "fast_32bit_path");
+                    kani::cover!(num > u64::from(u32::MAX), "restoring_16bit_path");
+                    kani::cover!(q == 60_000, "exact_60000_boundary");
+                }
+            }
+        }
+    }
+
+    #[kani::proof]
     #[kani::solver(kissat)]
     fn proof_rtc_margin_retention_roundtrip_and_corruption_rejection() {
         let policy = Policy {
@@ -659,7 +730,7 @@ mod kani_proofs {
         let fast_ppm: u32 = kani::any();
         kani::assume(fast_ppm <= STOCK);
         est.fast.ppm = fast_ppm;
-        let fast_next: usize = kani::any();
+        let fast_next: u8 = kani::any();
         kani::assume(fast_next < 8);
         est.fast.next = fast_next;
         let margin: u32 = kani::any();
@@ -901,6 +972,32 @@ mod tests {
                 .samples,
             1
         );
+    }
+
+    #[test]
+    fn ppm_residual_capped_matches_u64_div_ceil_exact() {
+        let cases: &[(u32, u32)] = &[
+            (0, 1),
+            (0, u32::MAX),
+            (1, 1_000_000),
+            (4_294, 100_000),
+            (4_295, 100_000),
+            (60_000, 1_000_000),
+            (60_001, 1_000_000),
+            (12_345, 250_000),
+            (257_698_037, u32::MAX),
+            (257_698_038, u32::MAX),
+            (u32::MAX, u32::MAX),
+        ];
+        for &(delta, old) in cases {
+            let exact = (u64::from(delta) * 1_000_000).div_ceil(u64::from(old));
+            let expected = (exact <= 60_000).then_some(exact as u16);
+            assert_eq!(
+                ppm_residual_capped(delta, old),
+                expected,
+                "delta={delta} old={old}"
+            );
+        }
     }
 
     #[test]

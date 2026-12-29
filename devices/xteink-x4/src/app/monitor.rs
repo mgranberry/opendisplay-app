@@ -1,6 +1,8 @@
 //! Board monitor task, input/ladder polling, wake hooks, and deep-sleep entry for Xteink X4.
 
-use embassy_futures::select::{select3, Either3};
+use core::cell::RefCell;
+use core::num::NonZeroU64;
+
 use embassy_time::{Duration, Instant, Timer};
 use esp_hal::analog::adc::{Adc, AdcCalCurve, AdcPin};
 use esp_hal::gpio::{Input, Output};
@@ -11,10 +13,17 @@ use esp_rtos::sleep::DeepSleep;
 use od_device::config::MAX_DIGITAL_INPUTS;
 use od_device::power::{
     encode_msd_button_byte, AdaptivePollCadence, AdcLadderBand, AdcLadderDebouncer,
-    BatterySamplerPolicy, BoardInputPoller, IdleSleepTracker, PowerButtonAction, PowerLatchButton,
-    SleepPinPlan, MSD_BUTTON_PRESS_COUNT_MASK,
+    BoardInputPoller, IdleSleepTracker, PowerButtonAction, PowerLatchButton, SleepPinPlan,
+    MSD_BUTTON_PRESS_COUNT_MASK,
 };
-use od_device::wake_hooks::{HookOutcome, HookSpec, WakePhase, WakePlan, WakeQueue, WakeScheduler};
+use od_esp32::hypnos::runner::{
+    run_adc_guarded, run_battery_ocv_guarded, wait_for_wake_or_opportunity, WakeTrigger,
+};
+use od_esp32::miser::battery::{BatterySamplerPolicy, DEFAULT_POST_LOAD_HOLDOFF_MS};
+use od_esp32::miser::dormant::IdleAuditReport as HandoffIdleAudit;
+use od_esp32::miser::handoff::{Ready, StatelessReady, WakeAccess};
+use od_esp32::miser::sleep_lock::{DeepSleepWakeContext, SleepLock};
+use od_esp32::miser::wake_hooks::{HookSpec, WakePhase, WakePlan, WakeQueue, WakeScheduler};
 
 use crate::app;
 use crate::reset_log;
@@ -22,7 +31,7 @@ use crate::reset_log;
 use crate::sleep_diagnostics;
 
 pub(crate) const WDT_TIMEOUT_SECS: u64 = 120;
-const WDT_FEED_INTERVAL_SECS: u64 = 30;
+const WDT_FEED_INTERVAL_MS: u32 = 30_000;
 
 const HOOK_WDT: u8 = 0;
 const HOOK_BATTERY: u8 = 1;
@@ -39,8 +48,8 @@ const OPPORTUNISTIC_EARLY_WINDOW_MS: u32 = 5_000;
 
 static WAKE_QUEUE: embassy_sync::blocking_mutex::Mutex<
     embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex,
-    core::cell::RefCell<WakeQueue>,
-> = embassy_sync::blocking_mutex::Mutex::new(core::cell::RefCell::new(WakeQueue::new()));
+    RefCell<WakeQueue>,
+> = embassy_sync::blocking_mutex::Mutex::new(RefCell::new(WakeQueue::new()));
 
 static WAKE_OPPORTUNITY: embassy_sync::signal::Signal<
     embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex,
@@ -82,58 +91,42 @@ pub(crate) enum Esp32c3BattAdcPin {
 }
 
 impl Esp32c3BattAdcPin {
+    pub(crate) async fn read_raw_mv(
+        &mut self,
+        adc: &mut Adc<'static, ADC1<'static>, esp_hal::Async>,
+    ) -> Option<u16> {
+        match self {
+            Self::Gpio0(pin) => od_esp32::adc::read_averaged_async(adc, pin).await,
+            Self::Gpio1(pin) => od_esp32::adc::read_averaged_async(adc, pin).await,
+            Self::Gpio2(pin) => od_esp32::adc::read_averaged_async(adc, pin).await,
+            Self::Gpio3(pin) => od_esp32::adc::read_averaged_async(adc, pin).await,
+            Self::Gpio4(pin) => od_esp32::adc::read_averaged_async(adc, pin).await,
+        }
+    }
+
     pub(crate) async fn read_mv(
         &mut self,
         adc: &mut Adc<'static, ADC1<'static>, esp_hal::Async>,
         enable: Option<&mut Output<'static>>,
         enable_inverted: bool,
     ) -> Option<u16> {
+        macro_rules! sample {
+            ($pin:expr) => {
+                od_esp32::adc::read_averaged_with_optional_enable_async(
+                    adc,
+                    $pin,
+                    enable,
+                    enable_inverted,
+                )
+                .await
+            };
+        }
         match self {
-            Self::Gpio0(pin) => {
-                od_esp32::adc::read_averaged_with_optional_enable_async(
-                    adc,
-                    pin,
-                    enable,
-                    enable_inverted,
-                )
-                .await
-            }
-            Self::Gpio1(pin) => {
-                od_esp32::adc::read_averaged_with_optional_enable_async(
-                    adc,
-                    pin,
-                    enable,
-                    enable_inverted,
-                )
-                .await
-            }
-            Self::Gpio2(pin) => {
-                od_esp32::adc::read_averaged_with_optional_enable_async(
-                    adc,
-                    pin,
-                    enable,
-                    enable_inverted,
-                )
-                .await
-            }
-            Self::Gpio3(pin) => {
-                od_esp32::adc::read_averaged_with_optional_enable_async(
-                    adc,
-                    pin,
-                    enable,
-                    enable_inverted,
-                )
-                .await
-            }
-            Self::Gpio4(pin) => {
-                od_esp32::adc::read_averaged_with_optional_enable_async(
-                    adc,
-                    pin,
-                    enable,
-                    enable_inverted,
-                )
-                .await
-            }
+            Self::Gpio0(pin) => sample!(pin),
+            Self::Gpio1(pin) => sample!(pin),
+            Self::Gpio2(pin) => sample!(pin),
+            Self::Gpio3(pin) => sample!(pin),
+            Self::Gpio4(pin) => sample!(pin),
         }
     }
 }
@@ -200,6 +193,18 @@ fn ladder_btn_name(id: u8) -> &'static str {
         BTN_DOWN => "Down",
         BTN_UP => "Up",
         _ => "Unknown",
+    }
+}
+
+#[inline]
+fn live_ble_headroom_us() -> Option<u32> {
+    #[cfg(feature = "sleep-diagnostics")]
+    {
+        esp_radio::ble::od_until_guard_us().map(|us| u32::try_from(us).unwrap_or(u32::MAX))
+    }
+    #[cfg(not(feature = "sleep-diagnostics"))]
+    {
+        None
     }
 }
 
@@ -309,9 +314,9 @@ fn register_hooks(
         id: HOOK_WDT,
         priority: 255,
         phase: WakePhase::PostWake,
-        interval_ms: (WDT_FEED_INTERVAL_SECS as u32) * 1_000,
+        interval_ms: WDT_FEED_INTERVAL_MS,
         budget_us: 100,
-        min_ble_headroom_us: 0,
+        min_radio_headroom_us: 0,
         max_overruns: 0,
     });
     #[cfg(feature = "calibrated-guard")]
@@ -329,7 +334,7 @@ fn register_hooks(
         phase: WakePhase::PostWake,
         interval_ms: POWER_SAMPLE_INTERVAL_MS,
         budget_us: 500,
-        min_ble_headroom_us: HOOK_HEADROOM_US,
+        min_radio_headroom_us: HOOK_HEADROOM_US,
         max_overruns: 0,
     });
     let _ = hooks.register(HookSpec {
@@ -338,7 +343,7 @@ fn register_hooks(
         phase: WakePhase::PostWake,
         interval_ms: (od_device::power::TEMPERATURE_INTERVAL_SECS as u32) * 1_000,
         budget_us: 500,
-        min_ble_headroom_us: HOOK_HEADROOM_US,
+        min_radio_headroom_us: HOOK_HEADROOM_US,
         max_overruns: 0,
     });
     hooks
@@ -350,14 +355,10 @@ fn build_monitor_state(
     #[cfg(feature = "calibrated-guard")] sleep_clock: od_device::power::SleepClockState,
 ) -> MonitorState {
     let pwr_inverted_boot = app::TELEMETRY.input_inverted(0);
-    let pwr_pressed_at_boot = pwr_btn.is_some_and(|btn| {
-        if pwr_inverted_boot {
-            btn.is_low()
-        } else {
-            btn.is_high()
-        }
-    });
-    let mut battery_policy = BatterySamplerPolicy::default();
+    let pwr_pressed_at_boot = pwr_btn.is_some_and(|btn| btn.is_high() ^ pwr_inverted_boot);
+    // WakeScheduler owns the 30 s cadence (+ 5 s opportunistic early window), so
+    // `min_interval_ms = 0` lets opportunistic wakes sample without being blocked.
+    let mut battery_policy = BatterySamplerPolicy::new(DEFAULT_POST_LOAD_HOLDOFF_MS, 0, 2);
     app::TELEMETRY.seed_battery_policy(&mut battery_policy);
     let hooks = register_hooks(
         #[cfg(feature = "calibrated-guard")]
@@ -415,59 +416,67 @@ async fn wait_for_wake(state: &mut MonitorState, pwr_btn: &mut Option<Input<'sta
         }
     };
     matches!(
-        select3(
-            Timer::at(state.next_poll_at),
-            btn_edge,
-            WAKE_OPPORTUNITY.wait()
-        )
-        .await,
-        Either3::Third(())
+        wait_for_wake_or_opportunity(state.next_poll_at, btn_edge, WAKE_OPPORTUNITY.wait()).await,
+        WakeTrigger::RadioOpportunity
     )
 }
 
 fn sync_and_plan_hooks(
     state: &mut MonitorState,
-    now_ms: u32,
+    now_ms: u64,
     opportunistic: bool,
     #[cfg(feature = "calibrated-guard")] usb_high: bool,
 ) -> WakePlan<8> {
     #[cfg(feature = "calibrated-guard")]
-    {
-        let cal_busy = usb_high || app::TELEMETRY.is_any_transfer_active();
-        let _ = od_device::power::SleepClockPolicy::sync_rc_cal_hook(
+    let rc_mask = {
+        let cal_busy = usb_high || app::TELEMETRY.is_heavy_load_active();
+        od_device::power::SleepClockPolicy::rc_cal_wake_mask(
             state.sleep_reporter.clock(),
-            &mut state.hooks,
             HOOK_RC_CAL,
             Instant::now().as_micros(),
             opportunistic,
             cal_busy,
             esp_hal::clock::cpu_clock().as_mhz() == 80,
-        );
-    }
+        )
+    };
+    #[cfg(not(feature = "calibrated-guard"))]
+    let rc_mask = 0u32;
     WAKE_QUEUE.lock(|q| state.hooks.drain_queue(&mut q.borrow_mut()));
-    #[cfg(feature = "sleep-diagnostics")]
-    let ble_headroom_us =
-        esp_radio::ble::od_until_guard_us().map(|us| u32::try_from(us).unwrap_or(u32::MAX));
-    #[cfg(not(feature = "sleep-diagnostics"))]
-    let ble_headroom_us = None;
+    let ble_headroom_us = live_ble_headroom_us();
     if opportunistic {
-        state
-            .hooks
-            .plan_opportunistic(now_ms, ble_headroom_us, OPPORTUNISTIC_EARLY_WINDOW_MS)
+        state.hooks.plan_opportunistic(
+            now_ms,
+            rc_mask,
+            ble_headroom_us,
+            OPPORTUNISTIC_EARLY_WINDOW_MS,
+        )
     } else {
-        state.hooks.plan_wake(now_ms, ble_headroom_us)
+        state.hooks.plan_wake(now_ms, rc_mask, ble_headroom_us)
     }
 }
 
+async fn read_ladder_or_idle<PIN: esp_hal::analog::adc::AdcChannel>(
+    adc: Option<&mut Adc<'static, ADC1<'static>, esp_hal::Async>>,
+    pin: Option<&mut AdcPin<PIN, ADC1<'static>>>,
+) -> u16 {
+    let (Some(adc), Some(pin)) = (adc, pin) else {
+        return 4095;
+    };
+    od_esp32::adc::read_ladder_async(adc, pin, LADDER_IDLE_FAST_THRESHOLD)
+        .await
+        .unwrap_or(4095)
+}
+
 async fn read_ladders_with_rc_cal(
+    access: &WakeAccess<'_>,
     sensors: &mut MonitorSensors,
     #[cfg(feature = "calibrated-guard")] state: &mut MonitorState,
     #[cfg(feature = "calibrated-guard")] plan: &WakePlan<8>,
-    #[cfg(feature = "calibrated-guard")] now_ms: u32,
+    #[cfg(feature = "calibrated-guard")] now_ms: u64,
 ) -> (u16, u16) {
     #[cfg(feature = "calibrated-guard")]
     let rc_cal = if plan.overlap.contains(HOOK_RC_CAL)
-        && !(sensors.usb_high() || app::TELEMETRY.is_any_transfer_active())
+        && !(sensors.usb_high() || app::TELEMETRY.is_heavy_load_active())
     {
         let start = Instant::now();
         state
@@ -477,22 +486,15 @@ async fn read_ladders_with_rc_cal(
     } else {
         None
     };
-    let l1_raw = match (sensors.adc1.as_mut(), sensors.l1_pin.as_mut()) {
-        (Some(adc), Some(pin)) => {
-            od_esp32::adc::read_ladder_async(adc, pin, LADDER_IDLE_FAST_THRESHOLD)
-                .await
-                .unwrap_or(4095)
-        }
-        _ => 4095,
-    };
-    let l2_raw = match (sensors.adc1.as_mut(), sensors.l2_pin.as_mut()) {
-        (Some(adc), Some(pin)) => {
-            od_esp32::adc::read_ladder_async(adc, pin, LADDER_IDLE_FAST_THRESHOLD)
-                .await
-                .unwrap_or(4095)
-        }
-        _ => 4095,
-    };
+    // Hold `NoLightSleep` strictly around the SAR ADC conversions so auto light-sleep
+    // stays enabled between polls and during EPD init/refresh in sibling tasks.
+    let (l1_raw, l2_raw) = run_adc_guarded(access, async {
+        let l1 = read_ladder_or_idle(sensors.adc1.as_mut(), sensors.l1_pin.as_mut()).await;
+        let l2 = read_ladder_or_idle(sensors.adc1.as_mut(), sensors.l2_pin.as_mut()).await;
+        (l1, l2)
+    })
+    .await
+    .unwrap_or((4095, 4095));
     #[cfg(feature = "calibrated-guard")]
     {
         let completed_us = rc_cal.map(|(conversion, start)| {
@@ -551,11 +553,12 @@ fn poll_extra_buttons(
 }
 
 async fn poll_buttons_and_ladders(
+    access: &WakeAccess<'_>,
     sensors: &mut MonitorSensors,
     pwr_btn: Option<&Input<'static>>,
     state: &mut MonitorState,
     #[cfg(feature = "calibrated-guard")] plan: &WakePlan<8>,
-    #[cfg(feature = "calibrated-guard")] now_ms: u32,
+    #[cfg(feature = "calibrated-guard")] now_ms: u64,
 ) -> PollOutcome {
     let now = Instant::now();
     let dt_ms = u32::try_from(now.saturating_duration_since(state.last_tick).as_millis())
@@ -565,6 +568,7 @@ async fn poll_buttons_and_ladders(
     #[cfg(feature = "sleep-diagnostics")]
     let probe_start = Instant::now();
     let (l1_raw, l2_raw) = read_ladders_with_rc_cal(
+        access,
         sensors,
         #[cfg(feature = "calibrated-guard")]
         state,
@@ -599,7 +603,9 @@ async fn poll_buttons_and_ladders(
     state
         .sleep_reporter
         .record(sleep_diagnostics::Probe::Button, probe_start);
-    let shutdown_req = app::TELEMETRY.take_power_off_requested();
+    let shutdown_req = !(app::TELEMETRY.is_ble_connected()
+        || app::TELEMETRY.is_heavy_load_active())
+        && app::TELEMETRY.take_power_off_requested();
     match outcome.power_action {
         PowerButtonAction::ShortPress => esp_println::println!("btn=Power(short)"),
         PowerButtonAction::LongPressShutdown if app::TELEMETRY.has_pwr_latch() => {
@@ -631,8 +637,10 @@ async fn poll_buttons_and_ladders(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn enter_power_off(
     reason: PowerOffReason,
+    ready: &mut StatelessReady<'_>,
     pwr_latch: Option<Output<'static>>,
     pwr_btn: Option<Input<'static>>,
     wdt: &mut Wdt<TIMG0<'static>>,
@@ -644,11 +652,8 @@ async fn enter_power_off(
         PowerOffReason::LongPress => {
             esp_println::println!("btn=Power(3s shutdown)");
             if let Some(btn) = pwr_btn.as_ref() {
-                while if app::TELEMETRY.input_inverted(0) {
-                    btn.is_low()
-                } else {
-                    btn.is_high()
-                } {
+                let inverted = app::TELEMETRY.input_inverted(0);
+                while btn.is_high() ^ inverted {
                     wdt.feed();
                     Timer::after(BUTTON_POLL_INTERVAL).await;
                 }
@@ -656,75 +661,156 @@ async fn enter_power_off(
         }
         PowerOffReason::Command => esp_println::println!("cmd=CMD_POWER_OFF"),
     }
-    od_esp32::power::power_off_latch(pwr_latch, pwr_btn, sleep_plan, epd_hold_slice, deep_sleep)
+    let ctx = DeepSleepWakeContext {
+        max_wake_pin: od_esp32::power::ESP_MAX_RTC_GPIO_PIN,
+        timer_wake_capable: true,
+        timer_armed: false,
+        autonomous_subsys_awake: false,
+        allow_power_latch_shutdown: true,
+    };
+    let prepared = match ready.prepare_shutdown(sleep_plan, ctx, HandoffIdleAudit::default()) {
+        Ok(prepared) => prepared,
+        Err(err) => {
+            esp_println::println!("power off refused ({:?}); rebooting", err);
+            od_esp32::power::reboot();
+        }
+    };
+    match od_esp32::power::power_off_latch(pwr_latch, pwr_btn, prepared, epd_hold_slice, deep_sleep)
+    {
+        Ok(never) => match never {},
+        Err(err) => {
+            esp_println::println!("power off latch failed ({:?}); rebooting", err);
+            od_esp32::power::reboot();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn enter_deep_sleep(
+    ready: &mut StatelessReady<'_>,
+    pwr_latch: Option<Output<'static>>,
+    sd_cs: Option<Output<'static>>,
+    pwr_btn: Option<Input<'static>>,
+    sleep_plan: &SleepPinPlan,
+    epd_hold_slice: &[u8],
+    deep_sleep: DeepSleep,
+) -> ! {
+    esp_println::println!("entering deep sleep");
+    let sleep_secs = app::TELEMETRY.deep_sleep_time_seconds();
+    let wake_after_ms = NonZeroU64::new(u64::from(sleep_secs) * 1_000);
+    let ctx = DeepSleepWakeContext::wakeable(
+        od_esp32::power::ESP_MAX_RTC_GPIO_PIN,
+        true,
+        wake_after_ms.is_some(),
+        false,
+    );
+    let prepared = match ready.prepare(sleep_plan, ctx, HandoffIdleAudit::default(), wake_after_ms)
+    {
+        Ok(prepared) => prepared,
+        Err(err) => {
+            esp_println::println!("deep sleep prepare refused ({:?}); rebooting", err);
+            od_esp32::power::reboot();
+        }
+    };
+    match od_esp32::power::enter_timed_deep_sleep(
+        pwr_latch,
+        sd_cs,
+        pwr_btn,
+        prepared,
+        epd_hold_slice,
+        deep_sleep,
+    ) {
+        Ok(never) => match never {},
+        Err(err) => {
+            esp_println::println!("deep sleep refused ({:?}); rebooting", err);
+            od_esp32::power::reboot();
+        }
+    }
 }
 
 async fn sample_battery_hook(
+    access: &WakeAccess<'_>,
     sensors: &mut MonitorSensors,
     state: &mut MonitorState,
     usb_high: bool,
     #[cfg(feature = "sleep-diagnostics")] hook_start: Instant,
-) -> HookOutcome {
-    let sample_now_ms = Instant::now().as_millis();
-    if !app::TELEMETRY.can_sample_battery_now(&mut state.battery_policy, sample_now_ms) {
-        app::TELEMETRY.update_usb_powered(usb_high);
-        return HookOutcome::Completed;
-    }
+) -> bool {
     let (Some(adc), Some(pin)) = (sensors.adc1.as_mut(), sensors.batt_pin.as_mut()) else {
         app::TELEMETRY.update_usb_powered(usb_high);
-        return HookOutcome::Completed;
+        return true;
     };
-    let Some(adc_mv) = pin
-        .read_mv(adc, sensors.batt_en.as_mut(), sensors.batt_inverted)
-        .await
-    else {
-        return HookOutcome::Error;
+    let batt_en = &mut sensors.batt_en;
+    let batt_inverted = sensors.batt_inverted;
+    let settle = if batt_en.is_some() {
+        Duration::from_millis(2)
+    } else {
+        Duration::from_ticks(0)
     };
-    let scaled_mv = app::TELEMETRY.scale_adc_mv(adc_mv);
-    let settled_mv = app::TELEMETRY.record_battery_sample(
+    // Revalidates live `(load_active, load_seq)` before enabling the divider, after
+    // settling, and after ADC read, while holding `NoLightSleep` strictly across the sample.
+    let sampled = run_battery_ocv_guarded(
+        access,
         &mut state.battery_policy,
-        scaled_mv,
-        sample_now_ms,
-        usb_high,
-    );
+        || {
+            (
+                app::TELEMETRY.is_heavy_load_active(),
+                app::TELEMETRY.heavy_load_seq(),
+            )
+        },
+        settle,
+        |on| {
+            if let Some(en) = batt_en.as_mut() {
+                od_esp32::power::set_power_pin(en, on, batt_inverted);
+            }
+        },
+        async {
+            pin.read_raw_mv(adc)
+                .await
+                .map(|mv| app::TELEMETRY.scale_adc_mv(mv))
+        },
+    )
+    .await;
+    let Ok(Some(mv)) = sampled else {
+        app::TELEMETRY.update_usb_powered(usb_high);
+        return true;
+    };
+    app::TELEMETRY.update_power_direct_mv(mv, usb_high);
     #[cfg(feature = "sleep-diagnostics")]
     {
-        if let Some(mv) = settled_mv {
-            esp_hal::rtc_cntl::sleep::od_trace::battery(mv);
-        }
+        esp_hal::rtc_cntl::sleep::od_trace::battery(mv);
         state
             .sleep_reporter
             .record(sleep_diagnostics::Probe::Battery, hook_start);
     }
-    #[cfg(not(feature = "sleep-diagnostics"))]
-    let _ = settled_mv;
-    HookOutcome::Completed
+    true
 }
 
 async fn run_due_hooks(
+    access: &WakeAccess<'_>,
     sensors: &mut MonitorSensors,
     state: &mut MonitorState,
     post_wake: &[u8],
-    now_ms: u32,
+    now_ms: u64,
     usb_high: bool,
 ) {
     for &hook_id in post_wake {
         #[cfg(feature = "sleep-diagnostics")]
-        if !state.hooks.is_exempt(hook_id) {
-            let required = u64::from(state.hooks.required_headroom_us(hook_id));
-            if esp_radio::ble::od_until_guard_us().is_some_and(|us| us < required) {
-                state.hooks.record_headroom_skip(hook_id, now_ms);
+        {
+            let required = state.hooks.required_headroom_us(hook_id);
+            if required > 0 && live_ble_headroom_us().is_some_and(|us| us < required) {
+                let _ = state.hooks.record_headroom_skip(hook_id, now_ms);
                 continue;
             }
         }
         let hook_start = Instant::now();
-        let outcome = match hook_id {
+        let completed = match hook_id {
             HOOK_WDT => {
                 sensors.wdt.feed();
-                HookOutcome::Completed
+                true
             }
             HOOK_BATTERY => {
                 sample_battery_hook(
+                    access,
                     sensors,
                     state,
                     usb_high,
@@ -739,17 +825,14 @@ async fn run_due_hooks(
                 state
                     .sleep_reporter
                     .record(sleep_diagnostics::Probe::Temperature, hook_start);
-                HookOutcome::Completed
+                true
             }
-            _ => state
-                .hooks
-                .callback(hook_id)
-                .map_or(HookOutcome::None, |cb| cb()),
+            _ => false,
         };
         let elapsed_us = u32::try_from(hook_start.elapsed().as_micros()).unwrap_or(u32::MAX);
-        state
+        let _ = state
             .hooks
-            .record_completion(hook_id, now_ms, elapsed_us, outcome);
+            .record_completion_with_status(hook_id, now_ms, elapsed_us, completed);
     }
 }
 
@@ -777,9 +860,9 @@ fn maybe_enter_deep_sleep(
     let stay_awake = snap.usb_high
         || snap.stay_awake
         || app::TELEMETRY.is_ble_connected()
-        || app::TELEMETRY.is_any_transfer_active();
+        || app::TELEMETRY.is_heavy_load_active();
     let cpu_boost =
-        snap.usb_high || snap.stay_awake || snap.pending || app::TELEMETRY.is_any_transfer_active();
+        snap.usb_high || snap.stay_awake || snap.pending || app::TELEMETRY.is_heavy_load_active();
     #[cfg(feature = "dynamic-cpu-clock")]
     od_esp32::power::set_awake_cpu_speed(cpu_boost);
 
@@ -797,7 +880,7 @@ fn maybe_enter_deep_sleep(
     #[cfg(feature = "calibrated-guard")]
     let delay_ms = state.sleep_reporter.idle_delay(
         state.poll_ms,
-        usb_high || app::TELEMETRY.is_any_transfer_active(),
+        usb_high || app::TELEMETRY.is_heavy_load_active(),
     );
     #[cfg(not(feature = "calibrated-guard"))]
     let delay_ms = state.poll_ms;
@@ -850,11 +933,13 @@ pub(crate) async fn board_monitor_task(inputs: BoardMonitorInputs) {
         #[cfg(feature = "calibrated-guard")]
         sleep_clock,
     );
+    let mut sleep_lock = SleepLock::new();
+    let mut ready = Ready::boot_stateless(&mut sleep_lock);
 
     loop {
         let opportunistic = wait_for_wake(&mut state, &mut pwr_btn).await;
         let prev_msd = od_device::control::build_msd_payload_from(app::current_msd_telemetry());
-        let now_ms = Instant::now().as_millis() as u32;
+        let now_ms = Instant::now().as_millis();
         let plan = sync_and_plan_hooks(
             &mut state,
             now_ms,
@@ -871,21 +956,26 @@ pub(crate) async fn board_monitor_task(inputs: BoardMonitorInputs) {
                 dt_ms: 0,
             }
         } else {
-            match poll_buttons_and_ladders(
-                &mut sensors,
-                pwr_btn.as_ref(),
-                &mut state,
-                #[cfg(feature = "calibrated-guard")]
-                &plan,
-                #[cfg(feature = "calibrated-guard")]
-                now_ms,
-            )
-            .await
-            {
+            let poll_res = {
+                let access = ready.awake();
+                poll_buttons_and_ladders(
+                    &access,
+                    &mut sensors,
+                    pwr_btn.as_ref(),
+                    &mut state,
+                    #[cfg(feature = "calibrated-guard")]
+                    &plan,
+                    #[cfg(feature = "calibrated-guard")]
+                    now_ms,
+                )
+                .await
+            };
+            match poll_res {
                 PollOutcome::Continue(snap) => snap,
                 PollOutcome::PowerOff(reason) => {
                     enter_power_off(
                         reason,
+                        &mut ready,
                         pwr_latch,
                         pwr_btn,
                         &mut sensors.wdt,
@@ -900,15 +990,19 @@ pub(crate) async fn board_monitor_task(inputs: BoardMonitorInputs) {
 
         let after_buttons_msd =
             od_device::control::build_msd_payload_from(app::current_msd_telemetry());
-        run_due_hooks(
-            &mut sensors,
-            &mut state,
-            plan.post_wake.as_slice(),
-            now_ms,
-            snap.usb_high,
-        )
-        .await;
-        update_usb_crash_flush(snap.usb_high, &mut state, now_ms);
+        {
+            let access = ready.awake();
+            run_due_hooks(
+                &access,
+                &mut sensors,
+                &mut state,
+                plan.post_wake.as_slice(),
+                now_ms,
+                snap.usb_high,
+            )
+            .await;
+        }
+        update_usb_crash_flush(snap.usb_high, &mut state, now_ms as u32);
         let final_msd = od_device::control::build_msd_payload_from(app::current_msd_telemetry());
         if after_buttons_msd != prev_msd {
             app::notify_msd_changed();
@@ -925,26 +1019,15 @@ pub(crate) async fn board_monitor_task(inputs: BoardMonitorInputs) {
             #[cfg(feature = "calibrated-guard")]
             sensors.usb_high(),
         ) {
-            SleepDecision::DeepSleep => {
-                esp_println::println!("entering deep sleep");
-                let sleep_secs = app::TELEMETRY.deep_sleep_time_seconds();
-                let sleep_ms = (sleep_secs > 0).then(|| u64::from(sleep_secs) * 1_000);
-                match od_esp32::power::enter_timed_deep_sleep(
-                    pwr_latch,
-                    sd_cs,
-                    pwr_btn,
-                    &sleep_plan,
-                    epd_hold_slice,
-                    deep_sleep,
-                    sleep_ms,
-                ) {
-                    Ok(never) => match never {},
-                    Err(err) => {
-                        esp_println::println!("deep sleep refused ({:?}); rebooting", err);
-                        od_esp32::power::reboot();
-                    }
-                }
-            }
+            SleepDecision::DeepSleep => enter_deep_sleep(
+                &mut ready,
+                pwr_latch,
+                sd_cs,
+                pwr_btn,
+                &sleep_plan,
+                epd_hold_slice,
+                deep_sleep,
+            ),
             SleepDecision::NextPoll(next) => state.next_poll_at = next,
         }
     }

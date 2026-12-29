@@ -433,13 +433,12 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
 
         let mut ble_persistence = SharedConfigPersistence::new(
             &persistence_mutex,
-            NrfBleHooks {
-                active_config: active_blob,
+            NrfBleHooks::new(
+                active_blob,
                 has_wake_source,
-                crypto: NrfBoardCrypto::new(crypto, 0xA5),
+                NrfBoardCrypto::new(crypto, 0xA5),
                 sleep_lock,
-                ble_transfer_guard: od_proto::obligations::LeaseSlot::empty(),
-            },
+            ),
         );
         let ble_fut = od_device_ble::run_with_device_and_ota::<FRAME_CAPACITY, _, _, _, _>(
             controller,
@@ -461,13 +460,12 @@ pub async fn run<'d, C, SPI, DC, RST, BUSY, PWR, P>(
         if let Some((radio, seed, tcfg, thread_device)) = thread_start {
             let mut thread_control = NrfThreadControl {
                 mutex: &persistence_mutex,
-                hooks: NrfBleHooks {
-                    active_config: active_blob,
+                hooks: NrfBleHooks::new(
+                    active_blob,
                     has_wake_source,
-                    crypto: NrfBoardCrypto::new(crypto, 0x5A),
+                    NrfBoardCrypto::new(crypto, 0x5A),
                     sleep_lock,
-                    ble_transfer_guard: od_proto::obligations::LeaseSlot::empty(),
-                },
+                ),
                 ident: od_device::control::DeviceIdentConfig {
                     display: app_cfg.display,
                     target: app_cfg.target,
@@ -631,13 +629,12 @@ pub async fn run_thread_only<'d, SPI, DC, RST, BUSY, PWR, P>(
     >::new(persistence);
     let mut control = NrfThreadControl {
         mutex: &persistence_mutex,
-        hooks: NrfBleHooks {
-            active_config: active_blob,
+        hooks: NrfBleHooks::new(
+            active_blob,
             has_wake_source,
-            crypto: NrfBoardCrypto::new(crypto, 0x5A),
+            NrfBoardCrypto::new(crypto, 0x5A),
             sleep_lock,
-            ble_transfer_guard: od_proto::obligations::LeaseSlot::empty(),
-        },
+        ),
         ident: od_device::control::DeviceIdentConfig {
             display,
             target: FirmwareTarget::Nrf52840,

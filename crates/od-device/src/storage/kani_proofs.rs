@@ -50,11 +50,11 @@ fn prove_choose_boot_slot_recovery_and_rollback_invariants() {
     let b_valid: bool = kani::any();
     let gen_a: u32 = kani::any();
     let gen_b: u32 = kani::any();
-    let len_a: usize = kani::any();
-    let len_b: usize = kani::any();
+    let len_a: u16 = kani::any();
+    let len_b: u16 = kani::any();
     kani::assume(gen_a > 0 && gen_b > 0);
-    kani::assume(len_a > 0 && len_a <= MAX_PERSISTED_CONFIG_LEN);
-    kani::assume(len_b > 0 && len_b <= MAX_PERSISTED_CONFIG_LEN);
+    kani::assume(len_a > 0 && usize::from(len_a) <= MAX_PERSISTED_CONFIG_LEN);
+    kani::assume(len_b > 0 && usize::from(len_b) <= MAX_PERSISTED_CONFIG_LEN);
 
     let slot_a = a_valid.then_some(SlotMeta {
         generation: gen_a,
@@ -412,7 +412,7 @@ fn prove_slot_header_encode_preserves_fields_and_detects_bitflip() {
 
     let decoded = decode_slot_header(&header).expect("valid encoded header must decode");
     assert_eq!(decoded.generation, generation);
-    assert_eq!(decoded.payload_len, usize::from(payload_len));
+    assert_eq!(decoded.payload_len, payload_len);
     assert_eq!(decoded.payload_crc, payload_crc);
 
     // Any single-bit flip anywhere in the 16-byte header must be rejected.

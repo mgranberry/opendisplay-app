@@ -146,7 +146,7 @@ pub struct ThreadServerConfig<'a> {
     /// startup, dataset apply, and socket bind succeed (without requiring an
     /// external border router) so Thread-only trial confirmation can proceed (`T7`).
     pub ready_flag: Option<&'a AtomicBool>,
-    pub sleep_lock: &'static od_device::power::SleepLock,
+    pub sleep_lock: &'a od_device::power::SleepLock,
 }
 
 async fn fail_startup(trial_mode: bool) -> ! {

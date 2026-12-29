@@ -257,6 +257,7 @@ pub(crate) struct ResolvedBattAdc {
 
 /// Resolve calibrated `ADC1` battery-sense pin (`GPIO0..=GPIO4`, falling back to X4 `GPIO0`)
 /// and optional X4 analog resistor ladders (`GPIO1`/`GPIO2`).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_batt_adc(
     power_cfg: &DevicePowerConfig,
     reserved_pins: &mut PinReservationSet<22>,
@@ -602,9 +603,7 @@ pub(crate) fn wire_board_hardware(
     let (epd_sleep_hold_pins, epd_sleep_hold_len) = build_epd_sleep_hold_pins(&display_bus);
     let sleep_plan =
         SleepPinPlan::from_config(power_cfg, reserved_pins.as_slice(), ESP32C3_MAX_PIN, false);
-    od_esp32::power::release_sleep_hold_pins(
-        &sleep_plan.sleep_holds[..sleep_plan.sleep_hold_count],
-    );
+    od_esp32::power::release_sleep_hold_pins(sleep_plan.sleep_holds());
 
     WiredBoard {
         panel,
@@ -631,6 +630,7 @@ pub(crate) fn wire_board_hardware(
 
 /// Initialize `ADC1`, take initial battery/ladder/charge/temperature readings,
 /// and seed `app::TELEMETRY` before radio start.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn sample_initial_telemetry(
     adc1_periph: ADC1<'static>,
     adc1_cfg: AdcConfig<ADC1<'static>>,

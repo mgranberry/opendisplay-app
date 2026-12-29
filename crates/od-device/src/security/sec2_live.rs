@@ -137,8 +137,8 @@ pub enum LiveSec2Outcome {
 pub struct Sec2LogicalReply {
     cmd_lo: u8,
     sub_op: u8,
+    body_len: u16,
     body: [u8; SEC2_MAX_BODY_LEN],
-    body_len: usize,
 }
 
 impl Sec2LogicalReply {
@@ -152,7 +152,7 @@ impl Sec2LogicalReply {
         encode_sec2_fragments(
             self.cmd_lo,
             self.sub_op,
-            &self.body[..self.body_len],
+            &self.body[..usize::from(self.body_len)],
             clamped,
             &mut emit,
         )
@@ -170,7 +170,7 @@ impl Sec2LogicalReply {
         if chunk_max == 0 {
             return Ok(());
         }
-        let body = &self.body[..self.body_len];
+        let body = &self.body[..usize::from(self.body_len)];
         let total_frags = if body.is_empty() {
             1
         } else {
@@ -553,8 +553,8 @@ impl LiveSec2Session {
             staged = Some(Sec2LogicalReply {
                 cmd_lo: frag[1],
                 sub_op: frag[2],
+                body_len: body_len as u16,
                 body,
-                body_len,
             });
             Ok(())
         };

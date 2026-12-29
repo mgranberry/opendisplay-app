@@ -214,11 +214,13 @@ impl Reporter {
         let observed = now.saturating_duration_since(self.boot).as_secs();
         self.probe_frame = [b'P', (observed / 60) as u8, 0, 0, 0, 0, 0, 0, 0, 0];
         for (field, total) in self.probe_frame[2..8]
-            .chunks_exact_mut(2)
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
             .zip(self.probe_us)
         {
             let tenths_ms = (total / 100).min(u16::MAX as u32) as u16;
-            field.copy_from_slice(&tenths_ms.to_le_bytes());
+            *field = tenths_ms.to_le_bytes();
         }
         self.probe_frame[8] = cpu_mhz;
         self.probe_frame[9] = self.peak_cpu_mhz;
@@ -251,14 +253,16 @@ impl Reporter {
         ];
         self.wake = [b'M', (observed / 60) as u8, 0, 0, 0, 0, 0, 0, 0, 0];
         for (dst, n) in self.wake[2..]
-            .chunks_exact_mut(2)
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
             .zip([timer, bt, gpio, other])
         {
-            dst.copy_from_slice(&((n / 1000).min(u16::MAX as u32) as u16).to_le_bytes());
+            *dst = ((n / 1000).min(u16::MAX as u32) as u16).to_le_bytes();
         }
         #[cfg(feature = "leak-schedule")]
         {
-            let trans_s = self.leak_schedule.transition_uptime_s().min(MAX_U24) as u32;
+            let trans_s = self.leak_schedule.transition_uptime_s().min(MAX_U24 as u32);
             let [ts0, ts1, ts2, _] = trans_s.to_le_bytes();
             let (boot_id, _, _) = esp_hal::rtc_cntl::sleep::od_trace::bounds();
             let [b0, b1] = (boot_id as u16).to_le_bytes();
@@ -394,7 +398,8 @@ impl Reporter {
             // Match `od_trace` (`start_ms`/`end_ms`) which uses `esp_hal::time::Instant` since epoch.
             let uptime_s = esp_hal::time::Instant::now()
                 .duration_since_epoch()
-                .as_secs();
+                .as_secs()
+                .min(u64::from(u32::MAX)) as u32;
             if let Some((step, arm)) = self.leak_schedule.maybe_advance(uptime_s, !busy) {
                 let (g7, g6) = apply_and_readback_leak_pulls(arm);
                 self.leak_gpio7_bits = g7;
