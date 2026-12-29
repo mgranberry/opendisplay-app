@@ -1,6 +1,6 @@
 # `od-ota` Architecture and Ownership Registry
 
-**Single source of truth** — [Wire definitions](src/wire.rs) (`ota-rodie`) and [SMP definitions](src/smp.rs) (`ota-smp`) govern OTA command and reply encoding. [Device OTA](../od-device/src/ota.rs) and [Device SMP OTA](../od-device/src/smp_ota.rs) own receiver admission and progress. Flash drivers implement the storage effects.
+**Single source of truth** — [Family & format policy](src/family.rs) governs `FirmwareFamily` classification and fail-closed Stock-vs-Rodie compatibility (`OtaCompatibilityPermit`). [Wire definitions](src/wire.rs) (`ota-rodie`) and [SMP definitions](src/smp.rs) (`ota-smp`) govern OTA command and reply encoding. [Device OTA](../od-device/src/ota.rs) and [Device SMP OTA](../od-device/src/smp_ota.rs) own receiver admission and progress. Flash drivers implement the storage effects.
 
 Crate rules: [AGENTS.md](AGENTS.md) and [repository architecture rule](../../AGENTS.md#architecture-and-ownership-registry).
 
@@ -10,7 +10,8 @@ Crate rules: [AGENTS.md](AGENTS.md) and [repository architecture rule](../../AGE
 
 ```mermaid
 flowchart TD
-    Host["Host Uploader (od-host)"] -->|"encode_start / encode_data / encode_finish / encode_abort"| Wire["src/wire.rs (Stateless OTA Wire Codec)"]
+    Host["Host Uploader (od-host)"] -->|"classify_ota_image / classify_device_family_from_version / validate_ota_compatibility"| Family["src/family.rs (FirmwareFamily & OtaCompatibilityPermit)"]
+    Host -->|"encode_start / encode_data / encode_finish / encode_abort"| Wire["src/wire.rs (Stateless OTA Wire Codec)"]
     Host -->|"decode_reply / is_ota_reply_frame"| Wire
     Host -->|"Sha256::digest"| Hash["src/sha256.rs (Sha256 Hasher)"]
 
@@ -25,6 +26,7 @@ flowchart TD
 
 | Responsibility / Resource | Authoritative Module & Symbol | Owned State | Writers | Callers / Readers / Effects |
 | --- | --- | --- | --- | --- |
+| Dual-channel firmware family & image format isolation (`OD-200`) | [src/family.rs](src/family.rs) (`FirmwareFamily`, `OtaImageFormat`, `OtaChannel`, `OtaCompatibilityPermit`, `OtaCompatibilityError`, `ImageClassificationError`, `FamilyDetectionError`, `classify_ota_image`, `classify_device_family_from_version`, `classify_device_family_from_commit`, `validate_ota_compatibility`, `validate_rodie_target_architecture`, `is_stock_ota_image`) | Stateless classification & compatibility policy; `#[must_use]` non-`Clone`/`!Copy` `OtaCompatibilityPermit` with private fields | Constructed exclusively by `validate_ota_compatibility` | Host CLI (`od ota`), future Studio OTA wizard, and `#![no_std]` device receivers; guarantees `Rodie` and `StockOpenDisplay` never cross-flash |
 | Streaming SHA-256 OTA verification trait contract | [src/sha256.rs](src/sha256.rs) (`OtaHasher`, `Sha256Engine`, `SHA256_LEN`) | Stateless trait re-export of `od_proto::crypto::Sha256Hasher` (`reset`, `update`, `finalize`) | Implemented by `od_crypto_rust::sha256::Sha256` (host / nRF52840) and `od_esp32::crypto::EspHwSha256` (ESP32\*) | Keeps `od-ota` 100% free of software crypto crate dependencies (`OD-193`) |
 | Unified OTA wire framing (`0x00A0`–`0x00A3`, `0xFF` errors, feature `ota-rodie`) | [src/wire.rs](src/wire.rs) (`encode_start`, `encode_data`, `encode_finish`, `encode_abort`, `decode_command`, `encode_ready_reply`, `encode_data_ack`, `encode_finish_ok`, `encode_abort_ok`, `encode_error_reply`, `decode_reply`, `is_ota_command_frame`, `is_ota_reply_frame`) | Stateless (writes into caller-provided `&mut [u8]`, borrows `&[u8]` payload) | Pure functions; no shared mutable state | Host uploaders and device GATT/transport dispatchers; delegates bounds-checked encoding/decoding to `od_proto::wire` |
 | MCUmgr SMP v1/v2 header, bounded CBOR codec & BLE packet reassembler (feature `ota-smp`) | [src/smp.rs](src/smp.rs) (`SmpHeader`, `SmpOp`, `SmpErrorCode`, `SmpCommand`, `SmpUploadRequest`, `SmpStateWriteRequest`, `SmpImageSlotInfo`, `SmpReassembler`, `decode_smp_request`, `encode_error_response`, `encode_ok_response`, `encode_upload_response`, `encode_state_response`) | Stateless codec functions; `SmpReassembler<CAP>` holds fixed-size `[u8; CAP]` BLE write accumulator | Pure codec functions; `SmpReassembler::{push_chunk, reset}` owned by BLE session | `od-device::smp_ota` and `od-device-ble` (`8D53DC1D-1DB7-4CD3-868B-8A527460AA84` / `DA2E7828-FBCE-4E01-AE9E-261174997C48`); zero heap, bounded explicit `while` loops |
@@ -54,6 +56,7 @@ flowchart TD
 
 | Invariant | Enforcement | Evidence | Gaps / Notes |
 | --- | --- | --- | --- |
+| Strict Stock-vs-Rodie OTA family isolation & fail-closed image classification (`OD-200`) | Exhaustive `validate_ota_compatibility` minting private-field `#[must_use]` `!Clone` `OtaCompatibilityPermit`; `classify_ota_image` rejects empty, truncated, UF2/ELF, and unrecognized headers | `compile_fail` + compiling twin doctests on `OtaCompatibilityPermit`, unit tests in [src/family.rs](src/family.rs), Kani proof `proof_ota_family_isolation_never_cross_flashes` ([src/family.rs](src/family.rs)), and CLI end-to-end tests in [crates/od-host/tests/ota_dual_channel.rs](../od-host/tests/ota_dual_channel.rs) | Live CLI transport uploaders for Stock channels (`StockMcubootSmp`, `StockSilabsAppLoader`, `StockNordicLegacyDfu`, `StockEsp32Ota`) are tracked separately; `od ota` validates Stock-to-Stock routing and never falls back to Rodie `0x00A0` |
 | Allocation-free `no_std`, zero `unsafe` | `#![no_std]`, `#![forbid(unsafe_code)]` in [src/lib.rs](src/lib.rs) | Compiler-enforced | None |
 | FIPS 180-4 SHA-256 correctness, `OtaHasher` reset/reuse semantics, and Kani digest mismatch sensitivity | `Sha256Hasher` (`OtaHasher`) implemented by `od_crypto_rust::sha256::Sha256` (off-the-shelf `sha2` + `#[cfg(kani)]` accumulator) and platform HW drivers | Unit tests & Kani proof `proof_kani_sha256_streaming_equivalence_and_mismatch_rejection` in [`crates/od-crypto-rust/src/sha256.rs`](../od-crypto-rust/src/sha256.rs) | `od-ota` compiles zero software SHA-256 code (`OD-193`) |
 | Exact buffer capacity, one-byte-short rejection, and command/reply round-trip fidelity | `WireReader` / `WireWriter` bounds checks in [src/wire.rs](src/wire.rs) | Unit test `command_and_reply_round_trips` ([src/wire.rs](src/wire.rs#L317-L370)); Kani proofs `proof_ota_start_and_data_command_roundtrip_and_capacity` ([src/wire.rs](src/wire.rs#L377-L448)) and `proof_ota_reply_roundtrip_error_codes_and_capacity` ([src/wire.rs](src/wire.rs#L451-L514)) | `decode_command` / `decode_reply` do not reject trailing bytes on fixed-size frames (`Start`, `Finish`, `Abort`, `Ready`, `DataAck`, `Error`); framing bounds are enforced by transport layers |

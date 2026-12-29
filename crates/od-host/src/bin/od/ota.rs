@@ -12,17 +12,21 @@ use od_host::sec2_client::{
     SEC2_H2D_OVERHEAD,
 };
 use od_host::zlib::ZlibRsEncoder;
+use od_ota::family::{
+    classify_device_family_from_version, classify_ota_image, validate_ota_compatibility,
+    FirmwareFamily, OtaChannel, OtaCompatibilityError, OtaCompatibilityPermit, OtaImageFormat,
+};
 use od_ota::wire::{
     decode_reply, encode_abort, encode_data, encode_finish, encode_start, is_ota_reply_frame,
     OtaReply, OtaStartRequest, OtaTarget, OTA_FLAG_ZLIB,
 };
 use od_proto::compress::{EncodeStatus, ZlibEncoder};
+use od_proto::generated::wire_constants::CMD_FIRMWARE_VERSION;
+use od_proto::identity::FirmwareVersion;
 
-#[cfg(not(feature = "ble-btleplug"))]
-use super::EXIT_UNSUPPORTED;
 use super::{
     interrupt, lan_target, resolve_encryption_key, EXIT_CANCELLED, EXIT_OK, EXIT_RUNTIME,
-    EXIT_USAGE,
+    EXIT_UNSUPPORTED, EXIT_USAGE,
 };
 
 #[cfg(feature = "ble-btleplug")]
@@ -314,12 +318,166 @@ async fn abort_and_close<L: OtaLink>(link: &mut L) {
     link.close().await;
 }
 
-/// Single-source-of-truth OTA uploader state machine shared across BLE and TCP.
-async fn run_ota_session<L: OtaLink>(
+const FW_VERSION_PROBE_TIMEOUT_MS: u64 = 5_000;
+
+/// Handler for validated Stock OpenDisplay OTA channels (`Stock -> Stock`).
+#[allow(async_fn_in_trait)]
+trait StockOtaChannelHandler {
+    async fn run_stock_ota(
+        &mut self,
+        permit: OtaCompatibilityPermit,
+        raw_image: &[u8],
+    ) -> Result<(), (u8, String)>;
+}
+
+struct CliStockOtaHandler;
+
+impl StockOtaChannelHandler for CliStockOtaHandler {
+    async fn run_stock_ota(
+        &mut self,
+        permit: OtaCompatibilityPermit,
+        _raw_image: &[u8],
+    ) -> Result<(), (u8, String)> {
+        Err((
+            EXIT_UNSUPPORTED,
+            format!(
+                "validated Stock OpenDisplay target + {:?} image -> {:?} channel; stock OTA transport upload is not yet wired in `od ota` (refusing to fall back to Rodie 0x00A0 OTA)",
+                permit.image_format(),
+                permit.channel()
+            ),
+        ))
+    }
+}
+
+/// Probes the connected target via `CMD_FIRMWARE_VERSION` (`0x0043`) and classifies
+/// its [`FirmwareFamily`]. Fails closed on timeout, transport error, invalid frame,
+/// or missing version tag.
+async fn probe_target_firmware_family<L: OtaLink>(
     link: &mut L,
+) -> Result<FirmwareFamily, (u8, String)> {
+    if interrupt::is_interrupted() {
+        link.close().await;
+        return Err((EXIT_CANCELLED, "OTA cancelled by SIGINT".into()));
+    }
+    let fw_cmd = (CMD_FIRMWARE_VERSION as u16).to_be_bytes();
+    link.write_frame(&fw_cmd, true).await.map_err(|e| {
+        (
+            EXIT_RUNTIME,
+            format!("failed to probe CMD_FIRMWARE_VERSION (0x0043): {e}"),
+        )
+    })?;
+
+    let deadline = Instant::now() + Duration::from_millis(FW_VERSION_PROBE_TIMEOUT_MS);
+    loop {
+        let rem = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis() as u64;
+        if rem == 0 {
+            link.close().await;
+            return Err((
+                EXIT_RUNTIME,
+                "target firmware family probe (CMD_FIRMWARE_VERSION 0x0043) timed out; refusing to flash unverified target".into(),
+            ));
+        }
+        let raw = match link.read_raw_frame(rem).await {
+            Ok(frame) => frame,
+            Err(err) => {
+                link.close().await;
+                let (code, msg) = <(u8, String)>::from(err);
+                return Err((code, format!("target firmware family probe failed: {msg}")));
+            }
+        };
+        if raw.len() >= 2 && raw[0] == 0xFF && raw[1] == CMD_FIRMWARE_VERSION as u8 {
+            link.close().await;
+            return Err((
+                EXIT_RUNTIME,
+                format!("device rejected CMD_FIRMWARE_VERSION (0x0043): {raw:02x?}"),
+            ));
+        }
+        if raw.len() >= 2 && raw[0] == 0x00 && raw[1] == CMD_FIRMWARE_VERSION as u8 {
+            let fw = FirmwareVersion::decode(&raw).map_err(|e| {
+                (
+                    EXIT_RUNTIME,
+                    format!("invalid CMD_FIRMWARE_VERSION reply {raw:02x?}: {e:?}"),
+                )
+            })?;
+            let family = classify_device_family_from_version(&fw).map_err(|e| {
+                (
+                    EXIT_RUNTIME,
+                    format!(
+                        "cannot verify target firmware family from version {}.{}.{} (commit='{}'): {e:?}",
+                        fw.major, fw.minor, fw.patch, fw.commit
+                    ),
+                )
+            })?;
+            return Ok(family);
+        }
+    }
+}
+
+/// Fail-closed dual-channel OTA dispatcher:
+/// 1. Probes target [`FirmwareFamily`] via `CMD_FIRMWARE_VERSION` (`0x0043`).
+/// 2. Validates `(target_family, image_format)` via [`validate_ota_compatibility`].
+/// 3. Routes exclusively to the matching channel (`RodieUnified` vs Stock channels),
+///    never cross-flashing and never falling back across families.
+async fn run_dual_channel_ota_session<L: OtaLink, S: StockOtaChannelHandler>(
+    link: &mut L,
+    image_format: OtaImageFormat,
+    req: &OtaStartRequest,
+    payload: &[u8],
+    stock_handler: &mut S,
+) -> Result<(), (u8, String)> {
+    let target_family = probe_target_firmware_family(link).await?;
+    let permit = match validate_ota_compatibility(target_family, image_format) {
+        Ok(permit) => permit,
+        Err(OtaCompatibilityError::StockImageForRodieDevice { image_format }) => {
+            link.close().await;
+            return Err((
+                EXIT_USAGE,
+                format!(
+                    "refusing cross-flash: Stock OpenDisplay image ({image_format:?}) cannot be flashed onto a Rodie device"
+                ),
+            ));
+        }
+        Err(OtaCompatibilityError::RodieImageForStockDevice { image_format }) => {
+            link.close().await;
+            return Err((
+                EXIT_USAGE,
+                format!(
+                    "refusing cross-flash: Rodie image ({image_format:?}) cannot be flashed onto a Stock OpenDisplay device"
+                ),
+            ));
+        }
+    };
+
+    match permit.channel() {
+        OtaChannel::RodieUnified => run_rodie_ota_session(link, &permit, req, payload).await,
+        OtaChannel::StockMcubootSmp
+        | OtaChannel::StockSilabsAppLoader
+        | OtaChannel::StockNordicLegacyDfu
+        | OtaChannel::StockEsp32Ota => {
+            link.close().await;
+            stock_handler.run_stock_ota(permit, payload).await
+        }
+    }
+}
+
+/// Single-source-of-truth Rodie Unified Compressed OTA uploader state machine
+/// shared across BLE and TCP. Requires a validated [`OtaCompatibilityPermit`].
+async fn run_rodie_ota_session<L: OtaLink>(
+    link: &mut L,
+    permit: &OtaCompatibilityPermit,
     req: &OtaStartRequest,
     payload: &[u8],
 ) -> Result<(), (u8, String)> {
+    if permit.target_family() != FirmwareFamily::Rodie {
+        link.close().await;
+        return Err((
+            EXIT_USAGE,
+            "internal invariant violation: Rodie OTA session requires a Rodie compatibility permit"
+                .into(),
+        ));
+    }
     if interrupt::is_interrupted() {
         link.close().await;
         return Err((EXIT_CANCELLED, "OTA cancelled by SIGINT".into()));
@@ -532,10 +690,16 @@ pub(super) fn run(args: &[String]) -> u8 {
             return EXIT_RUNTIME;
         }
     };
-    if raw.is_empty() {
-        eprintln!("error: {} is empty", parsed.image_path);
-        return EXIT_USAGE;
-    }
+    let image_format = match classify_ota_image(&raw) {
+        Ok(fmt) => fmt,
+        Err(err) => {
+            eprintln!(
+                "error: rejecting OTA image '{}': {err:?} (expected valid Rodie or Stock OpenDisplay firmware image)",
+                parsed.image_path
+            );
+            return EXIT_USAGE;
+        }
+    };
     let Ok(total_len) = u32::try_from(raw.len()) else {
         eprintln!("error: image exceeds 4 GiB");
         return EXIT_USAGE;
@@ -544,7 +708,7 @@ pub(super) fn run(args: &[String]) -> u8 {
     hasher.update(&raw);
     let digest = hasher.finalize();
 
-    let (payload, flags) = if parsed.compress {
+    let (payload, flags) = if parsed.compress && image_format.family() == FirmwareFamily::Rodie {
         match compress_512b_zlib(&raw) {
             Ok(z) if z.len() < raw.len() => {
                 eprintln!(
@@ -575,11 +739,11 @@ pub(super) fn run(args: &[String]) -> u8 {
         target: parsed.target,
     };
     let res = match parsed.transport {
-        OtaTransportKind::Ble => run_ble_ota(&parsed, &req, &payload),
-        OtaTransportKind::Tcp => run_tcp_ota(&parsed, None, &req, &payload),
+        OtaTransportKind::Ble => run_ble_ota(&parsed, image_format, &req, &payload),
+        OtaTransportKind::Tcp => run_tcp_ota(&parsed, None, image_format, &req, &payload),
         OtaTransportKind::Auto => {
             match lan_target::resolve_cli_lan_target(&parsed.device, Some(parsed.timeout_ms)) {
-                Ok(lan) => run_tcp_ota(&parsed, Some(lan), &req, &payload),
+                Ok(lan) => run_tcp_ota(&parsed, Some(lan), image_format, &req, &payload),
                 Err(err)
                     if matches!(
                         err.kind,
@@ -592,7 +756,7 @@ pub(super) fn run(args: &[String]) -> u8 {
                 }
                 Err(err) => {
                     if cfg!(feature = "ble-btleplug") {
-                        run_ble_ota(&parsed, &req, &payload)
+                        run_ble_ota(&parsed, image_format, &req, &payload)
                     } else {
                         Err((err.exit_code, err.message))
                     }
@@ -754,6 +918,7 @@ impl OtaLink for TcpOtaLink {
 fn run_tcp_ota(
     args: &OtaArgs,
     pre_resolved: Option<lan_target::CliResolvedLanTarget>,
+    image_format: OtaImageFormat,
     req: &OtaStartRequest,
     payload: &[u8],
 ) -> Result<(), (u8, String)> {
@@ -821,13 +986,16 @@ fn run_tcp_ota(
         let mut link = Sec2OtaLink::connect(raw_link, encryption_key, 100)
             .await
             .map_err(|e| (EXIT_RUNTIME, e))?;
-        run_ota_session(&mut link, req, payload).await
+        let mut stock_handler = CliStockOtaHandler;
+        run_dual_channel_ota_session(&mut link, image_format, req, payload, &mut stock_handler)
+            .await
     })
 }
 
 #[cfg(not(feature = "ble-btleplug"))]
 fn run_ble_ota(
     _args: &OtaArgs,
+    _image_format: OtaImageFormat,
     _req: &OtaStartRequest,
     _payload: &[u8],
 ) -> Result<(), (u8, String)> {
@@ -838,7 +1006,12 @@ fn run_ble_ota(
 }
 
 #[cfg(feature = "ble-btleplug")]
-fn run_ble_ota(args: &OtaArgs, req: &OtaStartRequest, payload: &[u8]) -> Result<(), (u8, String)> {
+fn run_ble_ota(
+    args: &OtaArgs,
+    image_format: OtaImageFormat,
+    req: &OtaStartRequest,
+    payload: &[u8],
+) -> Result<(), (u8, String)> {
     use btleplug::api::{
         Central, Characteristic, Manager as _, Peripheral as _, ScanFilter, WriteType,
     };
@@ -1041,7 +1214,9 @@ fn run_ble_ota(args: &OtaArgs, req: &OtaStartRequest, payload: &[u8]) -> Result<
         let mut link = Sec2OtaLink::connect(raw_link, args.encryption_key, 100)
             .await
             .map_err(|e| (EXIT_RUNTIME, e))?;
-        run_ota_session(&mut link, req, payload).await
+        let mut stock_handler = CliStockOtaHandler;
+        run_dual_channel_ota_session(&mut link, image_format, req, payload, &mut stock_handler)
+            .await
     })
 }
 
@@ -1124,8 +1299,11 @@ mod tests {
             ]),
         };
 
+        let permit =
+            validate_ota_compatibility(FirmwareFamily::Rodie, OtaImageFormat::RodieEsp32App)
+                .expect("Rodie -> Rodie permit");
         {
-            let mut fut = std::pin::pin!(run_ota_session(&mut link, &req, &payload));
+            let mut fut = std::pin::pin!(run_rodie_ota_session(&mut link, &permit, &req, &payload));
             let waker = std::task::Waker::noop();
             let mut cx = std::task::Context::from_waker(waker);
             match std::future::Future::poll(fut.as_mut(), &mut cx) {
@@ -1181,6 +1359,264 @@ mod tests {
                 other => panic!("prefix={prefix_len} expected DataAck(42), got {other:?}"),
             }
         }
+    }
+
+    struct DualChannelScriptedLink {
+        sent_frames: Vec<Vec<u8>>,
+        raw_replies: VecDeque<Vec<u8>>,
+        ota_replies: VecDeque<OtaReply>,
+        closed: bool,
+    }
+
+    impl DualChannelScriptedLink {
+        fn with_fw_version(commit: &str, ota_replies: Vec<OtaReply>) -> Self {
+            let mut fw_reply = vec![0x00, CMD_FIRMWARE_VERSION as u8, 1, 0, commit.len() as u8];
+            fw_reply.extend_from_slice(commit.as_bytes());
+            Self {
+                sent_frames: Vec::new(),
+                raw_replies: VecDeque::from([fw_reply]),
+                ota_replies: VecDeque::from(ota_replies),
+                closed: false,
+            }
+        }
+
+        fn sent_ota_start(&self) -> bool {
+            self.sent_frames
+                .iter()
+                .any(|f| f.len() >= 2 && f[0] == 0x00 && f[1] == 0xA0)
+        }
+    }
+
+    impl OtaLink for DualChannelScriptedLink {
+        fn ack_timeout_ms(&self) -> u64 {
+            50
+        }
+
+        async fn write_frame(&mut self, frame: &[u8], _reliable: bool) -> Result<(), String> {
+            self.sent_frames.push(frame.to_vec());
+            Ok(())
+        }
+
+        async fn read_raw_frame(&mut self, _timeout_ms: u64) -> Result<Vec<u8>, OtaReadError> {
+            self.raw_replies
+                .pop_front()
+                .ok_or_else(|| OtaReadError::Terminal("raw replies exhausted".into()))
+        }
+
+        async fn read_reply(&mut self, _timeout_ms: u64) -> Result<OtaReply, OtaReadError> {
+            self.ota_replies
+                .pop_front()
+                .ok_or_else(|| OtaReadError::Terminal("ota replies exhausted".into()))
+        }
+
+        async fn close(&mut self) {
+            self.closed = true;
+        }
+    }
+
+    struct RecordingStockHandler {
+        dispatched: Vec<(FirmwareFamily, OtaImageFormat, OtaChannel, usize)>,
+    }
+
+    impl StockOtaChannelHandler for RecordingStockHandler {
+        async fn run_stock_ota(
+            &mut self,
+            permit: OtaCompatibilityPermit,
+            raw_image: &[u8],
+        ) -> Result<(), (u8, String)> {
+            self.dispatched.push((
+                permit.target_family(),
+                permit.image_format(),
+                permit.channel(),
+                raw_image.len(),
+            ));
+            Ok(())
+        }
+    }
+
+    fn poll_ready<F: std::future::Future>(fut: F) -> F::Output {
+        let mut fut = std::pin::pin!(fut);
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        match std::future::Future::poll(fut.as_mut(), &mut cx) {
+            std::task::Poll::Ready(out) => out,
+            std::task::Poll::Pending => panic!("scripted dual-channel future suspended"),
+        }
+    }
+
+    #[test]
+    fn dual_channel_rodie_to_rodie_succeeds() {
+        let payload = [0x22u8; 64];
+        let req = OtaStartRequest {
+            total_len: payload.len() as u32,
+            sha256: [0x33; 32],
+            target: OtaTarget::Nrf52840,
+            flags: 0,
+        };
+        let mut link = DualChannelScriptedLink::with_fw_version(
+            "rodie-0.1.0",
+            vec![
+                OtaReply::Ready(OtaReadyReply {
+                    version: 1,
+                    flags: 0,
+                    slot_size: 4096,
+                    max_window: 8,
+                    max_ack_every: 4,
+                    max_frame: 64,
+                }),
+                OtaReply::FinishOk,
+            ],
+        );
+        let mut stock = RecordingStockHandler {
+            dispatched: Vec::new(),
+        };
+
+        let res = poll_ready(run_dual_channel_ota_session(
+            &mut link,
+            OtaImageFormat::RodieNrfRawApp,
+            &req,
+            &payload,
+            &mut stock,
+        ));
+        assert!(res.is_ok(), "Rodie -> Rodie must succeed: {res:?}");
+        assert!(link.sent_ota_start());
+        assert!(stock.dispatched.is_empty());
+    }
+
+    #[test]
+    fn dual_channel_stock_to_stock_routes_without_sending_rodie_start() {
+        let payload = [0x44u8; 64];
+        let req = OtaStartRequest {
+            total_len: payload.len() as u32,
+            sha256: [0x55; 32],
+            target: OtaTarget::Nrf52840,
+            flags: 0,
+        };
+        for (fmt, expected_channel) in [
+            (OtaImageFormat::StockMcuboot, OtaChannel::StockMcubootSmp),
+            (
+                OtaImageFormat::StockSilabsGbl,
+                OtaChannel::StockSilabsAppLoader,
+            ),
+            (
+                OtaImageFormat::StockNordicLegacyDfuZip,
+                OtaChannel::StockNordicLegacyDfu,
+            ),
+            (OtaImageFormat::StockEsp32App, OtaChannel::StockEsp32Ota),
+        ] {
+            let mut link = DualChannelScriptedLink::with_fw_version("a1b2c3d4", vec![]);
+            let mut stock = RecordingStockHandler {
+                dispatched: Vec::new(),
+            };
+            let res = poll_ready(run_dual_channel_ota_session(
+                &mut link, fmt, &req, &payload, &mut stock,
+            ));
+            assert!(
+                res.is_ok(),
+                "Stock -> Stock ({fmt:?}) must succeed: {res:?}"
+            );
+            assert!(
+                !link.sent_ota_start(),
+                "Stock -> Stock must never emit Rodie CMD_OTA_START"
+            );
+            assert!(link.closed);
+            assert_eq!(
+                stock.dispatched,
+                vec![(
+                    FirmwareFamily::StockOpenDisplay,
+                    fmt,
+                    expected_channel,
+                    payload.len()
+                )]
+            );
+        }
+    }
+
+    #[test]
+    fn dual_channel_stock_to_rodie_rejected_before_ota_start() {
+        let payload = [0x44u8; 64];
+        let req = OtaStartRequest {
+            total_len: payload.len() as u32,
+            sha256: [0x55; 32],
+            target: OtaTarget::Nrf52840,
+            flags: 0,
+        };
+        for fmt in [
+            OtaImageFormat::StockMcuboot,
+            OtaImageFormat::StockSilabsGbl,
+            OtaImageFormat::StockNordicLegacyDfuZip,
+            OtaImageFormat::StockEsp32App,
+        ] {
+            let mut link = DualChannelScriptedLink::with_fw_version("rodie-0.1.0", vec![]);
+            let mut stock = RecordingStockHandler {
+                dispatched: Vec::new(),
+            };
+            let err = poll_ready(run_dual_channel_ota_session(
+                &mut link, fmt, &req, &payload, &mut stock,
+            ))
+            .expect_err("Stock image -> Rodie device must fail closed");
+            assert_eq!(err.0, EXIT_USAGE);
+            assert!(err.1.contains("refusing cross-flash"), "msg: {}", err.1);
+            assert!(!link.sent_ota_start());
+            assert!(link.closed);
+            assert!(stock.dispatched.is_empty());
+        }
+    }
+
+    #[test]
+    fn dual_channel_rodie_to_stock_rejected_before_ota_start() {
+        let payload = [0x22u8; 64];
+        let req = OtaStartRequest {
+            total_len: payload.len() as u32,
+            sha256: [0x33; 32],
+            target: OtaTarget::Nrf52840,
+            flags: 0,
+        };
+        for fmt in [
+            OtaImageFormat::RodieNrfRawApp,
+            OtaImageFormat::RodieEsp32App,
+        ] {
+            let mut link = DualChannelScriptedLink::with_fw_version("a1b2c3d4", vec![]);
+            let mut stock = RecordingStockHandler {
+                dispatched: Vec::new(),
+            };
+            let err = poll_ready(run_dual_channel_ota_session(
+                &mut link, fmt, &req, &payload, &mut stock,
+            ))
+            .expect_err("Rodie image -> Stock device must fail closed");
+            assert_eq!(err.0, EXIT_USAGE);
+            assert!(err.1.contains("refusing cross-flash"), "msg: {}", err.1);
+            assert!(!link.sent_ota_start());
+            assert!(link.closed);
+            assert!(stock.dispatched.is_empty());
+        }
+    }
+
+    #[test]
+    fn dual_channel_missing_version_tag_fails_closed_before_ota_start() {
+        let payload = [0x22u8; 64];
+        let req = OtaStartRequest {
+            total_len: payload.len() as u32,
+            sha256: [0x33; 32],
+            target: OtaTarget::Nrf52840,
+            flags: 0,
+        };
+        let mut link = DualChannelScriptedLink::with_fw_version("", vec![]);
+        let mut stock = RecordingStockHandler {
+            dispatched: Vec::new(),
+        };
+        let err = poll_ready(run_dual_channel_ota_session(
+            &mut link,
+            OtaImageFormat::RodieNrfRawApp,
+            &req,
+            &payload,
+            &mut stock,
+        ))
+        .expect_err("missing commit tag must fail closed");
+        assert_eq!(err.0, EXIT_RUNTIME);
+        assert!(err.1.contains("MissingVersionTag"), "msg: {}", err.1);
+        assert!(!link.sent_ota_start());
+        assert!(stock.dispatched.is_empty());
     }
 }
 

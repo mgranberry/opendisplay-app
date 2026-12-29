@@ -641,6 +641,13 @@ fn cli_tcp_loopback_ota_compressed_and_target_rejection() {
                 if stream.read_exact(&mut frame).is_err() {
                     break;
                 }
+                if frame.len() == 2 && frame[0] == 0x00 && frame[1] == 0x43 {
+                    let mut fw = [0u8; 32];
+                    let n = od_device::control::encode_fw_version_reply(&mut fw).unwrap();
+                    let enc = encode_lan_frame(&fw[..n]).unwrap();
+                    let _ = stream.write_all(&enc);
+                    continue;
+                }
                 let action = futures::executor::block_on(dispatch_ota_frame(
                     &frame,
                     &mut device,
@@ -668,11 +675,13 @@ fn cli_tcp_loopback_ota_compressed_and_target_rejection() {
         }
     });
 
-    // Deterministic compressible 6 KiB test image (spans multiple SACK batches).
+    // Deterministic compressible 6 KiB Rodie nRF52840 test image (spans multiple SACK batches).
     let mut image = Vec::with_capacity(6144);
     for i in 0..6144u32 {
         image.push(((i / 16) ^ (i & 0x0f)) as u8);
     }
+    image[0..4].copy_from_slice(&0x2004_0000u32.to_le_bytes());
+    image[4..8].copy_from_slice(&0x0000_3101u32.to_le_bytes());
     let tmp_path = std::env::temp_dir().join(format!("od-tcp-ota-{}.bin", std::process::id()));
     std::fs::write(&tmp_path, &image).expect("write temp OTA image");
     let od = env!("CARGO_BIN_EXE_od");

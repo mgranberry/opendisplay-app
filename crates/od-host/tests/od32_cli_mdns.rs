@@ -586,6 +586,12 @@ fn cli_ota_resolves_mdns_mac_and_instance_to_nondefault_port() {
             if stream.read_exact(&mut frame).is_err() {
                 break;
             }
+            if frame.len() == 2 && frame[0] == 0x00 && frame[1] == 0x43 {
+                let mut fw = [0u8; 32];
+                let n = od_device::control::encode_fw_version_reply(&mut fw).unwrap();
+                let _ = stream.write_all(&encode_lan_frame(&fw[..n]).unwrap());
+                continue;
+            }
             let action = futures::executor::block_on(dispatch_ota_frame(
                 &frame,
                 &mut device,
@@ -618,7 +624,9 @@ fn cli_ota_resolves_mdns_mac_and_instance_to_nondefault_port() {
         txt: vec![("mac", "e1:96:e3:fa:e5:ec"), ("tls", "0")],
     }]);
 
-    let image: Vec<u8> = (0..1024u32).map(|i| ((i * 7) ^ 0x5A) as u8).collect();
+    let mut image: Vec<u8> = (0..1024u32).map(|i| ((i * 7) ^ 0x5A) as u8).collect();
+    image[0..4].copy_from_slice(&0x2004_0000u32.to_le_bytes());
+    image[4..8].copy_from_slice(&0x0000_3101u32.to_le_bytes());
     let tmp_path = std::env::temp_dir().join(format!("od32-mdns-ota-{}.bin", std::process::id()));
     std::fs::write(&tmp_path, &image).expect("write temp OTA image");
 

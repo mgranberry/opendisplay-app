@@ -556,7 +556,18 @@ fn od165_configured_key_with_open_peer_restores_plaintext_budget_for_info_upload
     assert_eq!(srv.delivered_display.lock().unwrap().len(), 128);
 
     // 3. `od ota` with configured --encryption-key against open peer succeeds.
-    let ota_img = vec![0xA5u8; 512];
+    let mut ota_img = vec![0xA5u8; 512];
+    ota_img[0] = od_ota::family::ESP32_IMAGE_HEADER_MAGIC;
+    ota_img[1] = 2;
+    ota_img[od_ota::family::ESP_APP_DESC_OFFSET..od_ota::family::ESP_APP_DESC_OFFSET + 4]
+        .copy_from_slice(&od_ota::family::ESP_APP_DESC_MAGIC_LE);
+    ota_img[od_ota::family::ESP_APP_DESC_PROJECT_NAME_OFFSET
+        ..od_ota::family::ESP_APP_DESC_PROJECT_NAME_OFFSET + 32]
+        .fill(0);
+    let proj = b"od-device-xteink-x4";
+    ota_img[od_ota::family::ESP_APP_DESC_PROJECT_NAME_OFFSET
+        ..od_ota::family::ESP_APP_DESC_PROJECT_NAME_OFFSET + proj.len()]
+        .copy_from_slice(proj);
     let ota_path = dir.join("fw.bin");
     std::fs::write(&ota_path, &ota_img).expect("write ota bin");
     let ota = Command::new(od)
@@ -778,7 +789,18 @@ fn od165_vault_claimed_sec2_peer_without_cli_key_respects_mtu_budget_across_info
     );
 
     // 5. `od ota` without --encryption-key resolves SEC2 key from OD_VAULT_PATH and succeeds.
-    let ota_img = vec![0x3Cu8; 1024];
+    let mut ota_img = vec![0x3Cu8; 1024];
+    ota_img[0] = od_ota::family::ESP32_IMAGE_HEADER_MAGIC;
+    ota_img[1] = 2;
+    ota_img[od_ota::family::ESP_APP_DESC_OFFSET..od_ota::family::ESP_APP_DESC_OFFSET + 4]
+        .copy_from_slice(&od_ota::family::ESP_APP_DESC_MAGIC_LE);
+    ota_img[od_ota::family::ESP_APP_DESC_PROJECT_NAME_OFFSET
+        ..od_ota::family::ESP_APP_DESC_PROJECT_NAME_OFFSET + 32]
+        .fill(0);
+    let proj = b"od-device-xteink-x4";
+    ota_img[od_ota::family::ESP_APP_DESC_PROJECT_NAME_OFFSET
+        ..od_ota::family::ESP_APP_DESC_PROJECT_NAME_OFFSET + proj.len()]
+        .copy_from_slice(proj);
     let ota_path = dir.join("claimed-fw.bin");
     std::fs::write(&ota_path, &ota_img).expect("write ota bin");
     let ota = Command::new(od)

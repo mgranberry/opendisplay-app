@@ -8,6 +8,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod family;
 pub mod sha256;
 #[cfg(feature = "ota-smp")]
 pub mod smp;
