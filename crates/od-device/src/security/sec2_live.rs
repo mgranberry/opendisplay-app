@@ -6,7 +6,9 @@
 //! zero code-size or stack cost.
 
 use od_crypto_rust::handshake::{
-    encode_sec2_fragments, Sec2ClaimOutcome, SEC2_FRAG_HDR_LEN, SEC2_MAX_BODY_LEN,
+    decode_sec2_key_request, encode_sec2_fragments, encode_sec2_key_ack, encode_sec2_key_nack,
+    Sec2ClaimOutcome, Sec2KeyDevice, Sec2KeyRequest, SEC2_FRAG_HDR_LEN, SEC2_KEY_REPLY_MAX_LEN,
+    SEC2_MAX_BODY_LEN,
 };
 use od_crypto_rust::sec2::ecdh::ProviderEphemeralKeyPair;
 use od_crypto_rust::sec2::{POINT_LEN, UID_LEN};
@@ -15,7 +17,8 @@ use od_proto::crypto::{open_sec2_h2d_with, seal_sec2_d2h_with, Sec2RecordError, 
 use od_proto::generated::wire_constants as wire;
 
 use super::sec2_dispatch::{
-    commit_claimed_security_config, Sec2CommitError, Sec2DispatchOutcome, Sec2SessionDispatcher,
+    commit_claimed_security_config, commit_unclaimed_security_config, Sec2CommitError,
+    Sec2DispatchOutcome, Sec2SessionDispatcher,
 };
 use super::v1::{is_always_plaintext_opcode, DeviceSecurityConfig};
 use crate::control::BoardCrypto;
@@ -33,6 +36,25 @@ pub fn is_sec2_frame(frame: &[u8]) -> bool {
             u32::from(frame[1]),
             wire::CMD_SEC_STATUS | wire::CMD_SEC_CLAIM | wire::CMD_SEC_AUTH
         )
+}
+
+/// Returns `true` when `frame` is a `CMD_SEC_KEY` (`0x0057`) application frame.
+#[inline]
+pub fn is_sec2_key_frame(frame: &[u8]) -> bool {
+    frame.len() >= 2 && frame[0] == 0x00 && u32::from(frame[1]) == wire::CMD_SEC_KEY
+}
+
+/// Outcome of handling one decrypted `CMD_SEC_KEY` (`0x0057`) frame inside a live SEC2 session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiveSec2KeyOutcome {
+    /// Sealed reply (`ROTATE` ACK or NACK) was transmitted; session remains active.
+    Replied,
+    /// `ROTATE_CONFIRM` persisted the new key, sent sealed ACK under old session,
+    /// tore down session keys, and updated `Sec2AuthDevice` to `K_new`.
+    Rotated,
+    /// `UNCLAIM` scrubbed secrets & persisted unclaimed config, sent sealed ACK under
+    /// old session, tore down session keys, and cleared `Sec2AuthDevice`.
+    Unclaimed,
 }
 
 #[inline]
@@ -123,6 +145,7 @@ pub enum LiveSec2Outcome {
         session_timeout_s: u16,
         k_h2d: [u8; CRYPTO_KEY_LEN],
         k_d2h: [u8; CRYPTO_KEY_LEN],
+        sid: [u8; CRYPTO_KEY_LEN],
     },
     /// Handshake or fragment error (wire error code).
     Error(u8),
@@ -210,10 +233,13 @@ pub enum Sec2UnwrapOutcome {
 }
 
 /// Per-connection live SEC2 session owning its fragment reassembler, claim/auth
-/// state machines, and active ECDH session keys (zeroized on drop / disconnect).
+/// state machines, pending `CMD_SEC_KEY` rotation state, and active ECDH session
+/// keys (zeroized on drop / disconnect).
 pub struct LiveSec2Session {
     dispatcher: Sec2SessionDispatcher,
+    key_dev: Sec2KeyDevice,
     session_keys: Option<([u8; CRYPTO_KEY_LEN], [u8; CRYPTO_KEY_LEN])>,
+    sid: [u8; CRYPTO_KEY_LEN],
     rx_counter: u32,
     tx_counter: u32,
     bad_tags: u8,
@@ -248,7 +274,9 @@ impl LiveSec2Session {
                 existing_k_dev,
                 clamped_frag,
             ),
+            key_dev: Sec2KeyDevice::new(),
             session_keys: None,
+            sid: [0u8; CRYPTO_KEY_LEN],
             rx_counter: 0,
             tx_counter: 0,
             bad_tags: 0,
@@ -271,7 +299,9 @@ impl LiveSec2Session {
                 session_timeout_s,
                 clamped_frag,
             ),
+            key_dev: Sec2KeyDevice::new(),
             session_keys: None,
+            sid: [0u8; CRYPTO_KEY_LEN],
             rx_counter: 0,
             tx_counter: 0,
             bad_tags: 0,
@@ -296,7 +326,9 @@ impl LiveSec2Session {
                 existing_key,
                 clamped_frag,
             ),
+            key_dev: Sec2KeyDevice::new(),
             session_keys: None,
+            sid: [0u8; CRYPTO_KEY_LEN],
             rx_counter: 0,
             tx_counter: 0,
             bad_tags: 0,
@@ -339,14 +371,26 @@ impl LiveSec2Session {
                 unsafe { core::ptr::write_volatile(b, 0) };
             }
         }
+        for b in self.sid.iter_mut() {
+            // SAFETY: `b` points to an initialized `u8` inside `self.sid`.
+            unsafe { core::ptr::write_volatile(b, 0) };
+        }
+        self.key_dev.clear();
         self.session_keys = None;
         self.rx_counter = 0;
         self.tx_counter = 0;
         self.bad_tags = 0;
     }
 
-    fn install_keys(&mut self, k_h2d: [u8; CRYPTO_KEY_LEN], k_d2h: [u8; CRYPTO_KEY_LEN]) {
+    fn install_keys(
+        &mut self,
+        k_h2d: [u8; CRYPTO_KEY_LEN],
+        k_d2h: [u8; CRYPTO_KEY_LEN],
+        sid: [u8; CRYPTO_KEY_LEN],
+    ) {
+        self.key_dev.clear();
         self.session_keys = Some((k_h2d, k_d2h));
+        self.sid = sid;
         self.rx_counter = 0;
         self.tx_counter = 0;
         self.bad_tags = 0;
@@ -619,7 +663,12 @@ impl LiveSec2Session {
                     .consume_sec2_claim_reservation(claim_token);
                 self.pending_claim_gen = None;
                 self.dispatcher.set_claim_mode(false);
-                self.install_keys(session_keys.k_h2d, session_keys.k_d2h);
+                self.dispatcher.set_auth_key(
+                    control.board_crypto().aes_engine(),
+                    Some(&claimed_key),
+                    session_timeout_s,
+                );
+                self.install_keys(session_keys.k_h2d, session_keys.k_d2h, session_keys.sid);
                 (
                     LiveSec2Outcome::Claimed {
                         session_timeout_s,
@@ -633,16 +682,255 @@ impl LiveSec2Session {
                 session_timeout_s,
                 k_h2d,
                 k_d2h,
+                sid,
             } => {
-                self.install_keys(k_h2d, k_d2h);
+                self.install_keys(k_h2d, k_d2h, sid);
                 (
                     LiveSec2Outcome::Authenticated {
                         session_timeout_s,
                         k_h2d,
                         k_d2h,
+                        sid,
                     },
                     staged,
                 )
+            }
+        }
+    }
+
+    /// Handles a decrypted `CMD_SEC_KEY` (`0x0057`) frame inside a live SEC2 session
+    /// (`SECURITY_V2.md` §11: `KEY_ROTATE`, `KEY_ROTATE_CONFIRM`, `KEY_UNCLAIM`).
+    ///
+    /// Persists config changes BEFORE sealing and sending the ACK under the CURRENT
+    /// session, then tears down the active session keys on `ROTATE_CONFIRM` or `UNCLAIM`.
+    pub async fn handle_key_command<C, E, SendFn>(
+        &mut self,
+        plain_frame: &[u8],
+        busy_for_commit: bool,
+        control: &mut C,
+        config_scratch: &mut [u8],
+        mut send_reply: SendFn,
+    ) -> Result<LiveSec2KeyOutcome, E>
+    where
+        C: DeviceControl,
+        SendFn: core::ops::AsyncFnMut(&[u8]) -> Result<(), E>,
+    {
+        let sub = plain_frame.get(2).copied().unwrap_or(0);
+        let sec_cfg = DeviceSecurityConfig::from_blob(control.current_config());
+        let timeout_s = (sec_cfg.session_timeout_ms() / 1000).min(u16::MAX as u64) as u16;
+
+        let mut sealed_buf = [0u8; 48];
+        if !sec_cfg.is_locked() || !self.is_active() {
+            let mut nack = [0u8; 4];
+            let n = encode_sec2_key_nack(sub, wire::OD_SEC_ERR_NOT_CLAIMED as u8, &mut nack);
+            if let Some(sn) = self.seal_reply(
+                control.board_crypto().aes_engine(),
+                &nack[..n],
+                &mut sealed_buf,
+            ) {
+                send_reply(&sealed_buf[..sn]).await?;
+            }
+            return Ok(LiveSec2KeyOutcome::Replied);
+        }
+
+        let req = match decode_sec2_key_request(plain_frame) {
+            Ok(req) => req,
+            Err((bad_sub, err)) => {
+                let mut nack = [0u8; 4];
+                let n = encode_sec2_key_nack(bad_sub, err, &mut nack);
+                if let Some(sn) = self.seal_reply(
+                    control.board_crypto().aes_engine(),
+                    &nack[..n],
+                    &mut sealed_buf,
+                ) {
+                    send_reply(&sealed_buf[..sn]).await?;
+                }
+                return Ok(LiveSec2KeyOutcome::Replied);
+            }
+        };
+
+        match req {
+            Sec2KeyRequest::Rotate => {
+                let mut k_new = [0u8; CRYPTO_KEY_LEN];
+                if !control.board_crypto_mut().fill_auth_random(&mut k_new) {
+                    let mut nack = [0u8; 4];
+                    let n = encode_sec2_key_nack(
+                        wire::OD_SEC2_KEY_ROTATE as u8,
+                        wire::OD_SEC_ERR_CRYPTO_ERROR as u8,
+                        &mut nack,
+                    );
+                    if let Some(sn) = self.seal_reply(
+                        control.board_crypto().aes_engine(),
+                        &nack[..n],
+                        &mut sealed_buf,
+                    ) {
+                        send_reply(&sealed_buf[..sn]).await?;
+                    }
+                    return Ok(LiveSec2KeyOutcome::Replied);
+                }
+                let mut reply_plain = [0u8; SEC2_KEY_REPLY_MAX_LEN];
+                let rn = self.key_dev.stage_rotate(k_new, &mut reply_plain);
+                for b in k_new.iter_mut() {
+                    // SAFETY: `b` points to an initialized `u8` in local `k_new`.
+                    unsafe { core::ptr::write_volatile(b, 0) };
+                }
+                let sn = self.seal_reply(
+                    control.board_crypto().aes_engine(),
+                    &reply_plain[..rn],
+                    &mut sealed_buf,
+                );
+                for b in reply_plain.iter_mut() {
+                    // SAFETY: `b` points to an initialized `u8` in local `reply_plain`.
+                    unsafe { core::ptr::write_volatile(b, 0) };
+                }
+                if let Some(sn) = sn {
+                    send_reply(&sealed_buf[..sn]).await?;
+                }
+                Ok(LiveSec2KeyOutcome::Replied)
+            }
+            Sec2KeyRequest::RotateConfirm { tag } => {
+                if busy_for_commit {
+                    self.key_dev.clear();
+                    let mut nack = [0u8; 4];
+                    let n = encode_sec2_key_nack(
+                        wire::OD_SEC2_KEY_ROTATE_CONFIRM as u8,
+                        wire::OD_SEC_ERR_BUSY as u8,
+                        &mut nack,
+                    );
+                    if let Some(sn) = self.seal_reply(
+                        control.board_crypto().aes_engine(),
+                        &nack[..n],
+                        &mut sealed_buf,
+                    ) {
+                        send_reply(&sealed_buf[..sn]).await?;
+                    }
+                    return Ok(LiveSec2KeyOutcome::Replied);
+                }
+                let uid = self.dispatcher.uid();
+                let mut k_new = match self.key_dev.verify_rotate_confirm_with_engine(
+                    control.board_crypto().aes_engine(),
+                    &uid,
+                    &self.sid,
+                    &tag,
+                ) {
+                    Ok(k) => k,
+                    Err(err) => {
+                        let mut nack = [0u8; 4];
+                        let n = encode_sec2_key_nack(
+                            wire::OD_SEC2_KEY_ROTATE_CONFIRM as u8,
+                            err,
+                            &mut nack,
+                        );
+                        if let Some(sn) = self.seal_reply(
+                            control.board_crypto().aes_engine(),
+                            &nack[..n],
+                            &mut sealed_buf,
+                        ) {
+                            send_reply(&sealed_buf[..sn]).await?;
+                        }
+                        return Ok(LiveSec2KeyOutcome::Replied);
+                    }
+                };
+                if commit_claimed_security_config(control, &k_new, timeout_s, config_scratch)
+                    .await
+                    .is_err()
+                {
+                    for b in k_new.iter_mut() {
+                        // SAFETY: `b` points to an initialized `u8` in local `k_new`.
+                        unsafe { core::ptr::write_volatile(b, 0) };
+                    }
+                    let mut nack = [0u8; 4];
+                    let n = encode_sec2_key_nack(
+                        wire::OD_SEC2_KEY_ROTATE_CONFIRM as u8,
+                        wire::OD_SEC_ERR_STORAGE_ERROR as u8,
+                        &mut nack,
+                    );
+                    if let Some(sn) = self.seal_reply(
+                        control.board_crypto().aes_engine(),
+                        &nack[..n],
+                        &mut sealed_buf,
+                    ) {
+                        send_reply(&sealed_buf[..sn]).await?;
+                    }
+                    return Ok(LiveSec2KeyOutcome::Replied);
+                }
+                // Seal ACK under the CURRENT session BEFORE tearing down session keys.
+                let mut ack = [0u8; 3];
+                let an = encode_sec2_key_ack(wire::OD_SEC2_KEY_ROTATE_CONFIRM as u8, &mut ack);
+                let sn = self.seal_reply(
+                    control.board_crypto().aes_engine(),
+                    &ack[..an],
+                    &mut sealed_buf,
+                );
+                // Update auth key and tear down current session before awaiting send so
+                // even a dropped/failed send leaves the device in the committed post-rotate state.
+                self.dispatcher.set_auth_key(
+                    control.board_crypto().aes_engine(),
+                    Some(&k_new),
+                    timeout_s,
+                );
+                for b in k_new.iter_mut() {
+                    // SAFETY: `b` points to an initialized `u8` in local `k_new`.
+                    unsafe { core::ptr::write_volatile(b, 0) };
+                }
+                self.clear_session_keys();
+                if let Some(sn) = sn {
+                    send_reply(&sealed_buf[..sn]).await?;
+                }
+                Ok(LiveSec2KeyOutcome::Rotated)
+            }
+            Sec2KeyRequest::Unclaim => {
+                if busy_for_commit {
+                    let mut nack = [0u8; 4];
+                    let n = encode_sec2_key_nack(
+                        wire::OD_SEC2_KEY_UNCLAIM as u8,
+                        wire::OD_SEC_ERR_BUSY as u8,
+                        &mut nack,
+                    );
+                    if let Some(sn) = self.seal_reply(
+                        control.board_crypto().aes_engine(),
+                        &nack[..n],
+                        &mut sealed_buf,
+                    ) {
+                        send_reply(&sealed_buf[..sn]).await?;
+                    }
+                    return Ok(LiveSec2KeyOutcome::Replied);
+                }
+                if commit_unclaimed_security_config(control, config_scratch)
+                    .await
+                    .is_err()
+                {
+                    let mut nack = [0u8; 4];
+                    let n = encode_sec2_key_nack(
+                        wire::OD_SEC2_KEY_UNCLAIM as u8,
+                        wire::OD_SEC_ERR_STORAGE_ERROR as u8,
+                        &mut nack,
+                    );
+                    if let Some(sn) = self.seal_reply(
+                        control.board_crypto().aes_engine(),
+                        &nack[..n],
+                        &mut sealed_buf,
+                    ) {
+                        send_reply(&sealed_buf[..sn]).await?;
+                    }
+                    return Ok(LiveSec2KeyOutcome::Replied);
+                }
+                // Seal ACK under the CURRENT session BEFORE tearing down session keys.
+                let mut ack = [0u8; 3];
+                let an = encode_sec2_key_ack(wire::OD_SEC2_KEY_UNCLAIM as u8, &mut ack);
+                let sn = self.seal_reply(
+                    control.board_crypto().aes_engine(),
+                    &ack[..an],
+                    &mut sealed_buf,
+                );
+                self.dispatcher
+                    .set_auth_key(control.board_crypto().aes_engine(), None, timeout_s);
+                self.dispatcher.set_claim_mode(false);
+                self.clear_session_keys();
+                if let Some(sn) = sn {
+                    send_reply(&sealed_buf[..sn]).await?;
+                }
+                Ok(LiveSec2KeyOutcome::Unclaimed)
             }
         }
     }
@@ -687,7 +975,7 @@ mod kani_proofs {
         kani::assume(k_h2d[0] != 0 || k_d2h[0] != 0);
 
         let mut sess = LiveSec2Session::new_unclaimed(uid, 0, 60, 64);
-        sess.install_keys(k_h2d, k_d2h);
+        sess.install_keys(k_h2d, k_d2h, [0x5Au8; CRYPTO_KEY_LEN]);
         sess.tx_counter = kani::any();
         assert!(sess.is_active());
 

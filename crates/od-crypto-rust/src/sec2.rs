@@ -229,6 +229,44 @@ pub fn k_v1_at_rest(
     k_v1_at_rest_with_engine(&SoftwareAes128, k_dev, uid, legacy_unrotated)
 }
 
+/// Computes the `CMD_SEC_KEY` `ROTATE_CONFIRM` confirmation tag (`SECURITY_V2.md` §11):
+/// `KDF(K_conf_new, "OD2/rotate-c", uid || sid)` where `K_conf_new = KDF(k_new, "OD2/k-conf", uid)`.
+///
+/// Structurally infallible and zeroizes intermediate key material before returning.
+pub fn rotate_confirm_tag_with_engine(
+    engine: &dyn BlockCipher128,
+    k_new: &[u8; CRYPTO_KEY_LEN],
+    uid: &[u8; UID_LEN],
+    sid: &[u8; CRYPTO_KEY_LEN],
+) -> [u8; 16] {
+    const LABEL: &[u8; 12] = b"OD2/rotate-c";
+    const CTX_LEN: usize = UID_LEN + CRYPTO_KEY_LEN;
+    let mut k_conf_new = kdf_fixed_uid_with_engine(engine, k_new, b"OD2/k-conf", uid);
+    let mut buf = [0u8; 1 + LABEL.len() + 1 + CTX_LEN + 2];
+    buf[0] = 0x01;
+    buf[1..13].copy_from_slice(LABEL);
+    buf[13] = 0x00;
+    buf[14..14 + UID_LEN].copy_from_slice(uid);
+    buf[14 + UID_LEN..14 + CTX_LEN].copy_from_slice(sid);
+    buf[14 + CTX_LEN] = 0x00;
+    buf[14 + CTX_LEN + 1] = 0x80;
+    let tag = aes128_cmac_with_engine(engine, &k_conf_new, &buf);
+    k_conf_new.zeroize();
+    buf.zeroize();
+    tag
+}
+
+/// Computes the `CMD_SEC_KEY` `ROTATE_CONFIRM` confirmation tag (`SECURITY_V2.md` §11)
+/// using [`SoftwareAes128`].
+#[cfg(feature = "sw-aes")]
+pub fn rotate_confirm_tag(
+    k_new: &[u8; CRYPTO_KEY_LEN],
+    uid: &[u8; UID_LEN],
+    sid: &[u8; CRYPTO_KEY_LEN],
+) -> [u8; 16] {
+    rotate_confirm_tag_with_engine(&SoftwareAes128, k_new, uid, sid)
+}
+
 /// Directional record keys and session ID derived from a claim (`Tc`) or auth (`Ta`) transcript.
 pub struct SessionKeys {
     pub k_h2d: [u8; CRYPTO_KEY_LEN],

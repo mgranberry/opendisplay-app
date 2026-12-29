@@ -508,6 +508,16 @@ impl Sec2ClaimDevice {
         }
     }
 
+    /// Returns the 8-byte device UID bound to this claim state machine.
+    pub const fn uid(&self) -> [u8; UID_LEN] {
+        self.uid
+    }
+
+    /// Returns the device capability flags byte (`dflags`).
+    pub const fn dflags(&self) -> u8 {
+        self.dflags
+    }
+
     pub fn set_claim_mode(&mut self, active: bool) {
         self.claim_mode = active;
         if !active {
@@ -1071,6 +1081,262 @@ impl Sec2AuthClient {
             session_timeout_s,
         })
     }
+}
+
+// =============================================================================
+// FW 3.x SEC2 `0x0057` Key Lifecycle (`KEY_ROTATE`, `KEY_ROTATE_CONFIRM`, `KEY_UNCLAIM`)
+// =============================================================================
+
+/// Guard bytes required in `CMD_SEC_KEY` `KEY_UNCLAIM` (`0x03`) requests (`SECURITY_V2.md` §11).
+pub const SEC2_KEY_UNCLAIM_GUARD: [u8; 2] = [0xA5, 0x5A];
+
+/// Maximum plaintext reply length for `CMD_SEC_KEY`: `[0x00, 0x57, 0x01, K_new:16]`.
+pub const SEC2_KEY_REPLY_MAX_LEN: usize = 3 + CRYPTO_KEY_LEN;
+
+/// Plaintext request length for `KEY_ROTATE` (`[0x00, 0x57, 0x01]`).
+pub const SEC2_KEY_ROTATE_REQ_LEN: usize = 3;
+
+/// Plaintext request length for `KEY_ROTATE_CONFIRM` (`[0x00, 0x57, 0x02, tag:16]`).
+pub const SEC2_KEY_CONFIRM_REQ_LEN: usize = 3 + 16;
+
+/// Plaintext request length for `KEY_UNCLAIM` (`[0x00, 0x57, 0x03, 0xA5, 0x5A]`).
+pub const SEC2_KEY_UNCLAIM_REQ_LEN: usize = 3 + SEC2_KEY_UNCLAIM_GUARD.len();
+
+/// Decoded plaintext `CMD_SEC_KEY` (`0x0057`) H->D request (`SECURITY_V2.md` §11).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sec2KeyRequest {
+    /// `0x01` `KEY_ROTATE`: request a fresh device-generated candidate `K_new`.
+    Rotate,
+    /// `0x02` `KEY_ROTATE_CONFIRM`: confirm `K_new` bound to `(uid || sid)`.
+    RotateConfirm { tag: [u8; 16] },
+    /// `0x03` `KEY_UNCLAIM`: scrub secrets and return device to unclaimed state.
+    Unclaim,
+}
+
+/// Decodes a decrypted plaintext `CMD_SEC_KEY` (`0x0057`) frame (`[0x00, 0x57, sub, body...]`).
+///
+/// On error returns `(sub_byte, OD_SEC_ERR_MALFORMED)` for constructing the sealed NACK
+/// `[0xFF, 0x57, sub, err]`.
+pub fn decode_sec2_key_request(frame: &[u8]) -> Result<Sec2KeyRequest, (u8, u8)> {
+    if frame.len() < 3 || frame[0] != 0x00 || u32::from(frame[1]) != wire::CMD_SEC_KEY {
+        let sub = frame.get(2).copied().unwrap_or(0);
+        return Err((sub, wire::OD_SEC_ERR_MALFORMED as u8));
+    }
+    let sub = frame[2];
+    match u32::from(sub) {
+        wire::OD_SEC2_KEY_ROTATE if frame.len() == SEC2_KEY_ROTATE_REQ_LEN => {
+            Ok(Sec2KeyRequest::Rotate)
+        }
+        wire::OD_SEC2_KEY_ROTATE_CONFIRM if frame.len() == SEC2_KEY_CONFIRM_REQ_LEN => {
+            let Some(tag) = crate::take_array::<16>(frame, 3) else {
+                return Err((sub, wire::OD_SEC_ERR_MALFORMED as u8));
+            };
+            Ok(Sec2KeyRequest::RotateConfirm { tag })
+        }
+        wire::OD_SEC2_KEY_UNCLAIM
+            if frame.len() == SEC2_KEY_UNCLAIM_REQ_LEN
+                && frame[3] == SEC2_KEY_UNCLAIM_GUARD[0]
+                && frame[4] == SEC2_KEY_UNCLAIM_GUARD[1] =>
+        {
+            Ok(Sec2KeyRequest::Unclaim)
+        }
+        _ => Err((sub, wire::OD_SEC_ERR_MALFORMED as u8)),
+    }
+}
+
+/// Encodes an empty `CMD_SEC_KEY` plaintext ACK (`[0x00, 0x57, sub]`).
+pub fn encode_sec2_key_ack(sub: u8, out: &mut [u8; 3]) -> usize {
+    out[0] = wire::RESP_ACK as u8;
+    out[1] = wire::CMD_SEC_KEY as u8;
+    out[2] = sub;
+    3
+}
+
+/// Encodes a `CMD_SEC_KEY` plaintext NACK (`[0xFF, 0x57, sub, err]`).
+pub fn encode_sec2_key_nack(sub: u8, err: u8, out: &mut [u8; 4]) -> usize {
+    out[0] = wire::RESP_NACK as u8;
+    out[1] = wire::CMD_SEC_KEY as u8;
+    out[2] = sub;
+    out[3] = err;
+    4
+}
+
+/// Device-side `CMD_SEC_KEY` (`0x0057`) two-phase key-rotation state machine.
+///
+/// Holds at most one pending candidate `K_new` in RAM until `KEY_ROTATE_CONFIRM`
+/// consumes it (one-shot) or the session tears down / drops (zeroizing `K_new`).
+pub struct Sec2KeyDevice {
+    pending_k_new: Option<[u8; CRYPTO_KEY_LEN]>,
+}
+
+impl Default for Sec2KeyDevice {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for Sec2KeyDevice {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+impl Sec2KeyDevice {
+    /// Creates an idle key-rotation state machine with no pending key.
+    pub const fn new() -> Self {
+        Self {
+            pending_k_new: None,
+        }
+    }
+
+    /// Returns `true` when a `KEY_ROTATE` candidate is staged awaiting `KEY_ROTATE_CONFIRM`.
+    pub const fn has_pending_rotate(&self) -> bool {
+        self.pending_k_new.is_some()
+    }
+
+    /// Zeroizes and discards any pending rotation candidate.
+    pub fn clear(&mut self) {
+        if let Some(ref mut key) = self.pending_k_new {
+            zeroize::Zeroize::zeroize(key);
+        }
+        self.pending_k_new = None;
+    }
+
+    /// Stages a freshly generated `k_new` (replacing and zeroizing any prior pending key)
+    /// and writes the 19-byte plaintext `KEY_ROTATE` ACK `[0x00, 0x57, 0x01, K_new:16]`.
+    pub fn stage_rotate(
+        &mut self,
+        k_new: [u8; CRYPTO_KEY_LEN],
+        reply_out: &mut [u8; SEC2_KEY_REPLY_MAX_LEN],
+    ) -> usize {
+        self.clear();
+        self.pending_k_new = Some(k_new);
+        reply_out[0] = wire::RESP_ACK as u8;
+        reply_out[1] = wire::CMD_SEC_KEY as u8;
+        reply_out[2] = wire::OD_SEC2_KEY_ROTATE as u8;
+        reply_out[3..3 + CRYPTO_KEY_LEN].copy_from_slice(&k_new);
+        SEC2_KEY_REPLY_MAX_LEN
+    }
+
+    /// Verifies `KEY_ROTATE_CONFIRM` against the staged candidate key and `(uid || sid)`
+    /// using the supplied [`BlockCipher128`].
+    ///
+    /// Always consumes (and zeroizes on mismatch) the pending key so a failed confirmation
+    /// cannot be retried without starting a fresh `KEY_ROTATE`.
+    pub fn verify_rotate_confirm_with_engine(
+        &mut self,
+        engine: &dyn BlockCipher128,
+        uid: &[u8; UID_LEN],
+        sid: &[u8; CRYPTO_KEY_LEN],
+        tag: &[u8; 16],
+    ) -> Result<[u8; CRYPTO_KEY_LEN], u8> {
+        let Some(mut k_new) = self.pending_k_new.take() else {
+            return Err(wire::OD_SEC_ERR_BAD_STATE as u8);
+        };
+        let expected = sec2::rotate_confirm_tag_with_engine(engine, &k_new, uid, sid);
+        if !ct_eq(&expected, tag) {
+            zeroize::Zeroize::zeroize(&mut k_new);
+            return Err(wire::OD_SEC_ERR_AUTH_FAILED as u8);
+        }
+        Ok(k_new)
+    }
+
+    /// Verifies `KEY_ROTATE_CONFIRM` using [`SoftwareAes128`].
+    #[cfg(feature = "sw-aes")]
+    pub fn verify_rotate_confirm(
+        &mut self,
+        uid: &[u8; UID_LEN],
+        sid: &[u8; CRYPTO_KEY_LEN],
+        tag: &[u8; 16],
+    ) -> Result<[u8; CRYPTO_KEY_LEN], u8> {
+        self.verify_rotate_confirm_with_engine(&SoftwareAes128, uid, sid, tag)
+    }
+}
+
+/// Encodes a plaintext `CMD_SEC_KEY` `KEY_ROTATE` request (`[0x00, 0x57, 0x01]`).
+pub const fn encode_sec2_key_rotate_req() -> [u8; SEC2_KEY_ROTATE_REQ_LEN] {
+    [
+        0x00,
+        wire::CMD_SEC_KEY as u8,
+        wire::OD_SEC2_KEY_ROTATE as u8,
+    ]
+}
+
+/// Decodes a decrypted plaintext `CMD_SEC_KEY` `KEY_ROTATE` reply (`[0x00, 0x57, 0x01, K_new:16]`).
+pub fn decode_sec2_key_rotate_reply(
+    reply: &[u8],
+) -> Result<[u8; CRYPTO_KEY_LEN], HandshakeError<()>> {
+    if reply.len() == 4
+        && reply[0] == wire::RESP_NACK as u8
+        && u32::from(reply[1]) == wire::CMD_SEC_KEY
+    {
+        return Err(HandshakeError::Rejected(reply[3]));
+    }
+    if reply.len() != SEC2_KEY_REPLY_MAX_LEN
+        || reply[0] != wire::RESP_ACK as u8
+        || u32::from(reply[1]) != wire::CMD_SEC_KEY
+        || u32::from(reply[2]) != wire::OD_SEC2_KEY_ROTATE
+    {
+        return Err(HandshakeError::MalformedFrame);
+    }
+    crate::take_array::<CRYPTO_KEY_LEN>(reply, 3).ok_or(HandshakeError::MalformedFrame)
+}
+
+/// Encodes a plaintext `CMD_SEC_KEY` `KEY_ROTATE_CONFIRM` request (`[0x00, 0x57, 0x02, tag:16]`)
+/// using the supplied [`BlockCipher128`].
+pub fn encode_sec2_key_rotate_confirm_req_with_engine(
+    engine: &dyn BlockCipher128,
+    k_new: &[u8; CRYPTO_KEY_LEN],
+    uid: &[u8; UID_LEN],
+    sid: &[u8; CRYPTO_KEY_LEN],
+) -> [u8; SEC2_KEY_CONFIRM_REQ_LEN] {
+    let tag = sec2::rotate_confirm_tag_with_engine(engine, k_new, uid, sid);
+    let mut out = [0u8; SEC2_KEY_CONFIRM_REQ_LEN];
+    out[0] = 0x00;
+    out[1] = wire::CMD_SEC_KEY as u8;
+    out[2] = wire::OD_SEC2_KEY_ROTATE_CONFIRM as u8;
+    out[3..19].copy_from_slice(&tag);
+    out
+}
+
+/// Encodes a plaintext `CMD_SEC_KEY` `KEY_ROTATE_CONFIRM` request using [`SoftwareAes128`].
+#[cfg(feature = "sw-aes")]
+pub fn encode_sec2_key_rotate_confirm_req(
+    k_new: &[u8; CRYPTO_KEY_LEN],
+    uid: &[u8; UID_LEN],
+    sid: &[u8; CRYPTO_KEY_LEN],
+) -> [u8; SEC2_KEY_CONFIRM_REQ_LEN] {
+    encode_sec2_key_rotate_confirm_req_with_engine(&SoftwareAes128, k_new, uid, sid)
+}
+
+/// Encodes a plaintext `CMD_SEC_KEY` `KEY_UNCLAIM` request (`[0x00, 0x57, 0x03, 0xA5, 0x5A]`).
+pub const fn encode_sec2_key_unclaim_req() -> [u8; SEC2_KEY_UNCLAIM_REQ_LEN] {
+    [
+        0x00,
+        wire::CMD_SEC_KEY as u8,
+        wire::OD_SEC2_KEY_UNCLAIM as u8,
+        SEC2_KEY_UNCLAIM_GUARD[0],
+        SEC2_KEY_UNCLAIM_GUARD[1],
+    ]
+}
+
+/// Decodes a decrypted plaintext empty `CMD_SEC_KEY` ACK (`[0x00, 0x57, expected_sub]`)
+/// or NACK (`[0xFF, 0x57, sub, err]`).
+pub fn decode_sec2_key_empty_ack(expected_sub: u8, reply: &[u8]) -> Result<(), HandshakeError<()>> {
+    if reply.len() == 4
+        && reply[0] == wire::RESP_NACK as u8
+        && u32::from(reply[1]) == wire::CMD_SEC_KEY
+    {
+        return Err(HandshakeError::Rejected(reply[3]));
+    }
+    if reply.len() == 3
+        && reply[0] == wire::RESP_ACK as u8
+        && u32::from(reply[1]) == wire::CMD_SEC_KEY
+        && reply[2] == expected_sub
+    {
+        return Ok(());
+    }
+    Err(HandshakeError::MalformedFrame)
 }
 
 #[cfg(kani)]

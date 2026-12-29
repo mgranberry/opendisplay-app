@@ -20,7 +20,7 @@ use od_proto::crypto::{
     CryptoBackend, CryptoOpenError, KeySlot, CRYPTO_KEY_LEN, CRYPTO_NONCE_LEN, CRYPTO_TAG_LEN,
     TRANSCRIPT_MAC_LEN,
 };
-use od_proto::generated::tlv_schema::SecurityConfig;
+use od_proto::generated::tlv_schema::{FindMyConfig, SecurityConfig, WifiConfig};
 use od_proto::generated::wire_constants as wire;
 
 use super::v1::is_always_plaintext_opcode;
@@ -260,6 +260,7 @@ pub enum Sec2DispatchOutcome {
         session_timeout_s: u16,
         k_h2d: [u8; CRYPTO_KEY_LEN],
         k_d2h: [u8; CRYPTO_KEY_LEN],
+        sid: [u8; CRYPTO_KEY_LEN],
     },
     /// Fragment or handshake failed; caller receives the exact error code.
     Error(u8),
@@ -318,6 +319,25 @@ impl Sec2SessionDispatcher {
             auth: None,
             frag_max,
         }
+    }
+
+    /// Returns the 8-byte device UID bound to this dispatcher.
+    pub const fn uid(&self) -> [u8; UID_LEN] {
+        self.claim.uid()
+    }
+
+    /// Updates or clears the `CMD_SEC_AUTH` device key in-place (after claim, key rotation,
+    /// or unclaim).
+    pub fn set_auth_key(
+        &mut self,
+        engine: &dyn BlockCipher128,
+        new_k_dev: Option<&[u8; CRYPTO_KEY_LEN]>,
+        session_timeout_s: u16,
+    ) {
+        let uid = self.claim.uid();
+        let dflags = self.claim.dflags();
+        self.auth = new_k_dev
+            .map(|k| Sec2AuthDevice::new_with_engine(engine, uid, dflags, k, session_timeout_s));
     }
 
     /// Enables or disables physical/gesture claim mode (`0x0055`).
@@ -590,6 +610,7 @@ impl Sec2SessionDispatcher {
                         session_timeout_s: outcome.session_timeout_s,
                         k_h2d: outcome.session_keys.k_h2d,
                         k_d2h: outcome.session_keys.k_d2h,
+                        sid: outcome.session_keys.sid,
                     }
                 }
                 Err(e) => Sec2DispatchOutcome::Error(map_handshake_err(e)),
@@ -706,6 +727,95 @@ pub fn build_claimed_security_config<'a>(
         b.push(&sec)?;
     }
     b.finish()
+}
+
+/// Builds a Flex TLV config blob scrubbed for `CMD_SEC_KEY` `KEY_UNCLAIM` (`SECURITY_V2.md` §10.4):
+/// - zeroes `0x26` `WifiConfig::password` (if present),
+/// - zeroes `0x2D` `FindMyConfig::{eik, net_a_adv_key, advertisement_key}` (if present),
+/// - resets `0x27` `SecurityConfig` to unclaimed (`encryption_enabled = 0`, `encryption_key = 0`,
+///   `reserved[0] = 0`, `OD_SECURITY_FLAG_SHOW_KEY_ON_SCREEN` cleared), preserving
+///   `session_timeout_seconds`, other `flags`, `reset_pin`, and all non-secret TLVs.
+pub fn build_unclaimed_security_config<'a>(
+    base_blob: &[u8],
+    out: &'a mut [u8],
+) -> Result<&'a [u8], od_proto::config::ConfigError> {
+    const SEC27_RESERVED0_OFFSET: usize = 21;
+
+    let mut sec_raw = [0u8; <SecurityConfig>::HEAD_LEN];
+    let env = if base_blob.is_empty() {
+        None
+    } else {
+        let parsed = FlexEnvelope::parse(base_blob)?;
+        let mut scan = PacketReader::new(parsed.tlvs().packets());
+        while let Some(pkt) = scan.next_packet()? {
+            if pkt.id == <SecurityConfig as TlvEncode<u8>>::ID {
+                let existing = SecurityConfig::decode(pkt.body)?;
+                sec_raw[..<SecurityConfig>::HEAD_LEN].copy_from_slice(existing.as_bytes());
+            }
+        }
+        Some(parsed)
+    };
+
+    sec_raw[SEC27_RESERVED0_OFFSET] = 0;
+    let mut sec = SecurityConfig::decode(&sec_raw)?;
+    let scrubbed_flags = sec.flags() & !(wire::OD_SECURITY_FLAG_SHOW_KEY_ON_SCREEN as u8);
+    sec.set_encryption_enabled(0);
+    sec.set_encryption_key(&[0u8; CRYPTO_KEY_LEN]);
+    sec.set_flags(scrubbed_flags);
+
+    let mut b = FlexBuilder::new(out)?;
+    let mut sec_written = false;
+    if let Some(env) = env {
+        let mut reader = PacketReader::new(env.tlvs().packets());
+        while let Some(pkt) = reader.next_packet()? {
+            if pkt.id == <SecurityConfig as TlvEncode<u8>>::ID {
+                continue;
+            }
+            if !sec_written && pkt.id >= LENGTH_PREFIXED_PACKET_ID {
+                b.push(&sec)?;
+                sec_written = true;
+            }
+            if pkt.id == <WifiConfig as TlvEncode<u8>>::ID {
+                let mut wifi = WifiConfig::decode(pkt.body)?;
+                wifi.set_password(&[0u8; 32]);
+                b.push(&wifi)?;
+            } else if pkt.id == <FindMyConfig as TlvEncode<u8>>::ID {
+                let mut fm = FindMyConfig::decode(pkt.body)?;
+                fm.set_eik(&[0u8; 32]);
+                fm.set_net_a_adv_key(&[0u8; 28]);
+                fm.set_advertisement_key(&[0u8; 20]);
+                b.push(&fm)?;
+            } else {
+                b.push_raw(pkt.id, pkt.body)?;
+            }
+        }
+    }
+    if !sec_written {
+        b.push(&sec)?;
+    }
+    b.finish()
+}
+
+/// Scrubs device key material and secrets via [`build_unclaimed_security_config`] and
+/// commits the resulting unclaimed config atomically through [`crate::control::DeviceControl::commit_config`].
+pub async fn commit_unclaimed_security_config<C: crate::control::DeviceControl>(
+    control: &mut C,
+    scratch: &mut [u8],
+) -> Result<(), Sec2CommitError> {
+    let base_len = control.current_config().len();
+    if base_len > scratch.len() {
+        return Err(Sec2CommitError::Config(
+            od_proto::config::ConfigError::BufferTooShort,
+        ));
+    }
+    let (base_copy, out_buf) = scratch.split_at_mut(base_len);
+    base_copy.copy_from_slice(control.current_config());
+    let committed =
+        build_unclaimed_security_config(base_copy, out_buf).map_err(Sec2CommitError::Config)?;
+    control
+        .commit_config(committed)
+        .await
+        .map_err(Sec2CommitError::Commit)
 }
 
 #[cfg(test)]

@@ -11,7 +11,9 @@ mod transport;
 mod regression;
 
 use od_crypto_rust::handshake::{
-    encode_sec2_fragments, Sec2AuthClient, Sec2ClaimClient, Sec2Reassembler, SEC2_FRAG_HDR_LEN,
+    decode_sec2_key_empty_ack, decode_sec2_key_rotate_reply, encode_sec2_fragments,
+    encode_sec2_key_rotate_confirm_req, encode_sec2_key_rotate_req, encode_sec2_key_unclaim_req,
+    HandshakeError, Sec2AuthClient, Sec2ClaimClient, Sec2Reassembler, SEC2_FRAG_HDR_LEN,
     SEC2_MAX_BODY_LEN,
 };
 use od_crypto_rust::sec2::ecdh::EphemeralKeyPair;
@@ -110,6 +112,8 @@ impl RandomSource for OsRandomSource {
 pub struct Sec2ClientSession {
     k_h2d: [u8; CRYPTO_KEY_LEN],
     k_d2h: [u8; CRYPTO_KEY_LEN],
+    uid: Option<[u8; UID_LEN]>,
+    sid: Option<[u8; CRYPTO_KEY_LEN]>,
     tx_counter: u32,
     rx_counter: u32,
 }
@@ -118,6 +122,12 @@ impl Drop for Sec2ClientSession {
     fn drop(&mut self) {
         self.k_h2d.fill(0);
         self.k_d2h.fill(0);
+        if let Some(ref mut uid) = self.uid {
+            uid.fill(0);
+        }
+        if let Some(ref mut sid) = self.sid {
+            sid.fill(0);
+        }
         self.tx_counter = 0;
         self.rx_counter = 0;
     }
@@ -128,9 +138,39 @@ impl Sec2ClientSession {
         Self {
             k_h2d,
             k_d2h,
+            uid: None,
+            sid: None,
             tx_counter: 0,
             rx_counter: 0,
         }
+    }
+
+    /// Creates a SEC2 session bound to the peer's 8-byte `uid` and 16-byte `sid`
+    /// (required for `CMD_SEC_KEY` `KEY_ROTATE_CONFIRM` tag derivation).
+    pub fn with_session_info(
+        k_h2d: [u8; CRYPTO_KEY_LEN],
+        k_d2h: [u8; CRYPTO_KEY_LEN],
+        uid: [u8; UID_LEN],
+        sid: [u8; CRYPTO_KEY_LEN],
+    ) -> Self {
+        Self {
+            k_h2d,
+            k_d2h,
+            uid: Some(uid),
+            sid: Some(sid),
+            tx_counter: 0,
+            rx_counter: 0,
+        }
+    }
+
+    /// Returns the 8-byte device UID bound to this session, if known.
+    pub fn uid(&self) -> Option<[u8; UID_LEN]> {
+        self.uid
+    }
+
+    /// Returns the 16-byte session ID (`sid`) derived from the auth/claim transcript, if known.
+    pub fn sid(&self) -> Option<[u8; CRYPTO_KEY_LEN]> {
+        self.sid
     }
 
     /// Seals an outgoing H->D command frame (`[cmd_hi, cmd_lo, payload...]`),
@@ -306,9 +346,11 @@ pub async fn sec2_authenticate_async<L: Sec2FrameLink>(
         .handle_finish_reply::<()>(&finish_reply)
         .map_err(|e| format!("SEC2 FINISH mutual-auth failed (wrong key?): {e:?}"))?;
 
-    Ok(Some(Sec2ClientSession::new(
+    Ok(Some(Sec2ClientSession::with_session_info(
         auth.session_keys.k_h2d,
         auth.session_keys.k_d2h,
+        uid,
+        auth.session_keys.sid,
     )))
 }
 
@@ -465,6 +507,146 @@ pub async fn sec2_claim_async<L: Sec2FrameLink>(
     let confirm_reply = recv_sec2_claim_message(link).await?;
     cli.handle_confirm_reply::<()>(&confirm_reply)
         .map_err(|e| Sec2ClaimError::Rejected(format!("SEC2 CLAIM_CONFIRM failed: {e:?}")))
+}
+
+/// Typed error returned by `CMD_SEC_KEY` (`0x0057`) key-rotation and unclaim helpers.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Sec2KeyError {
+    /// Active `Sec2ClientSession` does not carry `uid`/`sid` session binding.
+    MissingSessionBinding,
+    /// Device returned a sealed `CMD_SEC_KEY` NACK (`[0xFF, 0x57, sub_op, code]`).
+    DeviceRejected { sub_op: u8, code: u8 },
+    /// Device returned an unexpected or malformed reply frame.
+    InvalidResponse(String),
+    /// Caller's durable pre-confirm staging callback failed (`ROTATE_CONFIRM` was not sent).
+    StageFailed(String),
+    /// Transport I/O, disconnect, or timeout error.
+    Transport(String),
+    /// Record sealing or opening error.
+    Crypto(String),
+}
+
+impl std::fmt::Display for Sec2KeyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MissingSessionBinding => write!(
+                f,
+                "SEC2 session is missing uid/sid binding required for key rotation"
+            ),
+            Self::DeviceRejected { sub_op, code } => write!(
+                f,
+                "device rejected CMD_SEC_KEY sub-op 0x{sub_op:02x} with error 0x{code:02x}"
+            ),
+            Self::InvalidResponse(msg) => write!(f, "invalid CMD_SEC_KEY response: {msg}"),
+            Self::StageFailed(msg) => write!(f, "failed to stage candidate key: {msg}"),
+            Self::Transport(msg) => write!(f, "CMD_SEC_KEY transport error: {msg}"),
+            Self::Crypto(msg) => write!(f, "CMD_SEC_KEY record crypto error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for Sec2KeyError {}
+
+async fn send_sealed_sec2_key<L: Sec2FrameLink>(
+    session: &mut Sec2ClientSession,
+    link: &mut L,
+    plain_req: &[u8],
+) -> Result<Vec<u8>, Sec2KeyError> {
+    let sealed = session.seal_h2d(plain_req).map_err(Sec2KeyError::Crypto)?;
+    link.send_frame(&sealed)
+        .await
+        .map_err(Sec2KeyError::Transport)?;
+    let reply_wire = link.recv_frame().await.map_err(Sec2KeyError::Transport)?;
+    session.open_d2h(&reply_wire).map_err(Sec2KeyError::Crypto)
+}
+
+/// Phase 1 of two-phase key rotation (`CMD_SEC_KEY` `0x01` `KEY_ROTATE`):
+/// requests a freshly generated 16-byte candidate `K_new` over an active SEC2 session.
+///
+/// The old key remains active on the device until [`sec2_rotate_key_confirm_async`]
+/// succeeds. If the connection drops before confirm, the device discards `K_new`.
+pub async fn sec2_rotate_key_begin_async<L: Sec2FrameLink>(
+    session: &mut Sec2ClientSession,
+    link: &mut L,
+) -> Result<[u8; CRYPTO_KEY_LEN], Sec2KeyError> {
+    let req = encode_sec2_key_rotate_req();
+    let plain_reply = send_sealed_sec2_key(session, link, &req).await?;
+    decode_sec2_key_rotate_reply(&plain_reply).map_err(|err| match err {
+        HandshakeError::Rejected(code) => Sec2KeyError::DeviceRejected {
+            sub_op: wire::OD_SEC2_KEY_ROTATE as u8,
+            code,
+        },
+        other => Sec2KeyError::InvalidResponse(format!("{other:?}")),
+    })
+}
+
+/// Phase 2 of two-phase key rotation (`CMD_SEC_KEY` `0x02` `KEY_ROTATE_CONFIRM`):
+/// sends `KDF(K_conf_new, "OD2/rotate-c", uid || sid)` to commit `k_new` atomically.
+///
+/// On success, the device has persisted `k_new`, replied under the old session, and
+/// torn down the old session; the caller should discard `session` and re-authenticate
+/// using `k_new`.
+pub async fn sec2_rotate_key_confirm_async<L: Sec2FrameLink>(
+    session: &mut Sec2ClientSession,
+    k_new: &[u8; CRYPTO_KEY_LEN],
+    link: &mut L,
+) -> Result<(), Sec2KeyError> {
+    let (Some(uid), Some(sid)) = (session.uid(), session.sid()) else {
+        return Err(Sec2KeyError::MissingSessionBinding);
+    };
+    let req = encode_sec2_key_rotate_confirm_req(k_new, &uid, &sid);
+    let plain_reply = send_sealed_sec2_key(session, link, &req).await?;
+    decode_sec2_key_empty_ack(wire::OD_SEC2_KEY_ROTATE_CONFIRM as u8, &plain_reply).map_err(|err| {
+        match err {
+            HandshakeError::Rejected(code) => Sec2KeyError::DeviceRejected {
+                sub_op: wire::OD_SEC2_KEY_ROTATE_CONFIRM as u8,
+                code,
+            },
+            other => Sec2KeyError::InvalidResponse(format!("{other:?}")),
+        }
+    })
+}
+
+/// Runs the full two-phase `CMD_SEC_KEY` rotation (`KEY_ROTATE` -> `on_staged(K_new)` ->
+/// `KEY_ROTATE_CONFIRM`) over an active SEC2 session.
+///
+/// `on_staged` is invoked after receiving `K_new` and BEFORE sending `KEY_ROTATE_CONFIRM`
+/// so callers can durably persist `K_new` as a candidate key (`SECURITY_V2.md` §11).
+/// If `on_staged` returns `Err`, `KEY_ROTATE_CONFIRM` is NOT sent and the old key remains active.
+pub async fn sec2_rotate_key_async<L: Sec2FrameLink>(
+    session: &mut Sec2ClientSession,
+    link: &mut L,
+    on_staged: impl FnOnce(&[u8; CRYPTO_KEY_LEN]) -> Result<(), String>,
+) -> Result<[u8; CRYPTO_KEY_LEN], Sec2KeyError> {
+    if session.uid().is_none() || session.sid().is_none() {
+        return Err(Sec2KeyError::MissingSessionBinding);
+    }
+    let k_new = sec2_rotate_key_begin_async(session, link).await?;
+    on_staged(&k_new).map_err(Sec2KeyError::StageFailed)?;
+    sec2_rotate_key_confirm_async(session, &k_new, link).await?;
+    Ok(k_new)
+}
+
+/// Executes `CMD_SEC_KEY` `0x03` `KEY_UNCLAIM` (with guard bytes `[0xA5, 0x5A]`) over an
+/// active SEC2 session, scrubbing device key material & secrets and returning the device
+/// to the unclaimed state.
+///
+/// On success, the device has committed the unclaimed config and torn down the session.
+pub async fn sec2_unclaim_async<L: Sec2FrameLink>(
+    session: &mut Sec2ClientSession,
+    link: &mut L,
+) -> Result<(), Sec2KeyError> {
+    let req = encode_sec2_key_unclaim_req();
+    let plain_reply = send_sealed_sec2_key(session, link, &req).await?;
+    decode_sec2_key_empty_ack(wire::OD_SEC2_KEY_UNCLAIM as u8, &plain_reply).map_err(
+        |err| match err {
+            HandshakeError::Rejected(code) => Sec2KeyError::DeviceRejected {
+                sub_op: wire::OD_SEC2_KEY_UNCLAIM as u8,
+                code,
+            },
+            other => Sec2KeyError::InvalidResponse(format!("{other:?}")),
+        },
+    )
 }
 
 async fn send_sec2_claim_fragments<L: Sec2FrameLink>(

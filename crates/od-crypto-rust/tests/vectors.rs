@@ -815,3 +815,217 @@ fn od184_handshakes_execute_injected_block_cipher128() {
     assert_eq!(dev_auth.session_keys.k_d2h, cli_auth.session_keys.k_d2h);
     assert!(engine.blocks.get() > after_claim);
 }
+
+#[test]
+fn v6_rotation_vectors_and_sealed_wire_frames() {
+    use od_crypto_rust::handshake::{
+        decode_sec2_key_empty_ack, decode_sec2_key_request, decode_sec2_key_rotate_reply,
+        encode_sec2_key_ack, encode_sec2_key_nack, encode_sec2_key_rotate_confirm_req,
+        encode_sec2_key_rotate_req, encode_sec2_key_unclaim_req, HandshakeError, Sec2KeyDevice,
+        Sec2KeyRequest, SEC2_KEY_REPLY_MAX_LEN,
+    };
+    use od_crypto_rust::{ccm_open_in_place, ccm_seal_in_place, SoftwareAes128};
+    use od_proto::crypto::{
+        open_sec2_d2h_with, open_sec2_h2d_with, seal_sec2_d2h_with, seal_sec2_h2d_with,
+    };
+    use od_proto::generated::wire_constants as wire;
+
+    let v: serde_json::Value = serde_json::from_str(SEC2_VECTORS_JSON).unwrap();
+    let v6 = &v["V6_rotation"];
+    let uid: [u8; 8] = unhex(v6["uid"].as_str().unwrap()).try_into().unwrap();
+    let sid: [u8; 16] = unhex(v6["sid"].as_str().unwrap()).try_into().unwrap();
+    let k_new: [u8; 16] = unhex(v6["K_new"].as_str().unwrap()).try_into().unwrap();
+    let expected_k_conf: [u8; 16] = unhex(v6["K_conf_new"].as_str().unwrap())
+        .try_into()
+        .unwrap();
+    let expected_tag: [u8; 16] = unhex(v6["rotate_tag"].as_str().unwrap())
+        .try_into()
+        .unwrap();
+    let expected_k_v1_at_rest: [u8; 16] = unhex(v6["K_v1_new_at_rest"].as_str().unwrap())
+        .try_into()
+        .unwrap();
+
+    assert_eq!(sec2::key_hierarchy(&k_new, &uid).k_conf, expected_k_conf);
+    assert_eq!(sec2::rotate_confirm_tag(&k_new, &uid, &sid), expected_tag);
+    assert_eq!(
+        sec2::k_v1_at_rest(&k_new, &uid, false),
+        expected_k_v1_at_rest
+    );
+
+    let sealed = &v6["sealed"];
+    let k_h2d: [u8; 16] = unhex(sealed["k_h2d"].as_str().unwrap()).try_into().unwrap();
+    let k_d2h: [u8; 16] = unhex(sealed["k_d2h"].as_str().unwrap()).try_into().unwrap();
+
+    let mut h2d_tx = 0u32;
+    let mut h2d_rx = 0u32;
+    let mut d2h_tx = 0u32;
+    let mut d2h_rx = 0u32;
+
+    // 1. ROTATE request (ctr 1) -> device stages K_new -> ROTATE reply (ctr 1).
+    let rot_req_plain = encode_sec2_key_rotate_req();
+    let mut wire_buf = [0u8; 64];
+    let n = seal_sec2_h2d_with(
+        &rot_req_plain,
+        &mut wire_buf,
+        &mut h2d_tx,
+        |n, aad, b, t| ccm_seal_in_place(&SoftwareAes128, &k_h2d, n, aad, b, t),
+    )
+    .unwrap();
+    assert_eq!(
+        &wire_buf[..n],
+        unhex(sealed["ROTATE_request_ctr1"].as_str().unwrap()).as_slice()
+    );
+
+    let mut plain_buf = [0u8; 64];
+    let pn = open_sec2_h2d_with(
+        &wire_buf[..n],
+        &mut plain_buf,
+        &mut h2d_rx,
+        |n, aad, b, t| ccm_open_in_place(&SoftwareAes128, &k_h2d, n, aad, b, t),
+    )
+    .unwrap();
+    assert_eq!(
+        decode_sec2_key_request(&plain_buf[..pn]),
+        Ok(Sec2KeyRequest::Rotate)
+    );
+
+    let mut dev = Sec2KeyDevice::new();
+    let mut reply_plain = [0u8; SEC2_KEY_REPLY_MAX_LEN];
+    let rn = dev.stage_rotate(k_new, &mut reply_plain);
+    assert!(dev.has_pending_rotate());
+
+    let n = seal_sec2_d2h_with(
+        &reply_plain[..rn],
+        &mut wire_buf,
+        &mut d2h_tx,
+        |n, aad, b, t| ccm_seal_in_place(&SoftwareAes128, &k_d2h, n, aad, b, t),
+    )
+    .unwrap();
+    assert_eq!(
+        &wire_buf[..n],
+        unhex(sealed["ROTATE_reply_ctr1"].as_str().unwrap()).as_slice()
+    );
+
+    let pn = open_sec2_d2h_with(
+        &wire_buf[..n],
+        &mut plain_buf,
+        &mut d2h_rx,
+        |n, aad, b, t| ccm_open_in_place(&SoftwareAes128, &k_d2h, n, aad, b, t),
+    )
+    .unwrap();
+    let decoded_k_new = decode_sec2_key_rotate_reply(&plain_buf[..pn]).unwrap();
+    assert_eq!(decoded_k_new, k_new);
+
+    // 2. ROTATE_CONFIRM request (ctr 2) -> device verifies tag -> ROTATE_CONFIRM reply (ctr 2).
+    let confirm_req_plain = encode_sec2_key_rotate_confirm_req(&decoded_k_new, &uid, &sid);
+    let n = seal_sec2_h2d_with(
+        &confirm_req_plain,
+        &mut wire_buf,
+        &mut h2d_tx,
+        |n, aad, b, t| ccm_seal_in_place(&SoftwareAes128, &k_h2d, n, aad, b, t),
+    )
+    .unwrap();
+    assert_eq!(
+        &wire_buf[..n],
+        unhex(sealed["ROTATE_CONFIRM_request_ctr2"].as_str().unwrap()).as_slice()
+    );
+
+    let pn = open_sec2_h2d_with(
+        &wire_buf[..n],
+        &mut plain_buf,
+        &mut h2d_rx,
+        |n, aad, b, t| ccm_open_in_place(&SoftwareAes128, &k_h2d, n, aad, b, t),
+    )
+    .unwrap();
+    let Sec2KeyRequest::RotateConfirm { tag } = decode_sec2_key_request(&plain_buf[..pn]).unwrap()
+    else {
+        panic!("expected RotateConfirm");
+    };
+    assert_eq!(tag, expected_tag);
+    assert_eq!(dev.verify_rotate_confirm(&uid, &sid, &tag), Ok(k_new));
+    assert!(!dev.has_pending_rotate());
+
+    let mut ack_plain = [0u8; 3];
+    let an = encode_sec2_key_ack(wire::OD_SEC2_KEY_ROTATE_CONFIRM as u8, &mut ack_plain);
+    let n = seal_sec2_d2h_with(
+        &ack_plain[..an],
+        &mut wire_buf,
+        &mut d2h_tx,
+        |n, aad, b, t| ccm_seal_in_place(&SoftwareAes128, &k_d2h, n, aad, b, t),
+    )
+    .unwrap();
+    assert_eq!(
+        &wire_buf[..n],
+        unhex(sealed["ROTATE_CONFIRM_reply_ctr2"].as_str().unwrap()).as_slice()
+    );
+    let pn = open_sec2_d2h_with(
+        &wire_buf[..n],
+        &mut plain_buf,
+        &mut d2h_rx,
+        |n, aad, b, t| ccm_open_in_place(&SoftwareAes128, &k_d2h, n, aad, b, t),
+    )
+    .unwrap();
+    assert_eq!(
+        decode_sec2_key_empty_ack(wire::OD_SEC2_KEY_ROTATE_CONFIRM as u8, &plain_buf[..pn]),
+        Ok(())
+    );
+
+    // 3. UNCLAIM request (ctr 3) matches official vector byte-for-byte.
+    let unclaim_req_plain = encode_sec2_key_unclaim_req();
+    let n = seal_sec2_h2d_with(
+        &unclaim_req_plain,
+        &mut wire_buf,
+        &mut h2d_tx,
+        |n, aad, b, t| ccm_seal_in_place(&SoftwareAes128, &k_h2d, n, aad, b, t),
+    )
+    .unwrap();
+    assert_eq!(
+        &wire_buf[..n],
+        unhex(sealed["UNCLAIM_request_ctr3"].as_str().unwrap()).as_slice()
+    );
+    let pn = open_sec2_h2d_with(
+        &wire_buf[..n],
+        &mut plain_buf,
+        &mut h2d_rx,
+        |n, aad, b, t| ccm_open_in_place(&SoftwareAes128, &k_h2d, n, aad, b, t),
+    )
+    .unwrap();
+    assert_eq!(
+        decode_sec2_key_request(&plain_buf[..pn]),
+        Ok(Sec2KeyRequest::Unclaim)
+    );
+
+    // 4. Negative / boundary checks: confirm without pending, wrong tag clears pending,
+    // bad unclaim guard, wrong lengths, NACK decoding.
+    assert_eq!(
+        dev.verify_rotate_confirm(&uid, &sid, &expected_tag),
+        Err(wire::OD_SEC_ERR_BAD_STATE as u8)
+    );
+    dev.stage_rotate(k_new, &mut reply_plain);
+    let mut bad_tag = expected_tag;
+    bad_tag[0] ^= 0x01;
+    assert_eq!(
+        dev.verify_rotate_confirm(&uid, &sid, &bad_tag),
+        Err(wire::OD_SEC_ERR_AUTH_FAILED as u8)
+    );
+    assert!(
+        !dev.has_pending_rotate(),
+        "failed confirm must drop pending K_new"
+    );
+    assert_eq!(
+        decode_sec2_key_request(&[0x00, 0x57, 0x03, 0xA5, 0x5B]),
+        Err((0x03, wire::OD_SEC_ERR_MALFORMED as u8))
+    );
+    assert_eq!(
+        decode_sec2_key_request(&[0x00, 0x57, 0x01, 0x00]),
+        Err((0x01, wire::OD_SEC_ERR_MALFORMED as u8))
+    );
+    let mut nack = [0u8; 4];
+    let nn = encode_sec2_key_nack(0x02, wire::OD_SEC_ERR_STORAGE_ERROR as u8, &mut nack);
+    assert_eq!(
+        decode_sec2_key_empty_ack(0x02, &nack[..nn]),
+        Err(HandshakeError::Rejected(
+            wire::OD_SEC_ERR_STORAGE_ERROR as u8
+        ))
+    );
+}

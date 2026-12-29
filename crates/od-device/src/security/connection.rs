@@ -69,7 +69,10 @@ use super::sec2_dispatch::{
     V1UnwrapOutcome,
 };
 #[cfg(feature = "sec2-ecdh")]
-use super::sec2_live::{is_sec2_frame, LiveSec2Outcome, LiveSec2Session, Sec2UnwrapOutcome};
+use super::sec2_live::{
+    is_sec2_frame, is_sec2_key_frame, LiveSec2KeyOutcome, LiveSec2Outcome, LiveSec2Session,
+    Sec2UnwrapOutcome,
+};
 #[cfg(feature = "sec2-ecdh")]
 use super::transport::dispatch_sec2_transport_frame;
 use super::transport::{stream_sealed_config_read, EncryptedConfigReadError};
@@ -209,7 +212,7 @@ pub struct ConnectionSecurity {
     #[cfg(feature = "sec2-ecdh")]
     sec2: LiveSec2Session,
     #[cfg(feature = "sec2-ecdh")]
-    frag_max: usize,
+    frag_max: u16,
     #[cfg(feature = "sec2-ecdh")]
     sec2_in_flight: bool,
 }
@@ -241,7 +244,7 @@ impl ConnectionSecurity {
             #[cfg(feature = "sec2-ecdh")]
             sec2: LiveSec2Session::new_from_control(control, frag_max),
             #[cfg(feature = "sec2-ecdh")]
-            frag_max,
+            frag_max: frag_max.min(u16::MAX as usize) as u16,
             #[cfg(feature = "sec2-ecdh")]
             sec2_in_flight: false,
         }
@@ -273,7 +276,7 @@ impl ConnectionSecurity {
         Self {
             auth: DeviceAuthSession::new(cfg),
             sec2,
-            frag_max,
+            frag_max: frag_max.min(u16::MAX as usize) as u16,
             sec2_in_flight: false,
         }
     }
@@ -351,7 +354,7 @@ impl ConnectionSecurity {
     pub fn set_frag_max(&mut self, frag_max: usize) {
         #[cfg(feature = "sec2-ecdh")]
         {
-            self.frag_max = frag_max;
+            self.frag_max = frag_max.min(u16::MAX as usize) as u16;
         }
         #[cfg(not(feature = "sec2-ecdh"))]
         {
@@ -494,15 +497,49 @@ impl ConnectionSecurity {
                     send_reply(&auth_reply[..n]).await?;
                     return Ok(ConnectionIngress::Consumed);
                 }
+                if frame.len() >= 2 && frame[0] == 0x00 && u32::from(frame[1]) == wire::CMD_SEC_KEY
+                {
+                    let sub = frame.get(2).copied().unwrap_or(0);
+                    let mut nack = [0u8; 4];
+                    let n = od_crypto_rust::handshake::encode_sec2_key_nack(
+                        sub,
+                        wire::OD_SEC_ERR_NOT_CLAIMED as u8,
+                        &mut nack,
+                    );
+                    send_reply(&nack[..n]).await?;
+                    return Ok(ConnectionIngress::Consumed);
+                }
                 Ok(ConnectionIngress::Forward {
                     slice: frame,
                     protection: ReplyProtection::Plain,
                 })
             }
-            V1UnwrapOutcome::Decrypted { opcode, plain_len } => Ok(ConnectionIngress::Forward {
-                slice: &plain_out[..plain_len],
-                protection: ReplyProtection::V1(opcode),
-            }),
+            V1UnwrapOutcome::Decrypted { opcode, plain_len } => {
+                if u32::from(opcode) == wire::CMD_SEC_KEY {
+                    let sub = plain_out.get(2).copied().unwrap_or(0);
+                    let mut nack = [0u8; 4];
+                    let n = od_crypto_rust::handshake::encode_sec2_key_nack(
+                        sub,
+                        wire::OD_SEC_ERR_NOT_CLAIMED as u8,
+                        &mut nack,
+                    );
+                    let mut sealed_nack = [0u8; 48];
+                    if let Some(sealed) = self.seal_reply(
+                        BoardCrypto::aes_engine(control.board_crypto()),
+                        ReplyProtection::V1(opcode),
+                        &nack[..n],
+                        t_rx,
+                        &mut sealed_nack,
+                    ) {
+                        send_reply(sealed.as_bytes()).await?;
+                    }
+                    return Ok(ConnectionIngress::Consumed);
+                }
+                Ok(ConnectionIngress::Forward {
+                    slice: &plain_out[..plain_len],
+                    protection: ReplyProtection::V1(opcode),
+                })
+            }
             V1UnwrapOutcome::Rejected { reply_len } => {
                 send_reply(&enc_err[..reply_len]).await?;
                 Ok(ConnectionIngress::Consumed)
@@ -533,7 +570,7 @@ impl ConnectionSecurity {
                 let outcome = dispatch_sec2_transport_frame(
                     &mut self.sec2,
                     frame,
-                    self.frag_max,
+                    usize::from(self.frag_max),
                     busy,
                     control,
                     config_scratch,
@@ -541,7 +578,13 @@ impl ConnectionSecurity {
                 )
                 .await?;
                 match outcome {
-                    LiveSec2Outcome::Claimed { .. } | LiveSec2Outcome::Authenticated { .. } => {
+                    LiveSec2Outcome::Claimed { .. } => {
+                        self.sec2_in_flight = false;
+                        self.auth
+                            .set_config(DeviceSecurityConfig::from_blob(control.current_config()));
+                        self.auth.mark_sec2_authenticated(t_rx);
+                    }
+                    LiveSec2Outcome::Authenticated { .. } => {
                         self.sec2_in_flight = false;
                         self.auth.mark_sec2_authenticated(t_rx);
                     }
@@ -564,10 +607,34 @@ impl ConnectionSecurity {
                         slice: frame,
                         protection: ReplyProtection::Plain,
                     }),
-                    Sec2UnwrapOutcome::Decrypted { plain_len } => Ok(ConnectionIngress::Forward {
-                        slice: &plain_out[..plain_len],
-                        protection: ReplyProtection::Sec2,
-                    }),
+                    Sec2UnwrapOutcome::Decrypted { plain_len } => {
+                        if is_sec2_key_frame(&plain_out[..plain_len]) {
+                            let key_outcome = self
+                                .sec2
+                                .handle_key_command(
+                                    &plain_out[..plain_len],
+                                    busy,
+                                    control,
+                                    config_scratch,
+                                    &mut send_reply,
+                                )
+                                .await?;
+                            if matches!(
+                                key_outcome,
+                                LiveSec2KeyOutcome::Rotated | LiveSec2KeyOutcome::Unclaimed
+                            ) {
+                                self.auth.set_config(DeviceSecurityConfig::from_blob(
+                                    control.current_config(),
+                                ));
+                                self.sec2_in_flight = false;
+                            }
+                            return Ok(ConnectionIngress::Consumed);
+                        }
+                        Ok(ConnectionIngress::Forward {
+                            slice: &plain_out[..plain_len],
+                            protection: ReplyProtection::Sec2,
+                        })
+                    }
                     Sec2UnwrapOutcome::Rejected { code, teardown } => {
                         let mut nack = [0u8; 3];
                         let nack_len = ResponseEncoder::encode_nack(

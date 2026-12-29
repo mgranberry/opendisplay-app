@@ -25,15 +25,15 @@ pub use connection::{
     ConnectionIngress, ConnectionSecurity, ReplyProtection, SealedReply, SealedReplyStaging,
 };
 pub use sec2_dispatch::{
-    build_claimed_security_config, commit_claimed_security_config, seal_v1_reply,
-    seal_v1_reply_session, try_open_v1_command, try_open_v1_command_session, v1_plaintext_budget,
-    v1_sealed_fits, Sec2CommitError, Sec2DispatchOutcome, Sec2SessionDispatcher, V1UnwrapOutcome,
-    V1_MIN_ENCRYPTED_FRAME_LEN,
+    build_claimed_security_config, build_unclaimed_security_config, commit_claimed_security_config,
+    commit_unclaimed_security_config, seal_v1_reply, seal_v1_reply_session, try_open_v1_command,
+    try_open_v1_command_session, v1_plaintext_budget, v1_sealed_fits, Sec2CommitError,
+    Sec2DispatchOutcome, Sec2SessionDispatcher, V1UnwrapOutcome, V1_MIN_ENCRYPTED_FRAME_LEN,
 };
 #[cfg(feature = "sec2-ecdh")]
 pub use sec2_live::{
-    encode_sec_status_reply, is_sec2_frame, FnRandomSource, LiveSec2Outcome, LiveSec2Session,
-    Sec2LogicalReply, Sec2UnwrapOutcome,
+    encode_sec_status_reply, is_sec2_frame, is_sec2_key_frame, FnRandomSource, LiveSec2KeyOutcome,
+    LiveSec2Outcome, LiveSec2Session, Sec2LogicalReply, Sec2UnwrapOutcome,
 };
 #[cfg(feature = "sec2-ecdh")]
 pub use transport::dispatch_sec2_transport_frame;
