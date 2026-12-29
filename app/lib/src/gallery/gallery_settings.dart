@@ -292,6 +292,7 @@ class TargetDisplayProfile {
     required this.width,
     required this.height,
     required this.colorSchemeWire,
+    this.displayName,
     this.supportsColor = false,
     this.supportsPartialRefresh = false,
     this.supportedAlgorithms = defaultAlgorithms,
@@ -307,6 +308,7 @@ class TargetDisplayProfile {
   };
 
   final String targetId;
+  final String? displayName;
   final int width;
   final int height;
   final int colorSchemeWire;
@@ -314,6 +316,39 @@ class TargetDisplayProfile {
   final bool supportsPartialRefresh;
   final Set<String> supportedAlgorithms;
   final ImageRenderDefaults defaultSettings;
+
+  /// Human-readable display label falling back to [targetId].
+  String get label {
+    final trimmed = displayName?.trim();
+    return (trimmed != null && trimmed.isNotEmpty) ? trimmed : targetId;
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is TargetDisplayProfile &&
+          targetId == other.targetId &&
+          displayName == other.displayName &&
+          width == other.width &&
+          height == other.height &&
+          colorSchemeWire == other.colorSchemeWire &&
+          supportsColor == other.supportsColor &&
+          supportsPartialRefresh == other.supportsPartialRefresh &&
+          setEquals(supportedAlgorithms, other.supportedAlgorithms) &&
+          defaultSettings == other.defaultSettings;
+
+  @override
+  int get hashCode => Object.hash(
+    targetId,
+    displayName,
+    width,
+    height,
+    colorSchemeWire,
+    supportsColor,
+    supportsPartialRefresh,
+    Object.hashAllUnordered(supportedAlgorithms),
+    defaultSettings,
+  );
 }
 
 /// Provenance of a resolved setting field.

@@ -85,6 +85,8 @@ abstract class GalleryAssetStore {
 
   Future<AssetLoadResult> loadAsset(String assetId);
   AssetAvailability availabilityOf(String assetId);
+  bool releaseReference({required String assetId, required String playlistId});
+  List<String> get retainedAssetIds;
 }
 
 /// Pure in-memory [GalleryAssetStore] for portable platforms and deterministic
@@ -139,6 +141,7 @@ class InMemoryGalleryAssetStore implements GalleryAssetStore {
   /// Returns `true` if the retained bytes were purged because no playlist
   /// references remain, or `false` if another playlist still retains it (or the
   /// asset did not exist).
+  @override
   bool releaseReference({required String assetId, required String playlistId}) {
     final stored = _assets[assetId];
     if (stored == null) return false;
@@ -149,6 +152,9 @@ class InMemoryGalleryAssetStore implements GalleryAssetStore {
     }
     return false;
   }
+
+  @override
+  List<String> get retainedAssetIds => List.unmodifiable(_assets.keys);
 
   /// Marks an asset as revoked, expired, or missing while keeping other assets
   /// intact.

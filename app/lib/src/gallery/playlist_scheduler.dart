@@ -68,6 +68,8 @@ class PlaylistScheduler {
 
   PlaylistDefinition? playlistOf(String playlistId) => _playlists[playlistId];
 
+  Map<String, PlaylistDefinition> get playlists => Map.unmodifiable(_playlists);
+
   ScheduleLaneState? laneOf(String laneId) => _lanes[laneId];
 
   Map<String, ScheduleLaneState> get lanes => Map.unmodifiable(_lanes);
@@ -75,8 +77,16 @@ class PlaylistScheduler {
   TargetDisplayProfile? targetProfileOf(String targetId) =>
       _targetProfiles[targetId];
 
-  void registerTargetProfile(TargetDisplayProfile profile) {
+  Map<String, TargetDisplayProfile> get targetProfiles =>
+      Map.unmodifiable(_targetProfiles);
+
+  /// Registers or updates [profile]. Returns `true` if the profile was newly
+  /// added or changed compared to the previous entry.
+  bool registerTargetProfile(TargetDisplayProfile profile) {
+    final prev = _targetProfiles[profile.targetId];
+    if (prev == profile) return false;
     _targetProfiles[profile.targetId] = profile;
+    return true;
   }
 
   /// Resolves effective render settings for `(playlistId, assetId, targetId)`
@@ -159,6 +169,52 @@ class PlaylistScheduler {
       _lanes.remove(laneId);
     }
     _persist();
+  }
+
+  /// Removes [assetId] from [playlistId], releases its reference in the
+  /// backing [GalleryAssetStore], and reconciles lane cursors/selections.
+  void removeAsset(String playlistId, String assetId) {
+    final playlist = _requirePlaylist(playlistId);
+    if (!playlist.assetIds.contains(assetId)) return;
+    final nextAssets = playlist.assetIds
+        .where((id) => id != assetId)
+        .toList(growable: false);
+    final nextOverrides = Map<String, ImageRenderOverrides>.of(
+      playlist.imageOverrides,
+    )..remove(assetId);
+    _assetStore.releaseReference(assetId: assetId, playlistId: playlistId);
+    updatePlaylist(
+      playlist.copyWith(
+        assetIds: nextAssets,
+        imageOverrides: Map.unmodifiable(nextOverrides),
+      ),
+    );
+    for (final laneId in _matchingLaneIds(playlistId)) {
+      final lane = _lanes[laneId];
+      if (lane != null && lane.selectedAssetId == assetId) {
+        _lanes[laneId] = lane.copyWith(
+          selectedAssetId: nextAssets.isEmpty ? null : nextAssets.first,
+          clearSelectedAssetId: nextAssets.isEmpty,
+        );
+      }
+    }
+    _persist();
+  }
+
+  /// Reorders an asset within [playlistId] from [oldIndex] to [newIndex].
+  void reorderAsset(String playlistId, int oldIndex, int newIndex) {
+    final playlist = _requirePlaylist(playlistId);
+    if (oldIndex < 0 ||
+        oldIndex >= playlist.assetIds.length ||
+        newIndex < 0 ||
+        newIndex >= playlist.assetIds.length ||
+        oldIndex == newIndex) {
+      return;
+    }
+    final nextAssets = List<String>.of(playlist.assetIds);
+    final moved = nextAssets.removeAt(oldIndex);
+    nextAssets.insert(newIndex, moved);
+    updatePlaylist(playlist.copyWith(assetIds: List.unmodifiable(nextAssets)));
   }
 
   /// Manually selects an asset without sending immediately.
@@ -419,6 +475,7 @@ class PlaylistScheduler {
     nextSlotId: _nextSlotId,
     nextAttemptId: _nextAttemptId,
     lanes: Map.unmodifiable(_lanes),
+    playlists: Map.unmodifiable(_playlists),
   );
 
   /// Restores persisted state from [PlaylistStateStore], normalizing any
@@ -429,6 +486,11 @@ class PlaylistScheduler {
     if (loaded == null) return;
     _nextSlotId = loaded.nextSlotId;
     _nextAttemptId = loaded.nextAttemptId;
+    if (loaded.playlists.isNotEmpty) {
+      _playlists
+        ..clear()
+        ..addAll(loaded.playlists);
+    }
     _lanes.clear();
     for (final entry in loaded.lanes.entries) {
       final lane = entry.value;

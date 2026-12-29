@@ -371,16 +371,17 @@ void main() {
 
         final playlist = runtime.scheduler.playlistOf('studio-default');
         expect(playlist, isNotNull);
-        expect(playlist!.assetIds, hasLength(1));
+        expect(playlist!.assetIds, hasLength(2));
 
-        final assetId = playlist.assetIds.single;
-        expect(
-          runtime.scheduler.assetStore.availabilityOf(assetId),
-          AssetAvailability.available,
-        );
-        final loaded = await runtime.scheduler.assetStore.loadAsset(assetId);
-        expect(loaded.isAvailable, isTrue);
-        expect(loaded.bytes, equals(pngBytes));
+        for (final assetId in playlist.assetIds) {
+          expect(
+            runtime.scheduler.assetStore.availabilityOf(assetId),
+            AssetAvailability.available,
+          );
+          final loaded = await runtime.scheduler.assetStore.loadAsset(assetId);
+          expect(loaded.isAvailable, isTrue);
+          expect(loaded.bytes, equals(pngBytes));
+        }
       } finally {
         host.dispose();
         intake.dispose();

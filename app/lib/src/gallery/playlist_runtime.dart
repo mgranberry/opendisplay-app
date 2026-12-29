@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/widgets.dart';
 
 import '../platform/studio_platform_config.dart';
+import 'gallery_settings.dart';
 import 'playlist_models.dart';
 import 'playlist_scheduler.dart';
 import 'playlist_transport.dart';
@@ -353,6 +354,55 @@ class PlaylistRuntime extends ChangeNotifier with WidgetsBindingObserver {
   void removePlaylist(String playlistId) {
     if (_disposed) return;
     scheduler.removePlaylist(playlistId);
+    _rearmTimer();
+    notifyListeners();
+  }
+
+  /// Registers or updates [profile] in [scheduler] and notifies UI listeners
+  /// when display metadata or capabilities changed.
+  bool registerTargetProfile(TargetDisplayProfile profile) {
+    if (_disposed) return false;
+    final changed = scheduler.registerTargetProfile(profile);
+    if (changed) {
+      notifyListeners();
+    }
+    return changed;
+  }
+
+  /// Synchronizes a batch of [TargetDisplayProfile]s and notifies listeners
+  /// once if any display was added or updated.
+  bool syncTargetProfiles(Iterable<TargetDisplayProfile> profiles) {
+    if (_disposed) return false;
+    var changed = false;
+    for (final profile in profiles) {
+      if (scheduler.registerTargetProfile(profile)) {
+        changed = true;
+      }
+    }
+    if (changed) {
+      notifyListeners();
+    }
+    return changed;
+  }
+
+  void removeAsset(String playlistId, String assetId) {
+    if (_disposed) return;
+    scheduler.removeAsset(playlistId, assetId);
+    _rearmTimer();
+    notifyListeners();
+  }
+
+  void reorderAsset(String playlistId, int oldIndex, int newIndex) {
+    if (_disposed) return;
+    scheduler.reorderAsset(playlistId, oldIndex, newIndex);
+    notifyListeners();
+  }
+
+  /// Reloads persisted playlists and lanes from [scheduler]'s state store
+  /// (e.g. after rebinding to Android's durable `filesDir`).
+  void reloadFromStore() {
+    if (_disposed) return;
+    scheduler.restore();
     _rearmTimer();
     notifyListeners();
   }

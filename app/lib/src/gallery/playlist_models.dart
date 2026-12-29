@@ -569,6 +569,7 @@ class PlaylistSchedulerSnapshot {
     required this.nextSlotId,
     required this.nextAttemptId,
     required this.lanes,
+    this.playlists = const {},
   });
 
   static const int currentSchemaVersion = 1;
@@ -577,6 +578,7 @@ class PlaylistSchedulerSnapshot {
   final int nextSlotId;
   final int nextAttemptId;
   final Map<String, ScheduleLaneState> lanes;
+  final Map<String, PlaylistDefinition> playlists;
 
   Map<String, Object?> toJson() => {
     'schemaVersion': schemaVersion,
@@ -585,12 +587,17 @@ class PlaylistSchedulerSnapshot {
     'lanes': {
       for (final entry in lanes.entries) entry.key: entry.value.toJson(),
     },
+    'playlists': {
+      for (final entry in playlists.entries) entry.key: entry.value.toJson(),
+    },
   };
 
   String encodeJson() => jsonEncode(toJson());
 
   factory PlaylistSchedulerSnapshot.fromJson(Map<String, Object?> json) {
     final rawLanes = json['lanes'] as Map<String, Object?>? ?? const {};
+    final rawPlaylists =
+        json['playlists'] as Map<String, Object?>? ?? const {};
     return PlaylistSchedulerSnapshot(
       schemaVersion:
           (json['schemaVersion'] as num?)?.toInt() ?? currentSchemaVersion,
@@ -600,6 +607,13 @@ class PlaylistSchedulerSnapshot {
         for (final entry in rawLanes.entries)
           if (entry.value is Map<String, Object?>)
             entry.key: ScheduleLaneState.fromJson(
+              entry.value! as Map<String, Object?>,
+            ),
+      }),
+      playlists: Map.unmodifiable({
+        for (final entry in rawPlaylists.entries)
+          if (entry.value is Map<String, Object?>)
+            entry.key: PlaylistDefinition.fromJson(
               entry.value! as Map<String, Object?>,
             ),
       }),

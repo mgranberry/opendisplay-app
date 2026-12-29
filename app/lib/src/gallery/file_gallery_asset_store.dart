@@ -11,14 +11,25 @@ import 'gallery_asset_store.dart';
 /// Replaces `InMemoryGalleryAssetStore` in production so playlist photos survive
 /// app restarts cleanly.
 class FileGalleryAssetStore implements GalleryAssetStore {
-  FileGalleryAssetStore({required this.directoryPath}) {
+  FileGalleryAssetStore({required String directoryPath})
+    : _directoryPath = directoryPath { // ignore: prefer_initializing_formals
     _loadIndexSync();
   }
 
-  final String directoryPath;
+  String _directoryPath;
+  String get directoryPath => _directoryPath;
   final Map<String, _FileAssetMeta> _index = {};
 
-  String get _indexPath => '$directoryPath/index.json';
+  /// Rebinds this store to a durable directory (e.g. after Android `filesDir`
+  /// resolves asynchronously) and reloads its persisted asset index.
+  void rebindDirectory(String newDirectoryPath) {
+    if (newDirectoryPath == _directoryPath) return;
+    _directoryPath = newDirectoryPath;
+    _index.clear();
+    _loadIndexSync();
+  }
+
+  String get _indexPath => '$_directoryPath/index.json';
 
   static String _safeFileName(String assetId) {
     final cleaned = assetId.replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_');
@@ -26,7 +37,7 @@ class FileGalleryAssetStore implements GalleryAssetStore {
   }
 
   String _blobPathFor(String assetId) =>
-      '$directoryPath/${_safeFileName(assetId)}.bin';
+      '$_directoryPath/${_safeFileName(assetId)}.bin';
 
   void _loadIndexSync() {
     try {
@@ -123,6 +134,7 @@ class FileGalleryAssetStore implements GalleryAssetStore {
 
   /// Releases [playlistId]'s reference to [assetId], deleting the on-disk blob
   /// once no playlist references remain.
+  @override
   bool releaseReference({required String assetId, required String playlistId}) {
     final existing = _index[assetId];
     if (existing == null) return false;
@@ -141,6 +153,7 @@ class FileGalleryAssetStore implements GalleryAssetStore {
 
   GalleryAssetRecord? recordOf(String assetId) => _index[assetId]?.toRecord();
 
+  @override
   List<String> get retainedAssetIds => List.unmodifiable(_index.keys);
 
   @override
@@ -174,7 +187,7 @@ class FileGalleryAssetStore implements GalleryAssetStore {
       );
     }
     final blobPath = _blobPathFor(assetId);
-    if (!await localFileExists(blobPath)) {
+    if (!localFileExistsSync(blobPath)) {
       return AssetLoadResult.unavailable(
         assetId: assetId,
         availability: AssetAvailability.missing,

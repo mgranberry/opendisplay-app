@@ -1,13 +1,16 @@
 // ignore_for_file: deprecated_member_use
 import 'package:flutter/material.dart';
 
-import '../widgets/display_badges.dart';
+import '../theme/studio_theme.dart';
+import 'gallery_settings.dart';
 import 'playlist_models.dart';
 import 'playlist_runtime.dart';
+import 'playlist_schedule_cards.dart';
 import 'playlist_scheduler.dart';
 
-/// Gallery playlist editing, playback, delivery history, and platform
-/// capability screen connected to [PlaylistRuntime] (`OD-151`).
+/// Warm e-paper Automagic Frame / Playlist editing, playback, target display
+/// selection, and delivery activity screen connected to [PlaylistRuntime]
+/// (`OD-151`).
 class PlaylistScheduleScreen extends StatelessWidget {
   const PlaylistScheduleScreen({
     super.key,
@@ -19,6 +22,7 @@ class PlaylistScheduleScreen extends StatelessWidget {
       Duration(minutes: 5),
       Duration(minutes: 15),
       Duration(hours: 1),
+      Duration(hours: 24),
     ],
   });
 
@@ -29,66 +33,74 @@ class PlaylistScheduleScreen extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return ListenableBuilder(
-      listenable: runtime,
-      builder: (context, _) {
-        final playlist = runtime.scheduler.playlistOf(playlistId);
-        if (playlist == null) {
-          return Center(
-            child: Text(
-              'Playlist "$playlistId" not found.',
-              key: const Key('playlist-missing-notice'),
+    return ColoredBox(
+      color: StudioColors.canvas,
+      child: ListenableBuilder(
+        listenable: runtime,
+        builder: (context, _) {
+          final playlist = runtime.scheduler.playlistOf(playlistId);
+          if (playlist == null) {
+            return Center(
+              child: Text(
+                'Playlist "$playlistId" not found.',
+                key: const Key('playlist-missing-notice'),
+                style: const TextStyle(color: StudioColors.mutedInk),
+              ),
+            );
+          }
+
+          final lanes = _lanesForPlaylist(runtime.scheduler, playlist);
+          final primaryLane = lanes.isNotEmpty ? lanes.first : null;
+          final isPlaying = lanes.any(
+            (l) => l.status == PlaylistRunState.playing,
+          );
+          final hasInFlight = lanes.any(
+            (l) => l.activeSlot?.hasInFlightTargets ?? false,
+          );
+
+          return SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(16, 16, 16, 28),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                _PlaylistHeroControlsCard(
+                  runtime: runtime,
+                  playlist: playlist,
+                  isPlaying: isPlaying,
+                  hasInFlight: hasInFlight,
+                  availableIntervals: availableIntervals,
+                ),
+                const SizedBox(height: 12),
+                PlaylistPhotosCard(
+                  runtime: runtime,
+                  playlist: playlist,
+                  selectedAssetId: primaryLane?.selectedAssetId,
+                  activeSlotAssetId: primaryLane?.activeSlot?.assetId,
+                  onAddPhoto: onAddPhoto,
+                ),
+                const SizedBox(height: 12),
+                PlaylistDeliveryHistoryCard(
+                  playlist: playlist,
+                  lanes: lanes,
+                  targetProfiles: runtime.scheduler.targetProfiles,
+                ),
+                const SizedBox(height: 16),
+                PlaylistPlatformFooterCard(
+                  capabilities: runtime.capabilities,
+                  lifecycleState: runtime.lifecycleState,
+                  armedDeadlineUtc: runtime.armedDeadlineUtc,
+                ),
+                if (runtime.verificationRecords.isNotEmpty) ...[
+                  const SizedBox(height: 12),
+                  PlaylistVerificationFooterCard(
+                    records: runtime.verificationRecords,
+                  ),
+                ],
+              ],
             ),
           );
-        }
-
-        final lanes = _lanesForPlaylist(runtime.scheduler, playlist);
-        final primaryLane = lanes.isNotEmpty ? lanes.first : null;
-        final isPlaying = lanes.any(
-          (l) => l.status == PlaylistRunState.playing,
-        );
-        final hasInFlight = lanes.any(
-          (l) => l.activeSlot?.hasInFlightTargets ?? false,
-        );
-
-        return ListView(
-          padding: const EdgeInsets.all(16),
-          children: [
-            _PlatformCapabilityCard(
-              capabilities: runtime.capabilities,
-              lifecycleState: runtime.lifecycleState,
-              armedDeadlineUtc: runtime.armedDeadlineUtc,
-            ),
-            const SizedBox(height: 12),
-            _PlaylistControlsCard(
-              runtime: runtime,
-              playlist: playlist,
-              isPlaying: isPlaying,
-              hasInFlight: hasInFlight,
-              availableIntervals: availableIntervals,
-            ),
-            const SizedBox(height: 12),
-            _ManualSelectionCard(
-              runtime: runtime,
-              playlist: playlist,
-              selectedAssetId: primaryLane?.selectedAssetId,
-              activeSlotAssetId: primaryLane?.activeSlot?.assetId,
-              onAddPhoto: onAddPhoto,
-            ),
-            const SizedBox(height: 12),
-            _DeliveryHistoryCard(
-              playlist: playlist,
-              lanes: lanes,
-            ),
-            if (runtime.verificationRecords.isNotEmpty) ...[
-              const SizedBox(height: 12),
-              _AdapterVerificationCard(
-                records: runtime.verificationRecords,
-              ),
-            ],
-          ],
-        );
-      },
+        },
+      ),
     );
   }
 
@@ -113,126 +125,8 @@ class PlaylistScheduleScreen extends StatelessWidget {
   }
 }
 
-class _PlatformCapabilityCard extends StatelessWidget {
-  const _PlatformCapabilityCard({
-    required this.capabilities,
-    required this.lifecycleState,
-    required this.armedDeadlineUtc,
-  });
-
-  final StudioPlatformConfig capabilities;
-  final AppLifecycleState lifecycleState;
-  final DateTime? armedDeadlineUtc;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final unsupported = capabilities.unsupportedTransports;
-
-    return Card(
-      key: const Key('playlist-platform-card'),
-      child: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                Text(
-                  'Platform: ${capabilities.platformLabel}',
-                  style: theme.textTheme.titleMedium,
-                ),
-                const Spacer(),
-                Chip(
-                  key: const Key('playlist-mirror-status-chip'),
-                  label: Text(
-                    capabilities.androidMirrorAvailable
-                        ? 'Mirroring independent'
-                        : 'Android mirroring absent',
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 8),
-            Container(
-              key: const Key('playlist-background-banner'),
-              width: double.infinity,
-              padding: const EdgeInsets.all(12),
-              decoration: BoxDecoration(
-                color: capabilities.hasBackgroundLimitation
-                    ? theme.colorScheme.secondaryContainer
-                    : theme.colorScheme.surfaceContainerHighest,
-                borderRadius: BorderRadius.circular(8),
-              ),
-              child: Text(
-                capabilities.backgroundLimitationSummary,
-                style: theme.textTheme.bodyMedium,
-              ),
-            ),
-            const SizedBox(height: 12),
-            ValueListenableBuilder<String>(
-              valueListenable: studioClockFormat,
-              builder: (context, clockPref, _) => Text(
-                'Lifecycle: ${lifecycleState.name} · '
-                'Next wake: ${armedDeadlineUtc != null ? formatClockDateTime(armedDeadlineUtc!.toLocal(), clockFormatOverride: clockPref) : 'none'}',
-                key: const Key('playlist-wake-status'),
-                style: theme.textTheme.bodySmall,
-              ),
-            ),
-            const SizedBox(height: 12),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: [
-                for (final t in capabilities.supportedTransports)
-                  Chip(
-                    key: Key('transport-supported-${t.kind.name}'),
-                    label: Text(
-                      t.support == TransportSupportState.foregroundOnly
-                          ? '${t.label} (foreground)'
-                          : t.label,
-                    ),
-                  ),
-              ],
-            ),
-            if (unsupported.isNotEmpty) ...[
-              const SizedBox(height: 12),
-              Container(
-                key: const Key('playlist-unsupported-transports'),
-                width: double.infinity,
-                padding: const EdgeInsets.all(10),
-                decoration: BoxDecoration(
-                  color: theme.colorScheme.surfaceContainerHighest,
-                  borderRadius: BorderRadius.circular(8),
-                ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      'Not used on ${capabilities.platformLabel}:',
-                      style: theme.textTheme.labelMedium,
-                    ),
-                    const SizedBox(height: 4),
-                    for (final t in unsupported)
-                      Text(
-                        '• ${t.label}: '
-                        '${t.limitationReason ?? 'Unavailable on this platform'}',
-                        key: Key('transport-unsupported-${t.kind.name}'),
-                        style: theme.textTheme.bodySmall,
-                      ),
-                  ],
-                ),
-              ),
-            ],
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _PlaylistControlsCard extends StatelessWidget {
-  const _PlaylistControlsCard({
+class _PlaylistHeroControlsCard extends StatelessWidget {
+  const _PlaylistHeroControlsCard({
     required this.runtime,
     required this.playlist,
     required this.isPlaying,
@@ -248,11 +142,24 @@ class _PlaylistControlsCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
     final intervals = <Duration>[
       ...availableIntervals,
       if (!availableIntervals.contains(playlist.interval)) playlist.interval,
     ];
+    final knownProfiles = runtime.scheduler.targetProfiles;
+    final allTargetIds = <String>{
+      ...knownProfiles.keys,
+      ...playlist.targetIds,
+    }.toList(growable: false);
+
+    final photoCount = playlist.assetIds.length;
+    final targetCount = playlist.targetIds.length;
+    final summaryText = photoCount == 0
+        ? 'Add photos & pick a display for an automagic e-paper frame.'
+        : '$photoCount ${photoCount == 1 ? 'photo' : 'photos'} · '
+              '$targetCount ${targetCount == 1 ? 'display' : 'displays'} · '
+              '${_modeLabel(playlist.playbackMode)}'
+              '${playlist.playbackMode == PlaylistPlaybackMode.manual ? '' : ' every ${_formatDuration(playlist.interval)}'}';
 
     return Card(
       key: const Key('playlist-controls-card'),
@@ -261,9 +168,178 @@ class _PlaylistControlsCard extends StatelessWidget {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text(
-              playlist.name.isEmpty ? playlist.id : playlist.name,
-              style: theme.textTheme.titleMedium,
+            Row(
+              children: [
+                Container(
+                  width: 36,
+                  height: 36,
+                  decoration: BoxDecoration(
+                    color: StudioColors.terracottaSoft,
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: const Icon(
+                    Icons.auto_awesome_outlined,
+                    size: 19,
+                    color: StudioColors.terracotta,
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        playlist.name.isEmpty
+                            ? 'Automagic Frame'
+                            : playlist.name,
+                        style: const TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w700,
+                          color: StudioColors.charcoal,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        summaryText,
+                        style: const TextStyle(
+                          fontSize: 12.5,
+                          color: StudioColors.mutedInk,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 8),
+                _StatusBadge(isPlaying: isPlaying, hasInFlight: hasInFlight),
+              ],
+            ),
+            const SizedBox(height: 14),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                if (!isPlaying)
+                  FilledButton.icon(
+                    key: const Key('playlist-play-button'),
+                    onPressed: (photoCount > 0 && targetCount > 0)
+                        ? _onPlayPressed
+                        : null,
+                    icon: const Icon(Icons.play_arrow_rounded, size: 18),
+                    label: const Text('Play'),
+                  )
+                else
+                  FilledButton.tonalIcon(
+                    key: const Key('playlist-pause-button'),
+                    onPressed: () => runtime.pause(playlist.id),
+                    icon: const Icon(Icons.pause_rounded, size: 18),
+                    label: const Text('Pause'),
+                  ),
+                OutlinedButton.icon(
+                  key: const Key('playlist-send-now-button'),
+                  onPressed: (photoCount > 0 && targetCount > 0)
+                      ? () => runtime.sendNow(playlist.id)
+                      : null,
+                  icon: const Icon(Icons.send_rounded, size: 16),
+                  label: const Text('Send now'),
+                ),
+                OutlinedButton.icon(
+                  key: const Key('playlist-next-button'),
+                  onPressed: (photoCount > 0 && targetCount > 0)
+                      ? () => runtime.next(playlist.id)
+                      : null,
+                  icon: const Icon(Icons.skip_next_rounded, size: 18),
+                  label: const Text('Next'),
+                ),
+                if (hasInFlight)
+                  TextButton.icon(
+                    key: const Key('playlist-cancel-send-button'),
+                    onPressed: () => runtime.cancelActiveSend(playlist.id),
+                    icon: const Icon(Icons.cancel_outlined, size: 16),
+                    label: const Text('Cancel send'),
+                  ),
+              ],
+            ),
+            if (photoCount == 0 || targetCount == 0) ...[
+              const SizedBox(height: 12),
+              Container(
+                key: const Key('playlist-guidance-banner'),
+                width: double.infinity,
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 9,
+                ),
+                decoration: BoxDecoration(
+                  color: StudioColors.terracottaSoft,
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Row(
+                  children: [
+                    const Icon(
+                      Icons.tips_and_updates_outlined,
+                      size: 16,
+                      color: StudioColors.terracotta,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        photoCount == 0
+                            ? 'Add photos below to start rotating your frame.'
+                            : 'Select at least one target display below to send photos.',
+                        style: const TextStyle(
+                          fontSize: 12,
+                          color: StudioColors.charcoal,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+            const SizedBox(height: 14),
+            const Divider(height: 1),
+            const SizedBox(height: 12),
+            const Text(
+              'Target displays',
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+                color: StudioColors.secondaryInk,
+              ),
+            ),
+            const SizedBox(height: 8),
+            if (allTargetIds.isEmpty)
+              const Text(
+                'No displays discovered yet — connect a display on the Displays tab.',
+                key: Key('playlist-no-displays-notice'),
+                style: TextStyle(fontSize: 12, color: StudioColors.mutedInk),
+              )
+            else
+              Wrap(
+                key: const Key('playlist-targets-section'),
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  for (final targetId in allTargetIds)
+                    FilterChip(
+                      key: Key('playlist-target-chip-$targetId'),
+                      selected: playlist.targetIds.contains(targetId),
+                      selectedColor: StudioColors.terracottaSoft,
+                      checkmarkColor: StudioColors.terracotta,
+                      label: Text(
+                        _targetChipLabel(targetId, knownProfiles[targetId]),
+                      ),
+                      onSelected: (selected) => _toggleTarget(targetId, selected),
+                    ),
+                ],
+              ),
+            const SizedBox(height: 14),
+            const Text(
+              'Playback mode',
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+                color: StudioColors.secondaryInk,
+              ),
             ),
             const SizedBox(height: 8),
             Wrap(
@@ -283,7 +359,16 @@ class _PlaylistControlsCard extends StatelessWidget {
                   ),
               ],
             ),
-            const SizedBox(height: 12),
+            const SizedBox(height: 14),
+            const Text(
+              'Cadence',
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+                color: StudioColors.secondaryInk,
+              ),
+            ),
+            const SizedBox(height: 8),
             Wrap(
               spacing: 8,
               runSpacing: 8,
@@ -301,50 +386,34 @@ class _PlaylistControlsCard extends StatelessWidget {
                   ),
               ],
             ),
-            const SizedBox(height: 16),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: [
-                if (!isPlaying)
-                  FilledButton.icon(
-                    key: const Key('playlist-play-button'),
-                    onPressed: () => runtime.play(playlist.id),
-                    icon: const Icon(Icons.play_arrow),
-                    label: const Text('Play'),
-                  )
-                else
-                  FilledButton.tonalIcon(
-                    key: const Key('playlist-pause-button'),
-                    onPressed: () => runtime.pause(playlist.id),
-                    icon: const Icon(Icons.pause),
-                    label: const Text('Pause'),
-                  ),
-                OutlinedButton.icon(
-                  key: const Key('playlist-next-button'),
-                  onPressed: () => runtime.next(playlist.id),
-                  icon: const Icon(Icons.skip_next),
-                  label: const Text('Next'),
-                ),
-                OutlinedButton.icon(
-                  key: const Key('playlist-send-now-button'),
-                  onPressed: () => runtime.sendNow(playlist.id),
-                  icon: const Icon(Icons.send),
-                  label: const Text('Send now'),
-                ),
-                if (hasInFlight)
-                  TextButton.icon(
-                    key: const Key('playlist-cancel-send-button'),
-                    onPressed: () => runtime.cancelActiveSend(playlist.id),
-                    icon: const Icon(Icons.cancel_outlined),
-                    label: const Text('Cancel send'),
-                  ),
-              ],
-            ),
           ],
         ),
       ),
     );
+  }
+
+  void _onPlayPressed() {
+    if (playlist.playbackMode == PlaylistPlaybackMode.manual) {
+      runtime.updatePlaylist(
+        playlist.copyWith(playbackMode: PlaylistPlaybackMode.ordered),
+      );
+    }
+    runtime.play(playlist.id);
+  }
+
+  void _toggleTarget(String targetId, bool selected) {
+    final next = List<String>.of(playlist.targetIds);
+    if (selected) {
+      if (!next.contains(targetId)) next.add(targetId);
+    } else {
+      next.remove(targetId);
+    }
+    runtime.updatePlaylist(playlist.copyWith(targetIds: next));
+  }
+
+  String _targetChipLabel(String targetId, TargetDisplayProfile? profile) {
+    if (profile == null) return targetId;
+    return '${profile.label} (${profile.width}×${profile.height})';
   }
 
   String _modeLabel(PlaylistPlaybackMode mode) => switch (mode) {
@@ -354,6 +423,9 @@ class _PlaylistControlsCard extends StatelessWidget {
   };
 
   String _formatDuration(Duration duration) {
+    if (duration.inHours == 24 && duration.inMinutes % 60 == 0) {
+      return 'Daily';
+    }
     if (duration.inHours >= 1 && duration.inMinutes % 60 == 0) {
       return '${duration.inHours}h';
     }
@@ -364,224 +436,61 @@ class _PlaylistControlsCard extends StatelessWidget {
   }
 }
 
-class _ManualSelectionCard extends StatelessWidget {
-  const _ManualSelectionCard({
-    required this.runtime,
-    required this.playlist,
-    required this.selectedAssetId,
-    required this.activeSlotAssetId,
-    this.onAddPhoto,
-  });
+class _StatusBadge extends StatelessWidget {
+  const _StatusBadge({required this.isPlaying, required this.hasInFlight});
 
-  final PlaylistRuntime runtime;
-  final PlaylistDefinition playlist;
-  final String? selectedAssetId;
-  final String? activeSlotAssetId;
-  final Future<void> Function()? onAddPhoto;
+  final bool isPlaying;
+  final bool hasInFlight;
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    return Card(
-      key: const Key('playlist-assets-card'),
-      child: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
+    if (hasInFlight) {
+      return Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+        decoration: BoxDecoration(
+          color: StudioColors.terracottaSoft,
+          borderRadius: BorderRadius.circular(StudioRadii.pill),
+        ),
+        child: const Row(
+          mainAxisSize: MainAxisSize.min,
           children: [
-            Row(
-              children: [
-                Expanded(
-                  child: Text(
-                    'Gallery assets',
-                    style: theme.textTheme.titleMedium,
-                  ),
-                ),
-                if (onAddPhoto != null)
-                  OutlinedButton.icon(
-                    key: const Key('playlist-add-photo-button'),
-                    onPressed: () => onAddPhoto!.call(),
-                    icon: const Icon(Icons.add_photo_alternate_outlined, size: 16),
-                    label: const Text('Add Photo'),
-                  ),
-              ],
-            ),
-            const SizedBox(height: 8),
-            if (playlist.assetIds.isEmpty)
-              Text(
-                'No photos in this playlist yet.',
-                style: theme.textTheme.bodySmall,
-              )
-            else
-              Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                children: [
-                  for (final assetId in playlist.assetIds)
-                    ChoiceChip(
-                      key: Key('playlist-asset-$assetId'),
-                      label: Text(
-                        assetId == activeSlotAssetId
-                            ? '$assetId (active)'
-                            : assetId,
-                      ),
-                      selected: assetId == selectedAssetId,
-                      onSelected: (_) =>
-                          runtime.selectAsset(playlist.id, assetId),
-                    ),
-                ],
+            SizedBox(
+              width: 11,
+              height: 11,
+              child: CircularProgressIndicator(
+                strokeWidth: 1.8,
+                color: StudioColors.terracotta,
               ),
+            ),
+            SizedBox(width: 6),
+            Text(
+              'Sending…',
+              style: TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w600,
+                color: StudioColors.terracotta,
+              ),
+            ),
           ],
         ),
-      ),
-    );
-  }
-}
-
-class _DeliveryHistoryCard extends StatelessWidget {
-  const _DeliveryHistoryCard({
-    required this.playlist,
-    required this.lanes,
-  });
-
-  final PlaylistDefinition playlist;
-  final List<ScheduleLaneState> lanes;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final rows = <({String targetId, TargetDeliveryRecord record, SlotTargetState? active})>[];
-
-    for (final lane in lanes) {
-      for (final targetId in lane.targetIds) {
-        rows.add((
-          targetId: targetId,
-          record: lane.historyFor(targetId),
-          active: lane.activeSlot?.targetStates[targetId],
-        ));
-      }
+      );
     }
-
-    return Card(
-      key: const Key('playlist-history-card'),
-      child: Padding(
-        padding: const EdgeInsets.all(16),
-        child: ValueListenableBuilder<String>(
-          valueListenable: studioClockFormat,
-          builder: (context, clockPref, _) => Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text('Delivery history', style: theme.textTheme.titleMedium),
-              const SizedBox(height: 8),
-              if (rows.isEmpty)
-                const Text('No targets assigned.')
-              else
-                for (final row in rows)
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: 10),
-                    child: Column(
-                      key: Key('playlist-history-target-${row.targetId}'),
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          '${row.targetId} (${row.active?.phase.name ?? 'idle'})',
-                          style: theme.textTheme.titleSmall,
-                        ),
-                        Text(
-                          'Last attempted: '
-                          '${_formatEntry(row.record.lastAttemptedAssetId, row.record.lastAttemptedAtUtc, row.record.lastAttemptedSlotId, clockPref)}',
-                          key: Key('history-attempted-${row.targetId}'),
-                          style: theme.textTheme.bodySmall,
-                        ),
-                        Text(
-                          'Last completed: '
-                          '${_formatEntry(row.record.lastCompletedAssetId, row.record.lastCompletedAtUtc, row.record.lastCompletedSlotId, clockPref)}',
-                          key: Key('history-completed-${row.targetId}'),
-                          style: theme.textTheme.bodySmall,
-                        ),
-                        if (row.record.lastError != null)
-                          Text(
-                            'Last error: ${row.record.lastError}',
-                            key: Key('history-error-${row.targetId}'),
-                            style: theme.textTheme.bodySmall?.copyWith(
-                              color: theme.colorScheme.error,
-                            ),
-                          ),
-                      ],
-                    ),
-                  ),
-            ],
-          ),
-        ),
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+      decoration: BoxDecoration(
+        color: isPlaying
+            ? StudioColors.statusActiveBg
+            : StudioColors.pillSurface,
+        borderRadius: BorderRadius.circular(StudioRadii.pill),
       ),
-    );
-  }
-
-  String _formatEntry(
-    String? assetId,
-    DateTime? atUtc,
-    int? slotId,
-    String clockPref,
-  ) {
-    if (assetId == null) return 'none';
-    final slotLabel = slotId == null ? '' : ' (slot #$slotId)';
-    final timeLabel = atUtc == null
-        ? ''
-        : ' @ ${formatClockDateTime(atUtc.toLocal(), clockFormatOverride: clockPref)}';
-    return '$assetId$slotLabel$timeLabel';
-  }
-}
-
-class _AdapterVerificationCard extends StatelessWidget {
-  const _AdapterVerificationCard({required this.records});
-
-  final List<PlatformSendVerificationRecord> records;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final physical = records
-        .where((r) => r.evidenceKind == VerificationEvidenceKind.physical)
-        .length;
-    final simulator = records
-        .where((r) => r.evidenceKind == VerificationEvidenceKind.simulator)
-        .length;
-    final scripted = records
-        .where((r) => r.evidenceKind == VerificationEvidenceKind.scripted)
-        .length;
-    return Card(
-      key: const Key('playlist-verification-card'),
-      child: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              'Adapter send verification',
-              style: theme.textTheme.titleMedium,
-            ),
-            const SizedBox(height: 8),
-            Text(
-              'Physical: $physical · Simulator: $simulator · Scripted: $scripted',
-              key: const Key('playlist-verification-counts'),
-              style: theme.textTheme.bodyMedium,
-            ),
-            if (records.isNotEmpty) ...[
-              const SizedBox(height: 8),
-              for (var i = 0; i < records.length; i++)
-                Padding(
-                  padding: const EdgeInsets.only(top: 2),
-                  child: Text(
-                    '${records[i].platform.displayName} · '
-                    '${records[i].transportKind.name} · '
-                    '${records[i].evidenceKind.name} · '
-                    '${records[i].outcomeKind.name}',
-                    key: Key('playlist-verification-record-$i'),
-                    style: theme.textTheme.bodySmall,
-                  ),
-                ),
-            ],
-          ],
+      child: Text(
+        isPlaying ? 'Playing' : 'Paused',
+        style: TextStyle(
+          fontSize: 11.5,
+          fontWeight: FontWeight.w600,
+          color: isPlaying
+              ? StudioColors.statusActiveInk
+              : StudioColors.mutedInk,
         ),
       ),
     );

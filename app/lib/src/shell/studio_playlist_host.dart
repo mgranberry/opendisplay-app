@@ -1,4 +1,5 @@
 import 'dart:async' show unawaited;
+import 'dart:typed_data' show Uint8List;
 
 import 'package:flutter/foundation.dart'
     show TargetPlatform, defaultTargetPlatform, kIsWeb;
@@ -26,6 +27,8 @@ class StudioPlaylistHost {
     this.useInMemoryStoresOverride,
   });
 
+  static const String defaultPlaylistId = 'studio-default';
+
   final StudioPlatformConfig platformConfig;
   final BleBridgeController ble;
   final ImageIntakeController intake;
@@ -43,12 +46,20 @@ class StudioPlaylistHost {
   /// disk-backed stores if playlists have not been initialized yet.
   PlaylistRuntime? get activeRuntime =>
       (_runtime != null && !_runtime!.isDisposed) ? _runtime : null;
+
+  FilePlaylistStateStore? _fileStateStore;
   FileGalleryAssetStore? _fileAssetStore;
   String? _warmedDataDir;
+  String? _activeDataDir;
+  bool _hasAutoAssignedTargets = false;
 
   /// Resolves the durable internal app `filesDir` on Android off the startup
   /// critical path so opening Automate persists playlist state and gallery
   /// assets in durable storage rather than volatile `systemTemp`.
+  ///
+  /// If [ensureRuntime] already initialized against the fallback temp dir
+  /// before this completed, cleanly rebinds the stores to the durable dir and
+  /// reloads any persisted playlists/assets.
   Future<void> warmDurableDataDir() async {
     if (kIsWeb ||
         defaultTargetPlatform != TargetPlatform.android ||
@@ -62,12 +73,27 @@ class StudioPlaylistHost {
       if (mirrorPath != null && mirrorPath.isNotEmpty) {
         final idx = mirrorPath.lastIndexOf('/');
         if (idx > 0) {
-          _warmedDataDir = '${mirrorPath.substring(0, idx)}/opendisplay_studio';
+          final durableDir =
+              '${mirrorPath.substring(0, idx)}/opendisplay_studio';
+          _warmedDataDir = durableDir;
+          _rebindDurableDirIfNeeded(durableDir);
         }
       }
     } catch (_) {
       // Non-Android host or test environment without platform channel.
     }
+  }
+
+  void _rebindDurableDirIfNeeded(String durableDir) {
+    final runtime = _runtime;
+    if (runtime == null || runtime.isDisposed || _useInMemoryStores) return;
+    if (_activeDataDir == durableDir) return;
+    _activeDataDir = durableDir;
+    _fileStateStore?.rebindFilePath('$durableDir/playlist_schedule_v1.json');
+    _fileAssetStore?.rebindDirectory('$durableDir/gallery_assets');
+    runtime.reloadFromStore();
+    _ensureDefaultPlaylist(runtime);
+    _syncTargetProfiles();
   }
 
   String _resolveDataDir() {
@@ -86,17 +112,77 @@ class StudioPlaylistHost {
     return 'opendisplay_studio';
   }
 
+  List<TargetDisplayProfile> _collectCurrentTargetProfiles() {
+    final profiles = <TargetDisplayProfile>[];
+    for (final tag in ble.visibleTags) {
+      final cfg = ble.cachedConfigFor(tag.deviceKey);
+      final wire = cfg?.colorSchemeWire ?? 0;
+      profiles.add(
+        TargetDisplayProfile(
+          targetId: tag.deviceKey,
+          displayName: ble.displayNameForKey(tag.deviceKey),
+          width: cfg?.panelWidth ?? 800,
+          height: cfg?.panelHeight ?? 480,
+          colorSchemeWire: wire,
+          supportsColor: wire != 0 && wire != 5 && wire != 6,
+        ),
+      );
+    }
+    return profiles;
+  }
+
+  void _ensureDefaultPlaylist(PlaylistRuntime runtime) {
+    final existing = runtime.scheduler.playlistOf(defaultPlaylistId);
+    if (existing != null) {
+      if (existing.targetIds.isNotEmpty) {
+        _hasAutoAssignedTargets = true;
+      }
+      return;
+    }
+    final initialTargets = _collectInitialTargetIds();
+    if (initialTargets.isNotEmpty) {
+      _hasAutoAssignedTargets = true;
+    }
+    runtime.registerPlaylist(
+      PlaylistDefinition(
+        id: defaultPlaylistId,
+        name: 'Automagic Frame',
+        assetIds: _fileAssetStore?.retainedAssetIds ?? const [],
+        targetIds: initialTargets,
+        interval: const Duration(minutes: 15),
+        playbackMode: PlaylistPlaybackMode.ordered,
+        groupSettings: const ImageRenderOverrides(
+          fitMode: 'cover',
+          algorithm: 'dizzy',
+          autoContrast: true,
+        ),
+      ),
+    );
+  }
+
+  List<String> _collectInitialTargetIds() {
+    final selected = ble.selectedTag;
+    if (selected != null) return [selected.deviceKey];
+    final visible = ble.visibleTags;
+    if (visible.isNotEmpty) return [visible.first.deviceKey];
+    return const [];
+  }
+
   PlaylistRuntime ensureRuntime() {
     final existing = _runtime;
     if (existing != null && !existing.isDisposed) return existing;
 
     final dataDir = _resolveDataDir();
+    _activeDataDir = dataDir;
     final statePath =
         platformConfig.playlistStatePath ?? '$dataDir/playlist_schedule_v1.json';
     const clock = SystemPlaylistClock();
-    final store = _useInMemoryStores
-        ? InMemoryPlaylistStateStore()
-        : FilePlaylistStateStore(filePath: statePath);
+    final PlaylistStateStore store;
+    if (_useInMemoryStores) {
+      store = InMemoryPlaylistStateStore();
+    } else {
+      store = (_fileStateStore ??= FilePlaylistStateStore(filePath: statePath));
+    }
     final GalleryAssetStore assetStore = _useInMemoryStores
         ? InMemoryGalleryAssetStore()
         : (_fileAssetStore ??= FileGalleryAssetStore(
@@ -123,18 +209,10 @@ class StudioPlaylistHost {
       delegate: BleControllerPlaylistTransport(ble: ble),
       clock: clock,
     );
-    final targetProfiles = <String, TargetDisplayProfile>{};
-    for (final tag in ble.visibleTags) {
-      final cfg = ble.cachedConfigFor(tag.deviceKey);
-      final wire = cfg?.colorSchemeWire ?? 0;
-      targetProfiles[tag.deviceKey] = TargetDisplayProfile(
-        targetId: tag.deviceKey,
-        width: cfg?.panelWidth ?? 800,
-        height: cfg?.panelHeight ?? 480,
-        colorSchemeWire: wire,
-        supportsColor: wire != 0 && wire != 5 && wire != 6,
-      );
-    }
+    final profiles = _collectCurrentTargetProfiles();
+    final targetProfiles = <String, TargetDisplayProfile>{
+      for (final p in profiles) p.targetId: p,
+    };
     final scheduler = PlaylistScheduler(
       assetStore: assetStore,
       transport: transport,
@@ -143,18 +221,6 @@ class StudioPlaylistHost {
       stateStore: store,
       targetProfiles: targetProfiles,
     );
-    if (scheduler.playlistOf('studio-default') == null) {
-      scheduler.registerPlaylist(
-        PlaylistDefinition(
-          id: 'studio-default',
-          name: 'Studio Schedule',
-          assetIds: _fileAssetStore?.retainedAssetIds ?? const [],
-          targetIds: targetProfiles.keys.toList(),
-          interval: const Duration(minutes: 15),
-          playbackMode: PlaylistPlaybackMode.manual,
-        ),
-      );
-    }
     final runtime = PlaylistRuntime(
       scheduler: scheduler,
       clock: clock,
@@ -162,6 +228,7 @@ class StudioPlaylistHost {
       adapterTransport: transport,
       bindWidgetsLifecycle: false,
     );
+    _ensureDefaultPlaylist(runtime);
     _runtime = runtime;
     ble.addListener(_syncTargetProfiles);
     return runtime;
@@ -170,41 +237,90 @@ class StudioPlaylistHost {
   void _syncTargetProfiles() {
     final runtime = _runtime;
     if (runtime == null || runtime.isDisposed) return;
-    for (final tag in ble.visibleTags) {
-      final cfg = ble.cachedConfigFor(tag.deviceKey);
-      final wire = cfg?.colorSchemeWire ?? 0;
-      runtime.scheduler.registerTargetProfile(
-        TargetDisplayProfile(
-          targetId: tag.deviceKey,
-          width: cfg?.panelWidth ?? 800,
-          height: cfg?.panelHeight ?? 480,
-          colorSchemeWire: wire,
-          supportsColor: wire != 0 && wire != 5 && wire != 6,
-        ),
-      );
+    final profiles = _collectCurrentTargetProfiles();
+    runtime.syncTargetProfiles(profiles);
+
+    // If the default playlist was created before discovery finished and has no
+    // targets assigned yet, attach the selected (or first) display once so
+    // 1-tap Play / Send now works immediately out of the box.
+    if (!_hasAutoAssignedTargets && profiles.isNotEmpty) {
+      final playlist = runtime.scheduler.playlistOf(defaultPlaylistId);
+      if (playlist != null && playlist.targetIds.isEmpty) {
+        final preferred = _collectInitialTargetIds();
+        if (preferred.isNotEmpty) {
+          _hasAutoAssignedTargets = true;
+          runtime.updatePlaylist(playlist.copyWith(targetIds: preferred));
+        }
+      }
     }
   }
 
-  /// Picks a photo via [ImageIntakeController] and retains it durably on disk.
-  Future<bool> pickAndAddPhoto() async {
-    await intake.pickSingle(retention: ImageRetentionMode.playlist);
-    final bytes = intake.selectedBytes;
-    if (bytes == null || bytes.isEmpty) return false;
+  /// Picks one or more photos via [ImageIntakeController] (multi-select) and
+  /// retains them durably in the playlist's [GalleryAssetStore].
+  ///
+  /// Returns the number of photos added (`0` if the user cancelled).
+  Future<int> pickAndAddPhotos({
+    String playlistId = defaultPlaylistId,
+    int maxItems = 50,
+  }) async {
+    final prevItems = intake.items;
+    await intake.pickMultiple(
+      maxItems: maxItems,
+      retention: ImageRetentionMode.playlist,
+    );
+    final picked = intake.items;
+    if (identical(picked, prevItems) || picked.isEmpty) {
+      return 0;
+    }
+
     final runtime = ensureRuntime();
-    final playlist = runtime.scheduler.playlistOf('studio-default');
-    if (playlist == null) return false;
-    final assetId =
-        'photo_${DateTime.now().millisecondsSinceEpoch}_${bytes.length}';
-    runtime.scheduler.assetStore.retainBytes(
-      assetId: assetId,
-      bytes: bytes,
-      playlistId: playlist.id,
-      mimeType: intake.selectedItem?.mimeType ?? 'image/png',
-    );
+    final playlist = runtime.scheduler.playlistOf(playlistId);
+    if (playlist == null) return 0;
+
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final addedIds = <String>[];
+    for (var i = 0; i < picked.length; i++) {
+      final item = picked[i];
+      if (!item.isOk) continue;
+      final bytes = await _readIntakeItemBytes(item);
+      if (bytes == null || bytes.isEmpty) continue;
+      final assetId = 'photo_${nowMs}_${i}_${bytes.length}';
+      runtime.scheduler.assetStore.retainBytes(
+        assetId: assetId,
+        bytes: bytes,
+        playlistId: playlist.id,
+        mimeType: item.mimeType ?? 'image/png',
+      );
+      addedIds.add(assetId);
+    }
+
+    if (addedIds.isEmpty) return 0;
+
+    final wasEmpty = playlist.assetIds.isEmpty;
     runtime.updatePlaylist(
-      playlist.copyWith(assetIds: [...playlist.assetIds, assetId]),
+      playlist.copyWith(assetIds: [...playlist.assetIds, ...addedIds]),
     );
-    return true;
+    if (wasEmpty) {
+      runtime.selectAsset(playlist.id, addedIds.first);
+    }
+    return addedIds.length;
+  }
+
+  /// Convenience wrapper used by `StudioShellController` returning `true` when
+  /// at least one photo was picked and retained.
+  Future<bool> pickAndAddPhoto() async => (await pickAndAddPhotos()) > 0;
+
+  Future<Uint8List?> _readIntakeItemBytes(IntakeItem item) async {
+    if (item.inlineBytes != null && item.inlineBytes!.isNotEmpty) {
+      return item.inlineBytes;
+    }
+    final path = item.cachedPath;
+    if (path == null || path.isEmpty) return null;
+    try {
+      return await readLocalFileBytes(path);
+    } catch (_) {
+      return null;
+    }
   }
 
   /// Forwards `StudioShellPage` platform lifecycle transitions to the active

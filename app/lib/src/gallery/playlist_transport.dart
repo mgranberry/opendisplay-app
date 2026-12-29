@@ -6,6 +6,7 @@ import '../platform/studio_platform_config.dart'
     show PlaylistTransportKind, StudioRuntimePlatform;
 import '../rust/api.dart' as frb;
 import '../rust/frb_generated.dart' show RustLib;
+import '../widgets/error_formatter.dart';
 import 'gallery_settings.dart';
 import 'playlist_models.dart';
 
@@ -515,16 +516,21 @@ class BleControllerPlaylistTransport
         simulatedOrLoopback: isSimOrLoopback,
       );
       if (report == null) {
-        return TransportSendOutcome.offline('Display "$targetId" not found.');
+        return TransportSendOutcome.offline(
+          'Display "${request.targetProfile.label}" is not currently reachable.',
+        );
       }
+      final formattedErr = report.error != null
+          ? formatStudioError(report.error!, context: 'playlist.send')
+          : null;
       return switch (report.outcome) {
         'completed' => TransportSendOutcome.refreshCompleted,
         'cancelled' => TransportSendOutcome.cancelled,
-        'busy' => TransportSendOutcome.busy(report.error),
-        'route_unavailable' => TransportSendOutcome.offline(report.error),
+        'busy' => TransportSendOutcome.busy(formattedErr),
+        'route_unavailable' => TransportSendOutcome.offline(formattedErr),
         'uncertain' => TransportSendOutcome.transportAckOnly,
         _ => TransportSendOutcome.failed(
-          report.error ?? 'Upload failed (${report.outcome})',
+          formattedErr ?? 'Upload failed (${report.outcome})',
         ),
       };
     } catch (err) {
@@ -532,7 +538,9 @@ class BleControllerPlaylistTransport
         actualTransport: null,
         simulatedOrLoopback: ble.simulated || isLoopbackTarget(ble, targetId),
       );
-      return TransportSendOutcome.failed(err.toString());
+      return TransportSendOutcome.failed(
+        formatStudioError(err, context: 'playlist.send'),
+      );
     } finally {
       _activeTargetByAttempt.remove(request.attemptId);
     }
@@ -555,19 +563,27 @@ abstract class PlaylistStateStore {
 
 /// Durable JSON file-backed [PlaylistStateStore] using atomic temp-file rename.
 class FilePlaylistStateStore implements PlaylistStateStore {
-  FilePlaylistStateStore({required this.filePath});
+  FilePlaylistStateStore({required String filePath})
+    : _filePath = filePath; // ignore: prefer_initializing_formals
 
-  final String filePath;
+  String _filePath;
+  String get filePath => _filePath;
+
+  /// Rebinds the backing snapshot file path (e.g. after Android `filesDir`
+  /// resolves asynchronously).
+  void rebindFilePath(String newFilePath) {
+    _filePath = newFilePath;
+  }
 
   @override
   void save(PlaylistSchedulerSnapshot snapshot) {
-    writeLocalFileStringAtomicSync(filePath, snapshot.encodeJson());
+    writeLocalFileStringAtomicSync(_filePath, snapshot.encodeJson());
   }
 
   @override
   PlaylistSchedulerSnapshot? load() {
     try {
-      final raw = readLocalFileStringSync(filePath);
+      final raw = readLocalFileStringSync(_filePath);
       if (raw == null || raw.trim().isEmpty) return null;
       return PlaylistSchedulerSnapshot.decodeJson(raw);
     } catch (_) {
