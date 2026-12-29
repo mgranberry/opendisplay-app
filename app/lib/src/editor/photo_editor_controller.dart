@@ -25,6 +25,12 @@ part 'photo_editor_mutations.dart';
 part 'photo_editor_render.dart';
 part 'photo_editor_send.dart';
 
+typedef EncodeRgbaToPngFn = Future<Uint8List?> Function(
+  Uint8List rgba,
+  int width,
+  int height,
+);
+
 /// Single authoritative controller for the unified Photo Studio & Editor (`OD-130`).
 ///
 /// Serves both the `< 768 px` mobile 2-step flow (`Select & Rotate` ->
@@ -46,6 +52,7 @@ class PhotoEditorController extends ChangeNotifier {
     RenderRgbaFn? renderRgba,
     RenderSmartCropEncodedFn? renderSmartCropEncoded,
     SaveEditorPresetFn? savePresetFn,
+    EncodeRgbaToPngFn? encodeRgbaToPng,
     RgbaPreviewDecoder? imageDecoder,
     Duration debounce = const Duration(milliseconds: 50),
     bool enableAlgorithmThumbnails = true,
@@ -61,6 +68,7 @@ class PhotoEditorController extends ChangeNotifier {
        _renderSmartCropEncoded =
            renderSmartCropEncoded ?? _defaultRenderSmartCropEncoded,
        _savePresetFn = savePresetFn ?? _defaultSavePreset,
+       _encodeRgbaToPngOverride = encodeRgbaToPng,
        _debounce = debounce,
        _enableAlgorithmThumbnails = enableAlgorithmThumbnails,
        _useNativePreviewSurface = useNativePreviewSurface {
@@ -101,6 +109,7 @@ class PhotoEditorController extends ChangeNotifier {
   BigInt? _thumbSourceHandle;
   final RenderSmartCropEncodedFn _renderSmartCropEncoded;
   final SaveEditorPresetFn _savePresetFn;
+  final EncodeRgbaToPngFn? _encodeRgbaToPngOverride;
   final Duration _debounce;
   final bool _enableAlgorithmThumbnails;
   final bool _useNativePreviewSurface;
@@ -187,8 +196,25 @@ class PhotoEditorController extends ChangeNotifier {
   }
 
   Completer<void>? _thumbDrainCompleter;
-  bool _isRendering = false;
-  String? _renderError;
+  bool _isRenderingState = false;
+  BigInt _renderedGeneration = BigInt.zero;
+  String? _renderErrorState;
+  bool get _isRendering => _isRenderingState;
+  set _isRendering(bool value) {
+    _isRenderingState = value;
+    if (!value) {
+      _renderedGeneration = _generation;
+    }
+  }
+
+  String? get _renderError => _renderErrorState;
+  set _renderError(String? value) {
+    _renderErrorState = value;
+    if (value != null) {
+      _renderedGeneration = BigInt.zero;
+    }
+  }
+
   int? _elapsedMs;
   String? _paletteId;
   bool _paletteMeasured = false;
@@ -200,6 +226,9 @@ class PhotoEditorController extends ChangeNotifier {
   int _latestPreviewHeight = 0;
 
   bool _isSending = false;
+  bool _isPreparingSend = false;
+  int _activeSendAttemptId = 0;
+  int? _cancelledPrepAttemptId;
   String? _sendStatusMessage;
   String? _sendError;
   frb_ble.TransferSessionReport? _lastSendReport;
@@ -336,11 +365,22 @@ class PhotoEditorController extends ChangeNotifier {
       _previewSlot.image != null ||
       _latestPreviewRgba != null;
   bool get isRendering => _isRendering;
+  bool get isPreviewCurrent =>
+      !_isRendering &&
+      _renderError == null &&
+      _generation == _renderedGeneration;
+
+  /// True when sending would ship a stale rendered pixel buffer (custom
+  /// geometry/crop sends `_latestSourceRgba`) while a render is still pending
+  /// or behind `_generation`.
+  bool get isSendBlockedByPendingRender =>
+      hasCustomGeometry && !isPreviewCurrent;
   String? get renderError => _renderError;
   int? get elapsedMs => _elapsedMs;
   String? get paletteId => _paletteId;
   bool get paletteMeasured => _paletteMeasured;
   String? get fingerprintHex => _fingerprintHex;
+  bool get isPreparingSend => _isPreparingSend;
   bool get isSending =>
       _isSending ||
       (_selectedPanel.deviceKey != null &&
@@ -583,6 +623,16 @@ class PhotoEditorController extends ChangeNotifier {
 
   Future<bool> send() => _sendImpl();
 
+  /// Cancels an in-flight pre-admission send preparation (e.g. while
+  /// `_encodeRgbaToPng` is awaiting FRB) so the attempt aborts cleanly before
+  /// admitting a job to `_ble`.
+  void cancelSendPreparation() {
+    if (_disposed || !_isSending || _activeSendAttemptId == 0) return;
+    _cancelledPrepAttemptId = _activeSendAttemptId;
+    _sendStatusMessage = null;
+    _safeNotify();
+  }
+
   /// Waits for any queued or in-flight Rust mini-thumbnail renders to settle.
   Future<void> waitForPendingThumbnails() async {
     final c = _thumbDrainCompleter;
@@ -616,6 +666,9 @@ class PhotoEditorController extends ChangeNotifier {
   @override
   void dispose() {
     _lifecycle = _EditorDisposed(wasInitialized: _initialized);
+    if (_isSending && _activeSendAttemptId > 0) {
+      _cancelledPrepAttemptId = _activeSendAttemptId;
+    }
     _clearPendingRender();
     _setThumbsPending(false);
     _cancelRenderTimers();

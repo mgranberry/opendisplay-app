@@ -11,18 +11,48 @@ external JSObject get _globalThis;
 /// Pure `dart:js_interop` IndexedDB implementation of [WebBlobKvStore]
 /// compatible with both `dart2js` and `dart2wasm` (`OD-202`).
 class _BrowserIndexedDbStore implements WebBlobKvStore {
-  Future<JSObject?>? _dbFuture;
+  Future<JSObject>? _dbFuture;
 
-  Future<JSObject?> _openDb() {
+  static String _extractJsErrorMessage(JSObject source, String fallback) {
+    try {
+      final errRaw = source.getProperty('error'.toJS);
+      if (errRaw != null && !errRaw.isUndefinedOrNull) {
+        final errObj = errRaw as JSObject;
+        final nameRaw = errObj.getProperty('name'.toJS);
+        final msgRaw = errObj.getProperty('message'.toJS);
+        final name = (nameRaw != null && nameRaw.isA<JSString>())
+            ? (nameRaw as JSString).toDart
+            : '';
+        final msg = (msgRaw != null && msgRaw.isA<JSString>())
+            ? (msgRaw as JSString).toDart
+            : '';
+        if (name.isNotEmpty && msg.isNotEmpty) return '$name: $msg';
+        if (name.isNotEmpty) return name;
+        if (msg.isNotEmpty) return msg;
+      }
+    } catch (_) {
+      // Fall back to generic message if DOMException properties are unreadable.
+    }
+    return fallback;
+  }
+
+  Future<JSObject> _openDb() {
     return _dbFuture ??= _openDbInternal();
   }
 
-  Future<JSObject?> _openDbInternal() async {
+  Future<JSObject> _openDbInternal() async {
     final idbRaw = _globalThis.getProperty('indexedDB'.toJS);
-    if (idbRaw.isUndefinedOrNull) return null;
+    if (idbRaw.isUndefinedOrNull) {
+      _dbFuture = null;
+      throw const WebKvStorageException(
+        operation: 'open',
+        storeName: StudioWebObjectStores.databaseName,
+        message: 'IndexedDB is unavailable in this browser context',
+      );
+    }
     final idb = idbRaw as JSObject;
 
-    final completer = Completer<JSObject?>();
+    final completer = Completer<JSObject>();
     final request = idb.callMethod<JSObject>(
       'open'.toJS,
       StudioWebObjectStores.databaseName.toJS,
@@ -60,7 +90,32 @@ class _BrowserIndexedDbStore implements WebBlobKvStore {
       ((JSAny? _) {
         if (!completer.isCompleted) {
           _dbFuture = null;
-          completer.complete(null);
+          completer.completeError(
+            WebKvStorageException(
+              operation: 'open',
+              storeName: StudioWebObjectStores.databaseName,
+              message: _extractJsErrorMessage(
+                request,
+                'Failed to open IndexedDB database',
+              ),
+            ),
+          );
+        }
+      }).toJS,
+    );
+
+    request.setProperty(
+      'onblocked'.toJS,
+      ((JSAny? _) {
+        if (!completer.isCompleted) {
+          _dbFuture = null;
+          completer.completeError(
+            const WebKvStorageException(
+              operation: 'open',
+              storeName: StudioWebObjectStores.databaseName,
+              message: 'IndexedDB open blocked by another tab or connection',
+            ),
+          );
         }
       }).toJS,
     );
@@ -71,10 +126,11 @@ class _BrowserIndexedDbStore implements WebBlobKvStore {
   Future<JSAny?> _runRequest(
     String storeName,
     String mode,
+    String operation,
     JSObject Function(JSObject objectStore) buildRequest,
   ) async {
     final db = await _openDb();
-    if (db == null) return null;
+    final isReadWrite = mode == 'readwrite';
 
     final tx = db.callMethod<JSObject>(
       'transaction'.toJS,
@@ -85,22 +141,78 @@ class _BrowserIndexedDbStore implements WebBlobKvStore {
     final req = buildRequest(store);
 
     final completer = Completer<JSAny?>();
+    JSAny? capturedResult;
+
     req.setProperty(
       'onsuccess'.toJS,
       ((JSAny? _) {
-        if (!completer.isCompleted) {
-          completer.complete(req.getProperty('result'.toJS));
+        capturedResult = req.getProperty('result'.toJS);
+        if (!isReadWrite && !completer.isCompleted) {
+          completer.complete(capturedResult);
         }
       }).toJS,
     );
+
     req.setProperty(
       'onerror'.toJS,
       ((JSAny? _) {
         if (!completer.isCompleted) {
-          completer.complete(null);
+          completer.completeError(
+            WebKvStorageException(
+              operation: operation,
+              storeName: storeName,
+              message: _extractJsErrorMessage(req, 'IndexedDB request failed'),
+            ),
+          );
         }
       }).toJS,
     );
+
+    tx.setProperty(
+      'oncomplete'.toJS,
+      ((JSAny? _) {
+        if (!completer.isCompleted) {
+          completer.complete(capturedResult);
+        }
+      }).toJS,
+    );
+
+    tx.setProperty(
+      'onerror'.toJS,
+      ((JSAny? _) {
+        if (!completer.isCompleted) {
+          completer.completeError(
+            WebKvStorageException(
+              operation: operation,
+              storeName: storeName,
+              message: _extractJsErrorMessage(
+                tx,
+                'IndexedDB transaction failed',
+              ),
+            ),
+          );
+        }
+      }).toJS,
+    );
+
+    tx.setProperty(
+      'onabort'.toJS,
+      ((JSAny? _) {
+        if (!completer.isCompleted) {
+          completer.completeError(
+            WebKvStorageException(
+              operation: operation,
+              storeName: storeName,
+              message: _extractJsErrorMessage(
+                tx,
+                'IndexedDB transaction aborted',
+              ),
+            ),
+          );
+        }
+      }).toJS,
+    );
+
     return completer.future;
   }
 
@@ -109,6 +221,7 @@ class _BrowserIndexedDbStore implements WebBlobKvStore {
     final raw = await _runRequest(
       storeName,
       'readonly',
+      'getBytes',
       (store) => store.callMethod<JSObject>('get'.toJS, key.toJS),
     );
     if (raw.isUndefinedOrNull) return null;
@@ -126,6 +239,7 @@ class _BrowserIndexedDbStore implements WebBlobKvStore {
     await _runRequest(
       storeName,
       'readwrite',
+      'putBytes',
       (store) => store.callMethod<JSObject>('put'.toJS, value.toJS, key.toJS),
     );
   }
@@ -135,6 +249,7 @@ class _BrowserIndexedDbStore implements WebBlobKvStore {
     final raw = await _runRequest(
       storeName,
       'readonly',
+      'getString',
       (store) => store.callMethod<JSObject>('get'.toJS, key.toJS),
     );
     if (raw.isUndefinedOrNull) return null;
@@ -149,8 +264,76 @@ class _BrowserIndexedDbStore implements WebBlobKvStore {
     await _runRequest(
       storeName,
       'readwrite',
+      'putString',
       (store) => store.callMethod<JSObject>('put'.toJS, value.toJS, key.toJS),
     );
+  }
+
+  @override
+  Future<void> putBytesAndString(
+    String storeName, {
+    required String bytesKey,
+    required Uint8List bytes,
+    required String stringKey,
+    required String stringValue,
+  }) async {
+    final db = await _openDb();
+    final tx = db.callMethod<JSObject>(
+      'transaction'.toJS,
+      storeName.toJS,
+      'readwrite'.toJS,
+    );
+    final store = tx.callMethod<JSObject>('objectStore'.toJS, storeName.toJS);
+    final bytesReq = store.callMethod<JSObject>(
+      'put'.toJS,
+      bytes.toJS,
+      bytesKey.toJS,
+    );
+    final stringReq = store.callMethod<JSObject>(
+      'put'.toJS,
+      stringValue.toJS,
+      stringKey.toJS,
+    );
+
+    final completer = Completer<void>();
+    void failFrom(JSObject source, String fallback) {
+      if (!completer.isCompleted) {
+        completer.completeError(
+          WebKvStorageException(
+            operation: 'putBytesAndString',
+            storeName: storeName,
+            message: _extractJsErrorMessage(source, fallback),
+          ),
+        );
+      }
+    }
+
+    bytesReq.setProperty(
+      'onerror'.toJS,
+      ((JSAny? _) => failFrom(bytesReq, 'IndexedDB putBytes failed')).toJS,
+    );
+    stringReq.setProperty(
+      'onerror'.toJS,
+      ((JSAny? _) => failFrom(stringReq, 'IndexedDB putString failed')).toJS,
+    );
+    tx.setProperty(
+      'oncomplete'.toJS,
+      ((JSAny? _) {
+        if (!completer.isCompleted) {
+          completer.complete();
+        }
+      }).toJS,
+    );
+    tx.setProperty(
+      'onerror'.toJS,
+      ((JSAny? _) => failFrom(tx, 'IndexedDB transaction failed')).toJS,
+    );
+    tx.setProperty(
+      'onabort'.toJS,
+      ((JSAny? _) => failFrom(tx, 'IndexedDB transaction aborted')).toJS,
+    );
+
+    return completer.future;
   }
 
   @override
@@ -158,6 +341,7 @@ class _BrowserIndexedDbStore implements WebBlobKvStore {
     await _runRequest(
       storeName,
       'readwrite',
+      'delete',
       (store) => store.callMethod<JSObject>('delete'.toJS, key.toJS),
     );
   }
@@ -167,6 +351,7 @@ class _BrowserIndexedDbStore implements WebBlobKvStore {
     final raw = await _runRequest(
       storeName,
       'readonly',
+      'listKeys',
       (store) => store.callMethod<JSObject>('getAllKeys'.toJS),
     );
     if (raw.isUndefinedOrNull) return const [];
@@ -187,6 +372,7 @@ class _BrowserIndexedDbStore implements WebBlobKvStore {
     await _runRequest(
       storeName,
       'readwrite',
+      'clearStore',
       (store) => store.callMethod<JSObject>('clear'.toJS),
     );
   }

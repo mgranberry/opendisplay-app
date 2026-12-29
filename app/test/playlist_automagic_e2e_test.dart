@@ -761,6 +761,185 @@ void main() {
         isEmpty,
       );
     });
+
+    test('FE-1: pickAndAddPhotos preserves concurrent playlist edits/reorders '
+        'that happen while intake bytes are being read', () async {
+      final tmpDir = Directory.systemTemp.createTempSync('od_pl_race_');
+      addTearDown(() {
+        if (tmpDir.existsSync()) tmpDir.deleteSync(recursive: true);
+      });
+      final photoFile = File('${tmpDir.path}/picked.png')
+        ..writeAsBytesSync(_valid1x1Png);
+
+      final pickGate = Completer<ImageIntakeBatch?>();
+      final driver = _ControllableIntakeDriver(
+        onPick: ({required allowMultiple}) => pickGate.future,
+      );
+      addTearDown(driver.dispose);
+      final intake = ImageIntakeController(driver: driver);
+      addTearDown(intake.dispose);
+      final ble = BleBridgeController(
+        driver: UniversalBlePlatformDriver(),
+        simulated: true,
+      );
+      addTearDown(ble.dispose);
+
+      final host = StudioPlaylistHost(
+        platformConfig: StudioPlatformConfig.portable(),
+        ble: ble,
+        intake: intake,
+        useInMemoryStoresOverride: true,
+      );
+      addTearDown(host.dispose);
+      final runtime = host.ensureRuntime();
+      runtime.scheduler.assetStore.retainBytes(
+        assetId: 'a1',
+        bytes: _valid1x1Png,
+        playlistId: StudioPlaylistHost.defaultPlaylistId,
+      );
+      runtime.scheduler.assetStore.retainBytes(
+        assetId: 'a2',
+        bytes: _valid1x1Png,
+        playlistId: StudioPlaylistHost.defaultPlaylistId,
+      );
+      runtime.updatePlaylist(
+        runtime.scheduler
+            .playlistOf(StudioPlaylistHost.defaultPlaylistId)!
+            .copyWith(assetIds: const ['a1', 'a2']),
+      );
+
+      // Start pickAndAddPhotos while user concurrently reorders & changes interval.
+      final pickFuture = host.pickAndAddPhotos();
+      await Future<void>.delayed(Duration.zero);
+
+      runtime.reorderAsset(StudioPlaylistHost.defaultPlaylistId, 0, 1);
+      runtime.updatePlaylist(
+        runtime.scheduler
+            .playlistOf(StudioPlaylistHost.defaultPlaylistId)!
+            .copyWith(interval: const Duration(hours: 6)),
+      );
+
+      pickGate.complete(
+        ImageIntakeBatch(
+          source: ImageIntakeSource.localPicker,
+          retention: ImageRetentionMode.playlist,
+          items: [
+            IntakeItem(
+              id: 'new-picked',
+              orderIndex: 0,
+              source: ImageIntakeSource.localPicker,
+              retention: ImageRetentionMode.playlist,
+              mimeType: 'image/png',
+              cachedPath: photoFile.path,
+              byteLength: _valid1x1Png.length,
+              inlineBytes: null,
+              errorCode: null,
+              errorMessage: null,
+            ),
+          ],
+        ),
+      );
+
+      expect(await pickFuture, 1);
+      final finalPl = runtime.scheduler.playlistOf(
+        StudioPlaylistHost.defaultPlaylistId,
+      )!;
+      expect(finalPl.interval, const Duration(hours: 6));
+      expect(finalPl.assetIds.take(2), equals(const ['a2', 'a1']));
+      expect(finalPl.assetIds.length, 3);
+    });
+
+    test(
+      'FE-1: rebindDurableDataDir preserves pre-rebind edits across multiple '
+      'playlists (not only defaultPlaylistId)',
+      () async {
+        final tempRoot = Directory.systemTemp.createTempSync('od_pl_multi1_');
+        final durableRoot = Directory.systemTemp.createTempSync(
+          'od_pl_multi2_',
+        );
+        addTearDown(() {
+          for (final d in [tempRoot, durableRoot]) {
+            if (d.existsSync()) d.deleteSync(recursive: true);
+          }
+        });
+
+        final driver = _FakeIntakeDriver();
+        addTearDown(driver.dispose);
+        final intake = ImageIntakeController(driver: driver);
+        addTearDown(intake.dispose);
+        final ble = BleBridgeController(
+          driver: UniversalBlePlatformDriver(),
+          simulated: true,
+        );
+        addTearDown(ble.dispose);
+
+        // Seed durable directory with an existing default playlist.
+        final seed = StudioPlaylistHost(
+          platformConfig: StudioPlatformConfig.forPlatform(
+            StudioRuntimePlatform.linux,
+            playlistStatePath: '${durableRoot.path}/playlist_schedule_v1.json',
+          ),
+          ble: ble,
+          intake: intake,
+          useInMemoryStoresOverride: false,
+        );
+        final seedRt = seed.ensureRuntime();
+        seedRt.scheduler.assetStore.retainBytes(
+          assetId: 'durable_a',
+          bytes: _valid1x1Png,
+          playlistId: StudioPlaylistHost.defaultPlaylistId,
+        );
+        seedRt.updatePlaylist(
+          seedRt.scheduler
+              .playlistOf(StudioPlaylistHost.defaultPlaylistId)!
+              .copyWith(assetIds: const ['durable_a']),
+        );
+        seed.dispose();
+
+        // Boot on tempRoot, create a secondary custom playlist, then rebind.
+        final host = StudioPlaylistHost(
+          platformConfig: StudioPlatformConfig.forPlatform(
+            StudioRuntimePlatform.linux,
+            playlistStatePath: '${tempRoot.path}/playlist_schedule_v1.json',
+          ),
+          ble: ble,
+          intake: intake,
+          useInMemoryStoresOverride: false,
+        );
+        addTearDown(host.dispose);
+        final rt = host.ensureRuntime();
+        rt.scheduler.assetStore.retainBytes(
+          assetId: 'custom_b',
+          bytes: _valid1x1Png,
+          playlistId: 'desk-frame',
+        );
+        rt.registerPlaylist(
+          const PlaylistDefinition(
+            id: 'desk-frame',
+            name: 'Desk Frame',
+            assetIds: ['custom_b'],
+            targetIds: [],
+            interval: Duration(minutes: 30),
+            playbackMode: PlaylistPlaybackMode.ordered,
+          ),
+        );
+
+        await host.rebindDurableDataDirForTest(durableRoot.path);
+        expect(
+          rt.scheduler
+              .playlistOf(StudioPlaylistHost.defaultPlaylistId)!
+              .assetIds,
+          equals(const ['durable_a']),
+        );
+        final custom = rt.scheduler.playlistOf('desk-frame');
+        expect(custom, isNotNull);
+        expect(custom!.assetIds, equals(const ['custom_b']));
+        expect(
+          (await rt.scheduler.assetStore.loadAsset('custom_b')).isAvailable,
+          isTrue,
+        );
+      },
+    );
   });
 }
 

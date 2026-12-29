@@ -28,19 +28,31 @@ class FileGalleryAssetStore implements GalleryAssetStore {
     if (newDirectoryPath == _directoryPath) return;
 
     // 1) Snapshot any assets retained in the old directory before switching.
-    final migrated = <(_FileAssetMeta, Uint8List)>[];
+    final migrated = <String, (_FileAssetMeta, Uint8List)>{};
     final oldBlobPaths = <String>[];
-    for (final meta in _index.values) {
+    for (final meta in List<_FileAssetMeta>.of(_index.values)) {
       if (meta.availability != AssetAvailability.available) continue;
       final oldPath = _blobPathFor(meta.assetId);
       if (!localFileExistsSync(oldPath)) continue;
       try {
         final bytes = await readLocalFileBytes(oldPath);
-        migrated.add((meta, bytes));
+        migrated[meta.assetId] = (meta, bytes);
         oldBlobPaths.add(oldPath);
       } catch (_) {
         // Best-effort migration if a temp file disappeared.
       }
+    }
+    // Capture any assets retained while awaiting old blob reads above.
+    for (final meta in List<_FileAssetMeta>.of(_index.values)) {
+      if (migrated.containsKey(meta.assetId)) continue;
+      if (meta.availability != AssetAvailability.available) continue;
+      final oldPath = _blobPathFor(meta.assetId);
+      if (!localFileExistsSync(oldPath)) continue;
+      try {
+        final bytes = await readLocalFileBytes(oldPath);
+        migrated[meta.assetId] = (meta, bytes);
+        oldBlobPaths.add(oldPath);
+      } catch (_) {}
     }
 
     // 2) Switch directory and load any existing durable index.
@@ -50,7 +62,7 @@ class FileGalleryAssetStore implements GalleryAssetStore {
 
     // 3) Merge migrated blobs & index metadata into the durable directory.
     if (migrated.isNotEmpty) {
-      for (final (meta, bytes) in migrated) {
+      for (final (meta, bytes) in migrated.values) {
         final newBlobPath = _blobPathFor(meta.assetId);
         writeLocalFileBytesAtomicSync(newBlobPath, bytes);
         final existing = _index[meta.assetId];

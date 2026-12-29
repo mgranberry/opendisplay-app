@@ -661,5 +661,210 @@ void main() {
       expect(ctrl2.prefs.defaultFitMode, 'contain');
       expect(ctrl2.prefs.showTelemetryCharts, isFalse);
     });
+
+    test(
+      'FE-1: retainBytes uses atomic putBytesAndString after hydrate, stages '
+      'pre-hydration retains without clobbering persisted manifest, and shares '
+      'a single hydration future across concurrent callers',
+      () async {
+        final kv = _InstrumentedWebBlobKvStore();
+        // Seed a persisted photo from a prior session.
+        final seedStore = IndexedDbGalleryAssetStore(kvStore: kv);
+        await seedStore.hydrate();
+        seedStore.retainBytes(
+          assetId: 'existing_photo',
+          bytes: Uint8List.fromList([11, 22, 33]),
+          playlistId: 'pl_main',
+        );
+        await seedStore.flush();
+        expect(kv.atomicPutCount, 1);
+
+        // Reload: pause the manifest read so we can race retainBytes + two
+        // concurrent hydrate() calls against it.
+        kv.resetCounters();
+        final gate = Completer<void>();
+        kv.getStringGate = gate;
+
+        final store2 = IndexedDbGalleryAssetStore(kvStore: kv);
+        final h1 = store2.hydrate();
+        final h2 = store2.hydrate();
+
+        // While hydrate() is suspended, retain a new photo. It must write ONLY
+        // the blob and NEVER overwrite __manifest_v1__ before hydrate merges!
+        store2.retainBytes(
+          assetId: 'pre_hydrate_new',
+          bytes: Uint8List.fromList([44, 55]),
+          playlistId: 'pl_main',
+        );
+        await store2.flush();
+        expect(kv.putStringKeys, isNot(contains('__manifest_v1__')));
+        expect(kv.atomicPutCount, 0);
+
+        // Release hydration gate; both callers share one getString read.
+        gate.complete();
+        await Future.wait([h1, h2]);
+        await store2.flush();
+
+        expect(kv.getStringCount, 1);
+        expect(
+          store2.retainedAssetIds,
+          containsAll(const ['existing_photo', 'pre_hydrate_new']),
+        );
+
+        // Reload a third time to prove both photos survived in the merged manifest.
+        kv.getStringGate = null;
+        final store3 = IndexedDbGalleryAssetStore(kvStore: kv);
+        await store3.hydrate();
+        expect(
+          store3.retainedAssetIds,
+          containsAll(const ['existing_photo', 'pre_hydrate_new']),
+        );
+        expect(
+          (await store3.loadAsset('existing_photo')).bytes,
+          equals(const [11, 22, 33]),
+        );
+        expect(
+          (await store3.loadAsset('pre_hydrate_new')).bytes,
+          equals(const [44, 55]),
+        );
+      },
+    );
+
+    test('FE-1: WebKvStorageException on read quarantines StudioPlaylistHost '
+        'without overwriting persisted data and recovers on retry', () async {
+      final kv = _InstrumentedWebBlobKvStore();
+      final webCfg = StudioPlatformConfig.forPlatform(
+        StudioRuntimePlatform.web,
+        webBluetoothAvailable: true,
+      );
+      final ble = BleBridgeController(
+        driver: _FakeBleDriver(),
+        simulated: true,
+      );
+      final intake = ImageIntakeController(
+        driver: const NoopImageIntakeDriver(),
+      );
+      addTearDown(ble.dispose);
+      addTearDown(intake.dispose);
+
+      // Seed a persisted playlist.
+      final seedHost = StudioPlaylistHost(
+        platformConfig: webCfg,
+        ble: ble,
+        intake: intake,
+        webKvStore: kv,
+      );
+      await seedHost.warmDurableDataDir();
+      final seedRt = seedHost.ensureRuntime();
+      seedRt.scheduler.assetStore.retainBytes(
+        assetId: 'precious_photo',
+        bytes: Uint8List.fromList([9, 8, 7]),
+        playlistId: StudioPlaylistHost.defaultPlaylistId,
+      );
+      final seedPl = seedRt.scheduler.playlistOf(
+        StudioPlaylistHost.defaultPlaylistId,
+      )!;
+      seedRt.updatePlaylist(
+        seedPl.copyWith(
+          assetIds: const ['precious_photo'],
+          interval: const Duration(hours: 2),
+        ),
+      );
+      await seedHost.flushWebStoresForTest();
+      seedHost.dispose();
+
+      // Reload while IndexedDB reads fail with WebKvStorageException.
+      kv.resetCounters();
+      kv.failReadsWith = const WebKvStorageException(
+        operation: 'getString',
+        storeName: StudioWebObjectStores.galleryAssets,
+        message: 'Simulated IndexedDB read error',
+      );
+
+      final host2 = StudioPlaylistHost(
+        platformConfig: webCfg,
+        ble: ble,
+        intake: intake,
+        webKvStore: kv,
+      );
+      addTearDown(host2.dispose);
+      final rt2 = host2.ensureRuntime();
+      await host2.warmDurableDataDir();
+      await host2.flushWebStoresForTest();
+
+      // Must be quarantined with PlaylistPersistenceFailed and ZERO writes
+      // clobbering the persisted snapshot!
+      expect(host2.isStorageQuarantined, isTrue);
+      expect(host2.storageError, isA<WebKvStorageException>());
+      expect(host2.persistenceStatus.value, isA<PlaylistPersistenceFailed>());
+      expect(kv.putStringKeys, isEmpty);
+
+      // Clear fault and invoke retry callback -> recovers persisted playlist!
+      kv.failReadsWith = null;
+      final failed = host2.persistenceStatus.value as PlaylistPersistenceFailed;
+      failed.retry();
+      await Future<void>.delayed(Duration.zero);
+      await host2.warmDurableDataDir();
+      await host2.flushWebStoresForTest();
+
+      expect(host2.isStorageQuarantined, isFalse);
+      expect(host2.persistenceStatus.value, isA<PlaylistPersistenceSaved>());
+      final recovered = rt2.scheduler.playlistOf(
+        StudioPlaylistHost.defaultPlaylistId,
+      )!;
+      expect(recovered.assetIds, equals(const ['precious_photo']));
+      expect(recovered.interval, const Duration(hours: 2));
+    });
   });
+}
+
+class _InstrumentedWebBlobKvStore extends InMemoryWebBlobKvStore {
+  int getStringCount = 0;
+  int atomicPutCount = 0;
+  final List<String> putStringKeys = [];
+  Completer<void>? getStringGate;
+  WebKvStorageException? failReadsWith;
+
+  void resetCounters() {
+    getStringCount = 0;
+    atomicPutCount = 0;
+    putStringKeys.clear();
+  }
+
+  @override
+  Future<String?> getString(String storeName, String key) async {
+    getStringCount++;
+    final gate = getStringGate;
+    if (gate != null && !gate.isCompleted) {
+      await gate.future;
+    }
+    final err = failReadsWith;
+    if (err != null) throw err;
+    return super.getString(storeName, key);
+  }
+
+  @override
+  Future<void> putString(String storeName, String key, String value) async {
+    putStringKeys.add(key);
+    return super.putString(storeName, key, value);
+  }
+
+  @override
+  Future<void> putBytesAndString(
+    String storeName, {
+    required String bytesKey,
+    required Uint8List bytes,
+    required String stringKey,
+    required String stringValue,
+  }) async {
+    atomicPutCount++;
+    putStringKeys.add(stringKey);
+    return super.putBytesAndString(
+      storeName,
+      bytesKey: bytesKey,
+      bytes: bytes,
+      stringKey: stringKey,
+      stringValue: stringValue,
+    );
+  }
 }

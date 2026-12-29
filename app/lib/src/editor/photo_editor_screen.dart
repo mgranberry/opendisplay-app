@@ -265,12 +265,22 @@ class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
         final transfer = _resolveTransferState(deviceKey, panel.name);
         final canSend =
             _controller.hasPhoto &&
+            !_controller.isSendBlockedByPendingRender &&
             !_controller.isSending &&
             !transfer.isUploading &&
             deviceKey != null;
 
-        final onCancelUpload = (deviceKey != null && transfer.isUploading)
-            ? () => unawaited(widget.ble.cancelUpload(deviceKey: deviceKey))
+        final onCancelUpload =
+            (deviceKey != null &&
+                (transfer.isUploading || _controller.isPreparingSend))
+            ? () {
+                if (_controller.isPreparingSend) {
+                  _controller.cancelSendPreparation();
+                }
+                if (transfer.isUploading) {
+                  unawaited(widget.ble.cancelUpload(deviceKey: deviceKey));
+                }
+              }
             : null;
         final onDismissReport =
             (deviceKey != null &&

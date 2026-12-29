@@ -1,8 +1,15 @@
-import 'dart:async' show unawaited;
+import 'dart:async' show Completer, unawaited;
 import 'dart:typed_data' show Uint8List;
 
 import 'package:flutter/foundation.dart'
-    show TargetPlatform, defaultTargetPlatform, kIsWeb, visibleForTesting;
+    show
+        TargetPlatform,
+        ValueListenable,
+        ValueNotifier,
+        VoidCallback,
+        defaultTargetPlatform,
+        kIsWeb,
+        visibleForTesting;
 import 'package:flutter/services.dart' show MethodChannel;
 import 'package:flutter/widgets.dart' show AppLifecycleState;
 
@@ -18,6 +25,30 @@ import '../gallery/web_indexed_db_stores.dart';
 import '../intake/image_intake.dart';
 import '../platform/local_fs.dart';
 import '../platform/web_indexed_db.dart';
+
+/// Observable persistence status for [StudioPlaylistHost].
+sealed class PlaylistPersistenceStatus {
+  const PlaylistPersistenceStatus();
+}
+
+final class PlaylistPersistenceIdle extends PlaylistPersistenceStatus {
+  const PlaylistPersistenceIdle();
+}
+
+final class PlaylistPersistenceSaving extends PlaylistPersistenceStatus {
+  const PlaylistPersistenceSaving(this.pendingCount);
+  final int pendingCount;
+}
+
+final class PlaylistPersistenceSaved extends PlaylistPersistenceStatus {
+  const PlaylistPersistenceSaved();
+}
+
+final class PlaylistPersistenceFailed extends PlaylistPersistenceStatus {
+  const PlaylistPersistenceFailed({required this.reason, required this.retry});
+  final String reason;
+  final VoidCallback retry;
+}
 
 /// Owns the durable file-backed [PlaylistRuntime] and [FileGalleryAssetStore]
 /// lifecycle for `StudioShellPage`, keeping `app/lib/main.dart` thin.
@@ -60,9 +91,50 @@ class StudioPlaylistHost {
   FileGalleryAssetStore? _fileAssetStore;
   IndexedDbPlaylistStateStore? _webStateStore;
   IndexedDbGalleryAssetStore? _webAssetStore;
+  Future<void>? _hydrationFuture;
+  Future<void> _mutationQueue = Future<void>.value();
+  WebKvStorageException? _storageError;
+  final ValueNotifier<PlaylistPersistenceStatus> _persistenceStatus =
+      ValueNotifier<PlaylistPersistenceStatus>(const PlaylistPersistenceIdle());
   String? _warmedDataDir;
   String? _activeDataDir;
   bool _hasAutoAssignedTargets = false;
+  bool _disposed = false;
+  int _nextPickSeq = 0;
+
+  /// Current persistence status (`idle`, `saving`, `saved`, or `failed` with
+  /// retry callback).
+  ValueListenable<PlaylistPersistenceStatus> get persistenceStatus =>
+      _persistenceStatus;
+
+  /// Latched storage error when IndexedDB hydration or write fails.
+  ///
+  /// When non-null, [StudioPlaylistHost] quarantines persistence and refuses to
+  /// overwrite an unreadable store with empty defaults.
+  WebKvStorageException? get storageError => _storageError;
+
+  bool get isStorageQuarantined => _storageError != null;
+
+  void _recordStorageError(WebKvStorageException err) {
+    if (_disposed) return;
+    _storageError = err;
+    _persistenceStatus.value = PlaylistPersistenceFailed(
+      reason: err.message,
+      retry: () => unawaited(_hydrateWebIndexedDbStores()),
+    );
+  }
+
+  Future<T> _enqueueMutation<T>(Future<T> Function() action) {
+    final completer = Completer<T>();
+    _mutationQueue = _mutationQueue.then((_) async {
+      try {
+        completer.complete(await action());
+      } catch (err, st) {
+        completer.completeError(err, st);
+      }
+    });
+    return completer.future;
+  }
 
   /// Resolves durable storage off the startup critical path:
   /// - On Web (`OD-202`): hydrates IndexedDB-backed playlist snapshot & gallery
@@ -97,40 +169,47 @@ class StudioPlaylistHost {
     }
   }
 
-  Future<void> _hydrateWebIndexedDbStores() async {
+  Future<void> _hydrateWebIndexedDbStores() {
+    return _hydrationFuture ??= _runWebHydration();
+  }
+
+  Future<void> _runWebHydration() async {
     final assetStore = _webAssetStore ??= IndexedDbGalleryAssetStore(
       kvStore: webKvStore,
+      onWriteError: _recordStorageError,
     );
     final stateStore = _webStateStore ??= IndexedDbPlaylistStateStore(
       kvStore: webKvStore,
+      onWriteError: _recordStorageError,
     );
 
-    final runtime = _runtime;
-    final preHydrateDefault = (runtime != null && !runtime.isDisposed)
-        ? runtime.scheduler.playlistOf(defaultPlaylistId)
-        : null;
+    final PlaylistSchedulerSnapshot? restoredSnapshot;
+    try {
+      await assetStore.hydrate();
+      restoredSnapshot = await stateStore.hydrate();
+    } on WebKvStorageException catch (err) {
+      // Quarantine on read failure: latch error and NEVER call persistNow()
+      // over an unreadable store.
+      _hydrationFuture = null;
+      _recordStorageError(err);
+      return;
+    }
 
-    await assetStore.hydrate();
-    final restoredSnapshot = await stateStore.hydrate();
+    if (_disposed) return;
+    _storageError = null;
 
     final liveRuntime = _runtime;
-    if (liveRuntime == null || liveRuntime.isDisposed) return;
+    if (liveRuntime == null || liveRuntime.isDisposed) {
+      _persistenceStatus.value = const PlaylistPersistenceSaved();
+      return;
+    }
 
     if (restoredSnapshot != null) {
+      final preHydratePlaylists = Map<String, PlaylistDefinition>.of(
+        liveRuntime.scheduler.playlists,
+      );
       liveRuntime.reloadFromStore();
-      final restored = liveRuntime.scheduler.playlistOf(defaultPlaylistId);
-      if (preHydrateDefault != null &&
-          preHydrateDefault.assetIds.isNotEmpty &&
-          restored != null) {
-        final mergedAssets = <String>[
-          ...restored.assetIds,
-          for (final id in preHydrateDefault.assetIds)
-            if (!restored.assetIds.contains(id)) id,
-        ];
-        if (mergedAssets.length != restored.assetIds.length) {
-          liveRuntime.updatePlaylist(restored.copyWith(assetIds: mergedAssets));
-        }
-      }
+      _mergePreSwitchPlaylists(liveRuntime, preHydratePlaylists);
     } else {
       // First run on Web IndexedDB: flush any pre-hydration edits/photos now
       // that hydration has confirmed no prior snapshot existed.
@@ -138,6 +217,33 @@ class StudioPlaylistHost {
     }
     _ensureDefaultPlaylist(liveRuntime);
     _syncTargetProfiles();
+    if (!_disposed && _storageError == null) {
+      _persistenceStatus.value = const PlaylistPersistenceSaved();
+    }
+  }
+
+  void _mergePreSwitchPlaylists(
+    PlaylistRuntime runtime,
+    Map<String, PlaylistDefinition> preSwitchPlaylists,
+  ) {
+    for (final entry in preSwitchPlaylists.entries) {
+      final id = entry.key;
+      final prePl = entry.value;
+      final restored = runtime.scheduler.playlistOf(id);
+      if (restored != null) {
+        if (prePl.assetIds.isEmpty) continue;
+        final mergedAssets = <String>[
+          ...restored.assetIds,
+          for (final assetId in prePl.assetIds)
+            if (!restored.assetIds.contains(assetId)) assetId,
+        ];
+        if (mergedAssets.length != restored.assetIds.length) {
+          runtime.updatePlaylist(restored.copyWith(assetIds: mergedAssets));
+        }
+      } else if (id != defaultPlaylistId) {
+        runtime.registerPlaylist(prePl);
+      }
+    }
   }
 
   /// Waits for any queued Web IndexedDB writes to settle (useful in tests).
@@ -154,46 +260,44 @@ class StudioPlaylistHost {
     await _rebindDurableDirIfNeeded(durableDir);
   }
 
-  Future<void> _rebindDurableDirIfNeeded(String durableDir) async {
-    final runtime = _runtime;
-    if (runtime == null || runtime.isDisposed || _useInMemoryStores) return;
-    if (_activeDataDir == durableDir) return;
-    _activeDataDir = durableDir;
-
-    // Capture any playlist edits/photos created before warmDurableDataDir()
-    // completed so nothing is ever lost during the directory switch.
-    final preRebindDefault = runtime.scheduler.playlistOf(defaultPlaylistId);
-
-    _fileStateStore?.rebindFilePath('$durableDir/playlist_schedule_v1.json');
-    await _fileAssetStore?.rebindDirectory('$durableDir/gallery_assets');
-    if (runtime.isDisposed) return;
-
-    final durableSnapshot = _fileStateStore?.load();
-    if (durableSnapshot != null) {
-      runtime.reloadFromStore();
-      // Merge any photos added during the pre-rebind window into the restored
-      // durable playlist so user picks are never discarded.
-      final restored = runtime.scheduler.playlistOf(defaultPlaylistId);
-      if (preRebindDefault != null &&
-          preRebindDefault.assetIds.isNotEmpty &&
-          restored != null) {
-        final mergedAssets = <String>[
-          ...restored.assetIds,
-          for (final id in preRebindDefault.assetIds)
-            if (!restored.assetIds.contains(id)) id,
-        ];
-        if (mergedAssets.length != restored.assetIds.length) {
-          runtime.updatePlaylist(restored.copyWith(assetIds: mergedAssets));
-        }
+  Future<void> _rebindDurableDirIfNeeded(String durableDir) {
+    return _enqueueMutation(() async {
+      final runtime = _runtime;
+      if (_disposed ||
+          runtime == null ||
+          runtime.isDisposed ||
+          _useInMemoryStores) {
+        return;
       }
-    } else {
-      // First run on durable storage: flush current in-memory state + migrated
-      // assets to the newly rebound durable snapshot path.
-      runtime.persistNow();
-    }
+      if (_activeDataDir == durableDir) return;
 
-    _ensureDefaultPlaylist(runtime);
-    _syncTargetProfiles();
+      // 1) Migrate and rebind the asset directory BEFORE rebinding the state
+      //    file so any concurrently persisted state references valid blobs.
+      await _fileAssetStore?.rebindDirectory('$durableDir/gallery_assets');
+      if (_disposed || runtime.isDisposed) return;
+
+      // 2) Snapshot all in-memory playlists right before reloading durable
+      //    state so edits across every playlist ID are preserved.
+      final preRebindPlaylists = Map<String, PlaylistDefinition>.of(
+        runtime.scheduler.playlists,
+      );
+
+      _activeDataDir = durableDir;
+      _fileStateStore?.rebindFilePath('$durableDir/playlist_schedule_v1.json');
+
+      final durableSnapshot = _fileStateStore?.load();
+      if (durableSnapshot != null) {
+        runtime.reloadFromStore();
+        _mergePreSwitchPlaylists(runtime, preRebindPlaylists);
+      } else {
+        // First run on durable storage: flush current in-memory state +
+        // migrated assets to the newly rebound durable snapshot path.
+        runtime.persistNow();
+      }
+
+      _ensureDefaultPlaylist(runtime);
+      _syncTargetProfiles();
+    });
   }
 
   String _resolveDataDir() {
@@ -289,9 +393,11 @@ class StudioPlaylistHost {
     } else if (_useWebIndexedDb) {
       final webState = _webStateStore ??= IndexedDbPlaylistStateStore(
         kvStore: webKvStore,
+        onWriteError: _recordStorageError,
       );
       final webAssets = _webAssetStore ??= IndexedDbGalleryAssetStore(
         kvStore: webKvStore,
+        onWriteError: _recordStorageError,
       );
       store = webState;
       assetStore = webAssets;
@@ -383,41 +489,65 @@ class StudioPlaylistHost {
       maxItems: maxItems,
       retention: ImageRetentionMode.playlist,
     );
-    if (picked == null || picked.isEmpty) {
+    if (_disposed || picked == null || picked.isEmpty) {
       return 0;
     }
 
-    final runtime = ensureRuntime();
-    final playlist = runtime.scheduler.playlistOf(playlistId);
-    if (playlist == null) return 0;
-
-    final nowMs = DateTime.now().millisecondsSinceEpoch;
-    final addedIds = <String>[];
-    for (var i = 0; i < picked.length; i++) {
-      final item = picked[i];
+    // Read all intake item bytes before entering the serialized playlist
+    // mutation queue so concurrent reorders/rebinds/hydration are never
+    // overwritten by a stale playlist snapshot captured before I/O awaits.
+    final loadedItems = <({Uint8List bytes, String mimeType})>[];
+    for (final item in picked) {
       if (!item.isOk) continue;
       final bytes = await _readIntakeItemBytes(item);
       if (bytes == null || bytes.isEmpty) continue;
-      final assetId = 'photo_${nowMs}_${i}_${bytes.length}';
-      runtime.scheduler.assetStore.retainBytes(
-        assetId: assetId,
-        bytes: bytes,
-        playlistId: playlist.id,
-        mimeType: item.mimeType ?? 'image/png',
+      loadedItems.add((bytes: bytes, mimeType: item.mimeType ?? 'image/png'));
+    }
+    if (_disposed || loadedItems.isEmpty) return 0;
+
+    return _enqueueMutation(() async {
+      if (_disposed) return 0;
+      final runtime = ensureRuntime();
+      if (runtime.isDisposed) return 0;
+
+      final hydration = _hydrationFuture;
+      if (hydration != null) {
+        await hydration;
+        if (_disposed || runtime.isDisposed) return 0;
+      }
+
+      // Re-read the live playlist synchronously right before mutating.
+      final live = runtime.scheduler.playlistOf(playlistId);
+      if (live == null) return 0;
+
+      final nowMs = DateTime.now().millisecondsSinceEpoch;
+      final addedIds = <String>[];
+      for (final item in loadedItems) {
+        final assetId = 'photo_${nowMs}_${_nextPickSeq++}_${item.bytes.length}';
+        runtime.scheduler.assetStore.retainBytes(
+          assetId: assetId,
+          bytes: item.bytes,
+          playlistId: live.id,
+          mimeType: item.mimeType,
+        );
+        addedIds.add(assetId);
+      }
+
+      final dedupedNewIds = <String>[
+        for (final id in addedIds)
+          if (!live.assetIds.contains(id)) id,
+      ];
+      if (dedupedNewIds.isEmpty) return 0;
+
+      final wasEmpty = live.assetIds.isEmpty;
+      runtime.updatePlaylist(
+        live.copyWith(assetIds: [...live.assetIds, ...dedupedNewIds]),
       );
-      addedIds.add(assetId);
-    }
-
-    if (addedIds.isEmpty) return 0;
-
-    final wasEmpty = playlist.assetIds.isEmpty;
-    runtime.updatePlaylist(
-      playlist.copyWith(assetIds: [...playlist.assetIds, ...addedIds]),
-    );
-    if (wasEmpty) {
-      runtime.selectAsset(playlist.id, addedIds.first);
-    }
-    return addedIds.length;
+      if (wasEmpty) {
+        runtime.selectAsset(live.id, dedupedNewIds.first);
+      }
+      return dedupedNewIds.length;
+    });
   }
 
   /// Convenience wrapper used by `StudioShellController` returning `true` when
@@ -447,8 +577,11 @@ class StudioPlaylistHost {
   }
 
   void dispose() {
+    if (_disposed) return;
+    _disposed = true;
     ble.removeListener(_syncTargetProfiles);
     _runtime?.dispose();
     _runtime = null;
+    _persistenceStatus.dispose();
   }
 }

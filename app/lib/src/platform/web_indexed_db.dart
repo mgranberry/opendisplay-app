@@ -24,6 +24,27 @@ abstract final class StudioWebObjectStores {
   ];
 }
 
+/// Thrown when an IndexedDB open, read, write, or transaction commit fails.
+///
+/// Distinguishes genuine storage/quota/browser failures from an absent key
+/// (`null`) so callers never mistake a failed read for a clean first boot and
+/// overwrite persisted user data.
+class WebKvStorageException implements Exception {
+  const WebKvStorageException({
+    required this.operation,
+    required this.storeName,
+    required this.message,
+  });
+
+  final String operation;
+  final String storeName;
+  final String message;
+
+  @override
+  String toString() =>
+      'WebKvStorageException($operation on $storeName): $message';
+}
+
 /// Abstract browser-durable key-value / binary blob store backed by IndexedDB
 /// on Web and injectable in-memory in unit tests.
 ///
@@ -34,6 +55,18 @@ abstract class WebBlobKvStore {
   Future<void> putBytes(String storeName, String key, Uint8List value);
   Future<String?> getString(String storeName, String key);
   Future<void> putString(String storeName, String key, String value);
+
+  /// Atomically writes [bytes] at [bytesKey] and [stringValue] at [stringKey]
+  /// within a single `readwrite` transaction so blob and manifest state cannot
+  /// diverge across crashes or tab reloads.
+  Future<void> putBytesAndString(
+    String storeName, {
+    required String bytesKey,
+    required Uint8List bytes,
+    required String stringKey,
+    required String stringValue,
+  });
+
   Future<void> delete(String storeName, String key);
   Future<List<String>> listKeys(String storeName);
   Future<void> clearStore(String storeName);
@@ -69,6 +102,18 @@ class InMemoryWebBlobKvStore implements WebBlobKvStore {
   @override
   Future<void> putString(String storeName, String key, String value) async {
     _stringBucket(storeName)[key] = value;
+  }
+
+  @override
+  Future<void> putBytesAndString(
+    String storeName, {
+    required String bytesKey,
+    required Uint8List bytes,
+    required String stringKey,
+    required String stringValue,
+  }) async {
+    _byteBucket(storeName)[bytesKey] = Uint8List.fromList(bytes);
+    _stringBucket(storeName)[stringKey] = stringValue;
   }
 
   @override

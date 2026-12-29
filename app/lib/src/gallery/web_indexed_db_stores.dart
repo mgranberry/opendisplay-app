@@ -17,6 +17,7 @@ class IndexedDbGalleryAssetStore implements GalleryAssetStore {
   IndexedDbGalleryAssetStore({
     WebBlobKvStore? kvStore,
     this.storeName = StudioWebObjectStores.galleryAssets,
+    this.onWriteError,
   }) : _kv = kvStore ?? getPlatformWebBlobKvStore();
 
   static const String _manifestKey = '__manifest_v1__';
@@ -24,12 +25,18 @@ class IndexedDbGalleryAssetStore implements GalleryAssetStore {
 
   final WebBlobKvStore _kv;
   final String storeName;
+  final void Function(WebKvStorageException error)? onWriteError;
   final Map<String, _IndexedAssetEntry> _entries = {};
   final Map<String, Uint8List> _hotBytes = {};
+  final Set<String> _preHydrateStagedIds = {};
+  final Set<String> _preHydrateReleasedIds = {};
   Future<void> _pendingWrite = Future<void>.value();
+  Future<void>? _hydrationFuture;
   bool _hydrated = false;
+  WebKvStorageException? _lastStorageError;
 
   bool get isHydrated => _hydrated;
+  WebKvStorageException? get lastStorageError => _lastStorageError;
 
   /// Waits for all queued background IndexedDB writes to settle (useful in
   /// tests and before reload verification).
@@ -37,25 +44,46 @@ class IndexedDbGalleryAssetStore implements GalleryAssetStore {
 
   /// Hydrates the asset manifest from IndexedDB on startup / reload.
   ///
-  /// Any assets retained in memory before [hydrate] finishes are preserved and
-  /// merged into the hydrated index.
-  Future<void> hydrate() async {
+  /// Concurrent callers share a single in-flight hydration future. Any assets
+  /// retained in memory before [hydrate] finishes are preserved and merged
+  /// with the loaded manifest before flushing atomically. Storage/browser
+  /// failures throw [WebKvStorageException] rather than pretending the store
+  /// is empty.
+  Future<void> hydrate() {
+    if (_hydrated) return Future<void>.value();
+    return _hydrationFuture ??= _hydrateInternal();
+  }
+
+  Future<void> _hydrateInternal() async {
+    final String? raw;
     try {
-      final raw = await _kv.getString(storeName, _manifestKey);
-      if (raw != null && raw.isNotEmpty) {
+      raw = await _kv.getString(storeName, _manifestKey);
+    } on WebKvStorageException catch (err) {
+      _lastStorageError = err;
+      _hydrationFuture = null;
+      rethrow;
+    }
+
+    if (raw != null && raw.isNotEmpty) {
+      try {
         final decoded = jsonDecode(raw);
         if (decoded is Map<String, dynamic>) {
           final assets = decoded['assets'];
           if (assets is Map<String, dynamic>) {
             for (final entry in assets.entries) {
               final id = entry.key;
-              if (_entries.containsKey(id)) continue;
+              if (_preHydrateReleasedIds.contains(id)) continue;
               final meta = entry.value;
               if (meta is! Map<String, dynamic>) continue;
               final owners =
                   (meta['ownerPlaylistIds'] as List<dynamic>? ?? const [])
                       .whereType<String>()
                       .toSet();
+              final existing = _entries[id];
+              if (existing != null) {
+                existing.ownerPlaylistIds.addAll(owners);
+                continue;
+              }
               final availName = meta['availability'] as String? ?? 'available';
               final availability = AssetAvailability.values.firstWhere(
                 (a) => a.name == availName,
@@ -73,11 +101,21 @@ class IndexedDbGalleryAssetStore implements GalleryAssetStore {
             }
           }
         }
+      } catch (_) {
+        // Non-fatal: corrupt manifest JSON starts from staged in-memory state.
       }
-    } catch (_) {
-      // Non-fatal: corrupted or unavailable IndexedDB starts clean.
     }
+
     _hydrated = true;
+    _lastStorageError = null;
+    if (_preHydrateStagedIds.isNotEmpty || _preHydrateReleasedIds.isNotEmpty) {
+      _preHydrateStagedIds.clear();
+      _preHydrateReleasedIds.clear();
+      final mergedManifest = _encodeManifest();
+      _enqueueWrite(
+        () => _kv.putString(storeName, _manifestKey, mergedManifest),
+      );
+    }
   }
 
   @override
@@ -108,11 +146,26 @@ class IndexedDbGalleryAssetStore implements GalleryAssetStore {
         renewableRef: renewableRef,
       );
     }
-    final manifestJson = _encodeManifest();
-    _enqueueWrite(() async {
-      await _kv.putBytes(storeName, '$_blobPrefix$assetId', copy);
-      await _kv.putString(storeName, _manifestKey, manifestJson);
-    });
+    if (!_hydrated) {
+      // Stage pre-hydration retains: persist only the blob so we never
+      // overwrite the persisted manifest before hydrate() merges it.
+      _preHydrateStagedIds.add(assetId);
+      _preHydrateReleasedIds.remove(assetId);
+      _enqueueWrite(
+        () => _kv.putBytes(storeName, '$_blobPrefix$assetId', copy),
+      );
+    } else {
+      final manifestJson = _encodeManifest();
+      _enqueueWrite(
+        () => _kv.putBytesAndString(
+          storeName,
+          bytesKey: '$_blobPrefix$assetId',
+          bytes: copy,
+          stringKey: _manifestKey,
+          stringValue: manifestJson,
+        ),
+      );
+    }
     return _entries[assetId]!.toRecord();
   }
 
@@ -175,6 +228,14 @@ class IndexedDbGalleryAssetStore implements GalleryAssetStore {
       _entries.remove(assetId);
       _hotBytes.remove(assetId);
     }
+    if (!_hydrated) {
+      if (purged) {
+        _preHydrateStagedIds.remove(assetId);
+        _preHydrateReleasedIds.add(assetId);
+        _enqueueWrite(() => _kv.delete(storeName, '$_blobPrefix$assetId'));
+      }
+      return purged;
+    }
     final manifestJson = _encodeManifest();
     _enqueueWrite(() async {
       if (purged) {
@@ -192,6 +253,9 @@ class IndexedDbGalleryAssetStore implements GalleryAssetStore {
     _pendingWrite = _pendingWrite.then((_) async {
       try {
         await op();
+      } on WebKvStorageException catch (err) {
+        _lastStorageError = err;
+        onWriteError?.call(err);
       } catch (_) {
         // Best-effort persistence: in-memory state remains authoritative for
         // the active session even if IndexedDB quota is exceeded.
@@ -255,17 +319,22 @@ class IndexedDbPlaylistStateStore implements PlaylistStateStore {
     WebBlobKvStore? kvStore,
     this.storeName = StudioWebObjectStores.playlistSnapshots,
     this.snapshotKey = 'playlist_schedule_v1',
+    this.onWriteError,
   }) : _kv = kvStore ?? getPlatformWebBlobKvStore();
 
   final WebBlobKvStore _kv;
   final String storeName;
   final String snapshotKey;
+  final void Function(WebKvStorageException error)? onWriteError;
   String? _cachedJson;
   String? _pendingPreHydrateJson;
   Future<void> _pendingWrite = Future<void>.value();
+  Future<PlaylistSchedulerSnapshot?>? _hydrationFuture;
   bool _hydrated = false;
+  WebKvStorageException? _lastStorageError;
 
   bool get isHydrated => _hydrated;
+  WebKvStorageException? get lastStorageError => _lastStorageError;
 
   Future<void> flush() => _pendingWrite;
 
@@ -273,14 +342,35 @@ class IndexedDbPlaylistStateStore implements PlaylistStateStore {
     _pendingWrite = _pendingWrite.then((_) async {
       try {
         await _kv.putString(storeName, snapshotKey, encoded);
+      } on WebKvStorageException catch (err) {
+        _lastStorageError = err;
+        onWriteError?.call(err);
       } catch (_) {}
     });
   }
 
-  Future<PlaylistSchedulerSnapshot?> hydrate() async {
+  /// Hydrates the persisted snapshot from IndexedDB.
+  ///
+  /// Concurrent callers share a single in-flight future. Storage/browser read
+  /// errors throw [WebKvStorageException] rather than returning `null`, so
+  /// callers never mistake an unreadable store for a clean first boot.
+  Future<PlaylistSchedulerSnapshot?> hydrate() {
+    if (_hydrated) return Future<PlaylistSchedulerSnapshot?>.value(load());
+    return _hydrationFuture ??= _hydrateInternal();
+  }
+
+  Future<PlaylistSchedulerSnapshot?> _hydrateInternal() async {
+    final String? raw;
     try {
-      final raw = await _kv.getString(storeName, snapshotKey);
-      if (raw != null && raw.trim().isNotEmpty) {
+      raw = await _kv.getString(storeName, snapshotKey);
+    } on WebKvStorageException catch (err) {
+      _lastStorageError = err;
+      _hydrationFuture = null;
+      rethrow;
+    }
+
+    if (raw != null && raw.trim().isNotEmpty) {
+      try {
         final decoded = PlaylistSchedulerSnapshot.decodeJson(raw);
         // Persisted IndexedDB state is authoritative over any empty default
         // snapshot generated before hydration completed; callers merge any
@@ -288,12 +378,14 @@ class IndexedDbPlaylistStateStore implements PlaylistStateStore {
         _cachedJson = raw;
         _pendingPreHydrateJson = null;
         _hydrated = true;
+        _lastStorageError = null;
         return decoded;
+      } catch (_) {
+        // Corrupt JSON starts clean without crashing boot.
       }
-    } catch (_) {
-      // Ignore corrupt/unreadable snapshot and allow clean start.
     }
     _hydrated = true;
+    _lastStorageError = null;
     final pending = _pendingPreHydrateJson;
     _pendingPreHydrateJson = null;
     if (pending != null) {
