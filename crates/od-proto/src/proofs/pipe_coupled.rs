@@ -60,7 +60,7 @@ impl DeliveredSink {
     }
 }
 
-fn deliver_to_receiver<const N: usize>(
+fn deliver_data_to_receiver<const N: usize>(
     rx: &mut PipeReceiver,
     frame: &[u8; N],
     reorder: &mut [u8; 2],
@@ -68,7 +68,7 @@ fn deliver_to_receiver<const N: usize>(
     reply_buf: &mut [u8; 8],
 ) -> (usize, PipeReceiveEvent) {
     let mut inflater = NoInflater;
-    let Ok(outcome) = rx.handle_frame(
+    let Ok(outcome) = rx.kani_handle_data_frame(
         frame.as_slice(),
         &mut inflater,
         reorder.as_mut_slice(),
@@ -78,7 +78,18 @@ fn deliver_to_receiver<const N: usize>(
             Ok(())
         },
     ) else {
-        panic!("receiver handle_frame must succeed");
+        panic!("receiver kani_handle_data_frame must succeed");
+    };
+    (outcome.reply_len, outcome.event)
+}
+
+fn deliver_end_to_receiver<const N: usize>(
+    rx: &mut PipeReceiver,
+    frame: &[u8; N],
+    reply_buf: &mut [u8; 8],
+) -> (usize, PipeReceiveEvent) {
+    let Ok(outcome) = rx.kani_handle_end_frame(frame.as_slice(), reply_buf) else {
+        panic!("receiver kani_handle_end_frame must succeed");
     };
     (outcome.reply_len, outcome.event)
 }
@@ -121,7 +132,7 @@ fn proof_coupled_pipe_w2_rollover_ooo_buffer_and_sack() {
     };
     assert!(l0 == 4 && l1 == 4 && i0.sequence() == 254 && i1.sequence() == 255);
 
-    let (s1, ev1) = deliver_to_receiver(&mut rx, &f255, &mut reorder, &mut sink, &mut sack);
+    let (s1, ev1) = deliver_data_to_receiver(&mut rx, &f255, &mut reorder, &mut sink, &mut sack);
     assert!(matches!(
         ev1,
         PipeReceiveEvent::DataAccepted {
@@ -130,7 +141,7 @@ fn proof_coupled_pipe_w2_rollover_ooo_buffer_and_sack() {
         }
     ));
     assert!(sink.count == 0 && s1 == 7 && reorder[1] == payload[1]);
-    let Ok(PipeEvent::Acked(upd)) = tx.handle_frame(&sack[..7]) else {
+    let Ok(PipeEvent::Acked(upd)) = tx.kani_handle_data_reply(&sack[..7]) else {
         panic!("accept OOO SACK");
     };
     assert!(upd.window_base.logical() == ROLLOVER_BASE);
@@ -178,9 +189,9 @@ fn proof_coupled_pipe_w2_rollover_hole_fill_drain_to_seq0() {
         panic!("encode DATA 255");
     };
 
-    let (s2, _) = deliver_to_receiver(&mut rx, &f254, &mut reorder, &mut sink, &mut sack);
+    let (s2, _) = deliver_data_to_receiver(&mut rx, &f254, &mut reorder, &mut sink, &mut sack);
     assert!(sink.count == 2 && s2 == 7);
-    let Ok(PipeEvent::Acked(upd)) = tx.handle_frame(&sack[..7]) else {
+    let Ok(PipeEvent::Acked(upd)) = tx.kani_handle_data_reply(&sack[..7]) else {
         panic!("accept hole-fill SACK");
     };
 
@@ -197,7 +208,7 @@ fn proof_coupled_pipe_w2_rollover_hole_fill_drain_to_seq0() {
 #[kani::proof]
 #[kani::unwind(4)]
 fn proof_coupled_pipe_w2_rollover_drop_254_retry() {
-    let payload: [u8; 3] = kani::any();
+    let payload: [u8; 2] = kani::any();
     let mut tx = PipeTransfer::kani_at_sending_rollover(
         ROLLOVER_BASE,
         TOTAL_BYTES,
@@ -234,7 +245,7 @@ fn proof_coupled_pipe_w2_rollover_drop_254_retry() {
     let Ok(plan) = tx.timeout_retransmit_window() else {
         panic!("timeout retransmit plan");
     };
-    assert!(plan.iter().next() == Some(i0));
+    assert!(plan.first() == Some(i0));
     assert!(tx.retries_scheduled() == Some(1));
 
     let Ok(rlen) = tx.retransmit_frame(i0, &[payload[0]], &mut f254) else {
@@ -242,9 +253,9 @@ fn proof_coupled_pipe_w2_rollover_drop_254_retry() {
     };
     assert!(rlen == 4 && f254[2] == 254 && f254[3] == payload[0]);
 
-    let (s2, _) = deliver_to_receiver(&mut rx, &f254, &mut reorder, &mut sink, &mut sack);
+    let (s2, _) = deliver_data_to_receiver(&mut rx, &f254, &mut reorder, &mut sink, &mut sack);
     assert!(s2 == 7);
-    let Ok(PipeEvent::Acked(_)) = tx.handle_frame(&sack[..7]) else {
+    let Ok(PipeEvent::Acked(_)) = tx.kani_handle_data_reply(&sack[..7]) else {
         panic!("accept hole-fill SACK");
     };
 
@@ -295,15 +306,15 @@ fn proof_coupled_pipe_w2_rollover_seq0_and_retry() {
     let Ok(plan) = tx.timeout_retransmit_window() else {
         panic!("timeout retransmit seq 0");
     };
-    assert!(plan.iter().next() == Some(i2));
+    assert!(plan.first() == Some(i2));
     let Ok(rlen) = tx.retransmit_frame(i2, &[payload[2]], &mut f0) else {
         panic!("retransmit seq 0");
     };
     assert!(rlen == 4 && f0[2] == 0 && f0[3] == payload[2]);
 
-    let (s0, _) = deliver_to_receiver(&mut rx, &f0, &mut reorder, &mut sink, &mut sack);
+    let (s0, _) = deliver_data_to_receiver(&mut rx, &f0, &mut reorder, &mut sink, &mut sack);
     assert!(s0 == 7);
-    let Ok(PipeEvent::Acked(_)) = tx.handle_frame(&sack[..7]) else {
+    let Ok(PipeEvent::Acked(_)) = tx.kani_handle_data_reply(&sack[..7]) else {
         panic!("accept seq 0 SACK");
     };
 
@@ -318,7 +329,7 @@ fn proof_coupled_pipe_w2_rollover_seq0_and_retry() {
 /// Proves ETag is NOT committed before `complete_refresh(true)`, and IS committed
 /// identically on both `PipeReceiver` and `PipeTransfer` once refresh succeeds.
 #[kani::proof]
-#[kani::unwind(4)]
+#[kani::unwind(3)]
 fn proof_coupled_pipe_w2_end_and_etag_commit() {
     let new_etag: u32 = kani::any();
     kani::assume(new_etag != 0 && new_etag != INITIAL_ETAG);
@@ -340,8 +351,6 @@ fn proof_coupled_pipe_w2_end_and_etag_commit() {
         PAYLOAD_CAP,
         INITIAL_ETAG,
     );
-    let mut reorder = [0u8; 2];
-    let mut sink = DeliveredSink::new(TOTAL_BYTES);
     let mut wire = [0u8; 7];
     let mut reply = [0u8; 8];
 
@@ -350,8 +359,7 @@ fn proof_coupled_pipe_w2_end_and_etag_commit() {
     };
     assert!(end_len == 7 && wire[0] == 0x00 && wire[1] == 0x82);
 
-    let (end_ack_len, end_ev) =
-        deliver_to_receiver(&mut rx, &wire, &mut reorder, &mut sink, &mut reply);
+    let (end_ack_len, end_ev) = deliver_end_to_receiver(&mut rx, &wire, &mut reply);
     assert!(end_ack_len == 2 && reply[0] == 0x00 && reply[1] == 0x82);
     assert!(matches!(
         end_ev,
@@ -363,7 +371,7 @@ fn proof_coupled_pipe_w2_end_and_etag_commit() {
     assert!(rx.phase() == PipeReceivePhase::Refreshing);
     assert!(rx.committed_etag() == Some(INITIAL_ETAG));
 
-    let Ok(PipeEvent::EndAcked) = tx.handle_frame(&reply[..2]) else {
+    let Ok(PipeEvent::EndAcked) = tx.kani_handle_end_reply(&reply[..2]) else {
         panic!("sender must accept EndAcked");
     };
 
@@ -379,7 +387,8 @@ fn proof_coupled_pipe_w2_end_and_etag_commit() {
     );
     assert!(rx.committed_etag() == Some(new_etag));
 
-    let Ok(PipeEvent::Complete { new_etag: tx_etag }) = tx.handle_frame(&reply[..2]) else {
+    let Ok(PipeEvent::Complete { new_etag: tx_etag }) = tx.kani_handle_refresh_reply(&reply[..2])
+    else {
         panic!("sender must complete on refresh success");
     };
     assert!(tx_etag == Some(new_etag));

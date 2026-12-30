@@ -220,6 +220,31 @@ impl RetransmitPlan {
         }
     }
 
+    /// First frame ID in this bounded plan, or `None` if empty.
+    pub const fn first(self) -> Option<FrameIndex> {
+        let raw_len = self.end_exclusive.saturating_sub(self.start);
+        let plan_len = if raw_len > MAX_SACK_WINDOW as u32 {
+            MAX_SACK_WINDOW as u32
+        } else {
+            raw_len
+        };
+        if plan_len == 0 {
+            return None;
+        }
+        if !self.selective {
+            return Some(FrameIndex(self.start));
+        }
+        let bits = self.selected[0];
+        if bits == 0 {
+            return None;
+        }
+        let offset = bits.trailing_zeros();
+        if offset >= plan_len {
+            return None;
+        }
+        Some(FrameIndex(self.start + offset))
+    }
+
     /// Iterate over the frame IDs in ascending logical order.
     pub const fn iter(self) -> RetransmitIter {
         RetransmitIter {

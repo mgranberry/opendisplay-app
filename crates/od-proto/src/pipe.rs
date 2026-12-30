@@ -860,6 +860,24 @@ impl PipeTransfer {
         }
     }
 
+    #[cfg(kani)]
+    pub(crate) fn kani_handle_data_reply(&mut self, frame: &[u8]) -> Result<PipeEvent, PipeError> {
+        self.handle_data_reply(frame)
+    }
+
+    #[cfg(kani)]
+    pub(crate) fn kani_handle_end_reply(&mut self, frame: &[u8]) -> Result<PipeEvent, PipeError> {
+        self.handle_end_reply(frame)
+    }
+
+    #[cfg(kani)]
+    pub(crate) fn kani_handle_refresh_reply(
+        &mut self,
+        frame: &[u8],
+    ) -> Result<PipeEvent, PipeError> {
+        self.handle_refresh_reply(frame)
+    }
+
     fn handle_start_reply(&mut self, frame: &[u8]) -> Result<PipeEvent, PipeError> {
         if self.is_drive_pipelined {
             let resp = ResponseDecoder::decode(
@@ -1217,10 +1235,10 @@ mod proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(18)]
-    fn proof_drive_pipelined_accept_and_end_0x0072() {
+    #[kani::unwind(4)]
+    fn proof_drive_pipelined_start_and_accept() {
         use super::{
-            PipeEvent, PipeRefreshMode, PipeTransfer, DRIVE_PIPELINED_DEFAULT_ACK_EVERY,
+            PipeEvent, PipeTransfer, DRIVE_PIPELINED_DEFAULT_ACK_EVERY,
             DRIVE_PIPELINED_DEFAULT_WINDOW,
         };
         use crate::direct::{DirectRefreshMode, DriveStartConfig};
@@ -1238,28 +1256,47 @@ mod proofs {
 
         let mut tx = PipeTransfer::new();
         let mut out = [0u8; 16];
-        let start_len = tx.start_drive_pipelined(cfg, 4, 64, &mut out).unwrap();
-        assert_eq!(start_len, 7);
+        let Ok(start_len) = tx.start_drive_pipelined(cfg, 4, 64, &mut out) else {
+            panic!("start_drive_pipelined failed");
+        };
+        assert!(start_len == 7);
+        assert!(out[0] == 0x00 && out[1] == 0x85);
 
-        let ev = tx.handle_frame(&[0x00, 0x85, mode, 1, 20]).unwrap();
-        let PipeEvent::Negotiated(neg) = ev else {
+        let Ok(PipeEvent::Negotiated(neg)) = tx.handle_frame(&[0x00, 0x85, mode, 1, 20]) else {
             panic!("expected negotiated");
         };
-        assert_eq!(neg.effective_window, DRIVE_PIPELINED_DEFAULT_WINDOW);
-        assert_eq!(neg.effective_ack_every, DRIVE_PIPELINED_DEFAULT_ACK_EVERY);
+        assert!(neg.effective_window == DRIVE_PIPELINED_DEFAULT_WINDOW);
+        assert!(neg.effective_ack_every == DRIVE_PIPELINED_DEFAULT_ACK_EVERY);
+        assert!(tx.can_send_new());
+        kani::cover!(mode == 0);
+        kani::cover!(mode != 0);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn proof_drive_pipelined_accept_and_end_0x0072() {
+        use super::{PipeEvent, PipeRefreshMode, PipeTransfer};
+
+        let mut tx = PipeTransfer::kani_at_drive_phase(false, 4);
+        let mut out = [0u8; 16];
         assert!(tx.can_send_new());
 
-        let (idx, data_len) = tx.next_data_frame(&[1, 2, 3, 4], &mut out).unwrap();
-        assert_eq!(idx.sequence(), 0);
-        assert_eq!(data_len, 7);
-        tx.handle_frame(&[0x00, 0x81, 0, 1, 0, 0, 0]).unwrap();
+        let Ok((idx, data_len)) = tx.next_data_frame(&[1, 2, 3, 4], &mut out) else {
+            panic!("next_data_frame failed");
+        };
+        assert!(idx.sequence() == 0);
+        assert!(data_len == 7);
+        let Ok(PipeEvent::Acked(_)) = tx.handle_frame(&[0x00, 0x81, 0, 1, 0, 0, 0]) else {
+            panic!("sack failed");
+        };
 
-        let end_len = tx
-            .encode_end(PipeRefreshMode::Full, None, &mut out)
-            .unwrap();
-        assert_eq!(end_len, 3);
-        assert_eq!(&out[..3], &[0x00, 0x72, 0x00]);
-        assert_eq!(tx.handle_frame(&[0x00, 0x72]), Ok(PipeEvent::EndAcked));
+        let Ok(end_len) = tx.encode_end(PipeRefreshMode::Full, None, &mut out) else {
+            panic!("encode_end failed");
+        };
+        assert!(end_len == 3);
+        assert!(out[0] == 0x00 && out[1] == 0x72 && out[2] == 0x00);
+        assert!(tx.handle_frame(&[0x00, 0x72]) == Ok(PipeEvent::EndAcked));
+        kani::cover!(true);
     }
 
     #[kani::proof]

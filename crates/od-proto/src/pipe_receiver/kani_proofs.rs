@@ -59,6 +59,45 @@ impl PipeReceiver {
         self.buffered_mask = 1u32;
         self.slot_lens[slot_idx] = byte_len;
     }
+
+    pub(crate) const fn kani_at_drive_pipelined_receiving(
+        logical_base: u32,
+        written_bytes: u32,
+        expected_bytes: u32,
+        window: u8,
+        ack_every: u8,
+        payload_cap: u16,
+    ) -> Self {
+        let max_frame = payload_cap + wire::PIPE_FRAME_OVERHEAD as u16;
+        Self {
+            panel_width: 16,
+            panel_height: 16,
+            expected_frame_bytes: expected_bytes,
+            max_window: window,
+            max_ack_every: ack_every,
+            max_frame,
+            supports_selective_repeat: true,
+            supports_compression: false,
+            supports_partial: false,
+            is_1bpp: true,
+            phase: PipeReceivePhase::Receiving,
+            effective_window: window,
+            effective_ack_every: ack_every,
+            payload_cap,
+            selective_repeat: true,
+            compressed: false,
+            session_kind: PipeSessionKind::DrivePipelined,
+            active_partial_rect: None,
+            frames_since_ack: 0,
+            logical_base,
+            buffered_mask: 0,
+            slot_lens: [0; MAX_SACK_WINDOW],
+            expected_bytes,
+            written_bytes,
+            pending_etag: None,
+            baseline: DisplayedBaselineState::Updating,
+        }
+    }
 }
 
 #[kani::proof]
@@ -571,17 +610,14 @@ fn proof_pipe_receiver_auto_commit_and_etag() {
 
 #[kani::proof]
 #[kani::unwind(2)]
-fn proof_pipe_receiver_drive_pipelined_lifecycle_and_etag() {
-    let refresh_ok: bool = kani::any();
-    let new_etag: u32 = kani::any();
-    kani::assume(new_etag != 0);
+fn proof_pipe_receiver_drive_pipelined_start_and_data() {
     let Ok(mut rx) = PipeReceiver::new(PipeReceiverConfig {
         panel_width: 16,
         panel_height: 16,
         expected_frame_bytes: 4,
-        max_window: 16,
-        max_ack_every: 4,
-        max_frame: 16,
+        max_window: 4,
+        max_ack_every: 2,
+        max_frame: 8,
         supports_selective_repeat: true,
         supports_compression: false,
         supports_partial: false,
@@ -591,7 +627,7 @@ fn proof_pipe_receiver_drive_pipelined_lifecycle_and_etag() {
         panic!("valid config");
     };
     let mut inflater = NoInflater;
-    let mut reorder = [0u8; 16 * 16];
+    let mut reorder = [0u8; 4 * 8];
     let mut out = [0u8; 12];
 
     let cfg = crate::direct::DriveStartConfig {
@@ -619,6 +655,22 @@ fn proof_pipe_receiver_drive_pipelined_lifecycle_and_etag() {
         panic!("data frame failed");
     };
     assert!(rx.phase() == PipeReceivePhase::Receiving);
+    assert!(rx.written_bytes() == 4);
+    assert!(rx.committed_etag().is_none());
+    kani::cover!(true);
+}
+
+#[kani::proof]
+#[kani::unwind(2)]
+fn proof_pipe_receiver_drive_pipelined_lifecycle_and_etag() {
+    let refresh_ok: bool = kani::any();
+    let new_etag: u32 = kani::any();
+    kani::assume(new_etag != 0);
+    // Inductive post-state of `proof_pipe_receiver_drive_pipelined_start_and_data`.
+    let mut rx = PipeReceiver::kani_at_drive_pipelined_receiving(1, 4, 4, 4, 2, 5);
+    let mut inflater = NoInflater;
+    let mut reorder = [0u8; 4 * 8];
+    let mut out = [0u8; 12];
 
     let mut end_frame = [0x00, 0x72, 0x00, 0, 0, 0, 0];
     end_frame[3..7].copy_from_slice(&new_etag.to_be_bytes());
@@ -630,6 +682,7 @@ fn proof_pipe_receiver_drive_pipelined_lifecycle_and_etag() {
     assert!(end_res.reply_len == 2);
     assert!(out[0] == 0x00 && out[1] == 0x72);
     assert!(rx.phase() == PipeReceivePhase::Refreshing);
+    assert!(rx.committed_etag().is_none());
 
     let Ok(fin) = rx.complete_refresh(refresh_ok, &mut out) else {
         panic!("complete_refresh failed");

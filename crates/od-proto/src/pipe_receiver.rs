@@ -445,32 +445,78 @@ impl PipeReceiver {
             PipeFramePlan::DeliverInOrder {
                 data,
                 start_written,
-            } => {
-                if let Err(reject) = self.deliver_payload_sync(data, inflater, &mut on_data) {
-                    return self.fail_in_order_delivery(true, reject, inflater, out);
-                }
-                if let Some(outcome) = self.advance_logical_base(None, out)? {
-                    return Ok(outcome);
-                }
-                while let Some((slot, offset, len)) = self.next_buffered_slot() {
-                    let buffered_slice = &reorder[offset..offset + len];
-                    if let Err(reject) =
-                        self.deliver_payload_sync(buffered_slice, inflater, &mut on_data)
-                    {
-                        return self.fail_in_order_delivery(false, reject, inflater, out);
-                    }
-                    if let Some(outcome) = self.advance_logical_base(Some(slot), out)? {
-                        return Ok(outcome);
-                    }
-                }
-                self.finish_in_order_data(start_written, out)
-            }
+            } => self.execute_in_order_sync(data, start_written, inflater, reorder, out, on_data),
             PipeFramePlan::FinishCompressedEnd { refresh, new_etag } => {
                 if let Err(reject) = self.finish_compressed_sync(inflater, &mut on_data) {
                     return self.fail_end_inflate(reject, inflater, out);
                 }
                 self.finish_end(refresh, new_etag, out)
             }
+        }
+    }
+
+    fn execute_in_order_sync<I: DirectInflater, E>(
+        &mut self,
+        data: &[u8],
+        start_written: u32,
+        inflater: &mut I,
+        reorder: &mut [u8],
+        out: &mut [u8],
+        mut on_data: impl FnMut(u32, &[u8]) -> Result<(), E>,
+    ) -> Result<PipeReceiveOutcome, PipeReceiveError> {
+        if let Err(reject) = self.deliver_payload_sync(data, inflater, &mut on_data) {
+            return self.fail_in_order_delivery(true, reject, inflater, out);
+        }
+        if let Some(outcome) = self.advance_logical_base(None, out)? {
+            return Ok(outcome);
+        }
+        while let Some((slot, offset, len)) = self.next_buffered_slot() {
+            let buffered_slice = &reorder[offset..offset + len];
+            if let Err(reject) = self.deliver_payload_sync(buffered_slice, inflater, &mut on_data) {
+                return self.fail_in_order_delivery(false, reject, inflater, out);
+            }
+            if let Some(outcome) = self.advance_logical_base(Some(slot), out)? {
+                return Ok(outcome);
+            }
+        }
+        self.finish_in_order_data(start_written, out)
+    }
+
+    #[cfg(kani)]
+    pub(crate) fn kani_handle_data_frame<I: DirectInflater, E>(
+        &mut self,
+        frame: &[u8],
+        inflater: &mut I,
+        reorder: &mut [u8],
+        out: &mut [u8],
+        on_data: impl FnMut(u32, &[u8]) -> Result<(), E>,
+    ) -> Result<PipeReceiveOutcome, PipeReceiveError> {
+        let Ok(Command::PipeWriteData { seq, data }) = CommandDecoder::decode_pipe(frame) else {
+            return Err(PipeReceiveError::InvalidFrame);
+        };
+        match self.plan_data(seq, data, reorder, out)? {
+            PipeFramePlan::Done(outcome) => Ok(outcome),
+            PipeFramePlan::DeliverInOrder {
+                data,
+                start_written,
+            } => self.execute_in_order_sync(data, start_written, inflater, reorder, out, on_data),
+            PipeFramePlan::FinishCompressedEnd { .. } => Err(PipeReceiveError::InvalidFrame),
+        }
+    }
+
+    #[cfg(kani)]
+    pub(crate) fn kani_handle_end_frame(
+        &mut self,
+        frame: &[u8],
+        out: &mut [u8],
+    ) -> Result<PipeReceiveOutcome, PipeReceiveError> {
+        let Ok(Command::PipeWriteEnd { refresh, new_etag }) = CommandDecoder::decode_pipe(frame)
+        else {
+            return Err(PipeReceiveError::InvalidFrame);
+        };
+        match self.plan_end(refresh, new_etag, out)? {
+            PipeFramePlan::Done(outcome) => Ok(outcome),
+            _ => Err(PipeReceiveError::InvalidFrame),
         }
     }
 
