@@ -16,16 +16,12 @@ const PHY_2M_MIN_RSSI_DBM: i8 = -75;
 const CONN_IDLE_RELAX_DELAY: Duration = Duration::from_secs(2);
 /// Timeout for L2CAP connection parameter updates without stalling initial DLE/PHY tuning.
 const CONN_PARAM_UPDATE_TIMEOUT: Duration = Duration::from_millis(600);
-/// Interval between `conn.params()` checks while watching for a delayed idle-param
-/// update or retrying a rejected active-param upgrade during `BulkTransfer`.
+/// Settle interval between active-param upgrade retries when the central has not yet
+/// applied an `active_conn_params()` request during `BulkTransfer`.
 const BULK_INTERVAL_CHECK_PERIOD: Duration = Duration::from_millis(500);
-/// Maximum active-interval upgrade retries per bulk transfer if the central rejects or
-/// supersedes an earlier request with a delayed idle update.
+/// Maximum active-interval upgrade retries per observed `params_epoch` during a bulk
+/// transfer so a central that permanently refuses 7.5–11.25 ms is never spammed.
 const MAX_BULK_UPGRADE_RETRIES: u8 = 3;
-/// Maximum settle polls (`10 * 500 ms = 5.0 s`, matching `idle_conn_params()` supervision
-/// timeout) while watching for a late central `LL_CONNECTION_UPDATE_IND` from a recently
-/// transmitted `idle_conn_params()` request.
-const MAX_LATE_IDLE_WATCH_POLLS: u8 = 10;
 
 /// Controller capabilities required for link-speed tuning
 /// (`update_connection_params` + DLE + margin-aware 2M PHY).
@@ -93,6 +89,7 @@ pub(crate) struct LinkInfo {
     pub(crate) rx_phy: u8,
     pub(crate) last_active: Option<Instant>,
     pub(crate) activity: LinkActivity,
+    pub(crate) params_epoch: u32,
 }
 
 pub(crate) struct LinkMonitor {
@@ -189,6 +186,18 @@ impl LinkMonitor {
         self.info.set(info);
     }
 
+    /// Record a central `ConnectionParamsUpdated` event and wake `tune_link` so
+    /// any late-arriving idle interval update landing mid-upload triggers immediate
+    /// active-interval recovery regardless of how long the central deferred it.
+    pub(crate) fn record_conn_params_updated(&self) {
+        let mut info = self.info.get();
+        info.params_epoch = info.params_epoch.wrapping_add(1);
+        self.info.set(info);
+        if let Some(w) = self.waker.borrow_mut().take() {
+            w.wake();
+        }
+    }
+
     fn seed_phy_if_unset(&self, tx: PhyKind, rx: PhyKind) {
         let mut info = self.info.get();
         if info.tx_phy == 0 {
@@ -214,9 +223,10 @@ impl LinkMonitor {
         .await;
     }
 
-    async fn wait_until_not_bulk_transfer(&self) {
+    async fn wait_until_not_bulk_or_params_changed(&self, observed_epoch: u32) {
         core::future::poll_fn(|cx| {
-            if self.info.get().activity != LinkActivity::BulkTransfer {
+            let info = self.info.get();
+            if info.activity != LinkActivity::BulkTransfer || info.params_epoch != observed_epoch {
                 core::task::Poll::Ready(())
             } else {
                 *self.waker.borrow_mut() = Some(cx.waker().clone());
@@ -250,17 +260,16 @@ enum LinkTuningAction {
     RequestActiveParams,
     WaitForActivity,
     WaitIdleUntil(Instant),
-    WaitBulkCheck,
-    WaitBulkDone,
+    WaitBulkCheck(u32),
+    WaitBulkDone(u32),
 }
 
 #[derive(Clone, Copy, Debug, Default)]
 struct LinkTuningState {
     relaxed: bool,
-    idle_update_in_flight: bool,
     just_requested_active: bool,
+    observed_params_epoch: u32,
     bulk_upgrade_retries: u8,
-    late_idle_watch_polls: u8,
 }
 
 impl LinkTuningState {
@@ -271,24 +280,27 @@ impl LinkTuningState {
         conn_interval: Duration,
         peripheral_latency: u16,
     ) -> LinkTuningAction {
+        let info = monitor.snapshot();
+        if info.params_epoch != self.observed_params_epoch {
+            self.observed_params_epoch = info.params_epoch;
+            self.just_requested_active = false;
+            self.bulk_upgrade_retries = 0;
+        }
+
         if self.relaxed {
             if monitor.should_wake_from_relax_at(now) {
                 self.relaxed = false;
                 self.just_requested_active = true;
                 self.bulk_upgrade_retries = 0;
-                self.late_idle_watch_polls = 0;
                 return LinkTuningAction::RequestActiveParams;
             }
             return LinkTuningAction::WaitForActivity;
         }
 
-        let info = monitor.snapshot();
         if monitor.should_relax_at(now) {
             self.relaxed = true;
-            self.idle_update_in_flight = true;
             self.just_requested_active = false;
             self.bulk_upgrade_retries = 0;
-            self.late_idle_watch_polls = 0;
             return LinkTuningAction::RequestIdleParams;
         }
 
@@ -297,32 +309,26 @@ impl LinkTuningState {
             if slow {
                 if self.just_requested_active {
                     self.just_requested_active = false;
-                    return LinkTuningAction::WaitBulkCheck;
+                    return LinkTuningAction::WaitBulkCheck(info.params_epoch);
                 }
                 if self.bulk_upgrade_retries < MAX_BULK_UPGRADE_RETRIES {
                     self.bulk_upgrade_retries += 1;
                     self.just_requested_active = true;
                     return LinkTuningAction::RequestActiveParams;
                 }
-                return LinkTuningAction::WaitBulkDone;
+                return LinkTuningAction::WaitBulkDone(info.params_epoch);
             }
 
-            // Connection currently looks fast, but a prior `idle_conn_params()` L2CAP
-            // request may still be in flight at the central and land mid-upload.
+            // Connection is currently fast; park event-driven on `params_epoch`
+            // so any delayed central idle update landing at any point during the
+            // upload wakes `tune_link` immediately with zero periodic timer polling.
             self.just_requested_active = false;
-            if self.idle_update_in_flight && self.late_idle_watch_polls < MAX_LATE_IDLE_WATCH_POLLS
-            {
-                self.late_idle_watch_polls += 1;
-                return LinkTuningAction::WaitBulkCheck;
-            }
-            self.idle_update_in_flight = false;
-            return LinkTuningAction::WaitBulkDone;
+            return LinkTuningAction::WaitBulkDone(info.params_epoch);
         }
 
         // `LinkActivity::Idle` before `CONN_IDLE_RELAX_DELAY` expires.
         self.just_requested_active = false;
         self.bulk_upgrade_retries = 0;
-        self.late_idle_watch_polls = 0;
         let last_active = info.last_active.unwrap_or(now);
         LinkTuningAction::WaitIdleUntil(last_active + CONN_IDLE_RELAX_DELAY)
     }
@@ -400,15 +406,15 @@ pub(crate) async fn tune_link<C: LinkController>(
             LinkTuningAction::WaitIdleUntil(deadline) => {
                 let _ = select(Timer::at(deadline), monitor.wait_for_non_idle()).await;
             }
-            LinkTuningAction::WaitBulkCheck => {
+            LinkTuningAction::WaitBulkCheck(epoch) => {
                 let _ = select(
-                    monitor.wait_until_not_bulk_transfer(),
+                    monitor.wait_until_not_bulk_or_params_changed(epoch),
                     Timer::after(BULK_INTERVAL_CHECK_PERIOD),
                 )
                 .await;
             }
-            LinkTuningAction::WaitBulkDone => {
-                monitor.wait_until_not_bulk_transfer().await;
+            LinkTuningAction::WaitBulkDone(epoch) => {
+                monitor.wait_until_not_bulk_or_params_changed(epoch).await;
             }
         }
     }
@@ -544,6 +550,29 @@ mod tests {
 
     #[test]
     fn late_idle_update_landing_during_next_upload_triggers_active_recovery() {
+        use core::future::Future;
+        use core::pin::pin;
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+
+        static WAKES: AtomicUsize = AtomicUsize::new(0);
+        unsafe fn clone(_: *const ()) -> RawWaker {
+            RawWaker::new(core::ptr::null(), &VTABLE)
+        }
+        unsafe fn wake(_: *const ()) {
+            WAKES.fetch_add(1, Ordering::SeqCst);
+        }
+        unsafe fn wake_by_ref(_: *const ()) {
+            WAKES.fetch_add(1, Ordering::SeqCst);
+        }
+        unsafe fn drop_waker(_: *const ()) {}
+        static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, wake, wake_by_ref, drop_waker);
+
+        WAKES.store(0, Ordering::SeqCst);
+        // SAFETY: no-op static vtable with null data pointer.
+        let waker = unsafe { Waker::from_raw(RawWaker::new(core::ptr::null(), &VTABLE)) };
+        let mut cx = Context::from_waker(&waker);
+
         let t0 = Instant::from_secs(10);
         let monitor = LinkMonitor::new(t0);
         let mut state = LinkTuningState::default();
@@ -565,38 +594,31 @@ mod tests {
             LinkTuningAction::RequestActiveParams
         );
 
-        // 3. Even if that active request failed while the idle procedure was still
-        //    outstanding and `conn.params()` still shows 7.5 ms, state machine polls
-        //    via WaitBulkCheck instead of parking forever in WaitBulkDone.
+        // 3. `conn.params()` still shows 7.5 ms -> parks event-driven in WaitBulkDone(epoch=0)
+        //    with zero periodic timer wakeups.
         assert_eq!(
             state.next_action(&monitor, t0 + Duration::from_millis(450), fast, 0),
-            LinkTuningAction::WaitBulkCheck
+            LinkTuningAction::WaitBulkDone(0)
         );
+        let mut fut = pin!(monitor.wait_until_not_bulk_or_params_changed(0));
+        assert_eq!(fut.as_mut().poll(&mut cx), Poll::Pending);
 
-        // 4. Delayed idle update lands mid-upload (150 ms, latency 4) -> immediate
-        //    active upgrade retry!
+        // 4. Even 20 seconds later, central applies the delayed 150 ms / latency 4 update
+        //    -> `GattConnectionEvent::ConnectionParamsUpdated` wakes `tune_link` immediately!
+        monitor.record_conn_params_updated();
+        assert_eq!(WAKES.load(Ordering::SeqCst), 1);
+        assert_eq!(fut.as_mut().poll(&mut cx), Poll::Ready(()));
         assert_eq!(
-            state.next_action(&monitor, t0 + Duration::from_millis(850), slow, 4),
+            state.next_action(&monitor, t0 + Duration::from_secs(20), slow, 4),
             LinkTuningAction::RequestActiveParams
         );
 
-        // 5. After active params apply (7.5 ms, latency 0) and settle window expires,
-        //    state machine parks cleanly in WaitBulkDone.
-        let mut parked = false;
-        for step in 0..=MAX_LATE_IDLE_WATCH_POLLS {
-            let act = state.next_action(
-                &monitor,
-                t0 + Duration::from_millis(1250 + u64::from(step) * 400),
-                fast,
-                0,
-            );
-            if act == LinkTuningAction::WaitBulkDone {
-                parked = true;
-                break;
-            }
-            assert_eq!(act, LinkTuningAction::WaitBulkCheck);
-        }
-        assert!(parked);
+        // 5. Central applies active params (7.5 ms, latency 0) -> event-driven park at epoch 2.
+        monitor.record_conn_params_updated();
+        assert_eq!(
+            state.next_action(&monitor, t0 + Duration::from_secs(21), fast, 0),
+            LinkTuningAction::WaitBulkDone(2)
+        );
     }
 
     #[test]
@@ -612,8 +634,8 @@ mod tests {
         for step in 0u64..12 {
             match state.next_action(&monitor, t0 + Duration::from_millis(step * 500), slow, 0) {
                 LinkTuningAction::RequestActiveParams => retries += 1,
-                LinkTuningAction::WaitBulkCheck => {}
-                LinkTuningAction::WaitBulkDone => {
+                LinkTuningAction::WaitBulkCheck(0) => {}
+                LinkTuningAction::WaitBulkDone(0) => {
                     parked = true;
                     break;
                 }
@@ -622,5 +644,18 @@ mod tests {
         }
         assert_eq!(retries, MAX_BULK_UPGRADE_RETRIES);
         assert!(parked);
+
+        // If the central later drops params further (e.g. delayed idle update),
+        // the new ConnectionParamsUpdated event resets the retry budget and recovers.
+        monitor.record_conn_params_updated();
+        assert_eq!(
+            state.next_action(
+                &monitor,
+                t0 + Duration::from_secs(10),
+                Duration::from_millis(150),
+                4
+            ),
+            LinkTuningAction::RequestActiveParams
+        );
     }
 }

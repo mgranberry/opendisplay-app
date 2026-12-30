@@ -338,6 +338,10 @@ where
             monitor.record_phy(tx_phy, rx_phy);
             EventStep::Continue
         }
+        GattConnectionEvent::ConnectionParamsUpdated { .. } => {
+            monitor.record_conn_params_updated();
+            EventStep::Continue
+        }
         #[cfg(feature = "bonding")]
         GattConnectionEvent::PairingComplete {
             bond: Some(bond), ..

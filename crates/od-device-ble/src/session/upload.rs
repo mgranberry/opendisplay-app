@@ -617,6 +617,10 @@ where
             monitor.record_phy(tx_phy, rx_phy);
             Ok(())
         }
+        GattConnectionEvent::ConnectionParamsUpdated { .. } => {
+            monitor.record_conn_params_updated();
+            Ok(())
+        }
         _ => Ok(()),
     }
 }
