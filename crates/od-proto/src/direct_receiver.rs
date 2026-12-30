@@ -501,6 +501,36 @@ impl DirectReceiver {
         self.pending_etag = None;
     }
 
+    /// Inductive Kani setup helper: place the receiver directly into a valid
+    /// reachable `Receiving` state (full uncompressed frame started, 0 bytes
+    /// received) without symbolically executing `START` parsing.
+    #[cfg(kani)]
+    pub fn kani_enter_receiving(&mut self) {
+        self.expected_bytes = self.expected_frame_bytes;
+        self.received_bytes = 0;
+        self.pending_etag = None;
+        self.baseline = DisplayedBaselineState::Updating;
+        self.active_partial_rect = None;
+        self.phase = DirectReceivePhase::Receiving;
+        self.mode = DirectReceiveMode::Uncompressed;
+        self.compressed = false;
+    }
+
+    /// Inductive Kani setup helper: place the receiver directly into a valid
+    /// reachable `Refreshing` state (full uncompressed frame received, optional
+    /// `pending_etag` staged) without symbolically executing `START`/`DATA`/`END`.
+    #[cfg(kani)]
+    pub fn kani_enter_refreshing(&mut self, pending_etag: Option<u32>) {
+        self.expected_bytes = self.expected_frame_bytes;
+        self.received_bytes = self.expected_frame_bytes;
+        self.pending_etag = pending_etag.filter(|&e| e != 0);
+        self.baseline = DisplayedBaselineState::Updating;
+        self.active_partial_rect = None;
+        self.phase = DirectReceivePhase::Refreshing;
+        self.mode = DirectReceiveMode::Uncompressed;
+        self.compressed = false;
+    }
+
     /// Processes one host-to-device command frame and writes the response into `out`.
     ///
     /// # Output Capacity Contract
