@@ -19,8 +19,9 @@ const CONN_PARAM_UPDATE_TIMEOUT: Duration = Duration::from_millis(600);
 /// Settle interval between active-param upgrade retries when the central has not yet
 /// applied an `active_conn_params()` request during `BulkTransfer`.
 const BULK_INTERVAL_CHECK_PERIOD: Duration = Duration::from_millis(500);
-/// Maximum active-interval upgrade retries per observed `params_epoch` during a bulk
-/// transfer so a central that permanently refuses 7.5–11.25 ms is never spammed.
+/// Maximum active-interval upgrade retries per slow episode during a bulk transfer
+/// (reset once the link actually reaches active speed or leaves `BulkTransfer`) so a
+/// central that refuses 7.5–11.25 ms is never spammed.
 const MAX_BULK_UPGRADE_RETRIES: u8 = 3;
 
 /// Controller capabilities required for link-speed tuning
@@ -260,14 +261,14 @@ enum LinkTuningAction {
     RequestActiveParams,
     WaitForActivity,
     WaitIdleUntil(Instant),
-    WaitBulkCheck(u32),
+    WaitBulkCheck { epoch: u32, until: Instant },
     WaitBulkDone(u32),
 }
 
 #[derive(Clone, Copy, Debug, Default)]
 struct LinkTuningState {
     relaxed: bool,
-    just_requested_active: bool,
+    retry_not_before: Option<Instant>,
     bulk_upgrade_retries: u8,
 }
 
@@ -284,7 +285,7 @@ impl LinkTuningState {
         if self.relaxed {
             if monitor.should_wake_from_relax_at(now) {
                 self.relaxed = false;
-                self.just_requested_active = true;
+                self.retry_not_before = Some(now + BULK_INTERVAL_CHECK_PERIOD);
                 self.bulk_upgrade_retries = 0;
                 return LinkTuningAction::RequestActiveParams;
             }
@@ -293,7 +294,7 @@ impl LinkTuningState {
 
         if monitor.should_relax_at(now) {
             self.relaxed = true;
-            self.just_requested_active = false;
+            self.retry_not_before = None;
             self.bulk_upgrade_retries = 0;
             return LinkTuningAction::RequestIdleParams;
         }
@@ -301,13 +302,18 @@ impl LinkTuningState {
         if info.activity == LinkActivity::BulkTransfer {
             let slow = conn_params_need_active_upgrade(conn_interval, peripheral_latency);
             if slow {
-                if self.just_requested_active {
-                    self.just_requested_active = false;
-                    return LinkTuningAction::WaitBulkCheck(info.params_epoch);
+                if let Some(until) = self.retry_not_before {
+                    if now < until {
+                        return LinkTuningAction::WaitBulkCheck {
+                            epoch: info.params_epoch,
+                            until,
+                        };
+                    }
+                    self.retry_not_before = None;
                 }
                 if self.bulk_upgrade_retries < MAX_BULK_UPGRADE_RETRIES {
                     self.bulk_upgrade_retries += 1;
-                    self.just_requested_active = true;
+                    self.retry_not_before = Some(now + BULK_INTERVAL_CHECK_PERIOD);
                     return LinkTuningAction::RequestActiveParams;
                 }
                 return LinkTuningAction::WaitBulkDone(info.params_epoch);
@@ -316,13 +322,13 @@ impl LinkTuningState {
             // Connection is currently fast: reset retry budget so a later drop
             // (e.g. a delayed central idle update) gets a fresh recovery, and
             // park event-driven on `params_epoch` with zero periodic timers.
-            self.just_requested_active = false;
+            self.retry_not_before = None;
             self.bulk_upgrade_retries = 0;
             return LinkTuningAction::WaitBulkDone(info.params_epoch);
         }
 
         // `LinkActivity::Idle` before `CONN_IDLE_RELAX_DELAY` expires.
-        self.just_requested_active = false;
+        self.retry_not_before = None;
         self.bulk_upgrade_retries = 0;
         let last_active = info.last_active.unwrap_or(now);
         LinkTuningAction::WaitIdleUntil(last_active + CONN_IDLE_RELAX_DELAY)
@@ -401,10 +407,10 @@ pub(crate) async fn tune_link<C: LinkController>(
             LinkTuningAction::WaitIdleUntil(deadline) => {
                 let _ = select(Timer::at(deadline), monitor.wait_for_non_idle()).await;
             }
-            LinkTuningAction::WaitBulkCheck(epoch) => {
+            LinkTuningAction::WaitBulkCheck { epoch, until } => {
                 let _ = select(
                     monitor.wait_until_not_bulk_or_params_changed(epoch),
-                    Timer::after(BULK_INTERVAL_CHECK_PERIOD),
+                    Timer::at(until),
                 )
                 .await;
             }
@@ -623,24 +629,42 @@ mod tests {
         let mut state = LinkTuningState::default();
         let slow_15ms = Duration::from_millis(15);
 
-        // Central repeatedly negotiates 15 ms (bumping params_epoch on every
-        // RequestActiveParams): retries must still be spaced by WaitBulkCheck
-        // and capped at MAX_BULK_UPGRADE_RETRIES without looping forever.
+        // Central repeatedly negotiates 15 ms asynchronously at +90 ms during
+        // WaitBulkCheck: holdoff must enforce the full 500 ms spacing before
+        // each retry and cap at MAX_BULK_UPGRADE_RETRIES without looping.
         monitor.record_activity_at(t0, true);
+        let mut now = t0;
         let mut retries = 0u8;
         let mut parked_epoch = None;
-        for step in 0u64..16 {
-            match state.next_action(
-                &monitor,
-                t0 + Duration::from_millis(step * 500),
-                slow_15ms,
-                0,
-            ) {
+        for _ in 0..16 {
+            match state.next_action(&monitor, now, slow_15ms, 0) {
                 LinkTuningAction::RequestActiveParams => {
                     retries += 1;
+                    // Immediate next iteration enters WaitBulkCheck with 500 ms deadline.
+                    let deadline = now + BULK_INTERVAL_CHECK_PERIOD;
+                    let epoch_before = monitor.snapshot().params_epoch;
+                    assert_eq!(
+                        state.next_action(&monitor, now + Duration::from_millis(1), slow_15ms, 0),
+                        LinkTuningAction::WaitBulkCheck {
+                            epoch: epoch_before,
+                            until: deadline,
+                        }
+                    );
+                    // Async slow ConnectionParamsUpdated arrives at +90 ms: must keep
+                    // holding off until the full 500 ms deadline, NOT burst retry #2.
                     monitor.record_conn_params_updated();
+                    assert_eq!(
+                        state.next_action(&monitor, now + Duration::from_millis(90), slow_15ms, 0),
+                        LinkTuningAction::WaitBulkCheck {
+                            epoch: epoch_before + 1,
+                            until: deadline,
+                        }
+                    );
+                    now = deadline;
                 }
-                LinkTuningAction::WaitBulkCheck(_) => {}
+                LinkTuningAction::WaitBulkCheck { until, .. } => {
+                    now = until;
+                }
                 LinkTuningAction::WaitBulkDone(epoch) => {
                     parked_epoch = Some(epoch);
                     break;
