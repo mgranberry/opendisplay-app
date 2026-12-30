@@ -268,7 +268,6 @@ enum LinkTuningAction {
 struct LinkTuningState {
     relaxed: bool,
     just_requested_active: bool,
-    observed_params_epoch: u32,
     bulk_upgrade_retries: u8,
 }
 
@@ -281,11 +280,6 @@ impl LinkTuningState {
         peripheral_latency: u16,
     ) -> LinkTuningAction {
         let info = monitor.snapshot();
-        if info.params_epoch != self.observed_params_epoch {
-            self.observed_params_epoch = info.params_epoch;
-            self.just_requested_active = false;
-            self.bulk_upgrade_retries = 0;
-        }
 
         if self.relaxed {
             if monitor.should_wake_from_relax_at(now) {
@@ -319,10 +313,11 @@ impl LinkTuningState {
                 return LinkTuningAction::WaitBulkDone(info.params_epoch);
             }
 
-            // Connection is currently fast; park event-driven on `params_epoch`
-            // so any delayed central idle update landing at any point during the
-            // upload wakes `tune_link` immediately with zero periodic timer polling.
+            // Connection is currently fast: reset retry budget so a later drop
+            // (e.g. a delayed central idle update) gets a fresh recovery, and
+            // park event-driven on `params_epoch` with zero periodic timers.
             self.just_requested_active = false;
+            self.bulk_upgrade_retries = 0;
             return LinkTuningAction::WaitBulkDone(info.params_epoch);
         }
 
@@ -626,32 +621,61 @@ mod tests {
         let t0 = Instant::from_secs(10);
         let monitor = LinkMonitor::new(t0);
         let mut state = LinkTuningState::default();
-        let slow = Duration::from_millis(30);
+        let slow_15ms = Duration::from_millis(15);
 
+        // Central repeatedly negotiates 15 ms (bumping params_epoch on every
+        // RequestActiveParams): retries must still be spaced by WaitBulkCheck
+        // and capped at MAX_BULK_UPGRADE_RETRIES without looping forever.
         monitor.record_activity_at(t0, true);
         let mut retries = 0u8;
-        let mut parked = false;
-        for step in 0u64..12 {
-            match state.next_action(&monitor, t0 + Duration::from_millis(step * 500), slow, 0) {
-                LinkTuningAction::RequestActiveParams => retries += 1,
-                LinkTuningAction::WaitBulkCheck(0) => {}
-                LinkTuningAction::WaitBulkDone(0) => {
-                    parked = true;
+        let mut parked_epoch = None;
+        for step in 0u64..16 {
+            match state.next_action(
+                &monitor,
+                t0 + Duration::from_millis(step * 500),
+                slow_15ms,
+                0,
+            ) {
+                LinkTuningAction::RequestActiveParams => {
+                    retries += 1;
+                    monitor.record_conn_params_updated();
+                }
+                LinkTuningAction::WaitBulkCheck(_) => {}
+                LinkTuningAction::WaitBulkDone(epoch) => {
+                    parked_epoch = Some(epoch);
                     break;
                 }
                 other => panic!("unexpected action: {other:?}"),
             }
         }
         assert_eq!(retries, MAX_BULK_UPGRADE_RETRIES);
-        assert!(parked);
+        assert_eq!(parked_epoch, Some(u32::from(MAX_BULK_UPGRADE_RETRIES)));
 
-        // If the central later drops params further (e.g. delayed idle update),
-        // the new ConnectionParamsUpdated event resets the retry budget and recovers.
+        // Even if another slow ConnectionParamsUpdated arrives while parked,
+        // retry budget stays exhausted and never loops.
+        monitor.record_conn_params_updated();
+        assert_eq!(
+            state.next_action(&monitor, t0 + Duration::from_secs(10), slow_15ms, 0),
+            LinkTuningAction::WaitBulkDone(u32::from(MAX_BULK_UPGRADE_RETRIES) + 1)
+        );
+
+        // Once the link actually becomes fast, the retry budget resets so a
+        // later drop to idle speed recovers cleanly.
         monitor.record_conn_params_updated();
         assert_eq!(
             state.next_action(
                 &monitor,
-                t0 + Duration::from_secs(10),
+                t0 + Duration::from_secs(11),
+                Duration::from_micros(7500),
+                0
+            ),
+            LinkTuningAction::WaitBulkDone(u32::from(MAX_BULK_UPGRADE_RETRIES) + 2)
+        );
+        monitor.record_conn_params_updated();
+        assert_eq!(
+            state.next_action(
+                &monitor,
+                t0 + Duration::from_secs(12),
                 Duration::from_millis(150),
                 4
             ),
