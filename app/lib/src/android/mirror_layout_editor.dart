@@ -3,6 +3,7 @@ import 'dart:typed_data';
 import '../ble/universal_ble_adapter.dart';
 import '../mock/studio_mocks.dart';
 import '../widgets/mirror_rule_sheet.dart';
+import 'mirror_dispatcher.dart' show MirrorRenderProfile;
 import 'mirror_preview_cache.dart';
 import 'mirror_rules.dart';
 import 'notification_mirror_bridge.dart';
@@ -73,7 +74,98 @@ class MirrorLayoutEditor {
       width: width,
       height: height,
     );
-    onShowSnack('Composed layout ready ($width×$height px)');
+    await _sendRenderedPngToTarget(
+      png: png,
+      label: targetBoard.name,
+      explicitTargetKey: targetBoard.targetDeviceKey,
+      fallbackMessage: 'Composed layout ready ($width×$height px)',
+      trigger: 'manual_layout_send',
+    );
+  }
+
+  Future<void> sendCapturedNotification(
+    CapturedNotification notification,
+  ) async {
+    if (isDisposed()) return;
+    await previews.previewCapturedNotification(notification);
+    if (isDisposed()) return;
+    final png = previews.lastMirrorPreviewPng;
+    if (png == null || png.isEmpty) return;
+    final rule = ruleStore.ruleForNotification(notification.packageName);
+    final explicitKey = rule != null && rule.targetDeviceKeys.isNotEmpty
+        ? rule.targetDeviceKeys.first
+        : null;
+    await _sendRenderedPngToTarget(
+      png: png,
+      label: notification.appLabel,
+      explicitTargetKey: explicitKey,
+      fallbackMessage: 'Preview updated for ${notification.appLabel}',
+      trigger: 'manual_notification_send',
+    );
+  }
+
+  Future<void> _sendRenderedPngToTarget({
+    required Uint8List png,
+    required String label,
+    required String? explicitTargetKey,
+    required String fallbackMessage,
+    required String trigger,
+  }) async {
+    final targetKey = _resolveDirectSendTargetKey(explicitTargetKey);
+    if (targetKey == null) {
+      onShowSnack(fallbackMessage);
+      return;
+    }
+    if (ble.isUploadingDevice(targetKey)) {
+      onShowSnack('Transfer already in progress');
+      return;
+    }
+    final displayName = ble.displayNameForKey(targetKey);
+    onShowSnack('Sending $label to $displayName…');
+    final cfg = ble.cachedConfigFor(targetKey);
+    final colorSchemeWire = cfg?.colorSchemeWire ?? 0;
+    final report = await ble.sendTestPattern(
+      deviceKeyOverride: targetKey,
+      refreshMode: 'full',
+      algorithm: 'floyd_steinberg',
+      colorSchemeWire: colorSchemeWire,
+      encodedImage: png,
+      rotationDeg: MirrorRenderProfile.rotationDeg,
+      fitMode: MirrorRenderProfile.fitMode,
+      contrast: MirrorRenderProfile.contrast,
+      autoContrast: false,
+      trigger: trigger,
+    );
+    if (isDisposed()) return;
+    final ok =
+        report != null &&
+        report.outcome == 'completed' &&
+        report.deviceKey == targetKey;
+    if (ok) {
+      onShowSnack('Sent $label to $displayName');
+    } else {
+      final err = report?.error;
+      onShowSnack(
+        err != null && err.isNotEmpty
+            ? 'Send failed ($displayName): $err'
+            : 'Send failed ($displayName)',
+      );
+    }
+  }
+
+  String? _resolveDirectSendTargetKey(String? explicitTargetKey) {
+    final visible = ble.visibleTags;
+    if (visible.isEmpty) return null;
+    if (explicitTargetKey != null &&
+        explicitTargetKey.isNotEmpty &&
+        visible.any((t) => t.deviceKey == explicitTargetKey)) {
+      return explicitTargetKey;
+    }
+    final selected = ble.selectedTag?.deviceKey;
+    if (selected != null && visible.any((t) => t.deviceKey == selected)) {
+      return selected;
+    }
+    return visible.first.deviceKey;
   }
 
   Future<void> toggleNotificationAutoRule(

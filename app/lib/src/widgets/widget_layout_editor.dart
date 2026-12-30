@@ -32,6 +32,11 @@ class WidgetLayoutEditorCard extends StatefulWidget {
     this.metrics,
     this.onItemResized,
     this.isRefreshing = false,
+    this.liveListenable,
+    this.liveBoardProvider,
+    this.liveItemPreviewsProvider,
+    this.liveRefreshingProvider,
+    this.liveAutoRuleEnabledProvider,
   });
 
   final WidgetLayoutBoard board;
@@ -50,6 +55,11 @@ class WidgetLayoutEditorCard extends StatefulWidget {
   final bool autoRuleEnabled;
   final ValueChanged<bool> onToggleAutoRule;
   final bool isRefreshing;
+  final Listenable? liveListenable;
+  final WidgetLayoutBoard Function()? liveBoardProvider;
+  final Map<String, Uint8List> Function()? liveItemPreviewsProvider;
+  final bool Function()? liveRefreshingProvider;
+  final bool Function()? liveAutoRuleEnabledProvider;
 
   @override
   State<WidgetLayoutEditorCard> createState() => _WidgetLayoutEditorCardState();

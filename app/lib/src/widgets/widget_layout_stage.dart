@@ -29,6 +29,24 @@ class _FullScreenLayoutStageState extends State<FullScreenLayoutStage> {
   void initState() {
     super.initState();
     _committedGen = _board.generation;
+    widget.parentWidget.liveListenable?.addListener(_onLiveParentChanged);
+  }
+
+  @override
+  void dispose() {
+    widget.parentWidget.liveListenable?.removeListener(_onLiveParentChanged);
+    super.dispose();
+  }
+
+  void _onLiveParentChanged() {
+    if (!mounted) return;
+    final liveBoard = widget.parentWidget.liveBoardProvider?.call();
+    setState(() {
+      if (liveBoard != null && liveBoard.generation >= _committedGen) {
+        _board = liveBoard;
+        _committedGen = liveBoard.generation;
+      }
+    });
   }
 
   void _showConflictBanner() {
@@ -116,6 +134,10 @@ class _FullScreenLayoutStageState extends State<FullScreenLayoutStage> {
   @override
   Widget build(BuildContext context) {
     final p = widget.parentWidget;
+    final itemPreviews = p.liveItemPreviewsProvider?.call() ?? p.itemPreviews;
+    final isRefreshing = p.liveRefreshingProvider?.call() ?? p.isRefreshing;
+    final autoRuleEnabled =
+        p.liveAutoRuleEnabledProvider?.call() ?? p.autoRuleEnabled;
     return Scaffold(
       backgroundColor: StudioColors.canvas,
       appBar: AppBar(
@@ -145,15 +167,15 @@ class _FullScreenLayoutStageState extends State<FullScreenLayoutStage> {
             panelWidth: p.panelWidth,
             panelHeight: p.panelHeight,
             metrics: p.metrics,
-            itemPreviews: p.itemPreviews,
-            isRefreshing: p.isRefreshing,
+            itemPreviews: itemPreviews,
+            isRefreshing: isRefreshing,
             onBoardChanged: _commitDraft,
             onItemResized: p.onItemResized,
             onAddWidget: p.onAddWidget,
             onAddNotification: p.onAddNotification,
             onRefreshPreviews: p.onRefreshPreviews,
             onSendLayout: _send,
-            autoRuleEnabled: p.autoRuleEnabled,
+            autoRuleEnabled: autoRuleEnabled,
             onToggleAutoRule: p.onToggleAutoRule,
           ),
         ),

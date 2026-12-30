@@ -555,6 +555,9 @@ class AndroidMirrorFeature extends ChangeNotifier {
   Future<void> previewCapturedNotification(CapturedNotification notification) =>
       _previews.previewCapturedNotification(notification);
 
+  Future<void> sendCapturedNotification(CapturedNotification notification) =>
+      _layoutEditor.sendCapturedNotification(notification);
+
   Future<void> snapshotAndroidWidget(BoundAndroidWidget bound) =>
       _previews.snapshotAndroidWidget(bound);
 

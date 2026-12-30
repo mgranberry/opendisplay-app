@@ -493,7 +493,7 @@ class CapturedNotificationCard extends StatelessWidget {
                 : () => unawaited(
                     onConfigureRule(context, rule, previewPng: previewPng),
                   ),
-            onSend: () => unawaited(feature.previewCapturedNotification(item)),
+            onSend: () => unawaited(feature.sendCapturedNotification(item)),
             onAddPiece: onAddPieceToBoard == null
                 ? null
                 : (piece) => unawaited(onAddPieceToBoard!(item, piece)),
@@ -663,6 +663,12 @@ class _NotificationCardFooter extends StatelessWidget {
             ),
           ),
           ?addPieceMenu,
+          IconButton(
+            tooltip: 'Send to Tag now',
+            icon: const Icon(Icons.send_outlined, size: 18),
+            visualDensity: VisualDensity.compact,
+            onPressed: onSend,
+          ),
           const SizedBox(width: 4),
           FilledButton.tonalIcon(
             onPressed: onConfigure,

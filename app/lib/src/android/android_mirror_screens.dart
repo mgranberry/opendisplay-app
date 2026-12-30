@@ -362,6 +362,17 @@ class AndroidMirrorScreenHost extends StatelessWidget {
             autoRuleEnabled: layoutRule?.enabled ?? false,
             onToggleAutoRule: (v) =>
                 unawaited(feature.toggleLayoutAutoRule(v, board: board)),
+            liveListenable: feature,
+            liveBoardProvider: feature.activeLayoutBoard,
+            liveItemPreviewsProvider: () => feature.layoutItemPreviews,
+            liveRefreshingProvider: () => feature.layoutRefreshing,
+            liveAutoRuleEnabledProvider: () {
+              final currentBoard = feature.activeLayoutBoard();
+              return feature.ruleStore
+                      .ruleForId(MirrorRule.layoutId(currentBoard.id))
+                      ?.enabled ??
+                  false;
+            },
           ),
         ],
       ),
