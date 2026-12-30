@@ -64,12 +64,24 @@ fn idle_conn_params() -> RequestedConnParams {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum LinkActivity {
+    /// Normal idle/command state: relax after `CONN_IDLE_RELAX_DELAY` of silence.
+    #[default]
+    Idle,
+    /// Bulk RX/TX in progress (image upload or OTA): keep fast 7.5–11.25 ms CI.
+    BulkTransfer,
+    /// Panel waveform refresh in progress: relax immediately (0 s delay) to
+    /// `idle_conn_params()` until a subsequent command or upload wakes the link.
+    Refreshing,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct LinkInfo {
     pub(crate) rssi_dbm: i8,
     pub(crate) tx_phy: u8,
     pub(crate) rx_phy: u8,
     pub(crate) last_active: Option<Instant>,
-    pub(crate) upload_active: bool,
+    pub(crate) activity: LinkActivity,
 }
 
 pub(crate) struct LinkMonitor {
@@ -82,19 +94,74 @@ impl LinkMonitor {
         Self {
             info: Cell::new(LinkInfo {
                 last_active: Some(now),
+                activity: LinkActivity::Idle,
                 ..LinkInfo::default()
             }),
             waker: RefCell::new(None),
         }
     }
 
-    pub(crate) fn record_activity(&self, upload_active: bool) {
+    pub(crate) fn record_activity(&self, bulk_transfer: bool) {
+        self.record_activity_at(Instant::now(), bulk_transfer);
+    }
+
+    fn record_activity_at(&self, now: Instant, bulk_transfer: bool) {
         let mut info = self.info.get();
-        info.last_active = Some(Instant::now());
-        info.upload_active = upload_active;
+        info.last_active = Some(now);
+        info.activity = if bulk_transfer {
+            LinkActivity::BulkTransfer
+        } else {
+            LinkActivity::Idle
+        };
         self.info.set(info);
         if let Some(w) = self.waker.borrow_mut().take() {
             w.wake();
+        }
+    }
+
+    /// Transition from bulk data RX to panel refresh: relax BLE connection
+    /// interval immediately (0 s delay) instead of holding 7.5–11.25 ms through
+    /// a multi-second e-paper waveform.
+    pub(crate) fn begin_refresh(&self) {
+        let mut info = self.info.get();
+        info.activity = LinkActivity::Refreshing;
+        self.info.set(info);
+        if let Some(w) = self.waker.borrow_mut().take() {
+            w.wake();
+        }
+    }
+
+    /// Exit `Refreshing` into `Idle` without bumping `last_active`, keeping the
+    /// link relaxed while the completion notification flushes and the host
+    /// disconnects (any new GATT write/upload will call `record_activity`).
+    pub(crate) fn end_refresh(&self) {
+        let mut info = self.info.get();
+        if info.activity == LinkActivity::Refreshing {
+            info.activity = LinkActivity::Idle;
+            info.last_active = None;
+            self.info.set(info);
+        }
+    }
+
+    fn should_relax_at(&self, now: Instant) -> bool {
+        let info = self.info.get();
+        match info.activity {
+            LinkActivity::BulkTransfer => false,
+            LinkActivity::Refreshing => true,
+            LinkActivity::Idle => info
+                .last_active
+                .is_none_or(|t| now.saturating_duration_since(t) >= CONN_IDLE_RELAX_DELAY),
+        }
+    }
+
+    fn should_wake_from_relax_at(&self, now: Instant) -> bool {
+        let info = self.info.get();
+        match info.activity {
+            LinkActivity::BulkTransfer => true,
+            LinkActivity::Refreshing => false,
+            LinkActivity::Idle => info
+                .last_active
+                .is_some_and(|t| now.saturating_duration_since(t) < CONN_IDLE_RELAX_DELAY),
         }
     }
 
@@ -126,9 +193,7 @@ impl LinkMonitor {
 
     async fn wait_for_activity(&self) {
         core::future::poll_fn(|cx| {
-            let info = self.info.get();
-            let last_active = info.last_active.unwrap_or_else(Instant::now);
-            if info.upload_active || last_active.elapsed() < CONN_IDLE_RELAX_DELAY {
+            if self.should_wake_from_relax_at(Instant::now()) {
                 core::task::Poll::Ready(())
             } else {
                 *self.waker.borrow_mut() = Some(cx.waker().clone());
@@ -138,9 +203,9 @@ impl LinkMonitor {
         .await;
     }
 
-    async fn wait_until_not_uploading(&self) {
+    async fn wait_until_not_bulk_transfer(&self) {
         core::future::poll_fn(|cx| {
-            if !self.info.get().upload_active {
+            if self.info.get().activity != LinkActivity::BulkTransfer {
                 core::task::Poll::Ready(())
             } else {
                 *self.waker.borrow_mut() = Some(cx.waker().clone());
@@ -197,16 +262,16 @@ pub(crate) async fn tune_link<C: LinkController>(
     let mut relaxed = false;
     loop {
         if !relaxed {
+            let now = Instant::now();
             let info = monitor.snapshot();
-            let last_active = info.last_active.unwrap_or_else(Instant::now);
-            if !info.upload_active && last_active.elapsed() >= CONN_IDLE_RELAX_DELAY {
+            if monitor.should_relax_at(now) {
                 let _ = with_timeout(
                     CONN_PARAM_UPDATE_TIMEOUT,
                     conn.update_connection_params(stack, &idle_conn_params()),
                 )
                 .await;
                 relaxed = true;
-            } else if info.upload_active {
+            } else if info.activity == LinkActivity::BulkTransfer {
                 if conn.params().conn_interval > active_conn_params().max_connection_interval {
                     let _ = with_timeout(
                         CONN_PARAM_UPDATE_TIMEOUT,
@@ -214,8 +279,9 @@ pub(crate) async fn tune_link<C: LinkController>(
                     )
                     .await;
                 }
-                monitor.wait_until_not_uploading().await;
+                monitor.wait_until_not_bulk_transfer().await;
             } else {
+                let last_active = info.last_active.unwrap_or(now);
                 Timer::at(last_active + CONN_IDLE_RELAX_DELAY).await;
             }
         } else {
@@ -237,4 +303,71 @@ pub(crate) fn set_transfer_activity<P: ConfigPersistence>(
 ) {
     monitor.record_activity(active);
     persistence.on_ble_transfer_active(active);
+}
+
+/// Transition from data reception to panel refresh: keep board-level transfer
+/// guards active (`on_ble_transfer_active(true)`) while immediately relaxing
+/// the BLE connection interval (`100–150 ms`, latency `4`) for the duration of
+/// the waveform.
+pub(crate) fn begin_refresh_activity<P: ConfigPersistence>(
+    monitor: &LinkMonitor,
+    persistence: &mut P,
+) {
+    persistence.on_ble_transfer_active(true);
+    monitor.begin_refresh();
+}
+
+/// Complete panel refresh: release board-level transfer guards while keeping
+/// the BLE link relaxed until a subsequent GATT write or upload arrives.
+pub(crate) fn end_refresh_activity<P: ConfigPersistence>(
+    monitor: &LinkMonitor,
+    persistence: &mut P,
+) {
+    monitor.end_refresh();
+    persistence.on_ble_transfer_active(false);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refresh_transition_relaxes_immediately_and_stays_relaxed_until_next_activity() {
+        let t0 = Instant::from_secs(10);
+        let monitor = LinkMonitor::new(t0);
+
+        // Fresh connection stays active for CONN_IDLE_RELAX_DELAY (2 s).
+        assert!(!monitor.should_relax_at(t0));
+        assert!(monitor.should_relax_at(t0 + CONN_IDLE_RELAX_DELAY));
+
+        // Bulk data RX pins active interval even past 2 s without extra writes.
+        monitor.record_activity_at(t0, true);
+        assert_eq!(monitor.snapshot().activity, LinkActivity::BulkTransfer);
+        assert!(!monitor.should_relax_at(t0 + Duration::from_secs(10)));
+        assert!(monitor.should_wake_from_relax_at(t0 + Duration::from_secs(10)));
+
+        // Transitioning into panel refresh relaxes immediately (0 s delay) and
+        // stays parked in relaxed state even though `last_active` is recent.
+        let t_refresh = t0 + Duration::from_millis(50);
+        monitor.begin_refresh();
+        assert_eq!(monitor.snapshot().activity, LinkActivity::Refreshing);
+        assert!(monitor.should_relax_at(t_refresh));
+        assert!(!monitor.should_wake_from_relax_at(t_refresh));
+
+        // Ending refresh returns to Idle without snapping back to 7.5 ms while
+        // the completion notification flushes and the host disconnects.
+        let t_done = t_refresh + Duration::from_secs(15);
+        monitor.end_refresh();
+        assert_eq!(monitor.snapshot().activity, LinkActivity::Idle);
+        assert!(monitor.should_relax_at(t_done));
+        assert!(!monitor.should_wake_from_relax_at(t_done));
+
+        // A new GATT command or second upload on the same connection wakes
+        // `tune_link` back to the fast active interval immediately.
+        let t_next = t_done + Duration::from_millis(100);
+        monitor.record_activity_at(t_next, true);
+        assert_eq!(monitor.snapshot().activity, LinkActivity::BulkTransfer);
+        assert!(!monitor.should_relax_at(t_next));
+        assert!(monitor.should_wake_from_relax_at(t_next));
+    }
 }

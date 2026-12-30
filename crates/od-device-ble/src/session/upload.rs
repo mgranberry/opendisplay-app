@@ -24,7 +24,9 @@ use super::{
 };
 use crate::advertising::DisconnectState;
 use crate::gatt_reply::{seal_and_notify, seal_and_notify_or_teardown};
-use crate::link_tuning::{set_transfer_activity, LinkMonitor};
+use crate::link_tuning::{
+    begin_refresh_activity, end_refresh_activity, set_transfer_activity, LinkMonitor,
+};
 use crate::persistence::ConfigPersistence;
 use crate::staged_rx::{StagedPipeRx, StagedRxAction};
 use crate::CHARACTERISTIC_CAPACITY;
@@ -296,11 +298,11 @@ async fn dispatch_upload_data_or_end<S, P, const FRAME: usize>(
     step.refresh_pending = result.refresh_pending;
     step.refresh_mode = result.refresh_mode;
     step.abort_pending = result.abort_pending;
-    set_transfer_activity(
-        monitor,
-        persistence,
-        client.is_upload_active() || step.refresh_pending,
-    );
+    if step.refresh_pending {
+        begin_refresh_activity(monitor, persistence);
+    } else {
+        set_transfer_activity(monitor, persistence, client.is_upload_active());
+    }
     if result.is_ack() || step.response_len == 0 {
         *deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
     }
@@ -800,8 +802,8 @@ where
     S: DisplaySink,
     P: ConfigPersistence,
 {
-    set_transfer_activity(monitor, persistence, true);
     timings.conn_interval_us = connection.raw().params().conn_interval.as_micros() as u32;
+    begin_refresh_activity(monitor, persistence);
     let ref_start = Instant::now();
     if let Some(started) = *upload_start {
         timings.transfer_us =
@@ -809,6 +811,7 @@ where
     }
     let refresh_ticket = client.take_refresh_ticket();
     let ok = sink.refresh(refresh_mode).await.is_ok();
+    end_refresh_activity(monitor, persistence);
     timings.refresh_us = saturating_us_u32(ref_start.elapsed().as_micros());
     if let Some(started) = *upload_start {
         timings.total_us = saturating_us_u32(started.elapsed().as_micros());
@@ -828,7 +831,6 @@ where
     };
     if let Some(ticket) = refresh_ticket {
         if let Ok(refresh_reply) = client.complete_refresh_with_ticket(ticket, refresh_outcome) {
-            set_transfer_activity(monitor, persistence, false);
             if !seal_and_notify_or_teardown(
                 command,
                 connection,
