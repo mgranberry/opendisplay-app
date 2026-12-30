@@ -13,7 +13,9 @@ use crate::persistence::ConfigPersistence;
 /// Minimum RSSI (dBm) required before requesting 2M PHY so marginal proxy links stay on 1M.
 const PHY_2M_MIN_RSSI_DBM: i8 = -75;
 /// Idle time without GATT command writes or an active upload before relaxing connection interval.
-const CONN_IDLE_RELAX_DELAY: Duration = Duration::from_secs(2);
+/// Kept at 5 s so BlueZ/ESPHome BLE proxy GATT discovery (~2.5–3.5 s) completes at fast CI;
+/// panel refresh still relaxes immediately (0 s) via `LinkActivity::Refreshing`.
+const CONN_IDLE_RELAX_DELAY: Duration = Duration::from_secs(5);
 /// Timeout for L2CAP connection parameter updates without stalling initial DLE/PHY tuning.
 const CONN_PARAM_UPDATE_TIMEOUT: Duration = Duration::from_millis(600);
 /// Settle interval between active-param upgrade retries when the central has not yet
@@ -461,11 +463,11 @@ mod tests {
         let t0 = Instant::from_secs(10);
         let monitor = LinkMonitor::new(t0);
 
-        // Fresh connection stays active for CONN_IDLE_RELAX_DELAY (2 s).
-        assert!(!monitor.should_relax_at(t0));
+        // Fresh connection stays active for CONN_IDLE_RELAX_DELAY (5 s).
+        assert!(!monitor.should_relax_at(t0 + Duration::from_secs(4)));
         assert!(monitor.should_relax_at(t0 + CONN_IDLE_RELAX_DELAY));
 
-        // Bulk data RX pins active interval even past 2 s without extra writes.
+        // Bulk data RX pins active interval even past 5 s without extra writes.
         monitor.record_activity_at(t0, true);
         assert_eq!(monitor.snapshot().activity, LinkActivity::BulkTransfer);
         assert!(!monitor.should_relax_at(t0 + Duration::from_secs(10)));
@@ -526,7 +528,7 @@ mod tests {
         let mut state = LinkTuningState::default();
         let fast = Duration::from_micros(7500);
 
-        // Fresh Idle connection within the 2 s window enters WaitIdleUntil.
+        // Fresh Idle connection within the 5 s window enters WaitIdleUntil.
         assert_eq!(
             state.next_action(&monitor, t0 + Duration::from_millis(200), fast, 0),
             LinkTuningAction::WaitIdleUntil(t0 + CONN_IDLE_RELAX_DELAY)
@@ -537,7 +539,7 @@ mod tests {
         assert_eq!(fut.as_mut().poll(&mut cx), Poll::Pending);
         assert_eq!(WAKES.load(Ordering::SeqCst), 0);
 
-        // A fast upload starts and finishes into Refreshing well before t0 + 2 s.
+        // A fast upload starts and finishes into Refreshing well before t0 + 5 s.
         monitor.begin_refresh();
         assert_eq!(WAKES.load(Ordering::SeqCst), 1);
         assert_eq!(fut.as_mut().poll(&mut cx), Poll::Ready(()));
