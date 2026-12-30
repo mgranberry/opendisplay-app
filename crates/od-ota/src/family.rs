@@ -1065,11 +1065,12 @@ mod kani_proofs {
                     image_format: OtaImageFormat::RodieNrfRawApp,
                 })
         );
+    }
 
-        // Verify ESP-IDF `0xE9` + `esp_app_desc_t` (`0xABCD5432`) separation:
-        // Stock project_name -> StockEsp32App (rejected on Rodie);
-        // Rodie project_name (`od-device-*` / `rodie-*`) -> RodieEsp32App (rejected on Stock);
-        // bad seg_count / bad app_desc magic / empty project_name -> UnrecognizedFormat.
+    /// Proves ESP-IDF `0xE9` + `esp_app_desc_t` (`0xABCD5432`) Stock vs Rodie
+    /// project-name separation and fail-closed rejection on corrupt headers.
+    #[kani::proof]
+    fn proof_ota_esp32_app_desc_isolation() {
         let mut esp_stock = [0u8; ESP_APP_DESC_MIN_IMAGE_LEN];
         esp_stock[0] = 0xE9;
         let seg: u8 = kani::any();
@@ -1152,6 +1153,7 @@ mod kani_proofs {
         );
 
         // Exhaustive Rodie silicon-target architecture isolation check.
+        let image_format = any_image_format();
         let target_wire: u8 = kani::any();
         kani::assume(target_wire >= 1 && target_wire <= 5);
         let Some(target) = OtaTarget::from_wire(target_wire) else {
