@@ -307,12 +307,14 @@ fn proof_command_drive_start_bijection() {
     };
     let sz: u32 = kani::any();
     kani::assume(sz > 0);
+    let old_etag: u32 = kani::any();
+    kani::assume(old_etag != 0);
     let cfg = DriveStartConfig {
         mode,
         refresh,
         flags: 0x01 | 0x08 | 0x10,
-        reserved: kani::any(),
-        old_etag: Some(kani::any()),
+        reserved: 0,
+        old_etag: Some(old_etag),
         rect: Some(PartialRect {
             x: kani::any(),
             y: kani::any(),

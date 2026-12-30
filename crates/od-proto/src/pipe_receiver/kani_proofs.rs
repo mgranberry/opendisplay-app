@@ -561,7 +561,8 @@ fn proof_pipe_receiver_auto_commit_and_etag() {
         assert_eq!(rx.phase(), PipeReceivePhase::Complete);
         kani::cover!(true);
     } else {
-        assert_eq!(rx.committed_etag(), Some(0xDEAD_BEEF));
+        // OD-203 R02: failed refresh invalidates prior baseline (`Updating -> Unknown`).
+        assert_eq!(rx.committed_etag(), None);
         assert_eq!(rx.phase(), PipeReceivePhase::Failed);
         kani::cover!(true);
     }
@@ -608,7 +609,8 @@ fn proof_pipe_receiver_drive_pipelined_lifecycle_and_etag() {
     assert!(started.reply_len == 5);
     assert!(out[0] == 0x00 && out[1] == 0x85 && out[2] == 2 && out[3] == 1 && out[4] == 21);
     assert!(rx.is_drive_pipelined());
-    assert!(rx.committed_etag() == Some(0x1111_2222));
+    // OD-203 R02: admitted START transitions baseline into `Updating` (`committed_etag() == None`).
+    assert!(rx.committed_etag().is_none());
 
     let data = [0x00, 0x81, 0x00, 1, 2, 3, 4];
     let Ok(_) = rx.handle_frame(&data, &mut inflater, &mut reorder, &mut out, |_, _| {
@@ -638,7 +640,8 @@ fn proof_pipe_receiver_drive_pipelined_lifecycle_and_etag() {
         assert!(rx.phase() == PipeReceivePhase::Complete);
         kani::cover!(true);
     } else {
-        assert!(rx.committed_etag() == Some(0x1111_2222));
+        // OD-203 R02: failed refresh invalidates prior baseline (`Updating -> Unknown`).
+        assert!(rx.committed_etag().is_none());
         assert!(rx.phase() == PipeReceivePhase::Failed);
         kani::cover!(true);
     }

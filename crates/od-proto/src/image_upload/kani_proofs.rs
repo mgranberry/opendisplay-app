@@ -786,7 +786,12 @@ fn proof_image_upload_drive_fallback_preserves_etag_and_refresh_mode() {
     let Ok(direct_engine) = ImageUpload::new_with_drive_mode(req, 1, true, ctx) else {
         panic!("drive direct fallback must initialize");
     };
-    assert!(pipe_engine.diagnostic_route() == TransferRoute::Pipe);
+    if partial_rect.is_some() {
+        // OD-203 R08: RECT + PIPELINED is forbidden on wire; engine uses Direct.
+        assert!(pipe_engine.diagnostic_route() != TransferRoute::Pipe);
+    } else {
+        assert!(pipe_engine.diagnostic_route() == TransferRoute::Pipe);
+    }
     assert!(direct_engine.diagnostic_route() != TransferRoute::Pipe);
 
     let Some(p_op) = pipe_engine.plan_seq.current() else {
