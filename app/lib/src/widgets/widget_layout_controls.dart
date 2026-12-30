@@ -14,6 +14,8 @@ class WidgetLayoutHeaderBar extends StatelessWidget {
     required this.onCycleGridPreset,
     required this.onToggleSnap,
     required this.onExpandFullScreen,
+    this.rotationDeg = 0,
+    this.onRotateBoard,
   });
 
   final DisplayMetricsSpec metrics;
@@ -21,6 +23,8 @@ class WidgetLayoutHeaderBar extends StatelessWidget {
   final VoidCallback onCycleGridPreset;
   final ValueChanged<bool> onToggleSnap;
   final VoidCallback onExpandFullScreen;
+  final int rotationDeg;
+  final VoidCallback? onRotateBoard;
 
   @override
   Widget build(BuildContext context) {
@@ -40,7 +44,9 @@ class WidgetLayoutHeaderBar extends StatelessWidget {
               ),
               const SizedBox(height: 2),
               Text(
-                metrics.summaryLabel,
+                rotationDeg == 0
+                    ? metrics.summaryLabel
+                    : '${metrics.summaryLabel} · $rotationDeg°',
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: const TextStyle(
@@ -51,6 +57,14 @@ class WidgetLayoutHeaderBar extends StatelessWidget {
             ],
           ),
         ),
+        if (onRotateBoard != null)
+          IconButton(
+            key: const ValueKey('widget_canvas_rotate_btn'),
+            tooltip: 'Rotate canvas ($rotationDeg°)',
+            icon: const Icon(Icons.rotate_right, size: 19),
+            visualDensity: VisualDensity.compact,
+            onPressed: onRotateBoard,
+          ),
         ActionChip(
           label: Text(
             '${metrics.gridColumns}×${metrics.gridRows}',

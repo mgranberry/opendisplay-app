@@ -243,17 +243,18 @@ class AppWidgetMirrorHost(context: Context) {
             }
         }
 
-        // Measure in phone-density pixels corresponding to (widthDp, heightDp)
-        // and scale the Canvas onto the exact target (widthPx, heightPx) bitmap.
-        // Clamp effectiveDensity upward if the requested measurement would exceed
-        // maxMeasure so the rendered view always fills 100% of the bitmap without
-        // leaving white margins.
+        // Measure in phone-density pixels corresponding to (widthDp, heightDp),
+        // respecting the widget's natural minWidth/minHeight so widgets taller
+        // or wider than a compact panel (e.g. 4.3" X4) scale cleanly to fit
+        // instead of getting hard-clipped on the right or bottom edge.
         val maxMeasure = (MAX_SNAPSHOT_DIM * 2).toFloat()
         val rawScale = effectiveDensity / phoneDensity
         val minScaleForCap = maxOf(widthPx / maxMeasure, heightPx / maxMeasure)
         val renderScale = maxOf(rawScale, minScaleForCap)
-        val measureW = (widthPx / renderScale).roundToInt().coerceIn(1, MAX_SNAPSHOT_DIM * 2)
-        val measureH = (heightPx / renderScale).roundToInt().coerceIn(1, MAX_SNAPSHOT_DIM * 2)
+        val baseMeasureW = (widthPx / renderScale).roundToInt().coerceIn(1, MAX_SNAPSHOT_DIM * 2)
+        val baseMeasureH = (heightPx / renderScale).roundToInt().coerceIn(1, MAX_SNAPSHOT_DIM * 2)
+        val measureW = maxOf(baseMeasureW, info.minWidth.coerceIn(0, MAX_SNAPSHOT_DIM * 2))
+        val measureH = maxOf(baseMeasureH, info.minHeight.coerceIn(0, MAX_SNAPSHOT_DIM * 2))
         val widthSpec = View.MeasureSpec.makeMeasureSpec(measureW, View.MeasureSpec.EXACTLY)
         val heightSpec = View.MeasureSpec.makeMeasureSpec(measureH, View.MeasureSpec.EXACTLY)
         hostView.measure(widthSpec, heightSpec)
@@ -261,7 +262,14 @@ class AppWidgetMirrorHost(context: Context) {
 
         val bitmap = Bitmap.createBitmap(widthPx, heightPx, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bitmap)
-        canvas.scale(widthPx.toFloat() / measureW.toFloat(), heightPx.toFloat() / measureH.toFloat())
+        val fitScale = minOf(
+            widthPx.toFloat() / measureW.toFloat(),
+            heightPx.toFloat() / measureH.toFloat(),
+        )
+        val dx = (widthPx - measureW * fitScale) / 2f
+        val dy = (heightPx - measureH * fitScale) / 2f
+        canvas.translate(dx, dy)
+        canvas.scale(fitScale, fitScale)
         hostView.draw(canvas)
         normalizeLightInkOnTransparent(bitmap)
         return bitmap

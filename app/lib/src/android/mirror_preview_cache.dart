@@ -309,7 +309,11 @@ class MirrorPreviewCache {
     final cacheGen = _layoutCacheGeneration;
     final notifGen = _notifPreviewGeneration;
     _layoutItemPreviewGen[item.id] = gen;
-    final metrics = resolveDisplayMetrics();
+    final baseMetrics = resolveDisplayMetrics();
+    final activeBoard = resolveActiveBoard?.call();
+    final metrics = activeBoard != null
+        ? baseMetrics.rotated(activeBoard.rotationDeg)
+        : baseMetrics;
     final rect = item.pixelRect(metrics.panelWidth, metrics.panelHeight);
     Uint8List? snap;
     if (item.kind == LayoutItemKind.widget) {
@@ -456,10 +460,14 @@ class MirrorPreviewCache {
     try {
       final board = resolveActiveBoard?.call() ?? layouts.defaultBoard;
       final dims = resolveDimensions();
+      final canvasDims = board.canvasDimensions(
+        board.targetWidth ?? dims.width,
+        board.targetHeight ?? dims.height,
+      );
       await renderLayoutPng(
         board,
-        width: board.targetWidth ?? dims.width,
-        height: board.targetHeight ?? dims.height,
+        width: canvasDims.width,
+        height: canvasDims.height,
         updatePreviewCache: true,
       );
     } finally {

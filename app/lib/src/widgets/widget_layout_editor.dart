@@ -89,9 +89,13 @@ class _WidgetLayoutEditorCardState extends State<WidgetLayoutEditorCard> {
   }
 
   DisplayMetricsSpec get _metrics => _controller.resolveMetrics(
-    metrics: widget.metrics,
-    panelWidth: widget.panelWidth,
-    panelHeight: widget.panelHeight,
+    metrics: widget.metrics?.rotated(widget.board.rotationDeg),
+    panelWidth: widget.board.isQuarterTurn
+        ? widget.panelHeight
+        : widget.panelWidth,
+    panelHeight: widget.board.isQuarterTurn
+        ? widget.panelWidth
+        : widget.panelHeight,
   );
 
   void _updateItem(WidgetLayoutItem updated) {
@@ -315,6 +319,13 @@ class _WidgetLayoutEditorCardState extends State<WidgetLayoutEditorCard> {
                 WidgetLayoutHeaderBar(
                   metrics: m,
                   snapToGrid: _controller.snapToGrid,
+                  rotationDeg: widget.board.rotationDeg,
+                  onRotateBoard: () {
+                    final next = widget.board.rotatedQuarterTurn();
+                    widget.onBoardChanged(next);
+                    HapticFeedback.selectionClick();
+                    widget.onRefreshPreviews();
+                  },
                   onCycleGridPreset: _controller.cycleGridPreset,
                   onToggleSnap: _controller.setSnapToGrid,
                   onExpandFullScreen: _openFullScreenStage,

@@ -56,8 +56,12 @@ class MirrorLayoutEditor {
     if (isDisposed() || layouts == null) return;
     final targetBoard = board ?? layouts.defaultBoard;
     final fallbackDims = resolveDimensions();
-    final width = targetBoard.targetWidth ?? fallbackDims.width;
-    final height = targetBoard.targetHeight ?? fallbackDims.height;
+    final canvasDims = targetBoard.canvasDimensions(
+      targetBoard.targetWidth ?? fallbackDims.width,
+      targetBoard.targetHeight ?? fallbackDims.height,
+    );
+    final width = canvasDims.width;
+    final height = canvasDims.height;
     final Uint8List? png = await previews.renderLayoutPng(
       targetBoard,
       width: width,
@@ -80,6 +84,7 @@ class MirrorLayoutEditor {
       explicitTargetKey: targetBoard.targetDeviceKey,
       fallbackMessage: 'Composed layout ready ($width×$height px)',
       trigger: 'manual_layout_send',
+      rotationDeg: targetBoard.rotationDeg,
     );
   }
 
@@ -110,6 +115,7 @@ class MirrorLayoutEditor {
     required String? explicitTargetKey,
     required String fallbackMessage,
     required String trigger,
+    int rotationDeg = MirrorRenderProfile.rotationDeg,
   }) async {
     final targetKey = _resolveDirectSendTargetKey(explicitTargetKey);
     if (targetKey == null) {
@@ -130,7 +136,7 @@ class MirrorLayoutEditor {
       algorithm: 'floyd_steinberg',
       colorSchemeWire: colorSchemeWire,
       encodedImage: png,
-      rotationDeg: MirrorRenderProfile.rotationDeg,
+      rotationDeg: rotationDeg,
       fitMode: MirrorRenderProfile.fitMode,
       contrast: MirrorRenderProfile.contrast,
       autoContrast: false,
@@ -201,6 +207,7 @@ class MirrorLayoutEditor {
               enabled: true,
               privacyFilter: mocks.privacyFilter,
             );
+    await _detachCompetingAutoRules(rule.id, rule.targetDeviceKeys);
     await ruleStore.upsert(rule);
     if (ruleStore.isFailedClosed) {
       onShowSnack('Mirror store unavailable');
@@ -243,6 +250,7 @@ class MirrorLayoutEditor {
               targetDeviceKeys: seedTargets,
               enabled: true,
             );
+    await _detachCompetingAutoRules(rule.id, rule.targetDeviceKeys);
     await ruleStore.upsert(rule);
     if (ruleStore.isFailedClosed) {
       onShowSnack('Mirror store unavailable');
@@ -292,6 +300,7 @@ class MirrorLayoutEditor {
               enabled: true,
             );
     await layouts.saveBoard(targetBoard);
+    await _detachCompetingAutoRules(rule.id, rule.targetDeviceKeys);
     await ruleStore.upsert(rule);
     if (ruleStore.isFailedClosed) {
       onShowSnack('Mirror store unavailable');
@@ -301,6 +310,32 @@ class MirrorLayoutEditor {
       'Auto-updating layout → ${rule.targetDeviceKeys.length} tag(s) every ${formatMirrorInterval(rule.minIntervalSeconds)}',
     );
     onScheduleMirrorWork(const Duration(milliseconds: 250));
+  }
+
+  /// Ensures one authoritative auto-mirror source per display: when [activeRuleId]
+  /// is enabled for [targetDeviceKeys], detaches those displays from any other
+  /// enabled auto-mirror rule so standalone widgets/notifications and composed
+  /// layouts never overwrite each other on the same panel.
+  Future<void> _detachCompetingAutoRules(
+    String activeRuleId,
+    List<String> targetDeviceKeys,
+  ) async {
+    if (targetDeviceKeys.isEmpty) return;
+    final targetSet = targetDeviceKeys.toSet();
+    final snapshot = List<MirrorRule>.of(ruleStore.rules);
+    for (final other in snapshot) {
+      if (other.id == activeRuleId || !other.enabled) continue;
+      final overlap = other.targetDeviceKeys.any(targetSet.contains);
+      if (!overlap) continue;
+      final remaining = other.targetDeviceKeys
+          .where((k) => !targetSet.contains(k))
+          .toList(growable: false);
+      if (remaining.isEmpty) {
+        await ruleStore.setEnabled(other.id, false);
+      } else {
+        await ruleStore.upsert(other.copyWith(targetDeviceKeys: remaining));
+      }
+    }
   }
 
   List<String> _resolveSeedTargets(String ruleId) {

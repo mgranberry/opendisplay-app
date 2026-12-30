@@ -334,6 +334,9 @@ class MirrorDispatcher {
           );
 
           final SourceRenderOutcome renderOutcome;
+          var effectiveRotationDeg = MirrorRenderProfile.rotationDeg;
+          var expectedFrameWidth = width;
+          var expectedFrameHeight = height;
           if (liveRule.kind == MirrorRuleKind.notification &&
               policyAtStart.notificationsEnabled) {
             renderOutcome = await renderNotificationRuleSource(
@@ -362,12 +365,19 @@ class MirrorDispatcher {
                       ? WidgetLayoutBoard.fromJson(activeClaim.boardJson!)
                       : null)
                 : layoutStore.boardForId(liveRule.sourceId);
+            effectiveRotationDeg =
+                board?.rotationDeg ?? MirrorRenderProfile.rotationDeg;
+            final canvasDims =
+                board?.canvasDimensions(width, height) ??
+                (width: width, height: height);
+            expectedFrameWidth = canvasDims.width;
+            expectedFrameHeight = canvasDims.height;
             renderOutcome = await renderLayoutRuleSource(
               board: board,
               policyAtStart: policyAtStart,
               capturedNotifs: capturedNotifs,
-              width: width,
-              height: height,
+              width: canvasDims.width,
+              height: canvasDims.height,
               targetDensity: metrics.effectiveDensity,
               combinePrivacy: mostRestrictivePrivacy,
               getNotificationAssets: getNotificationAssets,
@@ -435,10 +445,10 @@ class MirrorDispatcher {
             watchRegion: liveRule.watchRegion,
             expectedWidth: liveRule.kind == MirrorRuleKind.widget
                 ? null
-                : width,
+                : expectedFrameWidth,
             expectedHeight: liveRule.kind == MirrorRuleKind.widget
                 ? null
-                : height,
+                : expectedFrameHeight,
             requireOpaqueBackground: liveRule.kind != MirrorRuleKind.widget,
           );
           if (!inspection.isValid) {
@@ -561,7 +571,7 @@ class MirrorDispatcher {
             colorSchemeWire: colorSchemeWire,
             driveMode: matchingMode?.modeIndex,
             encodedImage: png,
-            rotationDeg: MirrorRenderProfile.rotationDeg,
+            rotationDeg: effectiveRotationDeg,
             fitMode: MirrorRenderProfile.fitMode,
             contrast: MirrorRenderProfile.contrast,
             autoContrast: freshRule.autoContrast,

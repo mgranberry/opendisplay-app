@@ -74,6 +74,23 @@ class DisplayMetricsSpec {
     return (panelHeight / 64.0).round().clamp(3, 8);
   }
 
+  /// Returns a metrics spec oriented for [rotationDeg] (0, 90, 180, or 270).
+  /// Quarter turns (90° / 270°) swap width and height so the layout editor
+  /// and launcher grid match portrait orientation natively.
+  DisplayMetricsSpec rotated(int rotationDeg) {
+    final norm = ((rotationDeg % 360) + 360) % 360;
+    if (norm == 90 || norm == 270) {
+      return DisplayMetricsSpec(
+        panelWidth: panelHeight,
+        panelHeight: panelWidth,
+        activeWidthMm: activeHeightMm,
+        activeHeightMm: activeWidthMm,
+        screenDiagonalTenthsInch: screenDiagonalTenthsInch,
+      );
+    }
+    return this;
+  }
+
   /// Returns true when the physical display dimensions are populated.
   DisplayMetricsSpec withGrid(int cols, int rows) => _FixedGridMetricsSpec(
     panelWidth: panelWidth,
@@ -321,9 +338,17 @@ class WidgetLayoutBoard {
     this.targetWidth,
     this.targetHeight,
     this.targetColorScheme,
-  }) : items = List.unmodifiable(items);
+    int rotationDeg = 0,
+  }) : items = List.unmodifiable(items),
+       rotationDeg = normalizeRotationDeg(rotationDeg);
 
   static const String defaultId = 'default';
+
+  /// Normalizes any angle to 0, 90, 180, or 270 degrees.
+  static int normalizeRotationDeg(int deg) {
+    final m = ((deg % 360) + 360) % 360;
+    return ((m + 45) ~/ 90 % 4) * 90;
+  }
 
   /// Canonical per-display board identifier for [deviceKey].
   static String boardIdForDevice(String deviceKey) => 'device:$deviceKey';
@@ -336,6 +361,17 @@ class WidgetLayoutBoard {
   final int? targetWidth;
   final int? targetHeight;
   final int? targetColorScheme;
+  final int rotationDeg;
+
+  bool get isQuarterTurn => rotationDeg == 90 || rotationDeg == 270;
+
+  ({int width, int height}) canvasDimensions(int panelWidth, int panelHeight) =>
+      isQuarterTurn
+      ? (width: panelHeight, height: panelWidth)
+      : (width: panelWidth, height: panelHeight);
+
+  WidgetLayoutBoard rotatedQuarterTurn() =>
+      copyWith(rotationDeg: (rotationDeg + 90) % 360);
 
   WidgetLayoutBoard copyWith({
     String? name,
@@ -345,6 +381,7 @@ class WidgetLayoutBoard {
     int? targetWidth,
     int? targetHeight,
     int? targetColorScheme,
+    int? rotationDeg,
   }) {
     return WidgetLayoutBoard(
       id: id,
@@ -355,6 +392,7 @@ class WidgetLayoutBoard {
       targetWidth: targetWidth ?? this.targetWidth,
       targetHeight: targetHeight ?? this.targetHeight,
       targetColorScheme: targetColorScheme ?? this.targetColorScheme,
+      rotationDeg: rotationDeg ?? this.rotationDeg,
     );
   }
 
@@ -519,6 +557,7 @@ class WidgetLayoutBoard {
     if (targetWidth != null) 'targetWidth': targetWidth,
     if (targetHeight != null) 'targetHeight': targetHeight,
     if (targetColorScheme != null) 'targetColorScheme': targetColorScheme,
+    if (rotationDeg != 0) 'rotationDeg': rotationDeg,
     'items': items.map((it) => it.toJson()).toList(growable: false),
   };
 
@@ -543,6 +582,7 @@ class WidgetLayoutBoard {
       targetWidth: (json['targetWidth'] as num?)?.toInt(),
       targetHeight: (json['targetHeight'] as num?)?.toInt(),
       targetColorScheme: (json['targetColorScheme'] as num?)?.toInt(),
+      rotationDeg: (json['rotationDeg'] as num?)?.toInt() ?? 0,
     );
   }
 }
