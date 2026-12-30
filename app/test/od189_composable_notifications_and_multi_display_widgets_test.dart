@@ -380,6 +380,7 @@ class _FakeWidgetDriver implements WidgetMirrorDriver {
     required int height,
     double scaleFactor = 1.0,
     double targetDensity = 1.0,
+    String themeMode = 'light',
   }) async => null;
 
   @override

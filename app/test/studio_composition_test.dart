@@ -433,6 +433,7 @@ class _DelayedWidgetDriver implements WidgetMirrorDriver {
     required int height,
     double scaleFactor = 1.0,
     double targetDensity = 0.0,
+    String themeMode = 'light',
   }) async {
     if (snapshotGate != null) {
       return snapshotGate!.future;

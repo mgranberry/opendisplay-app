@@ -277,6 +277,7 @@ internal class WidgetMirrorChannelHandler(
                 }
                 val scaleFactor = (call.argument<Number>("scaleFactor")?.toDouble() ?: 1.0).toFloat()
                 val targetDensity = (call.argument<Number>("targetDensity")?.toDouble() ?: 0.0).toFloat()
+                val themeMode = call.argument<String>("themeMode") ?: "light"
 
                 executor.postMain {
                     if (!isFencedAlive()) return@postMain
@@ -287,6 +288,7 @@ internal class WidgetMirrorChannelHandler(
                             height,
                             scaleFactor,
                             targetDensity,
+                            themeMode,
                         )
                     } catch (err: Exception) {
                         result.error("snapshot_failed", err.message, null)

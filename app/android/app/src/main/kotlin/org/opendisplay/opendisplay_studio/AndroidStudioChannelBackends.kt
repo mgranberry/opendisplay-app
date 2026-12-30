@@ -149,12 +149,14 @@ internal class AndroidWidgetBackend(
         height: Int,
         scaleFactor: Float,
         targetDensity: Float,
+        themeMode: String,
     ): Any = widgetMirrorHost.renderSnapshotBitmap(
         appWidgetId,
         width,
         height,
         scaleFactor = scaleFactor,
         targetDensityOverride = targetDensity,
+        themeMode = themeMode,
     )
 
     override fun encodeSnapshotOffMain(rendered: Any): ByteArray =

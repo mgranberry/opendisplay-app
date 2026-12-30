@@ -105,6 +105,7 @@ class SelectedLayoutItemControls extends StatelessWidget {
     required this.onApplyPreset,
     this.onChangePieceKind,
     this.onChangeTextSlice,
+    this.onChangeWidgetTheme,
   });
 
   final WidgetLayoutItem item;
@@ -116,6 +117,7 @@ class SelectedLayoutItemControls extends StatelessWidget {
   final void Function(double x, double y, double w, double h) onApplyPreset;
   final ValueChanged<NotificationPieceKind>? onChangePieceKind;
   final ValueChanged<NotificationTextSlice>? onChangeTextSlice;
+  final ValueChanged<WidgetThemeMode>? onChangeWidgetTheme;
 
   @override
   Widget build(BuildContext context) {
@@ -154,6 +156,27 @@ class SelectedLayoutItemControls extends StatelessWidget {
                         color: StudioColors.secondaryInk,
                       ),
                     ),
+                    if (item.kind == LayoutItemKind.widget &&
+                        onChangeWidgetTheme != null) ...[
+                      const SizedBox(height: 6),
+                      Wrap(
+                        spacing: 4,
+                        runSpacing: 4,
+                        children: [
+                          for (final mode in WidgetThemeMode.values)
+                            ChoiceChip(
+                              label: Text(switch (mode) {
+                                WidgetThemeMode.light => 'Light',
+                                WidgetThemeMode.dark => 'Dark',
+                                WidgetThemeMode.system => 'System',
+                              }, style: const TextStyle(fontSize: 11)),
+                              selected: item.themeMode == mode,
+                              visualDensity: VisualDensity.compact,
+                              onSelected: (_) => onChangeWidgetTheme!(mode),
+                            ),
+                        ],
+                      ),
+                    ],
                     if (item.kind == LayoutItemKind.notification &&
                         onChangePieceKind != null) ...[
                       const SizedBox(height: 6),

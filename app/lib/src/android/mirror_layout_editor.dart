@@ -23,6 +23,8 @@ class MirrorLayoutEditor {
     required this.onShowSnack,
     required this.onScheduleMirrorWork,
     required this.isDisposed,
+    this.isMirrorBusy,
+    this.setMirrorBusy,
     required this.clock,
   });
 
@@ -35,6 +37,8 @@ class MirrorLayoutEditor {
   final void Function(String message) onShowSnack;
   final void Function(Duration delay) onScheduleMirrorWork;
   final bool Function() isDisposed;
+  final bool Function()? isMirrorBusy;
+  final void Function(bool busy)? setMirrorBusy;
   final DateTime Function() clock;
 
   Future<WidgetLayoutBoard?> saveLayoutBoard(WidgetLayoutBoard board) async {
@@ -92,10 +96,8 @@ class MirrorLayoutEditor {
     CapturedNotification notification,
   ) async {
     if (isDisposed()) return;
-    await previews.previewCapturedNotification(notification);
-    if (isDisposed()) return;
-    final png = previews.lastMirrorPreviewPng;
-    if (png == null || png.isEmpty) return;
+    final png = await previews.previewCapturedNotification(notification);
+    if (isDisposed() || png == null || png.isEmpty) return;
     final rule = ruleStore.ruleForNotification(notification.packageName);
     final explicitKey = rule != null && rule.targetDeviceKeys.isNotEmpty
         ? rule.targetDeviceKeys.first
@@ -122,40 +124,45 @@ class MirrorLayoutEditor {
       onShowSnack(fallbackMessage);
       return;
     }
-    if (ble.isUploadingDevice(targetKey)) {
+    if (ble.isUploadingDevice(targetKey) || (isMirrorBusy?.call() ?? false)) {
       onShowSnack('Transfer already in progress');
       return;
     }
-    final displayName = ble.displayNameForKey(targetKey);
-    onShowSnack('Sending $label to $displayName…');
-    final cfg = ble.cachedConfigFor(targetKey);
-    final colorSchemeWire = cfg?.colorSchemeWire ?? 0;
-    final report = await ble.sendTestPattern(
-      deviceKeyOverride: targetKey,
-      refreshMode: 'full',
-      algorithm: 'floyd_steinberg',
-      colorSchemeWire: colorSchemeWire,
-      encodedImage: png,
-      rotationDeg: rotationDeg,
-      fitMode: MirrorRenderProfile.fitMode,
-      contrast: MirrorRenderProfile.contrast,
-      autoContrast: false,
-      trigger: trigger,
-    );
-    if (isDisposed()) return;
-    final ok =
-        report != null &&
-        report.outcome == 'completed' &&
-        report.deviceKey == targetKey;
-    if (ok) {
-      onShowSnack('Sent $label to $displayName');
-    } else {
-      final err = report?.error;
-      onShowSnack(
-        err != null && err.isNotEmpty
-            ? 'Send failed ($displayName): $err'
-            : 'Send failed ($displayName)',
+    setMirrorBusy?.call(true);
+    try {
+      final displayName = ble.displayNameForKey(targetKey);
+      onShowSnack('Sending $label to $displayName…');
+      final cfg = ble.cachedConfigFor(targetKey);
+      final colorSchemeWire = cfg?.colorSchemeWire ?? 0;
+      final report = await ble.sendTestPattern(
+        deviceKeyOverride: targetKey,
+        refreshMode: 'full',
+        algorithm: 'floyd_steinberg',
+        colorSchemeWire: colorSchemeWire,
+        encodedImage: png,
+        rotationDeg: rotationDeg,
+        fitMode: MirrorRenderProfile.fitMode,
+        contrast: MirrorRenderProfile.contrast,
+        autoContrast: false,
+        trigger: trigger,
       );
+      if (isDisposed()) return;
+      final ok =
+          report != null &&
+          report.outcome == 'completed' &&
+          report.deviceKey == targetKey;
+      if (ok) {
+        onShowSnack('Sent $label to $displayName');
+      } else {
+        final err = report?.error;
+        onShowSnack(
+          err != null && err.isNotEmpty
+              ? 'Send failed ($displayName): $err'
+              : 'Send failed ($displayName)',
+        );
+      }
+    } finally {
+      setMirrorBusy?.call(false);
     }
   }
 

@@ -66,6 +66,7 @@ Future<void> runBackgroundMirror() async {
         getCapturedNotifications: notifDriver.getCapturedNotifications,
         getNotificationAssets: notifDriver.getNotificationAssets,
         captureWidgetSnapshot: widgetDriver.captureWidgetSnapshot,
+        captureThemedWidgetSnapshot: widgetDriver.captureWidgetSnapshot,
       );
 
       final report = await dispatcher.dispatchDue(trigger: 'background_mirror');

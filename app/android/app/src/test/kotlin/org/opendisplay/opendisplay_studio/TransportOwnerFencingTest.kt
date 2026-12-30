@@ -50,6 +50,7 @@ class TransportOwnerFencingTest {
             height: Int,
             scaleFactor: Float,
             targetDensity: Float,
+            themeMode: String,
         ): Any = Unit
         override fun encodeSnapshotOffMain(rendered: Any): ByteArray = ByteArray(0)
         override fun deleteWidgetId(appWidgetId: Int) {}

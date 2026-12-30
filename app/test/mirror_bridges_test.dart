@@ -197,6 +197,7 @@ class _FakeWidgetDriver implements WidgetMirrorDriver {
     required int height,
     double scaleFactor = 1.0,
     double targetDensity = 0.0,
+    String themeMode = 'light',
   }) async {
     if (nextSnapshotError != null) {
       throw nextSnapshotError!;

@@ -65,6 +65,7 @@ abstract class WidgetMirrorDriver {
     required int height,
     double scaleFactor = 1.0,
     double targetDensity = 0.0,
+    String themeMode = 'light',
   });
   Future<void> removeWidget(int appWidgetId);
 }
@@ -132,6 +133,7 @@ class MethodChannelWidgetMirrorDriver implements WidgetMirrorDriver {
     required int height,
     double scaleFactor = 1.0,
     double targetDensity = 0.0,
+    String themeMode = 'light',
   }) async {
     try {
       return await _methodChannel.invokeMethod<Uint8List>(
@@ -142,6 +144,7 @@ class MethodChannelWidgetMirrorDriver implements WidgetMirrorDriver {
           'height': height,
           'scaleFactor': scaleFactor,
           'targetDensity': targetDensity,
+          'themeMode': themeMode,
         },
       );
     } on MissingPluginException {
@@ -223,6 +226,7 @@ class WidgetMirrorController extends ChangeNotifier {
     required int height,
     double scaleFactor = 1.0,
     double targetDensity = 0.0,
+    String themeMode = 'light',
   }) async {
     _lastError = null;
     _capturing = true;
@@ -234,6 +238,7 @@ class WidgetMirrorController extends ChangeNotifier {
         height: height,
         scaleFactor: scaleFactor,
         targetDensity: targetDensity,
+        themeMode: themeMode,
       );
       if (_disposed) return null;
       return png;

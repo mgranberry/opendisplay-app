@@ -108,12 +108,11 @@ internal class NotificationVisualRenderer(
             }
         } ?: return null
 
-        // Run pixel normalization (up to 800x600) and PNG compression off the
+        // Run pixel normalization and scaled PNG compression (up to 800x600) off the
         // main thread so Android's UI Looper is only held for view inflation/draw.
         return try {
             normalizeForEpaper(bitmap)
-            val out = ByteArrayOutputStream()
-            if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) null else out.toByteArray()
+            encodeScaledPng(bitmap, MAX_PICTURE_WIDTH, MAX_PICTURE_HEIGHT)
         } catch (_: Exception) {
             null
         } finally {

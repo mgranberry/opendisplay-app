@@ -426,6 +426,13 @@ class _WidgetLayoutEditorCardState extends State<WidgetLayoutEditorCard> {
                             );
                             widget.onItemResized?.call(updated);
                           },
+                          onChangeWidgetTheme: (mode) {
+                            final updated = selected.copyWith(themeMode: mode);
+                            widget.onBoardChanged(
+                              widget.board.upsertItem(updated),
+                            );
+                            widget.onItemResized?.call(updated);
+                          },
                         ),
                 ),
               ],

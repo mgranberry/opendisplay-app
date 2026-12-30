@@ -188,6 +188,7 @@ class StudioPlatformChannelsTest {
             height: Int,
             scaleFactor: Float,
             targetDensity: Float,
+            themeMode: String,
         ): Any {
             if (renderThrows) throw IllegalStateException("widget missing")
             return "bmp:$appWidgetId:${width}x$height:$scaleFactor:$targetDensity"

@@ -61,6 +61,16 @@ typedef WidgetSnapshotCapturer = Future<Uint8List?> Function({
   required double targetDensity,
 });
 
+/// Optional themed widget snapshot capturer supporting explicit light/dark/system themes.
+typedef ThemedWidgetSnapshotCapturer = Future<Uint8List?> Function({
+  required int appWidgetId,
+  required int width,
+  required int height,
+  double scaleFactor,
+  double targetDensity,
+  String themeMode,
+});
+
 /// Pure notification source renderer (`OD-161` item 3).
 Future<SourceRenderOutcome> renderNotificationRuleSource({
   required MirrorRule rule,
@@ -161,6 +171,7 @@ Future<SourceRenderOutcome> renderLayoutRuleSource({
   combinePrivacy,
   required NotificationAssetLoader getNotificationAssets,
   required WidgetSnapshotCapturer captureWidgetSnapshot,
+  ThemedWidgetSnapshotCapturer? captureThemedWidgetSnapshot,
 }) async {
   if (board == null || board.items.isEmpty) {
     return const SourceRenderUnchanged(reason: 'layout board missing or empty');
@@ -175,13 +186,22 @@ Future<SourceRenderOutcome> renderLayoutRuleSource({
     if (item.kind == LayoutItemKind.widget) {
       final wid = int.tryParse(item.sourceId);
       if (wid == null) continue;
-      final snap = await captureWidgetSnapshot(
-        appWidgetId: wid,
-        width: rect.width,
-        height: rect.height,
-        scaleFactor: item.scaleFactor,
-        targetDensity: targetDensity,
-      );
+      final snap = captureThemedWidgetSnapshot != null
+          ? await captureThemedWidgetSnapshot(
+              appWidgetId: wid,
+              width: rect.width,
+              height: rect.height,
+              scaleFactor: item.scaleFactor,
+              targetDensity: targetDensity,
+              themeMode: item.themeMode.name,
+            )
+          : await captureWidgetSnapshot(
+              appWidgetId: wid,
+              width: rect.width,
+              height: rect.height,
+              scaleFactor: item.scaleFactor,
+              targetDensity: targetDensity,
+            );
       if (snap != null && snap.isNotEmpty) {
         itemPngs[item.id] = snap;
       } else {
@@ -240,7 +260,7 @@ Future<SourceRenderOutcome> renderLayoutRuleSource({
       reason: 'layout tile RemoteViews recapture exhausted',
     );
   }
-  if (transientLayoutTileFailure) {
+  if (transientLayoutTileFailure && itemPngs.isEmpty) {
     return const SourceRenderTemporarilyUnavailable(
       reason: 'layout tile asset unavailable',
     );

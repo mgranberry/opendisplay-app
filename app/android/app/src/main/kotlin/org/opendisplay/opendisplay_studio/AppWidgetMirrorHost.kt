@@ -186,6 +186,7 @@ class AppWidgetMirrorHost(context: Context) {
         heightPx: Int,
         scaleFactor: Float = 1.0f,
         targetDensityOverride: Float = 0f,
+        themeMode: String = "light",
     ): Bitmap {
         require(widthPx in 1..MAX_SNAPSHOT_DIM && heightPx in 1..MAX_SNAPSHOT_DIM) {
             "Snapshot dimensions must be between 1 and $MAX_SNAPSHOT_DIM px"
@@ -193,13 +194,20 @@ class AppWidgetMirrorHost(context: Context) {
         val info = widgetManager.getAppWidgetInfo(appWidgetId)
             ?: throw IllegalStateException("Widget $appWidgetId is no longer bound")
 
-        // Force light mode so dark-theme widgets do not render invisible white
-        // text onto our white e-paper canvas.
-        val lightConfig = Configuration(appContext.resources.configuration).apply {
-            uiMode = (uiMode and Configuration.UI_MODE_NIGHT_MASK.inv()) or
-                Configuration.UI_MODE_NIGHT_NO
+        val normalizedTheme = themeMode.lowercase()
+        val systemIsNight = (
+            appContext.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
+            ) == Configuration.UI_MODE_NIGHT_YES
+        val useDarkTheme = when (normalizedTheme) {
+            "dark" -> true
+            "system" -> systemIsNight
+            else -> false
         }
-        val renderContext = appContext.createConfigurationContext(lightConfig)
+        val themedConfig = Configuration(appContext.resources.configuration).apply {
+            uiMode = (uiMode and Configuration.UI_MODE_NIGHT_MASK.inv()) or
+                if (useDarkTheme) Configuration.UI_MODE_NIGHT_YES else Configuration.UI_MODE_NIGHT_NO
+        }
+        val renderContext = appContext.createConfigurationContext(themedConfig)
 
         val phoneDensity = appContext.resources.displayMetrics.density.coerceAtLeast(1f)
         val clampedScale = scaleFactor.coerceIn(0.6f, 2.2f)
@@ -262,6 +270,9 @@ class AppWidgetMirrorHost(context: Context) {
 
         val bitmap = Bitmap.createBitmap(widthPx, heightPx, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bitmap)
+        if (useDarkTheme) {
+            canvas.drawColor(android.graphics.Color.BLACK)
+        }
         val fitScale = minOf(
             widthPx.toFloat() / measureW.toFloat(),
             heightPx.toFloat() / measureH.toFloat(),
@@ -271,7 +282,9 @@ class AppWidgetMirrorHost(context: Context) {
         canvas.translate(dx, dy)
         canvas.scale(fitScale, fitScale)
         hostView.draw(canvas)
-        normalizeLightInkOnTransparent(bitmap)
+        if (!useDarkTheme) {
+            normalizeLightInkOnTransparent(bitmap)
+        }
         return bitmap
     }
 

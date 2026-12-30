@@ -48,6 +48,7 @@ class MirrorPreviewCache {
   int _layoutPreviewSeq = 0;
   int _layoutCacheGeneration = 0;
   bool _layoutRefreshing = false;
+  bool _pendingLayoutRefresh = false;
 
   Uint8List? _lastMirrorPreviewPng;
   String? _lastMirrorPreviewLabel;
@@ -209,11 +210,11 @@ class MirrorPreviewCache {
     }());
   }
 
-  Future<void> previewCapturedNotification(
+  Future<Uint8List?> previewCapturedNotification(
     CapturedNotification notification,
   ) async {
     final notif = notificationMirror();
-    if (_disposed || notif == null) return;
+    if (_disposed || notif == null) return null;
     final gen = ++_mirrorPreviewGeneration;
     final notifGen = _notifPreviewGeneration;
     final dims = resolveDimensions();
@@ -229,7 +230,7 @@ class MirrorPreviewCache {
             !notif.accessEnabled ||
             !mocks.mirrorNotificationsEnabled ||
             mocks.privacyFilter != filter) {
-          return;
+          return null;
         }
       }
       final png = await renderNotificationCardPng(
@@ -245,7 +246,7 @@ class MirrorPreviewCache {
           !notif.accessEnabled ||
           !mocks.mirrorNotificationsEnabled ||
           mocks.privacyFilter != filter) {
-        return;
+        return null;
       }
       _lastMirrorPreviewPng = png;
       _lastMirrorPreviewLabel = '${notification.appLabel} notification';
@@ -256,11 +257,13 @@ class MirrorPreviewCache {
       _lastMirrorPreviewIsNotification = true;
       _notify();
       onShowSnack('Preview updated for ${notification.appLabel}');
+      return png;
     } catch (err) {
-      if (_disposed || gen != _mirrorPreviewGeneration) return;
+      if (_disposed || gen != _mirrorPreviewGeneration) return null;
       onShowSnack(
         'Failed to render notification: ${formatStudioError(err, context: 'mirror.preview')}',
       );
+      return null;
     }
   }
 
@@ -326,6 +329,7 @@ class MirrorPreviewCache {
         height: rect.height,
         scaleFactor: item.scaleFactor,
         targetDensity: metrics.effectiveDensity,
+        themeMode: item.themeMode.name,
       );
       if (!mocks.widgetMirrorEnabled) return;
     } else {
@@ -397,6 +401,7 @@ class MirrorPreviewCache {
           height: rect.height,
           scaleFactor: item.scaleFactor,
           targetDensity: metrics.effectiveDensity,
+          themeMode: item.themeMode.name,
         );
         if (!mocks.widgetMirrorEnabled) return null;
       } else {
@@ -454,24 +459,32 @@ class MirrorPreviewCache {
 
   Future<void> refreshLayoutPreviews() async {
     final layouts = widgetLayouts();
-    if (_disposed || layouts == null || _layoutRefreshing) return;
+    if (_disposed || layouts == null) return;
+    if (_layoutRefreshing) {
+      _pendingLayoutRefresh = true;
+      return;
+    }
     _layoutRefreshing = true;
     _notify();
     try {
-      final board = resolveActiveBoard?.call() ?? layouts.defaultBoard;
-      final dims = resolveDimensions();
-      final canvasDims = board.canvasDimensions(
-        board.targetWidth ?? dims.width,
-        board.targetHeight ?? dims.height,
-      );
-      await renderLayoutPng(
-        board,
-        width: canvasDims.width,
-        height: canvasDims.height,
-        updatePreviewCache: true,
-      );
+      do {
+        _pendingLayoutRefresh = false;
+        final board = resolveActiveBoard?.call() ?? layouts.defaultBoard;
+        final dims = resolveDimensions();
+        final canvasDims = board.canvasDimensions(
+          board.targetWidth ?? dims.width,
+          board.targetHeight ?? dims.height,
+        );
+        await renderLayoutPng(
+          board,
+          width: canvasDims.width,
+          height: canvasDims.height,
+          updatePreviewCache: true,
+        );
+      } while (!_disposed && _pendingLayoutRefresh);
     } finally {
       _layoutRefreshing = false;
+      _pendingLayoutRefresh = false;
       _notify();
     }
   }

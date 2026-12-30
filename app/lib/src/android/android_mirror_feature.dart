@@ -115,6 +115,8 @@ class AndroidMirrorFeature extends ChangeNotifier {
       onShowSnack: onShowSnack,
       onScheduleMirrorWork: scheduleMirrorWork,
       isDisposed: () => _disposed,
+      isMirrorBusy: () => _autoMirrorBusy,
+      setMirrorBusy: (v) => _autoMirrorBusy = v,
       clock: _clock,
     );
 
@@ -219,7 +221,12 @@ class AndroidMirrorFeature extends ChangeNotifier {
       unawaited(notificationMirror!.initialize());
     }
     if (widgetMirror != null) {
-      unawaited(widgetMirror!.refresh());
+      unawaited(
+        widgetMirror!
+            .refresh()
+            .then((_) => _pruneUnboundWidgetsFromBoards())
+            .catchError((Object _) {}),
+      );
     }
 
     if (enableForegroundScheduler) {
@@ -487,6 +494,7 @@ class AndroidMirrorFeature extends ChangeNotifier {
                 double scaleFactor = 1.0,
                 double targetDensity = 0.0,
               }) async => null,
+        captureThemedWidgetSnapshot: widgetMirror?.captureSnapshot,
       );
       final report = await dispatcher.dispatchDue(
         force: force,
@@ -552,8 +560,9 @@ class AndroidMirrorFeature extends ChangeNotifier {
     return out;
   }
 
-  Future<void> previewCapturedNotification(CapturedNotification notification) =>
-      _previews.previewCapturedNotification(notification);
+  Future<Uint8List?> previewCapturedNotification(
+    CapturedNotification notification,
+  ) => _previews.previewCapturedNotification(notification);
 
   Future<void> sendCapturedNotification(CapturedNotification notification) =>
       _layoutEditor.sendCapturedNotification(notification);
@@ -565,9 +574,70 @@ class AndroidMirrorFeature extends ChangeNotifier {
     final wm = widgetMirror;
     if (_disposed || wm == null) return;
     _previews.invalidateRemovedWidget(appWidgetId);
+    final layouts = widgetLayouts;
+    if (layouts != null) {
+      final idStr = appWidgetId.toString();
+      for (final board in layouts.boards) {
+        final hasTarget = board.items.any(
+          (it) => it.kind == LayoutItemKind.widget && it.sourceId == idStr,
+        );
+        if (hasTarget) {
+          final cleaned = board.copyWith(
+            items: board.items
+                .where(
+                  (it) =>
+                      !(it.kind == LayoutItemKind.widget &&
+                          it.sourceId == idStr),
+                )
+                .toList(growable: false),
+          );
+          await _layoutEditor.saveLayoutBoard(cleaned);
+        }
+      }
+    }
     await ruleStore.remove(MirrorRule.widgetId(appWidgetId));
     await wm.removeWidget(appWidgetId);
     _safeNotify();
+    if (!_disposed &&
+        widgetLayouts != null &&
+        activeLayoutBoard().items.isNotEmpty) {
+      unawaited(refreshLayoutPreviews());
+    }
+  }
+
+  /// Removes any orphaned widget tiles whose Android `appWidgetId` is no
+  /// longer bound (e.g. widgets deleted earlier or uninstalled apps), then
+  /// refreshes layout previews if anything changed.
+  Future<void> _pruneUnboundWidgetsFromBoards() async {
+    final wm = widgetMirror;
+    final layouts = widgetLayouts;
+    if (_disposed || wm == null || layouts == null || !layouts.isLoaded) return;
+    final validIds = wm.boundWidgets
+        .map((w) => w.appWidgetId.toString())
+        .toSet();
+    var prunedAny = false;
+    for (final board in layouts.boards) {
+      final hasOrphan = board.items.any(
+        (it) =>
+            it.kind == LayoutItemKind.widget && !validIds.contains(it.sourceId),
+      );
+      if (hasOrphan) {
+        final cleaned = board.copyWith(
+          items: board.items
+              .where(
+                (it) =>
+                    it.kind != LayoutItemKind.widget ||
+                    validIds.contains(it.sourceId),
+              )
+              .toList(growable: false),
+        );
+        await _layoutEditor.saveLayoutBoard(cleaned);
+        prunedAny = true;
+      }
+    }
+    if (prunedAny && !_disposed && activeLayoutBoard().items.isNotEmpty) {
+      unawaited(refreshLayoutPreviews());
+    }
   }
 
   Future<void> refreshSingleLayoutItem(WidgetLayoutItem item) =>

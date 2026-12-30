@@ -73,6 +73,7 @@ class MirrorDispatcher {
     required this.getCapturedNotifications,
     required this.getNotificationAssets,
     required this.captureWidgetSnapshot,
+    this.captureThemedWidgetSnapshot,
     this.globalPrivacyFilter = MirrorPrivacyFilter.full,
     this.notificationsEnabled = true,
     this.widgetsEnabled = true,
@@ -92,6 +93,7 @@ class MirrorDispatcher {
     required double targetDensity,
   })
   captureWidgetSnapshot;
+  final ThemedWidgetSnapshotCapturer? captureThemedWidgetSnapshot;
   final MirrorPrivacyFilter globalPrivacyFilter;
   final bool notificationsEnabled;
   final bool widgetsEnabled;
@@ -382,6 +384,7 @@ class MirrorDispatcher {
               combinePrivacy: mostRestrictivePrivacy,
               getNotificationAssets: getNotificationAssets,
               captureWidgetSnapshot: captureWidgetSnapshot,
+              captureThemedWidgetSnapshot: captureThemedWidgetSnapshot,
             );
           } else {
             renderOutcome = const SourceRenderUnchanged(

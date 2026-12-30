@@ -140,6 +140,9 @@ class _FixedGridMetricsSpec extends DisplayMetricsSpec {
   int get gridRows => fixedRows.clamp(2, 12);
 }
 
+/// Explicit color theme requested when rendering an Android `AppWidget`.
+enum WidgetThemeMode { light, dark, system }
+
 /// Normalized rectangle on a target e-paper display canvas representing either
 /// a bound Android `AppWidget` or a mirrored notification card.
 @immutable
@@ -157,6 +160,7 @@ class WidgetLayoutItem {
     this.scaleFactor = 1.0,
     this.pieceKind = NotificationPieceKind.fullCard,
     this.textSlice = NotificationTextSlice.titleAndBody,
+    this.themeMode = WidgetThemeMode.light,
   });
 
   static const double minWidth = 0.08;
@@ -175,6 +179,7 @@ class WidgetLayoutItem {
   final double scaleFactor;
   final NotificationPieceKind pieceKind;
   final NotificationTextSlice textSlice;
+  final WidgetThemeMode themeMode;
 
   static double _snap(double value, bool snap) {
     if (!snap) return value;
@@ -258,6 +263,7 @@ class WidgetLayoutItem {
     double? scaleFactor,
     NotificationPieceKind? pieceKind,
     NotificationTextSlice? textSlice,
+    WidgetThemeMode? themeMode,
   }) {
     return WidgetLayoutItem(
       id: id,
@@ -272,6 +278,7 @@ class WidgetLayoutItem {
       scaleFactor: scaleFactor ?? this.scaleFactor,
       pieceKind: pieceKind ?? this.pieceKind,
       textSlice: textSlice ?? this.textSlice,
+      themeMode: themeMode ?? this.themeMode,
     );
   }
 
@@ -286,6 +293,8 @@ class WidgetLayoutItem {
     'h': h,
     'privacyFilter': privacyFilter.name,
     'scaleFactor': scaleFactor,
+    if (kind == LayoutItemKind.widget && themeMode != WidgetThemeMode.light)
+      'themeMode': themeMode.name,
     if (kind == LayoutItemKind.notification) 'pieceKind': pieceKind.name,
     if (kind == LayoutItemKind.notification &&
         pieceKind == NotificationPieceKind.text)
@@ -297,6 +306,7 @@ class WidgetLayoutItem {
     final privacyStr = json['privacyFilter'] as String? ?? 'full';
     final pieceStr = json['pieceKind'] as String? ?? 'fullCard';
     final sliceStr = json['textSlice'] as String? ?? 'titleAndBody';
+    final themeStr = json['themeMode'] as String? ?? 'light';
     return WidgetLayoutItem(
       id: (json['id'] as String?) ?? '',
       kind: kindStr == 'notification'
@@ -320,6 +330,10 @@ class WidgetLayoutItem {
       textSlice: NotificationTextSlice.values.firstWhere(
         (s) => s.name == sliceStr,
         orElse: () => NotificationTextSlice.titleAndBody,
+      ),
+      themeMode: WidgetThemeMode.values.firstWhere(
+        (t) => t.name == themeStr,
+        orElse: () => WidgetThemeMode.light,
       ),
     ).normalized();
   }

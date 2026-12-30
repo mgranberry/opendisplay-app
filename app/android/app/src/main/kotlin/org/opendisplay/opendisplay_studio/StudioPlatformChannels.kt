@@ -147,6 +147,7 @@ interface StudioWidgetBackend {
         height: Int,
         scaleFactor: Float,
         targetDensity: Float,
+        themeMode: String = "light",
     ): Any
     fun encodeSnapshotOffMain(rendered: Any): ByteArray
     fun deleteWidgetId(appWidgetId: Int)
