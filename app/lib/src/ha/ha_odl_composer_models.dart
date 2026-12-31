@@ -63,6 +63,7 @@ class HaPanelPreset {
 enum HaOdlElementType {
   text('text', 'Text / Metric'),
   multiline('multiline', 'Multiline'),
+  dlimg('dlimg', 'Picture / Camera'),
   icon('icon', 'Weather / MDI Icon'),
   progressBar('progress_bar', 'Gauge / Battery Bar'),
   plot('plot', 'History Plot'),
@@ -141,8 +142,13 @@ class HaOdlElement {
     this.plotDurationSec = 86400,
     this.plotSmooth = true,
     this.plotRoundValues = true,
-    this.plotPreviewValues = const [19, 20, 21, 22, 23, 21, 20, 22],
+    this.plotStyle = 'line',
+    this.plotShowGrid = true,
+    this.plotPreviewValues = const [],
     this.qrData = 'https://opendisplay.org',
+    this.imageUrl = '',
+    this.resizeMethod = 'contain',
+    this.maxLines = 4,
   });
 
   final String id;
@@ -172,10 +178,26 @@ class HaOdlElement {
   final int plotDurationSec;
   final bool plotSmooth;
   final bool plotRoundValues;
+  final String plotStyle;
+  final bool plotShowGrid;
   final List<int> plotPreviewValues;
   final String qrData;
+  final String imageUrl;
+  final String resizeMethod;
+  final int maxLines;
 
   bool get hasEntityBinding => entityId != null && entityId!.trim().isNotEmpty;
+
+  /// Resolves the image URL for a `dlimg` element from either a bound HA
+  /// `camera.*`/`image.*` entity's `entity_picture` attribute or [imageUrl].
+  String resolveImageUrl(Map<String, HaEntityState> liveStates) {
+    if (hasEntityBinding) {
+      final entity = liveStates[entityId!.trim()];
+      final pic = entity?.attributeValue('entity_picture')?.toString().trim();
+      if (pic != null && pic.isNotEmpty) return pic;
+    }
+    return imageUrl.trim();
+  }
 
   /// Human-readable title for element chips/lists.
   String get summaryTitle {
@@ -185,6 +207,8 @@ class HaOdlElement {
     return switch (type) {
       HaOdlElementType.text || HaOdlElementType.multiline =>
         text.trim().isEmpty ? type.label : text.trim(),
+      HaOdlElementType.dlimg =>
+        imageUrl.trim().isEmpty ? 'Picture' : 'Picture: ${imageUrl.trim()}',
       HaOdlElementType.icon => iconName,
       HaOdlElementType.qrcode => 'QR: $qrData',
       _ => type.label,
@@ -346,6 +370,17 @@ class HaOdlElement {
         'fill': color,
         'width': strokeWidth,
       },
+      HaOdlElementType.dlimg => {
+        'type': 'dlimg',
+        'x': x,
+        'y': y,
+        'xsize': ((xEnd ?? (x + 180)) - x).abs().clamp(16, 2048),
+        'ysize': ((yEnd ?? (y + 120)) - y).abs().clamp(16, 2048),
+        'url': hasEntityBinding
+            ? "{{ state_attr('${entityId!.trim()}', 'entity_picture') }}"
+            : imageUrl.trim(),
+        'resize_method': resizeMethod,
+      },
       HaOdlElementType.qrcode => {
         'type': 'qrcode',
         'data': hasEntityBinding ? resolveHaTemplateText() : qrData,
@@ -405,6 +440,16 @@ class HaOdlElement {
         strokeWidth: 1,
         showPercentage: showPercentage,
       ),
+      HaOdlElementType.dlimg => frb_odl.OdlPreviewElement(
+        kind: 'rectangle',
+        x: x,
+        y: y,
+        xEnd: xEnd ?? (x + 180),
+        yEnd: yEnd ?? (y + 120),
+        fill: 'white',
+        outline: 'black',
+        strokeWidth: 1,
+      ),
       HaOdlElementType.plot => frb_odl.OdlPreviewElement(
         kind: 'plot',
         x: x,
@@ -414,8 +459,8 @@ class HaOdlElement {
         color: color,
         strokeWidth: strokeWidth,
         plotValues: Int32List.fromList(plotPreviewValues),
-        plotStyle: 'line',
-        showGrid: true,
+        plotStyle: plotStyle,
+        showGrid: plotShowGrid,
       ),
       HaOdlElementType.rectangle => frb_odl.OdlPreviewElement(
         kind: 'rectangle',
@@ -488,8 +533,13 @@ class HaOdlElement {
     int? plotDurationSec,
     bool? plotSmooth,
     bool? plotRoundValues,
+    String? plotStyle,
+    bool? plotShowGrid,
     List<int>? plotPreviewValues,
     String? qrData,
+    String? imageUrl,
+    String? resizeMethod,
+    int? maxLines,
   }) {
     return HaOdlElement(
       id: id ?? this.id,
@@ -521,8 +571,13 @@ class HaOdlElement {
       plotDurationSec: plotDurationSec ?? this.plotDurationSec,
       plotSmooth: plotSmooth ?? this.plotSmooth,
       plotRoundValues: plotRoundValues ?? this.plotRoundValues,
+      plotStyle: plotStyle ?? this.plotStyle,
+      plotShowGrid: plotShowGrid ?? this.plotShowGrid,
       plotPreviewValues: plotPreviewValues ?? this.plotPreviewValues,
       qrData: qrData ?? this.qrData,
+      imageUrl: imageUrl ?? this.imageUrl,
+      resizeMethod: resizeMethod ?? this.resizeMethod,
+      maxLines: maxLines ?? this.maxLines,
     );
   }
 }

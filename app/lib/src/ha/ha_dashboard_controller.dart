@@ -160,6 +160,8 @@ class HaDashboardController extends ChangeNotifier {
   bool _isRenderingPreview = false;
   String? _previewError;
   Uint8List? _lastPreviewRgba;
+  final Map<String, Uint8List> _imagePreviews = {};
+  final Set<String> _fetchingPlots = {};
 
   HaConnectionConfig? get config => _config;
   HaConnectionStatus get connectionStatus => _connectionStatus;
@@ -197,6 +199,9 @@ class HaDashboardController extends ChangeNotifier {
   bool get isRenderingPreview => _isRenderingPreview;
   String? get previewError => _previewError;
   Uint8List? get lastPreviewRgba => _lastPreviewRgba;
+
+  Uint8List? imagePreviewFor(HaOdlElement el) => _imagePreviews[el.id];
+  bool isFetchingPlot(String elementId) => _fetchingPlots.contains(elementId);
 
   /// Loads any persisted connection config and renders the initial Rust ODL
   /// preview (offline-ready even without a Home Assistant connection).
@@ -340,6 +345,7 @@ class HaDashboardController extends ChangeNotifier {
       );
       _safeNotify();
       await refreshPreview();
+      await refreshLiveMediaAndPlots();
       return true;
     } on HaClientException catch (err) {
       if (_disposed || epoch != _connectionEpoch) return false;
@@ -535,6 +541,15 @@ class HaDashboardController extends ChangeNotifier {
         fill: 'accent',
         outline: 'black',
       ),
+      HaOdlElementType.dlimg => HaOdlElement(
+        id: 'el_$seq',
+        type: type,
+        x: cx,
+        y: cy,
+        xEnd: (cx + 180).clamp(cx + 48, _preset.width - 8),
+        yEnd: (cy + 120).clamp(cy + 48, _preset.height - 8),
+        resizeMethod: 'contain',
+      ),
       HaOdlElementType.plot => HaOdlElement(
         id: 'el_$seq',
         type: type,
@@ -542,7 +557,6 @@ class HaDashboardController extends ChangeNotifier {
         y: cy,
         xEnd: (_preset.width - 16).clamp(cx + 80, _preset.width),
         yEnd: (_preset.height - 16).clamp(cy + 50, _preset.height),
-        entityId: 'sensor.indoor_temperature',
         color: '#C82829',
       ),
       HaOdlElementType.rectangle => HaOdlElement(
@@ -588,14 +602,170 @@ class HaDashboardController extends ChangeNotifier {
     unawaited(refreshPreview());
   }
 
+  /// Smart 1-tap element creation from a real Home Assistant entity.
+  void addElementForEntity(HaEntityState entity) {
+    final seq = _nextElementSeq++;
+    final cx = (_preset.width * 0.06).round().clamp(8, _preset.width - 24);
+    final cy = ((_elements.length * 30) + 14).clamp(
+      8,
+      (_preset.height - 32).clamp(8, _preset.height),
+    );
+    final domain = entity.domain;
+    final hasPic =
+        domain == 'camera' ||
+        domain == 'image' ||
+        (entity.attributeValue('entity_picture') is String &&
+            (domain == 'person' || domain == 'media_player'));
+    final HaOdlElement el;
+    if (hasPic) {
+      el = HaOdlElement(
+        id: 'el_$seq',
+        type: HaOdlElementType.dlimg,
+        x: cx,
+        y: cy,
+        xEnd: (cx + 200).clamp(cx + 64, _preset.width - 8),
+        yEnd: (cy + 140).clamp(cy + 64, _preset.height - 8),
+        entityId: entity.entityId,
+        resizeMethod: 'contain',
+      );
+    } else if (domain == 'calendar') {
+      el = HaOdlElement(
+        id: 'el_$seq',
+        type: HaOdlElementType.multiline,
+        x: cx,
+        y: cy,
+        entityId: entity.entityId,
+        entityAttribute: 'message',
+        fallbackPreviewValue: entity.state,
+        size: 18,
+        color: 'black',
+      );
+    } else {
+      final unit = entity.unitOfMeasurement;
+      el = HaOdlElement(
+        id: 'el_$seq',
+        type: HaOdlElementType.text,
+        x: cx,
+        y: cy,
+        entityId: entity.entityId,
+        prefix: '${entity.friendlyName}: ',
+        suffix: unit ?? '',
+        fallbackPreviewValue: entity.state,
+        size: 22,
+        color: 'black',
+      );
+    }
+    _elements = [..._elements, el];
+    _selectedIndex = _elements.length - 1;
+    _safeNotify();
+    unawaited(refreshPreview());
+    if (el.type == HaOdlElementType.dlimg) {
+      unawaited(refreshImagePreviewForElement(el));
+    }
+  }
+
+  void clearElements() {
+    _elements = const [];
+    _selectedIndex = null;
+    _imagePreviews.clear();
+    _safeNotify();
+    unawaited(refreshPreview());
+  }
+
+  /// Fetches live HA history for all bound `plot` elements and live image bytes
+  /// for all `dlimg` elements on the canvas.
+  Future<void> refreshLiveMediaAndPlots() async {
+    final snapshot = List<HaOdlElement>.of(_elements);
+    for (final el in snapshot) {
+      if (_disposed) return;
+      if (el.type == HaOdlElementType.plot && el.hasEntityBinding) {
+        await refreshPlotHistoryForElement(el.id);
+      } else if (el.type == HaOdlElementType.dlimg) {
+        await refreshImagePreviewForElement(el);
+      }
+    }
+  }
+
+  /// Fetches real HA `/api/history/period` samples for the plot element [elementId].
+  Future<void> refreshPlotHistoryForElement(String elementId) async {
+    final cfg = _config;
+    if (_disposed || cfg == null || !cfg.isComplete) return;
+    final idx = _elements.indexWhere((e) => e.id == elementId);
+    if (idx < 0) return;
+    final el = _elements[idx];
+    if (el.type != HaOdlElementType.plot || !el.hasEntityBinding) return;
+    final entityId = el.entityId!.trim();
+    if (!_entityById.containsKey(entityId)) return;
+    final durationSec = el.plotDurationSec;
+    final epoch = _connectionEpoch;
+    _fetchingPlots.add(elementId);
+    _safeNotify();
+    try {
+      final samples = await _client.fetchEntityHistory(
+        cfg,
+        entityId,
+        durationSec: durationSec,
+      );
+      if (_disposed || epoch != _connectionEpoch) return;
+      final curIdx = _elements.indexWhere((e) => e.id == elementId);
+      if (curIdx < 0) return;
+      final cur = _elements[curIdx];
+      if (cur.entityId?.trim() != entityId ||
+          cur.plotDurationSec != durationSec) {
+        return;
+      }
+      final next = List<HaOdlElement>.from(_elements);
+      next[curIdx] = cur.copyWith(plotPreviewValues: samples);
+      _elements = next;
+      _safeNotify();
+      await refreshPreview();
+    } finally {
+      _fetchingPlots.remove(elementId);
+      if (!_disposed) _safeNotify();
+    }
+  }
+
+  /// Fetches live image bytes for a `dlimg` element (from HA camera/image
+  /// proxy or direct URL) so it renders directly on the WYSIWYG canvas.
+  Future<void> refreshImagePreviewForElement(HaOdlElement el) async {
+    final cfg = _config;
+    if (_disposed || cfg == null || !cfg.isComplete) return;
+    final url = el.resolveImageUrl(_entityById);
+    if (url.isEmpty) {
+      if (_imagePreviews.remove(el.id) != null) _safeNotify();
+      return;
+    }
+    final epoch = _connectionEpoch;
+    final bytes = await _client.fetchImageBytes(cfg, url);
+    if (_disposed || epoch != _connectionEpoch) return;
+    if (bytes != null && bytes.isNotEmpty) {
+      _imagePreviews[el.id] = bytes;
+    } else {
+      _imagePreviews.remove(el.id);
+    }
+    _safeNotify();
+  }
+
   void updateSelectedElement(HaOdlElement updated) {
     final idx = _selectedIndex;
     if (idx == null || idx < 0 || idx >= _elements.length) return;
+    final prev = _elements[idx];
     final next = List<HaOdlElement>.from(_elements);
     next[idx] = updated;
     _elements = next;
     _safeNotify();
     unawaited(refreshPreview());
+    if (updated.type == HaOdlElementType.plot &&
+        updated.hasEntityBinding &&
+        (prev.entityId != updated.entityId ||
+            prev.plotDurationSec != updated.plotDurationSec)) {
+      unawaited(refreshPlotHistoryForElement(updated.id));
+    }
+    if (updated.type == HaOdlElementType.dlimg &&
+        (prev.entityId != updated.entityId ||
+            prev.imageUrl != updated.imageUrl)) {
+      unawaited(refreshImagePreviewForElement(updated));
+    }
   }
 
   /// Translates element at [index] by `(dx, dy)` panel pixels, respecting
@@ -690,6 +860,7 @@ class HaDashboardController extends ChangeNotifier {
     }
     _safeNotify();
     unawaited(refreshPreview());
+    unawaited(refreshLiveMediaAndPlots());
   }
 
   void removeSelectedElement() {

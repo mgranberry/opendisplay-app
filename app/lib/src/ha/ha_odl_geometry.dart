@@ -61,14 +61,17 @@ abstract final class HaOdlElementGeometry {
       case HaOdlElementType.rectangle:
       case HaOdlElementType.progressBar:
       case HaOdlElementType.plot:
+      case HaOdlElementType.dlimg:
         final defaultW = switch (el.type) {
           HaOdlElementType.progressBar => 180,
           HaOdlElementType.plot => 260,
+          HaOdlElementType.dlimg => 180,
           _ => 100,
         };
         final defaultH = switch (el.type) {
           HaOdlElementType.progressBar => 20,
           HaOdlElementType.plot => 110,
+          HaOdlElementType.dlimg => 120,
           _ => 44,
         };
         final x2 = el.xEnd ?? (el.x + defaultW);
@@ -192,6 +195,7 @@ abstract final class HaOdlElementGeometry {
       case HaOdlElementType.rectangle:
       case HaOdlElementType.progressBar:
       case HaOdlElementType.plot:
+      case HaOdlElementType.dlimg:
       case HaOdlElementType.line:
         final x2 = el.xEnd ?? (el.x + _defaultWidth(el.type));
         final y2 = el.yEnd ?? (el.y + _defaultHeight(el.type));
@@ -265,8 +269,13 @@ abstract final class HaOdlElementGeometry {
       case HaOdlElementType.rectangle:
       case HaOdlElementType.progressBar:
       case HaOdlElementType.plot:
-        final minW = el.type == HaOdlElementType.plot ? 48 : 24;
-        final minH = el.type == HaOdlElementType.plot ? 32 : 12;
+      case HaOdlElementType.dlimg:
+        final minW = el.type == HaOdlElementType.plot
+            ? 48
+            : (el.type == HaOdlElementType.dlimg ? 32 : 24);
+        final minH = el.type == HaOdlElementType.plot
+            ? 32
+            : (el.type == HaOdlElementType.dlimg ? 32 : 12);
         final curX2 = el.xEnd ?? (el.x + _defaultWidth(el.type));
         final curY2 = el.yEnd ?? (el.y + _defaultHeight(el.type));
         final nextX2 = snapValue(
@@ -337,6 +346,7 @@ abstract final class HaOdlElementGeometry {
       if (el.type == HaOdlElementType.rectangle ||
           el.type == HaOdlElementType.progressBar ||
           el.type == HaOdlElementType.plot ||
+          el.type == HaOdlElementType.dlimg ||
           el.type == HaOdlElementType.line) {
         return el.copyWith(
           x: edgeMargin,
@@ -390,6 +400,7 @@ abstract final class HaOdlElementGeometry {
   static int _defaultWidth(HaOdlElementType type) => switch (type) {
     HaOdlElementType.progressBar => 180,
     HaOdlElementType.plot => 260,
+    HaOdlElementType.dlimg => 180,
     HaOdlElementType.line => 200,
     _ => 100,
   };
@@ -397,6 +408,7 @@ abstract final class HaOdlElementGeometry {
   static int _defaultHeight(HaOdlElementType type) => switch (type) {
     HaOdlElementType.progressBar => 20,
     HaOdlElementType.plot => 110,
+    HaOdlElementType.dlimg => 120,
     HaOdlElementType.line => 0,
     _ => 44,
   };

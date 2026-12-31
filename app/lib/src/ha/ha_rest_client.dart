@@ -400,6 +400,119 @@ class HaRestClient {
     }
   }
 
+  /// Fetches real historical numeric samples for [entityId] over the past
+  /// [durationSec] seconds via `GET /api/history/period/<iso>?filter_entity_id=...`.
+  ///
+  /// Returns downsampled integer values (up to [maxSamples] points) suitable
+  /// for Rust ODL plot previewing, or an empty list if no numeric history exists.
+  Future<List<int>> fetchEntityHistory(
+    HaConnectionConfig config,
+    String entityId, {
+    int durationSec = 86400,
+    int maxSamples = 40,
+  }) async {
+    final trimmed = entityId.trim();
+    if (trimmed.isEmpty) return const [];
+    final clampedSec = durationSec.clamp(300, 30 * 86400);
+    final start = DateTime.now()
+        .toUtc()
+        .subtract(Duration(seconds: clampedSec))
+        .toIso8601String();
+    final encodedStart = Uri.encodeComponent(start);
+    final encodedId = Uri.encodeQueryComponent(trimmed);
+    final uri = _endpoint(
+      config,
+      '/api/history/period/$encodedStart?filter_entity_id=$encodedId&minimal_response&no_attributes',
+    );
+    final http.Response resp;
+    try {
+      resp = await _client.get(uri, headers: _headers(config)).timeout(timeout);
+    } on TimeoutException {
+      return const [];
+    } catch (_) {
+      return const [];
+    }
+    if (resp.statusCode < 200 || resp.statusCode >= 300) return const [];
+    try {
+      final decoded = jsonDecode(resp.body);
+      if (decoded is! List || decoded.isEmpty) return const [];
+      final series = decoded.first;
+      if (series is! List) return const [];
+      final rawValues = <double>[];
+      for (final point in series) {
+        if (point is! Map) continue;
+        final rawState = point['state']?.toString().trim();
+        if (rawState == null || rawState.isEmpty) continue;
+        final parsed = double.tryParse(rawState);
+        if (parsed != null && parsed.isFinite) {
+          rawValues.add(parsed);
+        }
+      }
+      if (rawValues.isEmpty) return const [];
+      final cap = maxSamples.clamp(4, 120);
+      final sampled = <double>[];
+      if (rawValues.length <= cap) {
+        sampled.addAll(rawValues);
+      } else {
+        for (var i = 0; i < cap; i++) {
+          final idx = ((i * (rawValues.length - 1)) / (cap - 1)).round();
+          sampled.add(rawValues[idx]);
+        }
+      }
+      // Scale by 10 when values span a narrow fractional range (e.g. 20.1..21.8°C)
+      // so integer Rust ODL plots preserve smooth sub-degree curves.
+      final minV = sampled.reduce((a, b) => a < b ? a : b);
+      final maxV = sampled.reduce((a, b) => a > b ? a : b);
+      final scale = (maxV - minV) < 10.0 ? 10.0 : 1.0;
+      return sampled.map((v) => (v * scale).round()).toList(growable: false);
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  /// Fetches live image bytes for a `dlimg` preview (supports HA-relative
+  /// `/api/camera_proxy/...` or `/api/image_proxy/...` paths with Bearer auth
+  /// as well as direct `http(s)://` URLs).
+  Future<Uint8List?> fetchImageBytes(
+    HaConnectionConfig config,
+    String urlOrPath,
+  ) async {
+    final trimmed = urlOrPath.trim();
+    if (trimmed.isEmpty) return null;
+    final Uri uri;
+    final Map<String, String> headers;
+    if (trimmed.startsWith('/')) {
+      uri = _endpoint(config, trimmed);
+      headers = {'Authorization': config.token.authorizationHeaderValue};
+    } else {
+      final parsed = Uri.tryParse(trimmed);
+      if (parsed == null ||
+          (parsed.scheme != 'http' && parsed.scheme != 'https')) {
+        return null;
+      }
+      uri = parsed;
+      final base = validateHaBaseUrl(config.baseUrl);
+      final isSameHost =
+          base.isValid &&
+          base.normalizedUrl != null &&
+          Uri.tryParse(base.normalizedUrl!)?.host == parsed.host;
+      headers = isSameHost
+          ? {'Authorization': config.token.authorizationHeaderValue}
+          : const {};
+    }
+    try {
+      final resp = await _client.get(uri, headers: headers).timeout(timeout);
+      if (resp.statusCode >= 200 &&
+          resp.statusCode < 300 &&
+          resp.bodyBytes.isNotEmpty) {
+        return resp.bodyBytes;
+      }
+      return null;
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// Sends a live `opendisplay.drawcustom` service call via
   /// `POST /api/services/opendisplay/drawcustom?return_response`.
   Future<HaDrawcustomReceipt> callDrawcustom(

@@ -406,6 +406,9 @@ class _HaWysiwygCanvasState extends State<HaWysiwygCanvas> {
                             ]
                           : null,
                     ),
+                    child: el.type == HaOdlElementType.dlimg
+                        ? _buildDlimgPreview(ctrl, el)
+                        : null,
                   ),
                 ),
               ),
@@ -444,6 +447,40 @@ class _HaWysiwygCanvasState extends State<HaWysiwygCanvas> {
   /// Renders the `>= 44×44` finger-friendly resize handle as a top-level child
   /// of the canvas overlay [Stack] so it is never occluded by sibling elements
   /// and always stays inside the Stack's hit-test bounds.
+  Widget _buildDlimgPreview(HaDashboardController ctrl, HaOdlElement el) {
+    final bytes = ctrl.imagePreviewFor(el);
+    if (bytes != null && bytes.isNotEmpty) {
+      final fit = switch (el.resizeMethod) {
+        'cover' => BoxFit.cover,
+        'stretch' => BoxFit.fill,
+        _ => BoxFit.contain,
+      };
+      return ClipRRect(
+        borderRadius: BorderRadius.circular(2),
+        child: Image.memory(bytes, fit: fit, gaplessPlayback: true),
+      );
+    }
+    return Center(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const Icon(
+            Icons.image_outlined,
+            size: 20,
+            color: StudioColors.mutedInk,
+          ),
+          if (el.hasEntityBinding || el.imageUrl.trim().isNotEmpty)
+            Text(
+              el.hasEntityBinding ? el.entityId! : 'Image',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontSize: 9, color: StudioColors.mutedInk),
+            ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildSelectedResizeHandle({
     required HaDashboardController ctrl,
     required int index,

@@ -45,11 +45,13 @@ class HaElementInspector extends StatelessWidget {
     final supportsEntity =
         el.type == HaOdlElementType.text ||
         el.type == HaOdlElementType.multiline ||
+        el.type == HaOdlElementType.dlimg ||
         el.type == HaOdlElementType.icon ||
         el.type == HaOdlElementType.progressBar ||
         el.type == HaOdlElementType.plot ||
         el.type == HaOdlElementType.qrcode;
     final hasEndCoords =
+        el.type == HaOdlElementType.dlimg ||
         el.type == HaOdlElementType.progressBar ||
         el.type == HaOdlElementType.plot ||
         el.type == HaOdlElementType.rectangle ||
@@ -169,13 +171,233 @@ class HaElementInspector extends StatelessWidget {
                 ),
               const SizedBox(height: 10),
             ],
+            if (el.type == HaOdlElementType.dlimg) ...[
+              if (!el.hasEntityBinding) ...[
+                _CommitTextField(
+                  key: ValueKey('dlimg_url_${el.id}'),
+                  label: 'Image URL or HA path (/api/camera_proxy/…)',
+                  initialValue: el.imageUrl,
+                  hintText: 'https://… or /api/image_proxy/image.name',
+                  onChanged: (v) => controller.updateSelectedElement(
+                    el.copyWith(imageUrl: v.trim()),
+                  ),
+                ),
+                const SizedBox(height: 8),
+              ],
+              Row(
+                children: [
+                  const Text(
+                    'Fit:',
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w600,
+                      color: StudioColors.secondaryInk,
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  for (final fit in const ['contain', 'cover', 'stretch']) ...[
+                    ChoiceChip(
+                      label: Text(fit, style: const TextStyle(fontSize: 11)),
+                      selected: el.resizeMethod == fit,
+                      visualDensity: VisualDensity.compact,
+                      onSelected: (_) => controller.updateSelectedElement(
+                        el.copyWith(resizeMethod: fit),
+                      ),
+                    ),
+                    const SizedBox(width: 4),
+                  ],
+                  const Spacer(),
+                  IconButton(
+                    tooltip: 'Refresh picture preview',
+                    icon: const Icon(Icons.refresh, size: 18),
+                    onPressed: () =>
+                        controller.refreshImagePreviewForElement(el),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+            ],
+            if (el.type == HaOdlElementType.plot) ...[
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      controller.isFetchingPlot(el.id)
+                          ? 'Loading live HA history…'
+                          : el.plotPreviewValues.isNotEmpty
+                          ? '${el.plotPreviewValues.length} live history samples'
+                          : (el.hasEntityBinding
+                                ? 'No numeric history loaded yet'
+                                : 'Pick a numeric sensor entity for real plot data'),
+                      style: const TextStyle(
+                        fontSize: 11.5,
+                        color: StudioColors.secondaryInk,
+                      ),
+                    ),
+                  ),
+                  if (el.hasEntityBinding)
+                    TextButton.icon(
+                      onPressed: () =>
+                          controller.refreshPlotHistoryForElement(el.id),
+                      icon: const Icon(Icons.refresh, size: 15),
+                      label: const Text('Refresh'),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 6),
+              Wrap(
+                spacing: 6,
+                runSpacing: 4,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  const Text(
+                    'Window:',
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w600,
+                      color: StudioColors.secondaryInk,
+                    ),
+                  ),
+                  for (final opt in const [
+                    (21600, '6h'),
+                    (43200, '12h'),
+                    (86400, '24h'),
+                    (259200, '3d'),
+                    (604800, '7d'),
+                  ])
+                    ChoiceChip(
+                      label: Text(opt.$2, style: const TextStyle(fontSize: 11)),
+                      selected: el.plotDurationSec == opt.$1,
+                      visualDensity: VisualDensity.compact,
+                      onSelected: (_) => controller.updateSelectedElement(
+                        el.copyWith(plotDurationSec: opt.$1),
+                      ),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 6),
+              Wrap(
+                spacing: 6,
+                runSpacing: 4,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  const Text(
+                    'Style:',
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w600,
+                      color: StudioColors.secondaryInk,
+                    ),
+                  ),
+                  for (final style in const ['line', 'bar', 'scatter'])
+                    ChoiceChip(
+                      label: Text(style, style: const TextStyle(fontSize: 11)),
+                      selected: el.plotStyle == style,
+                      visualDensity: VisualDensity.compact,
+                      onSelected: (_) => controller.updateSelectedElement(
+                        el.copyWith(plotStyle: style),
+                      ),
+                    ),
+                  FilterChip(
+                    label: const Text('Grid', style: TextStyle(fontSize: 11)),
+                    selected: el.plotShowGrid,
+                    visualDensity: VisualDensity.compact,
+                    onSelected: (v) => controller.updateSelectedElement(
+                      el.copyWith(plotShowGrid: v),
+                    ),
+                  ),
+                  FilterChip(
+                    label: const Text('Smooth', style: TextStyle(fontSize: 11)),
+                    selected: el.plotSmooth,
+                    visualDensity: VisualDensity.compact,
+                    onSelected: (v) => controller.updateSelectedElement(
+                      el.copyWith(plotSmooth: v),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+            ],
+            if (el.type == HaOdlElementType.progressBar) ...[
+              if (!el.hasEntityBinding) ...[
+                Row(
+                  children: [
+                    Text(
+                      'Value: ${el.percent}%',
+                      style: const TextStyle(fontSize: 12),
+                    ),
+                    Expanded(
+                      child: Slider(
+                        value: el.percent.clamp(0, 100).toDouble(),
+                        min: 0,
+                        max: 100,
+                        divisions: 100,
+                        onChanged: (v) => controller.updateSelectedElement(
+                          el.copyWith(percent: v.round()),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+              FilterChip(
+                label: const Text('Show % label'),
+                selected: el.showPercentage,
+                visualDensity: VisualDensity.compact,
+                onSelected: (v) => controller.updateSelectedElement(
+                  el.copyWith(showPercentage: v),
+                ),
+              ),
+              const SizedBox(height: 10),
+            ],
+            if (el.type == HaOdlElementType.text ||
+                el.type == HaOdlElementType.multiline) ...[
+              Wrap(
+                spacing: 6,
+                runSpacing: 4,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  const Text(
+                    'Align:',
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w600,
+                      color: StudioColors.secondaryInk,
+                    ),
+                  ),
+                  for (final a in const [
+                    ('lt', 'Left'),
+                    ('mt', 'Center'),
+                    ('rt', 'Right'),
+                  ])
+                    ChoiceChip(
+                      label: Text(a.$2, style: const TextStyle(fontSize: 11)),
+                      selected: el.anchor == a.$1,
+                      visualDensity: VisualDensity.compact,
+                      onSelected: (_) => controller.updateSelectedElement(
+                        el.copyWith(anchor: a.$1),
+                      ),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 10),
+            ],
             if (el.type == HaOdlElementType.icon) ...[
+              _CommitTextField(
+                key: ValueKey('icon_name_${el.id}'),
+                label: 'Custom MDI Icon (e.g. mdi:home-thermometer)',
+                initialValue: el.iconName,
+                onChanged: (v) => controller.updateSelectedElement(
+                  el.copyWith(iconName: v.trim()),
+                ),
+              ),
+              const SizedBox(height: 8),
               DropdownButtonFormField<String>(
                 initialValue: kHaOdlIconChoices.contains(el.iconName)
                     ? el.iconName
                     : kHaOdlIconChoices.first,
                 decoration: const InputDecoration(
-                  labelText: 'MDI Icon',
+                  labelText: 'Quick Icon Preset',
                   border: OutlineInputBorder(),
                   isDense: true,
                 ),
@@ -263,38 +485,83 @@ class HaElementInspector extends StatelessWidget {
                 ],
               ],
             ),
-            const SizedBox(height: 10),
-            Text(
-              el.type == HaOdlElementType.progressBar ? 'Fill Color' : 'Color',
-              style: const TextStyle(
-                fontSize: 11.5,
-                fontWeight: FontWeight.w600,
-                color: StudioColors.secondaryInk,
-              ),
-            ),
-            const SizedBox(height: 6),
-            Wrap(
-              spacing: 6,
-              runSpacing: 6,
-              children: [
-                for (final c in kHaOdlColorChoices)
-                  ChoiceChip(
-                    label: Text(c),
-                    selected:
-                        (el.type == HaOdlElementType.progressBar
-                            ? el.fill
-                            : el.color) ==
-                        c,
-                    onSelected: (_) {
-                      controller.updateSelectedElement(
-                        el.type == HaOdlElementType.progressBar
-                            ? el.copyWith(fill: c)
-                            : el.copyWith(color: c),
-                      );
-                    },
+            if (el.type == HaOdlElementType.rectangle ||
+                el.type == HaOdlElementType.circle ||
+                el.type == HaOdlElementType.line ||
+                el.type == HaOdlElementType.plot) ...[
+              const SizedBox(height: 10),
+              Row(
+                children: [
+                  Expanded(
+                    child: _IntStepperField(
+                      label: 'Stroke',
+                      value: el.strokeWidth,
+                      min: 1,
+                      max: 12,
+                      onChanged: (v) => controller.updateSelectedElement(
+                        el.copyWith(strokeWidth: v),
+                      ),
+                    ),
                   ),
-              ],
-            ),
+                  if (el.type == HaOdlElementType.rectangle) ...[
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: _IntStepperField(
+                        label: 'Corner Radius',
+                        value: el.radius,
+                        min: 0,
+                        max: 48,
+                        onChanged: (v) => controller.updateSelectedElement(
+                          el.copyWith(radius: v),
+                        ),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ],
+            if (el.type != HaOdlElementType.dlimg) ...[
+              const SizedBox(height: 10),
+              Text(
+                el.type == HaOdlElementType.progressBar ||
+                        el.type == HaOdlElementType.rectangle ||
+                        el.type == HaOdlElementType.circle
+                    ? 'Fill Color'
+                    : 'Color',
+                style: const TextStyle(
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w600,
+                  color: StudioColors.secondaryInk,
+                ),
+              ),
+              const SizedBox(height: 6),
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: [
+                  for (final c in kHaOdlColorChoices)
+                    ChoiceChip(
+                      label: Text(c),
+                      selected:
+                          (el.type == HaOdlElementType.progressBar ||
+                                  el.type == HaOdlElementType.rectangle ||
+                                  el.type == HaOdlElementType.circle
+                              ? el.fill
+                              : el.color) ==
+                          c,
+                      onSelected: (_) {
+                        controller.updateSelectedElement(
+                          el.type == HaOdlElementType.progressBar ||
+                                  el.type == HaOdlElementType.rectangle ||
+                                  el.type == HaOdlElementType.circle
+                              ? el.copyWith(fill: c)
+                              : el.copyWith(color: c),
+                        );
+                      },
+                    ),
+                ],
+              ),
+            ],
           ],
         ),
       ),

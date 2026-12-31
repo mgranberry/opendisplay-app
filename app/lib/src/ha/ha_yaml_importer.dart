@@ -492,6 +492,27 @@ abstract final class HaDrawcustomYamlImporter {
           strokeWidth: (_asIntOrNull(map['width']) ?? 2).clamp(1, 24),
         );
 
+      case 'dlimg':
+        final x = _requireInt(map, 'x', label, rawType, errors);
+        final y = _requireInt(map, 'y', label, rawType, errors);
+        if (x == null || y == null) return null;
+        final xsize = (_asIntOrNull(map['xsize']) ?? 180).clamp(16, 2048);
+        final ysize = (_asIntOrNull(map['ysize']) ?? 120).clamp(16, 2048);
+        final rawUrl = _asStringOrNull(map['url']) ?? '';
+        final binding = _extractTemplateBinding(rawUrl);
+        return HaOdlElement(
+          id: id,
+          type: HaOdlElementType.dlimg,
+          x: x,
+          y: y,
+          xEnd: x + xsize,
+          yEnd: y + ysize,
+          entityId: binding?.entityId,
+          entityAttribute: binding?.attribute,
+          imageUrl: binding == null ? rawUrl : '',
+          resizeMethod: _asStringOrNull(map['resize_method']) ?? 'contain',
+        );
+
       case 'qrcode':
         final x = _requireInt(map, 'x', label, rawType, errors);
         final y = _requireInt(map, 'y', label, rawType, errors);

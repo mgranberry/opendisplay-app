@@ -6,8 +6,10 @@ import '../theme/studio_theme.dart';
 import 'ha_connection_sheet.dart';
 import 'ha_dashboard_controller.dart';
 import 'ha_element_inspector.dart';
+import 'ha_entity_picker_sheet.dart';
 import 'ha_import_yaml_dialog.dart';
 import 'ha_odl_composer_models.dart';
+import 'ha_rest_client.dart';
 import 'ha_wysiwyg_canvas.dart';
 import 'ha_yaml_generator.dart';
 import 'ha_yaml_importer.dart';
@@ -85,6 +87,30 @@ class _HaDashboardStudioScreenState extends State<HaDashboardStudioScreen> {
         ),
       ),
     );
+  }
+
+  Future<void> _openElementPicker(HaDashboardController ctrl) async {
+    final picked = await showModalBottomSheet<HaOdlElementType>(
+      context: context,
+      showDragHandle: true,
+      isScrollControlled: true,
+      builder: (ctx) => const _HaOdlElementPickerSheet(),
+    );
+    if (!mounted || picked == null) return;
+    ctrl.addElement(picked);
+  }
+
+  Future<void> _openAddEntityPicker(HaDashboardController ctrl) async {
+    if (ctrl.entities.isEmpty) {
+      await _openConnectionDialog();
+      return;
+    }
+    final picked = await showDialog<HaEntityState>(
+      context: context,
+      builder: (_) => HaEntityPickerDialog(entities: ctrl.entities),
+    );
+    if (!mounted || picked == null) return;
+    ctrl.addElementForEntity(picked);
   }
 
   void _copyYaml() {
@@ -341,23 +367,95 @@ class _HaDashboardStudioScreenState extends State<HaDashboardStudioScreen> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
+                Row(
+                  children: [
+                    const Expanded(
+                      child: Text(
+                        'ODL Canvas',
+                        style: TextStyle(
+                          fontSize: 14,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                    PopupMenuButton<HaDashboardTemplate>(
+                      tooltip: 'Load starter template',
+                      onSelected: ctrl.applyTemplate,
+                      itemBuilder: (_) => [
+                        for (final tpl in HaDashboardTemplate.presets)
+                          PopupMenuItem(value: tpl, child: Text(tpl.name)),
+                      ],
+                      child: const Padding(
+                        padding: EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 4,
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(Icons.auto_awesome_outlined, size: 15),
+                            SizedBox(width: 4),
+                            Text('Templates', style: TextStyle(fontSize: 12)),
+                          ],
+                        ),
+                      ),
+                    ),
+                    if (ctrl.elements.isNotEmpty)
+                      TextButton.icon(
+                        onPressed: ctrl.clearElements,
+                        icon: const Icon(Icons.layers_clear_outlined, size: 15),
+                        label: const Text(
+                          'Clear',
+                          style: TextStyle(fontSize: 12),
+                        ),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 6),
                 Wrap(
-                  spacing: 8,
+                  spacing: 6,
                   runSpacing: 6,
                   crossAxisAlignment: WrapCrossAlignment.center,
                   children: [
-                    const Text(
-                      'Pixel-Exact ODL Preview',
-                      style: TextStyle(
-                        fontSize: 14,
-                        fontWeight: FontWeight.w700,
+                    ChoiceChip(
+                      label: Text(
+                        'BG: ${ctrl.background}',
+                        style: const TextStyle(fontSize: 11),
+                      ),
+                      selected: ctrl.background == 'black',
+                      visualDensity: VisualDensity.compact,
+                      onSelected: (_) => ctrl.setBackground(
+                        ctrl.background == 'white' ? 'black' : 'white',
                       ),
                     ),
-                    for (final tpl in HaDashboardTemplate.presets)
-                      ActionChip(
-                        label: Text(tpl.name),
-                        onPressed: () => ctrl.applyTemplate(tpl),
+                    ActionChip(
+                      label: Text(
+                        'Rotate: ${ctrl.rotate}°',
+                        style: const TextStyle(fontSize: 11),
                       ),
+                      visualDensity: VisualDensity.compact,
+                      onPressed: () => ctrl.setRotate((ctrl.rotate + 90) % 360),
+                    ),
+                    ChoiceChip(
+                      label: Text(
+                        'Refresh: ${ctrl.refreshType}',
+                        style: const TextStyle(fontSize: 11),
+                      ),
+                      selected: ctrl.refreshType == 'fast',
+                      visualDensity: VisualDensity.compact,
+                      onSelected: (_) => ctrl.setRefreshType(
+                        ctrl.refreshType == 'full' ? 'fast' : 'full',
+                      ),
+                    ),
+                    FilterChip(
+                      label: const Text(
+                        'Dry Run',
+                        style: TextStyle(fontSize: 11),
+                      ),
+                      selected: ctrl.dryRun,
+                      visualDensity: VisualDensity.compact,
+                      onSelected: ctrl.setDryRun,
+                    ),
                   ],
                 ),
                 const SizedBox(height: 10),
@@ -385,23 +483,25 @@ class _HaDashboardStudioScreenState extends State<HaDashboardStudioScreen> {
                 ),
                 const SizedBox(height: 10),
                 Wrap(
-                  spacing: 6,
-                  runSpacing: 6,
+                  spacing: 8,
+                  runSpacing: 8,
                   children: [
-                    for (final kind in const [
-                      HaOdlElementType.text,
-                      HaOdlElementType.icon,
-                      HaOdlElementType.progressBar,
-                      HaOdlElementType.plot,
-                      HaOdlElementType.rectangle,
-                      HaOdlElementType.line,
-                      HaOdlElementType.qrcode,
-                    ])
-                      OutlinedButton.icon(
-                        onPressed: () => ctrl.addElement(kind),
-                        icon: const Icon(Icons.add, size: 15),
-                        label: Text(kind.label),
+                    FilledButton.tonalIcon(
+                      key: const ValueKey('ha_add_element_picker_btn'),
+                      onPressed: () => _openElementPicker(ctrl),
+                      icon: const Icon(Icons.add_box_outlined, size: 17),
+                      label: const Text('Add ODL Element'),
+                    ),
+                    OutlinedButton.icon(
+                      key: const ValueKey('ha_add_entity_btn'),
+                      onPressed: () => _openAddEntityPicker(ctrl),
+                      icon: const Icon(Icons.sensors, size: 17),
+                      label: Text(
+                        ctrl.isConnected
+                            ? 'Add HA Entity'
+                            : 'Connect HA to Pick Entities',
                       ),
+                    ),
                   ],
                 ),
               ],
@@ -545,6 +645,104 @@ class _SendStatusBanner extends StatelessWidget {
             ),
           ),
         ],
+      ),
+    );
+  }
+}
+
+class _HaOdlElementPickerSheet extends StatelessWidget {
+  const _HaOdlElementPickerSheet();
+
+  static const _catalog = [
+    (
+      HaOdlElementType.text,
+      Icons.title,
+      'Text / Metric',
+      'Live HA sensor value or static heading',
+    ),
+    (
+      HaOdlElementType.multiline,
+      Icons.notes,
+      'Multiline Text',
+      'Wrapped notes, calendar events, or status messages',
+    ),
+    (
+      HaOdlElementType.dlimg,
+      Icons.image_outlined,
+      'Picture / Camera (dlimg)',
+      'Live HA camera/image entity or URL picture',
+    ),
+    (
+      HaOdlElementType.plot,
+      Icons.show_chart,
+      'History Plot',
+      'Real Home Assistant sensor history graph (6h–7d)',
+    ),
+    (
+      HaOdlElementType.progressBar,
+      Icons.linear_scale,
+      'Progress / Battery Bar',
+      'Percentage gauge bound to a sensor or static value',
+    ),
+    (
+      HaOdlElementType.icon,
+      Icons.wb_sunny_outlined,
+      'MDI Icon',
+      'Material Design weather, status, or device icon',
+    ),
+    (
+      HaOdlElementType.qrcode,
+      Icons.qr_code_2,
+      'QR Code',
+      'Scannable QR code for URLs, Wi-Fi, or HA entities',
+    ),
+    (
+      HaOdlElementType.rectangle,
+      Icons.crop_square,
+      'Rectangle / Card',
+      'Filled or outlined box with optional corner radius',
+    ),
+    (
+      HaOdlElementType.circle,
+      Icons.circle_outlined,
+      'Circle',
+      'Status dot, badge, or decorative ring',
+    ),
+    (
+      HaOdlElementType.line,
+      Icons.horizontal_rule,
+      'Divider Line',
+      'Horizontal or diagonal separator rule',
+    ),
+  ];
+
+  @override
+  Widget build(BuildContext context) {
+    return SafeArea(
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.fromLTRB(16, 0, 16, 20),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Text(
+              'Add ODL Element',
+              style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+            ),
+            const SizedBox(height: 10),
+            for (final item in _catalog)
+              ListTile(
+                dense: true,
+                leading: Icon(item.$2, color: StudioColors.terracotta),
+                title: Text(
+                  item.$3,
+                  style: const TextStyle(fontWeight: FontWeight.w600),
+                ),
+                subtitle: Text(item.$4, style: const TextStyle(fontSize: 12)),
+                onTap: () => Navigator.of(context).pop(item.$1),
+              ),
+          ],
+        ),
       ),
     );
   }
